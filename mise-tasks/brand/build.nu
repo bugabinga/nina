@@ -3,7 +3,7 @@
 
 # Preserve namespaces, geometry and <use> references verbatim; change only paint literals.
 def paint-seal [seal: string, roles: record, palette: record] {
-    $seal | str replace --all --regex '(fill|stop-color)="(#[[:xdigit:]]{6})"' {|attribute, literal|
+    $seal | str replace --all --regex '(fill|stroke|stop-color)="(#[[:xdigit:]]{6})"' {|attribute, literal|
         let role = ($roles | get -o ($literal | str lowercase))
         if $role == null { error make {msg: $'Unmapped Burning Tip paint ($literal); give it a role in palette.toml [master]'} }
         $'($attribute)="($palette | get $role)"'

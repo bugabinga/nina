@@ -46,7 +46,8 @@ def main [] {
                 let attrs = ($mark | from xml | get attributes)
                 assert equal [($attrs.width | into int) ($attrs.height | into int)] [$cut.size $cut.size]
                 assert ($mark | str contains $'edited-($name)')
-                assert ($mark | str contains 'fill="#774400"')
+                let gold = if $cut.name == small { 'stop-color' } else { 'fill' }
+                assert ($mark | str contains $'($gold)="#774400"')
             }
             assert equal $tokens.ray_shadow '#223344'
             assert ($logo | str contains 'fill="#223344"')
