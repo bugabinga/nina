@@ -6,7 +6,7 @@ Local development and GitHub Actions use the same task names.
 
 ## Check a change
 
-`mise run test` runs all three suites: `test:record`, `test:preview` and `test:replay`.
+`mise run test` runs all `test:*` suites, including the brand asset build.
 Run one by name to narrow a failure, for example `mise run test:record`.
 Release tests exercise temporary Git repositories, not the live GitHub repository.
 
@@ -14,6 +14,20 @@ Release tests exercise temporary Git repositories, not the live GitHub repositor
 To check a different recording, use `mise run replay -- 'fixtures/split grid.json'`.
 A mismatch reports the failed expectation and a reproduction command.
 A pass does not verify Nina's renderer or native integration.
+
+## Build the brand assets
+
+`mise run brand:build` builds both modes from `assets/brand/` using only the pinned Nushell.
+Edit `burning-tip.svg` for the seal, `notch.svg` for the four drawn letters (not a font), and `imprint.svg.in` for their placement and overlap.
+Both inputs are self-contained `<svg>` fragments with unitless intrinsic width and height, a viewBox and distinct IDs; the wordmark takes its ink from `fill="currentColor"`.
+In `palette.toml`, `[master]` binds the drawing’s original six-digit `fill` and `stop-color` hex values to names; register new artwork paints here rather than recoloring paths in the build task.
+Edit `[base]` to change a paint for both modes without touching the master.
+`[light]` and `[dark]` override the shared palette and supply surface and lettering colors.
+The surface is a suggested backdrop, not a rectangle baked into the artwork.
+
+Each build writes `generated/{light,dark}/` under the brand folder: a resolved `palette.json`, themed `burning-tip.svg` and `notch.svg`, and a standalone `imprint.svg` containing both drawings.
+Future assets can consume that same palette and artwork without copying the master or its colors.
+Generated files are local outputs; commit the inputs and rebuild rather than editing the outputs.
 
 ## Inspect release notes without writing to GitHub
 

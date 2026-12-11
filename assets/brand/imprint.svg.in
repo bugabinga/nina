@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 254" width="300" height="254" role="img" aria-labelledby="imprint-title">
+  <title id="imprint-title">Nina · Imprint</title>
+  <defs>
+    <linearGradient id="imprint-depth" x1="0" y1="0" x2="0" y2="1">
+      <!-- fade-stops -->
+    </linearGradient>
+    <radialGradient id="imprint-dot-clearance">
+      <stop stop-color="black" stop-opacity=".62"/>
+      <stop offset="1" stop-color="black" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="imprint-word-bed" maskUnits="userSpaceOnUse" x="0" y="0" width="300" height="254">
+      <rect width="300" height="254" fill="url(#imprint-depth)"/>
+      <ellipse cx="116" cy="92" rx="13" ry="15" fill="url(#imprint-dot-clearance)"/>
+    </mask>
+  </defs>
+  <g mask="url(#imprint-word-bed)">
+    <svg x="-2.6" y="-42.5" width="321" height="321" viewBox="SEAL_VIEWPORT">
+      <!-- burning-tip -->
+    </svg>
+  </g>
+  <svg x="25" y="78.2" width="247.64" height="98.15" viewBox="WORD_VIEWPORT">
+    <!-- notch -->
+  </svg>
+</svg>

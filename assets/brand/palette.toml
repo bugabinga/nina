@@ -1,0 +1,59 @@
+# Bind the master drawing's existing paint literals to stable names.
+# Keep these in sync with the artwork; edit [base], [light] or [dark] to theme it.
+[master]
+ink = "#0c0b15"
+fold_base = "#17101c"
+ray_shadow = "#211624"
+petal_incisions = "#412b40"
+ray_engraving = "#c6a9c2"
+fold_deep = "#2b1d30"
+fold_plum = "#633954"
+fold_turn = "#482b46"
+silk_light = "#f5e1ed"
+silk_lilac = "#e5c8dc"
+silk_face = "#cbabcc"
+silk_turn = "#b495b4"
+coil_deep = "#ac692f"
+coil_amber = "#e1ac55"
+coil_light = "#f8d164"
+coil_gold = "#e5ac3c"
+coil_glint = "#ffecab"
+ember_entry = "#e8b759"
+ember_root = "#d89931"
+ember_gold = "#f1c341"
+ember_face = "#edba36"
+ember_light = "#f5ce41"
+ember_edge = "#ffe07b"
+core_warm = "#f0bf3f"
+core_lit = "#f6d653"
+core_yellow = "#f7d750"
+core_tip = "#ffe384"
+flame_shadow = "#a77225"
+flame_shade = "#c28c2a"
+flame_fold = "#d49c34"
+flame_turn = "#ba842d"
+heated_violet = "#c098ae"
+heated_amber = "#edc586"
+heated_light = "#ffe77c"
+heated_gold = "#f2ba50"
+hot_spine = "#ffeb86"
+burin_gold = "#ab7a2c"
+notch_gold = "#b38028"
+flame_contour = "#b58227"
+
+# Shared brand tokens. Unspecified paints inherit their master value.
+[base]
+flame_contour = "#b58227"
+
+[dark]
+surface = "#101018"
+lettering = "#f1e4ef"
+
+[light]
+surface = "#f4f0e9"
+lettering = "#281c2b"
+# Slightly stronger engraved rims and gold cuts against paper.
+ray_engraving = "#ae88ac"
+silk_light = "#ecd5e5"
+silk_turn = "#a381a4"
+flame_contour = "#a77622"
