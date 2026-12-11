@@ -1,5 +1,7 @@
 = Nina
 
+image::assets/brand/docs/imprint.svg[Nina,200,169]
+
 == For Neovim users
 
 Nina is my personal, experimental Neovim GUI.
@@ -39,6 +41,10 @@ A mismatch reports the failed expectation and how to reproduce it; a pass does n
 `mise run brand:build` resolves the shared and per-theme paints in link:assets/brand/palette.toml[the palette] and writes light and dark SVGs to `assets/brand/generated/`.
 Imprint combines Burning Tip with the Notch lettering.
 Use the independent medium drawing around 192 px and the small drawing around 48 px; edit their sources, not the generated files.
+
+`mise run brand:kit` also builds the website, social card and desktop artwork with `rsvg-convert` from librsvg.
+Open `assets/brand/generated/site/index.html` to preview the site locally.
+See the link:docs/branding.adoc[brand guide] for output paths, updating the README artwork and staging a Pages change.
 
 === Inspect release notes locally
 

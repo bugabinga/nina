@@ -1,0 +1,20 @@
+name: Brand kit
+on:
+  pull_request:
+    paths: ['assets/brand/**', 'site/**', 'mise-tasks/brand/**', 'mise-tasks/test/brand.nu', 'mise.toml', '.github/workflows/brand.yml']
+  push:
+    branches: [main]
+    paths: ['assets/brand/**', 'site/**', 'mise-tasks/brand/**', 'mise-tasks/test/brand.nu', 'mise.toml', '.github/workflows/brand.yml']
+permissions:
+  contents: read
+jobs:
+  kit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+      - run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+      - run: mise run test:brand
+      - run: mise run brand:kit
