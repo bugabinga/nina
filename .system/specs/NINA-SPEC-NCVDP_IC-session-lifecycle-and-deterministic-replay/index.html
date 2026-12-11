@@ -1,0 +1,50 @@
+<article id="NINA-SPEC-NCVDP_IC" data-research="NINA-RESEARCH-P0EWN6GR NINA-RESEARCH-JAUAO_7S NINA-RESEARCH-VNW_Q_5Z">
+<h1>Session lifecycle and deterministic replay</h1>
+<p>Nina is a daily Nvim frontend for modern Linux, macOS and Windows.
+Nvim owns editor state; <a href="../NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html">workspace presentation</a> defines what the user sees and where input lands.</p>
+<h2>Install, update and launch</h2>
+<p>On each supported OS, a user can find the supported release, its prerequisites, installation and update instructions, and identify the installed Nina version without starting an editor.
+Installing or updating Nina does not replace Nvim or rewrite Nina or Nvim configuration.</p>
+<h2>Session ownership</h2>
+<figure><pre>Start owned Nvim (default)  ─┐
+Connect to configured server ─┴─→ Check eligibility after Nvim startup
+                                   ├─ eligible → edit
+                                   └─ otherwise → explain and refuse</pre><figcaption>Both modes require Nvim ≥0.13 with ui2 already enabled by the user. Nina verifies ui2; it never enables it.</figcaption></figure>
+<p>Without a server address, launch the configured Nvim executable, or resolve <code>nvim</code> on PATH if none was specified.
+An explicit server address selects attach mode: use that endpoint without starting or requiring a local Nvim executable.
+Report the selected executable or endpoint on failure; never silently substitute another.</p>
+<p>For an owned process, attach in time for user startup and keep startup prompts visible and answerable while eligibility is pending.
+A loaded ui2 module is not proof of activation; distinguish inactive from unverifiable, and refuse rather than enabling ui2 in either case.
+Refusing an attach leaves the server untouched; connection failure never silently starts a different session.
+Closing an attached view detaches it; closing an owned session requests quit and respects unsaved edits.
+On unexpected disconnect, identify the lost session, distinguish a known child exit from an unknown server state and stop forwarding input.
+Any retained frame is visibly disconnected, not editable.
+Offer an explicit retry of the configured server or a new owned launch, as appropriate; never replay pending edits into a replacement session or claim they were saved.</p>
+<h2>Launch configuration</h2>
+<p>Resolve each Nina-owned key once at launch: CLI &gt; environment &gt; per-user KDL v2 file &gt; built-in default.
+All three input surfaces accept equivalent values; lists replace rather than merge.
+Identify the winning source or the invalid key, source and value.
+File edits apply at the next launch, never to the current process or its ownership.
+Nvim options are not mirrored; changes received from Nvim still affect the live workspace.</p>
+<h2>Metadata without blocking input</h2>
+<p>Prefer UI events when they already answer the question; otherwise Nina may query the public Nvim API for missing metadata.
+Read the object directly without changing buffers, windows or editor options to inspect it.
+Optional reads never gate input forwarding or redraw processing: present what is known, and use a reply only while it still describes the intended object and state.
+Replay consumes the recorded outcome at the point it was observed, without querying live Nvim.</p>
+<h2>Replay</h2>
+<p>Capture a development session once and replay it through the same logical behavior without Nvim, a native window, GPU or live OS queries.
+Inputs include user actions, redraws, frame ticks, scale and focus changes, resource resolutions and async completions in observed order, not timestamp-sorted order.
+Replay reproduces effect requests and consumes recorded results: a clipboard read must not touch the live clipboard.
+Production does not persist recordings absent a separate user-facing feature.</p>
+<h2>Acceptance</h2>
+<ul><li>On each target, follow the published instructions to install, identify the version, start a session, then update without changing either configuration.</li>
+<li>Test PATH discovery and an explicit executable; a missing explicit executable reports its path rather than falling back.
+Attach to a reachable server without a local executable; distinguish an unreachable endpoint, unsupported version, inactive ui2 and unverifiable activation.</li>
+<li>Interrupt a session with input outstanding: the user can distinguish disconnection from successful quit, and retry never sends stale input to the next session.</li>
+<li>Hold a metadata reply pending during a modal prompt. The prompt renders and accepts input before the reply arrives; a failed read or late reply for a removed buffer cannot decorate a different row.</li>
+<li>With unsaved edits, detach from a server and reattach with edits intact; cancel an owned quit and continue editing.</li>
+<li>Give a key four distinct values; remove overrides across successive launches and observe each winner. Editing KDL mid-session changes nothing.</li>
+<li>Promote a capture to a test with an independent expectation. From identical initial state, replay twice: logical frames, hit targets and requested effects match at each observation point; native pixels are not the oracle.</li>
+<li>Rebatch without changing event order or flush boundaries: preserve observable results, including repeated keys and a click between pointer moves. Report the first divergent event with expected and actual state or effect.</li>
+<li>For clean and bugabinga profiles, require no crash and correctness of every config-dependent Nina feature under that profile’s effective settings. For clean positive tests, explicitly enable ui2 in the test setup, not in Nina; separately exercise refusal with ui2 inactive. Fuzz-config acceptance is no crash only.</li></ul>
+</article>

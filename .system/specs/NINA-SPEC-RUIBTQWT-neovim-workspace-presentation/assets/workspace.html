@@ -1,9 +1,11 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Neovim 3D UI lab</title>
-<meta name="claude:search" content="A Neovim GUI frontend mockup split into a canvas-rendered target UI and a developer helper panel. Tabs sit in a sidebar as cards with live or remembered miniature pictures of their windows, built only from Nvim UI protocol events (ui2 assumed). A fake Nvim emits the events while you type vim keys or click tabs and buffers. Resembles a GUI prototype with built-in devtools.">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<meta name="description" content="A Neovim GUI frontend mockup split into a canvas-rendered target UI and a developer helper panel. Tabs sit in a sidebar as cards with live or remembered miniature pictures of their windows, built only from Nvim UI protocol events (ui2 assumed). A fake Nvim emits the events while you type vim keys or click tabs and buffers. Resembles a GUI prototype with built-in devtools.">
+<style>
+@font-face{font-family:"JetBrains Mono";font-weight:400;src:url("fonts/JetBrainsMono-Regular.ttf") format("truetype")}
+@font-face{font-family:"JetBrains Mono";font-weight:700;src:url("fonts/JetBrainsMono-Bold.ttf") format("truetype")}
+</style>
 <style>
 /* VOICE: two worlds: TARGET (the product, free to experiment) and HELPER (devtools, looks irrelevant)
    IDEA: a GUI with its devtools docked beside it, never overlapping
@@ -1231,7 +1233,7 @@ tgt.addEventListener('keydown',e=>{
   }
   e.preventDefault();send(u);
 });
-document.fonts.ready.then(()=>uiResize());
+Promise.all([document.fonts.load('400 15px "JetBrains Mono"'),document.fonts.load('700 13px "JetBrains Mono"')]).then(()=>uiResize());
 tgt.focus();
 }
 </script>

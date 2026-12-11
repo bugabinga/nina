@@ -1,0 +1,36 @@
+<article id="NINA-SPEC-W_9__STT">
+<h1>GitHub contributions and releases</h1>
+<p>Contributors describe a change once, in its PR. Maintainers review the resulting changelog and release by merging one automated release PR. No manual changelog, tag push or local release task is required.</p>
+<figure><pre>Ordinary PR merged → one open release PR accumulates reviewed changes
+                      ├─ incomplete evidence → not ready to merge
+                      └─ maintainer merges ready release PR
+                          ├─ tagged commit or assets unverified → unpublished
+                          └─ all target artifacts verified → publish one release</pre><figcaption>Feature merges update the candidate; only the authorized release merge starts publication.</figcaption></figure>
+<h2>Report and review</h2>
+<p>GitHub Issues hold the discussion and resolution; System issue mirrors link to the canonical issue.
+Offer bug, regression and feature forms. For regressions, request affected versions, OS, expected and actual behavior, and an optional minimized replay. Direct security reports to a private channel.</p>
+<p>The PR template asks what changed, how it was verified and which issue it resolves, if any.
+A failed replay check identifies the first divergence and a local reproduction command; native-platform results are reported separately.</p>
+<h2>Changelog from ordinary PRs</h2>
+<p>Use a reader-facing PR title and exactly one release label: <code>release:breaking</code>, <code>release:feature</code>, <code>release:fix</code> or <code>release:internal</code>.
+Before merge, preview the exact entry or indicate that it is internal; missing or conflicting labels block merge. Breaking changes require a migration note.
+Area, OS and triage labels never affect versioning.</p>
+<p>The release PR shows the proposed version, changes grouped by release class, migration notes and contributing PR links since the previous release.
+Use the title, classification and note as reviewed at merge; later edits to merged PRs cannot silently rewrite the release history.
+Account for every change in the release range; identify unclassified changes rather than silently omitting them. Internal changes remain traceable but are omitted from user-facing notes.</p>
+<h2>Release authority and artifacts</h2>
+<p>Recognize the bot-managed release PR by <code>automation:release</code> and a title such as <code>Release v0.4.0</code>; it is not itself a changelog entry.
+Its label, title and green checks do not confer publication authority. Ordinary PRs, including dependency PRs, have no publication credentials.</p>
+<p>Require current release-candidate checks for Linux, macOS and Windows before merge. After authorized merge, tag the release commit and verify every required artifact belongs to that revision before publishing.
+The GitHub Release contains platform downloads, checksums, build provenance and the reviewed notes. The landing page points to the published release, never a partial candidate.
+Retrying an interrupted release must neither duplicate it nor replace already published binaries.</p>
+<h2>Dependency updates</h2>
+<p>Default to two broad weekly Dependabot groups: Cargo workspace dependencies together, GitHub Actions together. Test each resolved group as a unit under the same review and checks as ordinary changes.
+Do not delay urgent security fixes for the batch. Isolate a breaking migration or split a failing batch to diagnose it; do not make a temporary split permanent without evidence.
+Use <code>release:internal</code> for routine maintenance, not for updates that change user-visible behavior.</p>
+<h2>Acceptance</h2>
+<ul><li>Merge a fix, an internal update and a breaking change with a migration note: the same open release PR updates, lists the two public changes once and links their PRs. Relabeling the merged fix does not alter its reviewed entry.</li>
+<li>Give an ordinary PR the release-bot label or push a normal commit: neither publishes. A change lacking release classification is identified before release.</li>
+<li>Fail one required platform check: the candidate cannot be released. Interrupt artifact verification after merge: nothing partial becomes public; retry yields one release for the same tag and commit.</li>
+<li>For several compatible Cargo updates and several action updates in one cycle, review one routine batch per ecosystem, not one PR per dependency. A failure identifies the affected batch without hiding an urgent security update.</li></ul>
+</article>

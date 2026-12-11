@@ -1,0 +1,21 @@
+<article id="NINA-PHASE-MMRJKANJ" data-label="ProveLoop">
+<h1>Prove the live editing loop</h1>
+<p>Find mistakes in Nina’s input, presentation and replay boundaries while they are cheap to change.
+Use Linux and an owned Nvim as the reference case, not as the limit of the product.</p>
+<h2>Priorities, highest first</h2>
+<ol><li>Trust the editing loop: input reaches the intended target once, redraw stays responsive, and saved bytes match the edit.</li>
+<li>Make wrong behavior explainable: an agent can inspect the frame the user saw and reproduce it without a desktop.</li>
+<li>Reduce uncertainty before committing to expensive abstractions, platform dependencies or visual polish.</li></ol>
+<h2>Decision defaults</h2>
+<p>Prefer one real interaction that crosses a disputed boundary over many tests of isolated parts; use focused unit checks where they discriminate between explanations.
+Prefer reversible experiments to speculative portability layers; a small native probe on another OS is worthwhile if it can disqualify a stack choice.
+Keep inspector scope to what explains the interaction under test.
+Measure representative workloads early; compare on like hardware rather than imposing a universal timing gate.
+Internal APIs and disposable fixtures may change; editor correctness and independent replay expectations are not negotiable.</p>
+<h2>Non-goals</h2>
+<p>Full server and platform parity, complete inspector or effect coverage, broad fuzz campaigns, release polish and maintenance automation are not priorities in this epoch.</p>
+<h2>Exit evidence</h2>
+<ul><li>A real Linux session with an owned, eligible Nvim accepts an edit and saves the expected bytes; clicking the cell after a wide glyph in a split targets that cell in the presented frame.</li>
+<li>An agent can trace that click to its frame, grid and editor request, then replay the capture without Nvim, a native window or GPU. A deliberately wrong target expectation identifies the first divergence.</li>
+<li>The renderer choice is supported by observed cell alignment and input behavior on that workload, with a recorded performance baseline and unverified platform assumptions named explicitly.</li></ul>
+</article>

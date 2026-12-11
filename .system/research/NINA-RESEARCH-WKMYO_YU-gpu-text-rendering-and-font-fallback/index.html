@@ -1,0 +1,77 @@
+<article id="NINA-RESEARCH-WKMYO_YU">
+<h1>GPU text rendering and font fallback</h1>
+<h2>Decision boundary</h2>
+<p>✓ GPUI exposes positioned glyph painting and rectangular clipping, so a cell-grid prototype need not create one UI element per cell or immediately write a shader.
+⚠ API availability is not proof of correct cluster placement, cross-platform behavior, throughput, IME integration, or acceptable appearance.
+Architecture, platform support, default fonts and shipping policy remain undecided.</p>
+<p>✓ Neovim’s <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt">linegrid protocol</a> supplies cell positions and represents the second cell of a wide character as empty.
+Grid coordinates must remain authoritative for subsequent cells, cursor and hit testing, regardless of font advances.</p>
+<h2>GPUI: feasible surface, unproven integration</h2>
+<p>✓ <a href="https://github.com/zed-industries/zed/blob/4617e17e05838f2de6d9977400ec56096be5d760/Cargo.toml">Zed revision 4617e17</a> pins separate <a href="https://github.com/zed-industries/gpui/tree/66c3bc717f3930b216031296cecaadd5b5f78767">GPUI revision 66c3bc7</a>.
+All GPUI claims below concern that revision, not an assumed stable API.</p>
+<ul>
+<li>✓ <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/window.rs#L5715">Window::paint_glyph</a> accepts origin, font ID, glyph ID, size and color; <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/window.rs#L5833">paint_emoji</a> is separate.
+<a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/window.rs#L5015">with_content_mask</a> scopes clipping; both painting and masks must be used at the appropriate element phase.</li>
+<li>✓ <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/text_system/line_layout.rs#L19">LineLayout, ShapedRun and ShapedGlyph</a> expose shaped runs, font IDs, glyph IDs, source indices and positions.
+A custom painter can investigate mapping shaped clusters to protocol cell origins while preserving within-cluster offsets and paint order.
+⚠ Ligatures, reordered glyphs, combining marks, empty wide-cell continuations and fallback runs prevent a simple one-glyph-per-cell mapping.</li>
+<li>✓ <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/text_system/line_layout.rs#L953">force-width implementation</a> uses a position-based heuristic with a one-pixel tolerance and special handling for combining marks.
+It is not a Neovim cell map and must not be assumed to implement wide-cell or ligature policy.</li>
+<li>✓ <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/elements/canvas.rs">Canvas</a> supplies custom prepaint and paint within GPUI’s element pipeline.
+<a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/window.rs">Window painting</a> supplies glyphs, geometry, masks and images.
+⚠ No general public custom-shader injection contract is established here; a custom shader or independently managed GPU atlas may require backend integration or a fork.
+Verify actual API and resource lifetime before selecting that path.</li>
+<li>✓ <a href="https://zed.dev/blog/videogame">Zed’s rendering description</a> explains rasterized glyphs cached in a GPU atlas and drawn as positioned instances; this is architectural background, not a current performance guarantee or public atlas API.
+Color emoji, atlas eviction, batching, mask changes and device loss need separate validation.</li>
+</ul>
+<p>✓ <a href="https://github.com/zed-industries/zed/blob/4617e17e05838f2de6d9977400ec56096be5d760/crates/editor/src/element.rs#L7569">Zed’s editor</a> actually builds shaped text fragments and <a href="https://github.com/zed-industries/zed/blob/4617e17e05838f2de6d9977400ec56096be5d760/crates/editor/src/element.rs#L8150">paints them</a>.
+It is evidence of GPUI in a production editor, not evidence that Zed renders Neovim’s externally assigned cell grid or that its layout can be reused unchanged.</p>
+<h2>Deterministic scheduling ≠ deterministic desktop</h2>
+<p>✓ GPUI’s <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/app/test_context.rs">TestAppContext</a> substitutes a test platform, shares foreground/background test dispatch, and simulates inputs, resize and scale changes.
+<a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui/src/executor.rs#L215">Executor test controls</a> include advancing clock, stepping and running until parked; explicit executor clock advancement makes timers ready without running tasks.
+Run-until-parked can advance to future timers, so it is not equivalent to observing one frame at the current time.</p>
+<p>✓ <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui_scheduler/src/test_scheduler.rs">TestScheduler</a> supports seeded randomized ordering, reports failing seeds, and can detect activity from another thread.
+Its own parking mode permits mixing real I/O with deterministic tasks.
+⚠ Real Neovim processes, OS events, GPU execution, fonts, drivers and wall-clock I/O are outside that scheduler unless explicitly controlled; test-platform success is not a real-window or pixel test.</p>
+<h2>Neovide and refterm: different comparisons</h2>
+<p>✓ At <a href="https://github.com/neovide/neovide/blob/71bac1169d5ab7402681d06e9400ad67da69b320/src/renderer/fonts/caching_shaper.rs">Neovide revision 71bac11</a>, Swash parses clusters, selects fallback fonts, shapes grouped clusters and creates positioned Skia text blobs.
+Each shaped cluster starts at its recorded cell index times primary-font grid width; glyph offsets and advances apply within that cluster.
+Its final system-font lookup can use the first character after complete configured/loaded matches fail, so complete cluster coverage is not guaranteed by that path.</p>
+<p>✓ Its <a href="https://github.com/neovide/neovide/blob/71bac1169d5ab7402681d06e9400ad67da69b320/src/renderer/grid_renderer.rs">grid renderer</a> draws styled fragments on Skia canvases, handles box drawing separately, and clips text vertically with an extra cell on each horizontal side to allow overhang.
+This is a concrete alternative policy, not proof it is correct for every font or script.</p>
+<p>⚠ The authoritative upstream is <a href="https://github.com/cmuratori/refterm">Casey Muratori’s refterm</a>, but it returned HTTP 404 during this research and its current revision and license could not be independently verified from upstream.
+The previously cited <a href="https://github.com/deepankarsharma/refterm/blob/f7e612b6d63e03a3562202f19f9bfbc4c9d5598f/refterm.c">third-party snapshot</a> is a historical mirror, not authoritative upstream.
+That snapshot demonstrates a D3D11-oriented cell buffer and glyph texture approach; it does not establish current upstream behavior, portable integration, Neovim semantics, shaping completeness, or a valid benchmark comparison.
+Do not copy code or cite speed claims without recovering the authoritative revision and checking its license and benchmark conditions.</p>
+<h2>Cross-platform fonts and observed host</h2>
+<p>✓ At the pinned GPUI revision, <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui_platform_apple/src/text_system.rs">Apple uses CoreText</a>; <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui_platform_linux/src/linux/text_system.rs">Linux selects CosmicTextSystem</a>, whose <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs">implementation uses cosmic-text and Swash rasterization</a>; <a href="https://github.com/zed-industries/gpui/blob/66c3bc717f3930b216031296cecaadd5b5f78767/crates/gpui_platform_windows/src/platform.rs#L194">windowed Windows selects DirectWriteTextSystem</a>.
+Backend behavior, fallback and pixels therefore cannot be assumed identical across platforms.</p>
+<p>✓ Local read-only observation on CachyOS, fontconfig 2.18.4: <code>fc-match</code> resolves <code>monospace</code> to Noto Sans Mono Regular, <code>JetBrains Mono</code> to JetBrains Mono Regular, <code>Symbols Nerd Font Mono</code> to Symbols Nerd Font Mono Regular, <code>Noto Color Emoji</code> to Noto Color Emoji Regular, and <code>Noto Sans CJK JP</code> to Noto Sans CJK JP Regular.
+These are host-specific family matches, not proof of glyph coverage, shaping, preferred fallback order, rendering quality or availability on another machine.</p>
+<p>⚠ Installed fonts respect host preferences but vary; bundled primary faces improve reproducibility but require versioning, notices, license review and updates.
+Pinned test fonts need not become product defaults.
+Keep text font selection distinct from optional icon fallback; fallback must not be assumed to cover an entire grapheme or emoji sequence.</p>
+<p>✓ <a href="https://github.com/ryanoasis/nerd-fonts/blob/adbd16ab7ca911eaca7ce3b0f2b7994207c7ecae/license-audit.md">Nerd Fonts’ pinned license audit</a> lists multiple icon and font licenses.
+<a href="https://github.com/ryanoasis/nerd-fonts/discussions/1908">Maintainer discussion</a> notes Symbols Only aggregates glyph sources and that a single package license label does not enumerate their attribution.
+⚠ Before distributing any exact font artifact, audit its version, upstream font and included glyph sources, notices, reserved names and applicable obligations; do not assume all Nerd Fonts are MIT or OFL.</p>
+<h3>Local glyph coverage and advance probe</h3>
+<p>✓ Fontconfig resolved the files; fontTools read the selected face’s Unicode cmap.
+Of the four faces below, only Symbols Nerd Font Mono covered U+F07B (folder), only Noto Sans CJK JP covered 界, only Noto Color Emoji covered 🙂, and none covered U+280B (braille spinner).
+JetBrains Mono covered ASCII A, combining acute and box line U+2500.
+These results concern those four files only; they do not establish that the host lacks a braille font.
+File SHA-256 prefixes: JetBrains <code>a0bf60ef0f83</code>, Symbols <code>fe471e538392</code>, CJK JP face 0 <code>b76b04332030</code>, Emoji <code>15671215ab76</code>.</p>
+<p>✓ Linux Pillow/RAQM advance at 16 px: JetBrains Mono A and e + combining acute both 9.59375 px; fallback CJK 界 16 px, not 19.1875 px.
+At 20 px, those values were 12 and 20 px, not 24 px.
+Following fallback advance instead of protocol width would start the next cell 3.1875 or 4 px too early in this example.
+This measures glyph advances, not GPUI rasterization, visual centering, Windows or macOS.</p>
+<h2>Open gates</h2>
+<ol>
+<li>Build no product code yet: agree target platforms, runtime stack and a repeatable recorded protocol-frame fixture before choosing GPUI or an alternative.</li>
+<li>Prototype GPUI canvas plus shaped runs and positioned glyph painting against the same fixture as a custom-grid alternative; assert cell origins, cluster offsets, clipping and cursor/hit-test invariants, not merely screenshots.
+Measure cold and warm atlas, edits, scrolling, scale changes, idle redraw, memory and large grids; record hardware, versions, seeds and methodology.</li>
+<li>Exercise accents, ligatures, CJK with empty continuation, emoji sequences, Nerd icons, braille, box drawing and italic overhang at 1× and fractional scale.
+Compare OS-specific fallbacks and missing-glyph behavior; obtain visual review rather than inferring quality from font presence.</li>
+<li>Test IME composition, focus, resize, accessibility, device loss and animation scheduling in real windows; use seeded simulated tests for controlled logic and separate real-process integration tests for Neovim.</li>
+<li>Decide overhang versus clipping, fallback and license policy only after evidence; recover an authoritative pinned refterm source before relying on its internals or license.</li>
+</ol>
+</article>

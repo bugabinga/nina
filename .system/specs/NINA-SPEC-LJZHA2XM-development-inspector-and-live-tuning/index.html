@@ -1,0 +1,30 @@
+<article id="NINA-SPEC-LJZHA2XM" data-research="NINA-RESEARCH-VNW_Q_5Z NINA-RESEARCH-JAUAO_7S NINA-RESEARCH-WKMYO_YU">
+<h1>Development inspector and live tuning</h1>
+<p>In dev mode, inspect what real Nina drew, explain why, and try a different presentation value without restarting the editor.
+Outside dev mode, neither inspection nor live overrides are available.</p>
+<figure><a href="assets/frame-lab.html">Open Frame lab: scrub a completion capture and tune its opening motion</a><figcaption>Interactive design study with synthetic events, not a live Nina capture.
+Use the scene view, event tracks and object inspector together: freeze at a frame, pick the object, find its source event, then overlay baseline and tuned bounds at that same tick.</figcaption></figure>
+<p>Keep the <a href="../NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/assets/workspace.html">workspace helper’s broad effect and font controls</a>; the frame debugger adds time, provenance and comparison rather than another settings page.</p>
+<h2>Inspect the presented frame</h2>
+<p>Pick a cell, float or sidebar item without activating its editor action.
+Tie selection to the capture, comparison branch, frame and object; before creation show “not present at this frame,” never later evidence.
+Distinguish a received event from an object published at flush.
+For font and contrast fallbacks, distinguish requested from resolved values.
+For a presented selection, expose the input target, grid coordinates where applicable, resolved font and highlight, and the event or heuristic behind placement.
+Distinguish reported metadata, Nina’s own layout and inferred roles; show unknown rather than inventing an anchor.
+Opening or closing the inspector does not resize or reflow the target.</p>
+<h2>Tune and compare</h2>
+<p>Change presentation values live: scroll response, cursor duration, role font scales, contrast floors, glow thresholds and individual effects.
+Show the effective baseline beside each override; reset one value or the whole experiment.
+Overrides are session-local dev events, not edits to Nvim options or Nina’s launch settings.</p>
+<p>Scrub, pause or single-step a capture; select an input, redraw or motion event to inspect its frame.
+Compare baseline and override using the same initial state, recorded inputs and frame ticks.
+A development recording can retain ordered tuning changes to reproduce the experiment; normal production sessions do not acquire a recorder or tuning interface from this feature.
+See <a href="../NINA-SPEC-NCVDP_IC-session-lifecycle-and-deterministic-replay/index.html">session lifecycle and replay</a> for the shared replay contract.</p>
+<h2>Acceptance</h2>
+<ul><li>Pick a mispositioned completion menu: identify the presented frame, target and actual anchor evidence without accepting a completion or changing grid geometry.</li>
+<li>Scrub to before the menu’s anchor event, then to the event, then to its flush: respectively show no anchor, received evidence only, then a pickable menu.</li>
+<li>Tune a role font scale and a motion constant; reset only the scale, then reset all. The original effective values return and neither config source changes.</li>
+<li>Replay a captured opening sequence with and without the override at the same tick; replaying the recorded experiment again reproduces the tuned logical frame.</li>
+<li>Launch outside dev mode: no inspector surface, pick action or live-tuning entry point.</li></ul>
+</article>

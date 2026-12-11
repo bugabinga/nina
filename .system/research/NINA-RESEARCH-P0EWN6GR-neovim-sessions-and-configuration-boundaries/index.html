@@ -1,0 +1,106 @@
+<article id="NINA-RESEARCH-P0EWN6GR">
+<h1>Neovim sessions and configuration boundaries</h1>
+<h2>Process ownership ≠ transport ≠ presentation</h2>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt">UI startup</a>: a GUI can spawn <code>nvim --embed</code> over stdio RPC.
+Nvim waits for UI attach before loading startup files and buffers; the GUI must accept input immediately because startup may prompt.
+Adding <code>--headless</code> removes that wait, so it tests a different startup path.</p>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/remote.txt">Remote commands</a> distinguish a listening server, a command client and <code>--remote-ui</code> (the terminal UI client).
+Nina can connect to an existing socket or named pipe and call <code>nvim_ui_attach</code> itself; no terminal client is required.
+<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api.txt">RPC transport</a> warns that even localhost TCP is generally less secure than named pipes.</p>
+<p>Conclusion: owned child gives reproducible startup and a clear process to reap; existing server preserves an editing session across GUI lifetimes but may already have loaded user config and have other UIs.
+Treat disconnect, detach and asking Nvim to quit as different actions; never discard modified buffers as a side effect of transport cleanup.
+Remote host support additionally needs a trusted channel, failure reporting and reconnect semantics.</p>
+<h2>Daily-driver compatibility needs a positive config check</h2>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/starting.txt">--clean</a> skips user initialization and ShaDa, excludes user runtime paths and still loads builtin plugins.
+It is a clean-install baseline, not Oliver’s config or a guarantee of deterministic fonts, locale or time.</p>
+<p>✓ At final source check, Oliver’s <a href="file:///home/me/Workspace/dotfiles/neovim/init.lua">init.lua</a> targets 0.13, loads Nugu, statusline and plugins, and no longer requires the former custom cmdline module.
+The default executable now reports NVIM v0.13.0; earlier 0.12 observations no longer describe this checkout.
+Last inspected config change: dotfiles commit <code>c555d28e52da2aac0cf2205ab123525aa214d70e</code>.
+Nina targets <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/lua/vim/_core/ui2.lua">ui2</a>; static inspection does not prove which UI handlers are active at runtime.
+The active Neovide font chain is conditional on <code>vim.g.neovide</code>.</p>
+<p>Conclusion: distinguish clean 0.13 + explicitly enabled ui2, a small versioned fixture, and an opt-in real-config run.
+For the last, independently assert an expected colorscheme or loaded module; merely opening a window is not a pass.
+Do not change the daily config to make a smoke test green.</p>
+<h2>Isolated live 0.13 session probe</h2>
+<p>✓ Linux x86-64, official Neovim v0.13.0 release archive <code>nvim-linux-x86_64.tar.gz</code>, SHA-256 <code>c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0</code>; Python 3 with msgpack 1.1.2.
+Only the downloaded binary was executed, with <code>--clean</code>, isolated HOME and XDG directories, and inherited Nvim startup overrides removed.
+No personal configuration was executed or changed.
+The checksum records the tested artifact, not an independently authenticated signature.</p>
+<p>Hypothesis: UI detachment preserves editor state while channel lifetime depends on ownership; a normal quit refuses an unsaved modified buffer.
+Falsifiers: lost changes on UI detach, successful ordinary quit with the modified buffer, or an owned embed surviving its only controlling stdio channel closing.
+Control: clean UI attach and socket RPC; negative controls: modified-buffer quit and missing socket.
+The successful probe was repeated twice after a harness decoding correction; the second run also exercised a TUI.</p>
+<table>
+<thead><tr><th>Operation</th><th>Observed</th><th>Boundary</th></tr></thead>
+<tbody>
+<tr><td>Owned <code>--embed</code></td><td><code>v:vim_did_enter</code> 0 before UI attach, 1 after; explicit <code>ui2.enable({})</code>, echo and redraw yielded <code>grid_line</code>, <code>win_float_pos</code>, <code>flush</code>, no <code>msg_show</code> or <code>cmdline_show</code> in sampled events.</td><td>✓ Specific echo/redraw sample, not proof of every cmdline, dialog, or message path; no pixels or user input were rendered.</td></tr>
+<tr><td>Modified embed</td><td>Buffer changed via API; <code>:quit</code> returned E37, process remained alive; <code>nvim_ui_detach</code> left zero UIs and modified=true; reattach preserved modified=true.</td><td>✓ UI detach ≠ closing RPC ≠ successful editor quit.</td></tr>
+<tr><td>Close owned stdio</td><td>Closing the sole stdio input after reattach ended Nvim with exit code 1, despite modified=true.</td><td>✓ No graceful-save guarantee; unsaved buffer not recovered or written by this test.
+Exit code and timing are observed for this build only.</td></tr>
+<tr><td>Headless listening server</td><td>Two socket UIs requested 80×24 and 60×20; effective <code>columns</code>/<code>lines</code> were 60×20.
+One UI detach/disconnect left one UI and modified=true; ordinary quit returned E37.
+After both detached/disconnected, server stayed alive; a fresh channel/UI saw modified=true.</td><td>✓ Specific <code>--headless --listen</code> server, default channel settings, local Unix socket; not a guarantee for embedded servers or other lifetime settings.</td></tr>
+<tr><td>Terminal remote UI</td><td>A real <code>--remote-ui</code> client attached via pseudo-terminal alongside an RPC UI; terminal input <code>Esc :detach Enter</code> exited the client 0, server still exposed modified=true.</td><td>✓ Tests one client detach, not <code>:detach!</code>, remote network failure, visual correctness, or client-originated RPC trust.</td></tr>
+<tr><td>Remote command and failure</td><td><code>--remote-expr 1+2</code> returned 3 and exit 0; missing Unix socket returned exit 2 and E247.</td><td>✓ Command client is distinct from a persistent UI.
+A successful expression does not verify rendering, input forwarding, or survival after remote failures.</td></tr>
+</tbody>
+</table>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/starting.txt">starting.txt</a> documents <code>--embed</code> startup wait and controlling-channel exceptions.
+<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api.txt">api.txt</a> defines <code>nvim_ui_detach</code> as stopping UI events, and <code>nvim_chan_set</code> <code>detach=false</code> as exit when the last such RPC channel closes.
+<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt">api-ui-events.txt</a> specifies capability intersection across UIs by default, with <code>override</code> as an explicit exception.
+Do not infer that a detached UI implies a detached controlling channel, or that reconnect restores a dead Nvim process.</p>
+<h3>Reproduction</h3>
+<p>In a disposable OS-temp directory, extract the pinned archive above into <code>nvim-linux-x86_64/</code>; save the following as <code>probe.py</code> in that directory and run with Python 3 plus msgpack.
+It creates only temporary fixture state, force-terminates its own headless server after observation, and deliberately closes the owned embed while it has synthetic unsaved text.
+Do not point it at a personal server.
+Pseudo-terminal support and <code>C.UTF-8</code> locale are required.
+Delete the whole disposable directory afterward.</p>
+<p><a href="assets/session_probe.py">Isolated Linux session probe (Python)</a>.</p>
+<h3>Profile acceptance and feature oracles</h3>
+<p>Clean and bugabinga profiles each require no crash and correct behavior for every config-dependent Nina feature under that profile’s effective settings.
+Fuzz-config acceptance is no crash only.
+A fixture enabling a nondefault option supplements the two correctness profiles; it cannot replace either.</p>
+<table><thead><tr><th>Config surface</th><th>Stimulus</th><th>Observable correctness</th></tr></thead><tbody>
+<tr><td>Highlight groups, colorscheme</td><td>Switch scheme with a tab hidden; revisit it.</td><td>Visible cells use current resolved attrs; sidebar keeps designed emphasis and contrast, not old palette colors.</td></tr>
+<tr><td>Font, linespace, fallback</td><td>Change effective font; enter combining text and a wide glyph next to the cursor.</td><td>Grid size updates; cursor and mouse hit testing agree on the following cell; native image shows the glyph, not a missing box.</td></tr>
+<tr><td>ui2, cmdheight, messages</td><td>Enter a long command, trigger a dialog, then open and dismiss history.</td><td>Text remains readable, interactive target reachable, dismissal restores editor focus; unknown float remains ordinary readable cells.</td></tr>
+<tr><td>Popupmenu and plugin floats</td><td>Open completion near an edge, change selection, accept; open a plugin float.</td><td>Anchor, selected item and highlight correspond to Nvim state; accepted text matches selected completion, not a GUI guess.</td></tr>
+<tr><td>Statusline, winbar, listed buffers</td><td>Split, change active buffer, resize, switch tabs.</td><td>Rows remain aligned; sidebar follows listed-buffer metadata, not content parsed from statusline or plugin UI.</td></tr>
+</tbody></table>
+<p>These are design-derived checks, not observations of Nina.
+For any new config-dependent feature, the corresponding expected outcome belongs in both correctness profiles; assertions may differ when effective settings differ.</p>
+<h3>Session probe coverage</h3>
+<table>
+<thead><tr><th>Fixture / feature</th><th>Required evidence</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td>Clean 0.13 + ui2 startup</td><td>Pre-attach wait; startup completed; grid/float redraw; exercise command, message, dialog and pager with real input.</td><td>Partial: wait, startup, echo float observed; remaining interactions untested.</td></tr>
+<tr><td>Owned child, unsaved buffers</td><td>Quit refusal; explicit save/cancel decisions; UI detach vs channel loss; no silent claim of preservation after child exit.</td><td>Partial: E37, detach/reattach and destructive channel-close outcome observed; save/cancel UX untested.</td></tr>
+<tr><td>Existing server + multiple UIs</td><td>Join, resize, detach, reconnect; capability negotiation; unsaved state survives while server remains alive.</td><td>Partial: two sizes, detach and reattach observed; mixed capabilities and input arbitration untested.</td></tr>
+<tr><td>Remote terminal UI vs command client</td><td>Persistent UI input and detach separately from one-shot command response; report server unavailable and lost transport.</td><td>Partial: TUI attach/detach, expression, missing socket observed; transport loss during work untested.</td></tr>
+<tr><td>Oliver's config + ui2</td><td>Opt-in only: verify expected colorscheme and loaded modules, plugin UI subscriptions, cmdline, popupmenu, messages, startup prompts, and configured fonts.</td><td>Not run; clean success is not a config compatibility pass.
+The 0.13 version guard now matches; the profile was not launched and no compatibility pass is claimed.</td></tr>
+<tr><td>Rendering worst cases</td><td>Real UI snapshots/input: Unicode and wide glyphs, URI/long names, 60+ buffers, 14+ tabs, tiny windows, motions and reduce-motion.</td><td>Not run; scripted mockup ≠ Nvim behavior.</td></tr>
+</tbody>
+</table>
+<p>⚠ Close policy, save/discard confirmation, reconnect UX and support for mixed external UIs remain product decisions.
+No remote-host, Windows, macOS, interactive startup prompt, <code>:detach!</code>, crash recovery, client trust, or personal-config behavior was tested.
+Forced cleanup of the synthetic server is not evidence of graceful shutdown.</p>
+<h2>KDL belongs to the frontend, if used</h2>
+<p>✓ <a href="https://github.com/kdl-org/kdl/tree/89c1087d5e7f530de328f18b6a0fad54ca8ea227">KDL</a> represents named nodes, arguments, properties and children, with distinct v1/v2 parser support.
+Conclusion: plausible for renderer-owned settings such as motion and fallback faces; not a second language for editor options or a place to execute project code.
+A parser does not define precedence, unknown-key diagnostics or reload behavior.</p>
+<p>✓ <a href="https://github.com/kdl-org/kdl/blob/89c1087d5e7f530de328f18b6a0fad54ca8ea227/draft-marchan-kdl2.md">KDL v2 grammar</a> has an optional version marker; repeated properties on one node have rightmost-wins semantics.
+Repeated child nodes are structurally different: an ordered fallback list is naturally repeated nodes; repeated scalar settings need an application rule.
+In a two-input Linux check, kdlfmt 0.1.7 forced to v2 accepted <code>enabled #true</code> and rejected <code>enabled true</code> with a source span and exit 1.
+Formatting proves grammar, not schema: an unknown motion policy can still parse.</p>
+<p>Candidate policy, not a decision: parse one user-level v2 document into typed renderer settings, validate the entire result, then atomically replace the last valid settings.
+An invalid reload should name path, line and rejected value without resetting existing settings; on invalid first launch, defaults keep the editor reachable.
+Watch replacement-by-rename as well as file writes.
+Keep frontend defaults below explicit Nvim values for shared settings, and do not write those defaults back to Nvim.
+Test setting removal as well as addition: removing a fallback override must restore the lower-priority source.
+Whether live reload is worth shipping, and how to identify an explicit versus default Nvim setting, remain open.</p>
+<h2>Unresolved</h2>
+<p>Which config-dependent behaviors still differ from the clean profile at runtime?
+Should close detach or request quit in each launch mode?
+If KDL is adopted, which version and lookup path, and when does an explicit Nvim guifont override a GUI default?</p>
+</article>
