@@ -1,5 +1,7 @@
 # nina
 
+[Project website](https://bugabinga.github.io/nina/)
+
 GPU-rendered Neovim GUI targeting Nvim ≥ 0.13 with ui2.
 End goal: a daily frontend for modern Linux, macOS and Windows.
 Release phases and renderer stack remain open.
