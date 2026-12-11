@@ -1,12 +1,14 @@
 # nina
 
-GPU-rendered Neovim GUI — a pure renderer of the Nvim UI protocol (Nvim ≥ 0.13, ui2 baseline).
-Status: design phase. Architecture and tech stack are undecided.
+GPU-rendered Neovim GUI targeting Nvim ≥ 0.13 with ui2.
+End goal: a daily frontend for modern Linux, macOS and Windows.
+Release phases and renderer stack remain open.
 
-- `CLAUDE.md` — rules for AI-assisted work (read first)
-- `docs/design.md` — UI spec · `docs/protocol-notes.md` — verified protocol facts · `docs/open-questions.md`
-- `docs/handoff-prompt.md` — first prompt for Claude Code
-- `mockup/index.html` — interactive reference mockup (open in a browser)
-- `scripts/fetch-nvim-ref.sh` — fetches Nvim v0.13.0 docs/sources into `reference/neovim` (git-ignored)
+- [Project rules](.system/RULES.md)
+- [GitHub contributions and releases](.system/specs/NINA-SPEC-W_9__STT-github-contributions-and-releases/index.html)
+- [Session lifecycle and deterministic replay](.system/specs/NINA-SPEC-NCVDP_IC-session-lifecycle-and-deterministic-replay/index.html)
+- [Development inspector and live tuning](.system/specs/NINA-SPEC-LJZHA2XM-development-inspector-and-live-tuning/index.html)
+- [Workspace presentation spec](.system/specs/NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html) and [interactive mockup](.system/specs/NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/assets/workspace.html)
+- [Neovim UI protocol evidence, source checks and unresolved questions](.system/research/NINA-RESEARCH-VNW_Q_5Z-neovim-ui-protocol-evidence-and-limits/index.html)
 
 License: MIT
