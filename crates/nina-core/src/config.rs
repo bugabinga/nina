@@ -1,0 +1,956 @@
+//! Launch-time configuration resolution for Nina.
+//!
+//! Each Nina-owned key is resolved once at launch using strict precedence:
+//!
+//! `CLI > environment > per-user KDL v2 file > built-in default`
+//!
+//! List keys (such as `nvim-args`) replace lower-precedence lists rather than merging.
+//! Every resolved setting retains its winning [`ConfigSource`], and invalid inputs fail
+//! with a [`ConfigError`] identifying the key, source, and rejected value.
+//!
+//! Configuration is snapshotted at launch: later edits to the KDL file never affect an
+//! already-resolved [`ResolvedConfig`] or a running session.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use kdl::{KdlDocument, KdlValue};
+use miette::Diagnostic;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Default initial UI width in columns.
+pub const DEFAULT_COLUMNS: u16 = 80;
+
+/// Default initial UI height in lines.
+pub const DEFAULT_LINES: u16 = 24;
+
+/// Origin that supplied a resolved configuration value or caused a validation failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigSource {
+    /// Supplied on the command line.
+    Cli,
+    /// Supplied via an environment variable (`NINA_*`).
+    Env,
+    /// Supplied by a per-user KDL v2 configuration file.
+    ConfigFile(PathBuf),
+    /// Built-in default value.
+    Default,
+}
+
+impl ConfigSource {
+    /// Returns a compact human-readable label for diagnostics and `--print-config`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Cli => "cli".to_string(),
+            Self::Env => "env".to_string(),
+            Self::ConfigFile(path) => format!("config-file:{}", path.display()),
+            Self::Default => "default".to_string(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+/// A resolved configuration value paired with the source that won precedence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcedValue<T> {
+    /// Effective value used for the session.
+    pub value: T,
+    /// Precedence source that supplied `value`.
+    pub source: ConfigSource,
+}
+
+impl<T> SourcedValue<T> {
+    /// Creates a new [`SourcedValue`].
+    pub fn new(value: T, source: ConfigSource) -> Self {
+        Self { value, source }
+    }
+}
+
+/// Session ownership mode selected by the resolved launch configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchMode {
+    /// Launch and own a child Nvim process (`nvim --embed`).
+    ///
+    /// When `executable` is `None`, the host resolves `nvim` on `PATH`.
+    /// When `executable` is `Some`, the host must execute that exact path without falling back.
+    Owned {
+        /// Explicitly configured Nvim executable, or `None` for `PATH` lookup.
+        executable: Option<String>,
+        /// Extra arguments passed to the owned Nvim process alongside `--embed`.
+        args: Vec<String>,
+    },
+    /// Attach to an already running Nvim server endpoint without starting or requiring local Nvim.
+    Attach {
+        /// Server socket path or `host:port` endpoint.
+        endpoint: String,
+    },
+}
+
+/// Immutable snapshot of all Nina-owned settings resolved once at launch.
+///
+/// # Invariants
+/// - `columns.value >= 1` and `lines.value >= 1`.
+/// - `nvim.value` and `server.value`, when `Some`, are non-empty strings.
+/// - Editing the configuration file on disk after resolution never changes this value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedConfig {
+    /// Path of the KDL v2 configuration file that was loaded, if any existed.
+    pub loaded_config_file: Option<PathBuf>,
+    /// Explicit Nvim executable path (`None` means resolve `nvim` on `PATH` in owned mode).
+    pub nvim: SourcedValue<Option<String>>,
+    /// Extra arguments passed when launching an owned Nvim process.
+    pub nvim_args: SourcedValue<Vec<String>>,
+    /// Explicit server address; when `Some`, selects attach mode.
+    pub server: SourcedValue<Option<String>>,
+    /// Initial UI column count.
+    pub columns: SourcedValue<u16>,
+    /// Initial UI line count.
+    pub lines: SourcedValue<u16>,
+}
+
+impl ResolvedConfig {
+    /// Returns the effective [`LaunchMode`] implied by this resolved configuration.
+    pub fn launch_mode(&self) -> LaunchMode {
+        if let Some(endpoint) = &self.server.value {
+            LaunchMode::Attach {
+                endpoint: endpoint.clone(),
+            }
+        } else {
+            LaunchMode::Owned {
+                executable: self.nvim.value.clone(),
+                args: self.nvim_args.value.clone(),
+            }
+        }
+    }
+
+    /// Formats a deterministic, human-readable summary showing every key, value, and winning source.
+    pub fn format_report(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        match &self.loaded_config_file {
+            Some(path) => {
+                let _ = writeln!(out, "config-file: {}", path.display());
+            }
+            None => out.push_str("config-file: <none>\n"),
+        }
+        let _ = writeln!(
+            out,
+            "nvim = {} [source: {}]",
+            self.nvim.value.as_deref().unwrap_or("<PATH:nvim>"),
+            self.nvim.source
+        );
+        let _ = writeln!(
+            out,
+            "nvim-args = {:?} [source: {}]",
+            self.nvim_args.value, self.nvim_args.source
+        );
+        let _ = writeln!(
+            out,
+            "server = {} [source: {}]",
+            self.server.value.as_deref().unwrap_or("<none>"),
+            self.server.source
+        );
+        let _ = writeln!(
+            out,
+            "columns = {} [source: {}]",
+            self.columns.value, self.columns.source
+        );
+        let _ = writeln!(
+            out,
+            "lines = {} [source: {}]",
+            self.lines.value, self.lines.source
+        );
+        out
+    }
+}
+
+/// Structured diagnostic returned when any configuration surface contains invalid syntax or values.
+///
+/// Always identifies the offending `key`, `origin`, rejected `value`, and `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Diagnostic)]
+#[error("invalid config key `{key}` from {origin}: rejected value {value:?} ({reason})")]
+#[diagnostic(
+    code(nina::config::invalid),
+    help("check CLI flags, NINA_* environment variables, or KDL v2 config syntax")
+)]
+pub struct ConfigError {
+    /// Configuration key or CLI option name involved.
+    pub key: String,
+    /// Input surface where the invalid value originated.
+    pub origin: ConfigSource,
+    /// Rejected raw value or offending source snippet.
+    pub value: String,
+    /// Human-readable explanation of why the value was rejected.
+    pub reason: String,
+}
+
+/// Raw CLI overrides parsed from command-line arguments.
+///
+/// All fields are optional so unset flags fall through to environment, KDL v2 file, or defaults.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CliConfigOverrides {
+    /// Explicit KDL v2 config file path (`--config <path>`).
+    pub config_path: Option<PathBuf>,
+    /// Explicit Nvim executable (`--nvim <path>`).
+    pub nvim: Option<String>,
+    /// Replacement list for owned Nvim arguments (`--nvim-arg <arg>` or `--nvim-args-clear`).
+    pub nvim_args: Option<Vec<String>>,
+    /// Explicit server address (`--server <addr>`).
+    pub server: Option<String>,
+    /// Initial columns (`--columns <n>`).
+    pub columns: Option<String>,
+    /// Initial lines (`--lines <n>`).
+    pub lines: Option<String>,
+}
+
+/// Raw string values extracted from one input layer before validation.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Layer {
+    nvim: Option<String>,
+    nvim_args: Option<Vec<String>>,
+    server: Option<String>,
+    columns: Option<u16>,
+    lines: Option<u16>,
+}
+
+/// Resolves Nina's launch configuration once from CLI overrides, environment variables,
+/// an optional KDL v2 file, and built-in defaults.
+///
+/// # Contracts
+/// - Precedence per key is strictly `CLI > env > KDL v2 file > built-in default`.
+/// - `nvim-args` replaces lower-precedence lists completely rather than merging.
+/// - The KDL file is read once if present; when `config_path` is explicitly provided via CLI
+///   or `NINA_CONFIG` and does not exist, an error is returned rather than silently using defaults.
+/// - When no explicit config path is given and `default_config_path` is absent on disk, defaults apply.
+///
+/// # Errors
+/// Returns [`ConfigError`] when any CLI, environment, or KDL v2 setting is invalid, unknown,
+/// duplicated, or fails KDL v2 parsing.
+///
+/// # Examples
+/// ```
+/// use std::collections::BTreeMap;
+/// use nina_core::config::{
+///     resolve_launch_config_from_parts, CliConfigOverrides, ConfigSource,
+/// };
+///
+/// let mut env = BTreeMap::new();
+/// env.insert("NINA_COLUMNS".to_string(), "120".to_string());
+///
+/// let cli = CliConfigOverrides {
+///     lines: Some("40".to_string()),
+///     ..Default::default()
+/// };
+///
+/// let resolved = resolve_launch_config_from_parts(
+///     &cli,
+///     &env,
+///     Some((std::path::Path::new("config.kdl"), "columns 100\nlines 30\n")),
+/// ).unwrap();
+///
+/// assert_eq!(resolved.columns.value, 120);
+/// assert_eq!(resolved.columns.source, ConfigSource::Env);
+/// assert_eq!(resolved.lines.value, 40);
+/// assert_eq!(resolved.lines.source, ConfigSource::Cli);
+/// ```
+pub fn resolve_launch_config_from_parts(
+    cli: &CliConfigOverrides,
+    env: &BTreeMap<String, String>,
+    kdl_document: Option<(&Path, &str)>,
+) -> Result<ResolvedConfig, ConfigError> {
+    let cli_layer = parse_cli_layer(cli)?;
+    let env_layer = parse_env_layer(env)?;
+    let (loaded_config_file, file_source, file_layer) = match kdl_document {
+        Some((path, text)) => {
+            let source = ConfigSource::ConfigFile(path.to_path_buf());
+            let layer = parse_kdl_v2_layer(text, &source)?;
+            (Some(path.to_path_buf()), Some(source), layer)
+        }
+        None => (None, None, Layer::default()),
+    };
+
+    let nvim = pick_optional(
+        cli_layer.nvim,
+        env_layer.nvim,
+        file_layer.nvim,
+        file_source.as_ref(),
+    );
+    let nvim_args = pick_value(
+        cli_layer.nvim_args,
+        env_layer.nvim_args,
+        file_layer.nvim_args,
+        file_source.as_ref(),
+        Vec::new(),
+    );
+    let server = pick_optional(
+        cli_layer.server,
+        env_layer.server,
+        file_layer.server,
+        file_source.as_ref(),
+    );
+    let columns = pick_value(
+        cli_layer.columns,
+        env_layer.columns,
+        file_layer.columns,
+        file_source.as_ref(),
+        DEFAULT_COLUMNS,
+    );
+    let lines = pick_value(
+        cli_layer.lines,
+        env_layer.lines,
+        file_layer.lines,
+        file_source.as_ref(),
+        DEFAULT_LINES,
+    );
+
+    Ok(ResolvedConfig {
+        loaded_config_file,
+        nvim,
+        nvim_args,
+        server,
+        columns,
+        lines,
+    })
+}
+
+/// Resolves Nina's launch configuration by loading the KDL v2 file from disk (if present)
+/// and applying `CLI > env > KDL v2 file > default`.
+///
+/// Config file lookup order:
+/// 1. `cli.config_path` (must exist; missing file is an error)
+/// 2. `env["NINA_CONFIG"]` (must exist; missing file is an error)
+/// 3. `default_config_path` (optional; missing file is ignored)
+///
+/// # Errors
+/// Returns [`ConfigError`] if an explicit config file is unreadable/missing, `NINA_CONFIG` is
+/// empty, or any setting across CLI, env, or KDL v2 fails validation.
+pub fn resolve_launch_config(
+    cli: &CliConfigOverrides,
+    env: &BTreeMap<String, String>,
+    default_config_path: Option<&Path>,
+) -> Result<ResolvedConfig, ConfigError> {
+    let config_target: Option<(PathBuf, ConfigSource, bool)> = if let Some(path) = &cli.config_path
+    {
+        Some((path.clone(), ConfigSource::Cli, true))
+    } else if let Some(raw) = env.get("NINA_CONFIG") {
+        if raw.trim().is_empty() {
+            return Err(ConfigError {
+                key: "config".to_string(),
+                origin: ConfigSource::Env,
+                value: raw.clone(),
+                reason: "NINA_CONFIG must be a non-empty path".to_string(),
+            });
+        }
+        Some((PathBuf::from(raw), ConfigSource::Env, true))
+    } else {
+        default_config_path.map(|p| (p.to_path_buf(), ConfigSource::Default, false))
+    };
+
+    let file_contents: Option<(PathBuf, String)> = match config_target {
+        Some((path, source, required)) => match std::fs::read_to_string(&path) {
+            Ok(text) => Some((path, text)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !required => None,
+            Err(err) => {
+                return Err(ConfigError {
+                    key: "config".to_string(),
+                    origin: source,
+                    value: path.display().to_string(),
+                    reason: format!("failed to read config file: {err}"),
+                });
+            }
+        },
+        None => None,
+    };
+
+    let borrowed = file_contents
+        .as_ref()
+        .map(|(path, text)| (path.as_path(), text.as_str()));
+    resolve_launch_config_from_parts(cli, env, borrowed)
+}
+
+/// Computes the per-user default KDL v2 config path from environment variables without mutating state.
+///
+/// - On Unix, checks `XDG_CONFIG_HOME/nina/config.kdl`, then `HOME/.config/nina/config.kdl`.
+/// - On Windows, checks `APPDATA\nina\config.kdl`.
+pub fn default_user_config_path(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env.get("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("nina").join("config.kdl"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = env.get("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("nina").join("config.kdl"));
+        }
+        env.get("HOME").filter(|v| !v.is_empty()).map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("nina")
+                .join("config.kdl")
+        })
+    }
+}
+
+fn pick_optional(
+    cli: Option<String>,
+    env: Option<String>,
+    file: Option<String>,
+    file_source: Option<&ConfigSource>,
+) -> SourcedValue<Option<String>> {
+    if let Some(v) = cli {
+        SourcedValue::new(Some(v), ConfigSource::Cli)
+    } else if let Some(v) = env {
+        SourcedValue::new(Some(v), ConfigSource::Env)
+    } else if let Some(v) = file {
+        SourcedValue::new(
+            Some(v),
+            file_source.cloned().unwrap_or(ConfigSource::Default),
+        )
+    } else {
+        SourcedValue::new(None, ConfigSource::Default)
+    }
+}
+
+fn pick_value<T>(
+    cli: Option<T>,
+    env: Option<T>,
+    file: Option<T>,
+    file_source: Option<&ConfigSource>,
+    default: T,
+) -> SourcedValue<T> {
+    if let Some(v) = cli {
+        SourcedValue::new(v, ConfigSource::Cli)
+    } else if let Some(v) = env {
+        SourcedValue::new(v, ConfigSource::Env)
+    } else if let Some(v) = file {
+        SourcedValue::new(v, file_source.cloned().unwrap_or(ConfigSource::Default))
+    } else {
+        SourcedValue::new(default, ConfigSource::Default)
+    }
+}
+
+fn parse_non_empty_string(
+    key: &str,
+    raw: &str,
+    source: &ConfigSource,
+) -> Result<String, ConfigError> {
+    if raw.trim().is_empty() {
+        Err(ConfigError {
+            key: key.to_string(),
+            origin: source.clone(),
+            value: raw.to_string(),
+            reason: "must be a non-empty string".to_string(),
+        })
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+fn parse_positive_u16(key: &str, raw: &str, source: &ConfigSource) -> Result<u16, ConfigError> {
+    let parsed: u16 = raw.trim().parse().map_err(|_| ConfigError {
+        key: key.to_string(),
+        origin: source.clone(),
+        value: raw.to_string(),
+        reason: "expected an integer between 1 and 65535".to_string(),
+    })?;
+    if parsed == 0 {
+        return Err(ConfigError {
+            key: key.to_string(),
+            origin: source.clone(),
+            value: raw.to_string(),
+            reason: "must be at least 1".to_string(),
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
+    let source = ConfigSource::Cli;
+    let nvim = match &cli.nvim {
+        Some(v) => Some(parse_non_empty_string("nvim", v, &source)?),
+        None => None,
+    };
+    let server = match &cli.server {
+        Some(v) => Some(parse_non_empty_string("server", v, &source)?),
+        None => None,
+    };
+    let columns = match &cli.columns {
+        Some(v) => Some(parse_positive_u16("columns", v, &source)?),
+        None => None,
+    };
+    let lines = match &cli.lines {
+        Some(v) => Some(parse_positive_u16("lines", v, &source)?),
+        None => None,
+    };
+    Ok(Layer {
+        nvim,
+        nvim_args: cli.nvim_args.clone(),
+        server,
+        columns,
+        lines,
+    })
+}
+
+fn parse_env_args(raw: &str, source: &ConfigSource) -> Result<Vec<String>, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let parsed: Vec<String> = serde_json::from_str(trimmed).map_err(|err| ConfigError {
+            key: "nvim-args".to_string(),
+            origin: source.clone(),
+            value: raw.to_string(),
+            reason: format!("invalid JSON string array for NINA_NVIM_ARGS: {err}"),
+        })?;
+        return Ok(parsed);
+    }
+    Ok(trimmed.split_whitespace().map(str::to_string).collect())
+}
+
+fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError> {
+    let source = ConfigSource::Env;
+    let nvim = match env.get("NINA_NVIM") {
+        Some(v) => Some(parse_non_empty_string("nvim", v, &source)?),
+        None => None,
+    };
+    let nvim_args = match env.get("NINA_NVIM_ARGS") {
+        Some(v) => Some(parse_env_args(v, &source)?),
+        None => None,
+    };
+    let server = match env.get("NINA_SERVER") {
+        Some(v) => Some(parse_non_empty_string("server", v, &source)?),
+        None => None,
+    };
+    let columns = match env.get("NINA_COLUMNS") {
+        Some(v) => Some(parse_positive_u16("columns", v, &source)?),
+        None => None,
+    };
+    let lines = match env.get("NINA_LINES") {
+        Some(v) => Some(parse_positive_u16("lines", v, &source)?),
+        None => None,
+    };
+    Ok(Layer {
+        nvim,
+        nvim_args,
+        server,
+        columns,
+        lines,
+    })
+}
+
+fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, ConfigError> {
+    let doc = KdlDocument::parse_v2(text).map_err(|err| ConfigError {
+        key: "config".to_string(),
+        origin: source.clone(),
+        value: text.lines().next().unwrap_or("").to_string(),
+        reason: format!("KDL v2 parse error: {err}"),
+    })?;
+
+    let mut layer = Layer::default();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        match name {
+            "nvim" => {
+                if layer.nvim.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                let val = expect_single_string_arg(name, node, source)?;
+                layer.nvim = Some(parse_non_empty_string(name, val, source)?);
+            }
+            "server" => {
+                if layer.server.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                let val = expect_single_string_arg(name, node, source)?;
+                layer.server = Some(parse_non_empty_string(name, val, source)?);
+            }
+            "columns" => {
+                if layer.columns.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                layer.columns = Some(expect_single_positive_u16(name, node, source)?);
+            }
+            "lines" => {
+                if layer.lines.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                layer.lines = Some(expect_single_positive_u16(name, node, source)?);
+            }
+            "nvim-args" => {
+                if layer.nvim_args.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                layer.nvim_args = Some(parse_kdl_string_list(name, node, source)?);
+            }
+            other => {
+                return Err(ConfigError {
+                    key: other.to_string(),
+                    origin: source.clone(),
+                    value: node.to_string().trim().to_string(),
+                    reason: format!("unknown configuration key `{other}`"),
+                });
+            }
+        }
+    }
+
+    Ok(layer)
+}
+
+fn duplicate_key_error(key: &str, source: &ConfigSource, raw: &str) -> ConfigError {
+    ConfigError {
+        key: key.to_string(),
+        origin: source.clone(),
+        value: raw.trim().to_string(),
+        reason: format!("duplicate `{key}` entry in KDL config"),
+    }
+}
+
+fn expect_single_string_arg<'a>(
+    key: &str,
+    node: &'a kdl::KdlNode,
+    source: &ConfigSource,
+) -> Result<&'a str, ConfigError> {
+    if node.children().is_some() {
+        return Err(ConfigError {
+            key: key.to_string(),
+            origin: source.clone(),
+            value: node.to_string().trim().to_string(),
+            reason: "unexpected child block for scalar key".to_string(),
+        });
+    }
+    let entries = node.entries();
+    if entries.len() != 1 || entries[0].name().is_some() {
+        return Err(ConfigError {
+            key: key.to_string(),
+            origin: source.clone(),
+            value: node.to_string().trim().to_string(),
+            reason: "expected exactly one positional string argument".to_string(),
+        });
+    }
+    match entries[0].value() {
+        KdlValue::String(s) => Ok(s.as_str()),
+        other => Err(ConfigError {
+            key: key.to_string(),
+            origin: source.clone(),
+            value: other.to_string(),
+            reason: "expected a string value".to_string(),
+        }),
+    }
+}
+
+fn expect_single_positive_u16(
+    key: &str,
+    node: &kdl::KdlNode,
+    source: &ConfigSource,
+) -> Result<u16, ConfigError> {
+    if node.children().is_some() {
+        return Err(ConfigError {
+            key: key.to_string(),
+            origin: source.clone(),
+            value: node.to_string().trim().to_string(),
+            reason: "unexpected child block for scalar key".to_string(),
+        });
+    }
+    let entries = node.entries();
+    if entries.len() != 1 || entries[0].name().is_some() {
+        return Err(ConfigError {
+            key: key.to_string(),
+            origin: source.clone(),
+            value: node.to_string().trim().to_string(),
+            reason: "expected exactly one positional integer argument".to_string(),
+        });
+    }
+    match entries[0].value() {
+        KdlValue::Integer(n) => {
+            if let Ok(val) = u16::try_from(*n)
+                && val >= 1
+            {
+                Ok(val)
+            } else {
+                Err(ConfigError {
+                    key: key.to_string(),
+                    origin: source.clone(),
+                    value: n.to_string(),
+                    reason: "expected an integer between 1 and 65535".to_string(),
+                })
+            }
+        }
+        other => Err(ConfigError {
+            key: key.to_string(),
+            origin: source.clone(),
+            value: other.to_string(),
+            reason: "expected an integer between 1 and 65535".to_string(),
+        }),
+    }
+}
+
+fn parse_kdl_string_list(
+    key: &str,
+    node: &kdl::KdlNode,
+    source: &ConfigSource,
+) -> Result<Vec<String>, ConfigError> {
+    let has_entries = !node.entries().is_empty();
+    let has_children = node.children().is_some();
+
+    if has_entries && has_children {
+        return Err(ConfigError {
+            key: key.to_string(),
+            origin: source.clone(),
+            value: node.to_string().trim().to_string(),
+            reason: "use either positional string arguments or `arg` child nodes, not both"
+                .to_string(),
+        });
+    }
+
+    let mut out = Vec::new();
+    if has_entries {
+        for entry in node.entries() {
+            if entry.name().is_some() {
+                return Err(ConfigError {
+                    key: key.to_string(),
+                    origin: source.clone(),
+                    value: entry.to_string(),
+                    reason: "properties are not allowed in string list".to_string(),
+                });
+            }
+            match entry.value() {
+                KdlValue::String(s) => out.push(s.clone()),
+                other => {
+                    return Err(ConfigError {
+                        key: key.to_string(),
+                        origin: source.clone(),
+                        value: other.to_string(),
+                        reason: "every list element must be a string".to_string(),
+                    });
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            if child.name().value() != "arg" {
+                return Err(ConfigError {
+                    key: key.to_string(),
+                    origin: source.clone(),
+                    value: child.to_string().trim().to_string(),
+                    reason: "list child nodes must be named `arg`".to_string(),
+                });
+            }
+            let s = expect_single_string_arg(key, child, source)?;
+            out.push(s.to_string());
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_tier_precedence_cascade_and_removal() {
+        let path = Path::new("/tmp/nina-test-config.kdl");
+        let kdl = "columns 100\nlines 30\nnvim \"/kdl/nvim\"\n";
+        let mut env = BTreeMap::new();
+        env.insert("NINA_COLUMNS".to_string(), "120".to_string());
+        env.insert("NINA_NVIM".to_string(), "/env/nvim".to_string());
+
+        let cli = CliConfigOverrides {
+            columns: Some("140".to_string()),
+            nvim: Some("/cli/nvim".to_string()),
+            ..Default::default()
+        };
+
+        // 1. CLI wins
+        let r1 = resolve_launch_config_from_parts(&cli, &env, Some((path, kdl))).unwrap();
+        assert_eq!(r1.columns.value, 140);
+        assert_eq!(r1.columns.source, ConfigSource::Cli);
+        assert_eq!(r1.nvim.value.as_deref(), Some("/cli/nvim"));
+        assert_eq!(r1.nvim.source, ConfigSource::Cli);
+
+        // 2. Remove CLI override -> Env wins
+        let r2 = resolve_launch_config_from_parts(
+            &CliConfigOverrides::default(),
+            &env,
+            Some((path, kdl)),
+        )
+        .unwrap();
+        assert_eq!(r2.columns.value, 120);
+        assert_eq!(r2.columns.source, ConfigSource::Env);
+        assert_eq!(r2.nvim.value.as_deref(), Some("/env/nvim"));
+        assert_eq!(r2.nvim.source, ConfigSource::Env);
+
+        // 3. Remove Env override -> KDL v2 file wins
+        let empty_env = BTreeMap::new();
+        let r3 = resolve_launch_config_from_parts(
+            &CliConfigOverrides::default(),
+            &empty_env,
+            Some((path, kdl)),
+        )
+        .unwrap();
+        assert_eq!(r3.columns.value, 100);
+        assert_eq!(
+            r3.columns.source,
+            ConfigSource::ConfigFile(path.to_path_buf())
+        );
+        assert_eq!(r3.nvim.value.as_deref(), Some("/kdl/nvim"));
+        assert_eq!(r3.nvim.source, ConfigSource::ConfigFile(path.to_path_buf()));
+
+        // 4. Remove KDL v2 file -> Built-in default wins
+        let r4 = resolve_launch_config_from_parts(&CliConfigOverrides::default(), &empty_env, None)
+            .unwrap();
+        assert_eq!(r4.columns.value, DEFAULT_COLUMNS);
+        assert_eq!(r4.columns.source, ConfigSource::Default);
+        assert_eq!(r4.nvim.value, None);
+        assert_eq!(r4.nvim.source, ConfigSource::Default);
+    }
+
+    #[test]
+    fn lists_replace_rather_than_merge_across_all_surfaces() {
+        let path = Path::new("/tmp/list-test.kdl");
+        let kdl = "nvim-args {\n  arg \"--clean\"\n  arg \"-u\"\n  arg \"NONE\"\n}\n";
+        let mut env = BTreeMap::new();
+        env.insert(
+            "NINA_NVIM_ARGS".to_string(),
+            r#"["--noplugin", "-n"]"#.to_string(),
+        );
+        let cli = CliConfigOverrides {
+            nvim_args: Some(vec!["--cmd".to_string(), "set number".to_string()]),
+            ..Default::default()
+        };
+
+        let r_cli = resolve_launch_config_from_parts(&cli, &env, Some((path, kdl))).unwrap();
+        assert_eq!(r_cli.nvim_args.value, vec!["--cmd", "set number"]);
+        assert_eq!(r_cli.nvim_args.source, ConfigSource::Cli);
+
+        let r_env = resolve_launch_config_from_parts(
+            &CliConfigOverrides::default(),
+            &env,
+            Some((path, kdl)),
+        )
+        .unwrap();
+        assert_eq!(r_env.nvim_args.value, vec!["--noplugin", "-n"]);
+        assert_eq!(r_env.nvim_args.source, ConfigSource::Env);
+
+        let r_kdl = resolve_launch_config_from_parts(
+            &CliConfigOverrides::default(),
+            &BTreeMap::new(),
+            Some((path, kdl)),
+        )
+        .unwrap();
+        assert_eq!(r_kdl.nvim_args.value, vec!["--clean", "-u", "NONE"]);
+        assert_eq!(
+            r_kdl.nvim_args.source,
+            ConfigSource::ConfigFile(path.to_path_buf())
+        );
+
+        // Explicit empty list from CLI replaces KDL & env lists cleanly.
+        let cli_empty = CliConfigOverrides {
+            nvim_args: Some(Vec::new()),
+            ..Default::default()
+        };
+        let r_empty =
+            resolve_launch_config_from_parts(&cli_empty, &env, Some((path, kdl))).unwrap();
+        assert_eq!(r_empty.nvim_args.value, Vec::<String>::new());
+        assert_eq!(r_empty.nvim_args.source, ConfigSource::Cli);
+    }
+
+    #[test]
+    fn invalid_values_report_key_source_and_value() {
+        let path = Path::new("/tmp/bad.kdl");
+        let err = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                columns: Some("0".to_string()),
+                ..Default::default()
+            },
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.key, "columns");
+        assert_eq!(err.origin, ConfigSource::Cli);
+        assert_eq!(err.value, "0");
+
+        let mut env = BTreeMap::new();
+        env.insert("NINA_LINES".to_string(), "not-a-number".to_string());
+        let err = resolve_launch_config_from_parts(&CliConfigOverrides::default(), &env, None)
+            .unwrap_err();
+        assert_eq!(err.key, "lines");
+        assert_eq!(err.origin, ConfigSource::Env);
+        assert_eq!(err.value, "not-a-number");
+
+        let err = resolve_launch_config_from_parts(
+            &CliConfigOverrides::default(),
+            &BTreeMap::new(),
+            Some((path, "unknown-option \"abc\"\n")),
+        )
+        .unwrap_err();
+        assert_eq!(err.key, "unknown-option");
+        assert_eq!(err.origin, ConfigSource::ConfigFile(path.to_path_buf()));
+        assert!(err.value.contains("unknown-option"));
+
+        // KDL v2 rejects bare v1 boolean/invalid syntax cleanly.
+        let err = resolve_launch_config_from_parts(
+            &CliConfigOverrides::default(),
+            &BTreeMap::new(),
+            Some((path, "columns #true\n")),
+        )
+        .unwrap_err();
+        assert_eq!(err.key, "columns");
+        assert_eq!(err.origin, ConfigSource::ConfigFile(path.to_path_buf()));
+        assert_eq!(err.value, "#true");
+    }
+
+    #[test]
+    fn editing_kdl_file_mid_session_does_not_mutate_resolved_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "nina-cfg-immut-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.kdl");
+        std::fs::write(&cfg_path, "columns 90\nlines 28\n").unwrap();
+
+        let cli = CliConfigOverrides {
+            config_path: Some(cfg_path.clone()),
+            ..Default::default()
+        };
+        let env = BTreeMap::new();
+
+        let first = resolve_launch_config(&cli, &env, None).unwrap();
+        assert_eq!(first.columns.value, 90);
+        assert_eq!(first.lines.value, 28);
+
+        // Edit KDL on disk mid-session.
+        std::fs::write(&cfg_path, "columns 150\nlines 50\n").unwrap();
+        // Existing launch snapshot is untouched.
+        assert_eq!(first.columns.value, 90);
+        assert_eq!(first.lines.value, 28);
+
+        // Next launch sees the updated KDL values.
+        let next = resolve_launch_config(&cli, &env, None).unwrap();
+        assert_eq!(next.columns.value, 150);
+        assert_eq!(next.lines.value, 50);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

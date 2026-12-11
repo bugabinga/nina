@@ -1,0 +1,18 @@
+[package]
+name = "nina"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Nina Neovim frontend CLI, live session host, and deterministic replay runner."
+
+[dependencies]
+miette = { workspace = true, features = ["fancy"] }
+nina-core = { path = "../nina-core" }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
