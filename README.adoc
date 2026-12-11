@@ -1,0 +1,63 @@
+= Nina
+
+== For Neovim users
+
+Nina is my personal, experimental Neovim GUI.
+I want to recognize a tab by the splits I left open, not by its number.
+And when I have three buffers called `init.lua`, I want the part of the path that tells them apart to catch my eye.
+Those are the kinds of UI choices I’m trying out in Nina.
+
+The target is Neovim 0.13 or later with ui2 enabled, on Linux, macOS and Windows.
+
+There is no installable release yet.
+Visit the https://bugabinga.github.io/nina/[project website] for project status.
+Nina is licensed under the link:LICENSE[MIT License].
+
+== For developers
+
+=== Check a change
+
+From a trusted checkout, use https://mise.jdx.dev/[mise] to list the tasks, run the tests or inspect a recorded redraw:
+
+[source,nu]
+----
+mise tasks
+mise run test
+mise run replay
+----
+
+Local development and CI run the same link:mise-tasks/[task files] with the Nushell version pinned in link:mise.toml[mise.toml], without loading your Nu configuration.
+To narrow a failure, run `mise run test:record`, `mise run test:preview` or `mise run test:replay`.
+The release tests use temporary Git repositories; they do not write to GitHub.
+
+The replay checks a wide character and its continuation cell in two Neovim splits.
+To replay a different fixture, use `mise run replay -- 'fixtures/split grid.json'`.
+A mismatch reports the failed expectation and how to reproduce it; a pass does not verify native rendering.
+
+=== Inspect release notes locally
+
+`mise run release:record preview event.json` prints the release entry for a PR event, or indicates that the change is internal.
+Without a filename, it reads `GITHUB_EVENT_PATH`.
+
+`mise run release:preview --repo bugabinga/nina` prints a draft from local history and Git notes without fetching or publishing anything.
+Missing notes appear as unclassified commits.
+The default range starts after the initial handoff at version `0.0.0` and ends at `HEAD`.
+Use `--head REV` for a different endpoint; set `--baseline SHA` (a full first-parent commit SHA) and `--base-version VERSION` together to change the starting point.
+
+=== Tasks that write to GitHub
+
+[cols="1,2",options="header"]
+|===
+|Task after `mise run` |Effect
+|`release:record preview-live` |Posts classification status on the current PR head.
+|`release:record capture` |Pushes the merged event's Git note to `refs/notes/nina-release` on `origin`; refuses conflicting records.
+|`release:preview --repo OWNER/REPO --sync` |Creates or refreshes the managed draft PR when the range contains classified changes; never tags or publishes a release.
+|`release:labels` |Creates or updates release labels; set `GH_REPO` explicitly outside CI to select the repository.
+|===
+
+=== Design and contribution references
+
+* Start with the link:.system/RULES.md[project rules] and link:CONTRIBUTING.md[contribution guide].
+* For UI decisions, see the link:.system/specs/NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html[workspace presentation spec] and its link:.system/specs/NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/assets/workspace.html[interactive mockup].
+* For editor behavior, distinguish link:.system/research/NINA-RESEARCH-VNW_Q_5Z-neovim-ui-protocol-evidence-and-limits/index.html[verified protocol evidence] from the link:.system/specs/NINA-SPEC-NCVDP_IC-session-lifecycle-and-deterministic-replay/index.html[session and replay contract].
+* See also the link:.system/specs/NINA-SPEC-LJZHA2XM-development-inspector-and-live-tuning/index.html[development inspector] and link:.system/specs/NINA-SPEC-W_9__STT-github-contributions-and-releases/index.html[contribution and release design].
