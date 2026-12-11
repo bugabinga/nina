@@ -1,0 +1,38 @@
+<article id="NINA-SPEC-WNSVOUWH">
+<h1>Offline user manual and published help</h1>
+<p>A user can read the manual for the Nina version they installed, even when the network is down or the editor runs on a different machine.
+Visitors can read the same manual before installing Nina.</p>
+<figure><pre>One manual source at a given revision
+  ├─ HTML manual and assets
+  │    ├─ Nina Help → local browser → installed version
+  │    ├─ developer checkout → local preview of that revision
+  │    └─ GitHub Pages landing page or README → hosted manual
+  └─ Unix man pages → terminal reference</pre>
+<figcaption>The installed and hosted copies share content, not availability: neither the website nor an editor session is needed to read installed help.</figcaption></figure>
+<h2>Reading the manual</h2>
+<ul>
+<li>On Linux, macOS and Windows, Nina Help opens the bundled HTML in the local browser.
+Navigation, internal topic links, images and styling work offline without a running web server.</li>
+<li>Help belongs to the frontend: opening it needs no local Nvim executable, server-side package, attached session or change to editor configuration.</li>
+<li>The GitHub Pages landing page and repository README link directly to the user manual under the project site's <code>/help/</code> path.
+Readers can identify the documented version; an older installation never redirects to a newer online manual.</li>
+<li>Terminal users can consult Unix man pages for reference topics without a browser.
+Instructions and examples remain understandable as text; information needed to complete a task must not exist only in an image.</li>
+</ul>
+<h2>One source, distinct audiences</h2>
+<p>Author user-facing facts once per topic: shared options, defaults, examples and cautions agree across formats for the same revision.
+A guide need not become a man page.
+Public Rust API contracts belong in rustdoc, not a second copy of the user manual.
+The authoring format, generator and exact Help control are not prescribed.</p>
+<h2>Acceptance</h2>
+<ol>
+<li>On each supported OS, disconnect the network and invoke Nina Help with no editor session.
+Open a second topic and view a bundled illustration without missing assets or a network prompt.</li>
+<li>Attach to an Nvim server with no Nina documentation and no shared filesystem.
+Invoke Help: the browser opens on the client and the server's files and configuration remain unchanged.</li>
+<li>Follow <em>User manual</em> from the landing page and the README.
+For the same release, a topic, its examples and its illustrations match the bundled HTML; a previous installation still opens its own version.</li>
+<li>Edit a reference example once in a checkout and preview it locally without publishing or installing Nina.
+The edit appears in local HTML and the corresponding man page; published help remains unchanged.</li>
+</ol>
+</article>
