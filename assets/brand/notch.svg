@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 6 164 65" width="164" height="65">
+  <title>Nina · Notch wordmark</title>
+  <g fill="currentColor" fill-rule="evenodd">
+    <path id="notch-n" d="M3 32 Q11 32 18 26 V37 Q23 34 29 30 Q44 21.3 44 38 V68 H35 V41 Q35 35 29 38 L18 45 V60 Q18 66 23 68 H4 Q9 65 9 59 V40 Q9 35 3 32Z"/>
+    <g transform="translate(46 0)">
+      <path d="M3 32 Q11 32 18 26 V60 Q18 66 23 68 H4 Q9 65 9 59 V40 Q9 35 3 32Z"/>
+      <path d="M9 19 C10 14 14 10.5 20 8.5 C19 14 16.8 18.3 11 21Z"/>
+    </g>
+    <use xlink:href="#notch-n" x="70"/>
+    <path transform="translate(116 0)" d="M4 54 Q4 45 13 39 C20 35 32 29.8 41 23.8 L40 60 Q40 66 45 68 H31 V61 Q25 69 17 69 Q4 69 4 54Z M14 52 Q11 62 19 63 Q26 63 31 54 V37 L20 43 Q15 46 14 52Z"/>
+  </g>
+</svg>
