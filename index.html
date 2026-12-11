@@ -4,20 +4,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Nina · A GUI for Neovim</title>
+<title>Nina · An experimental Neovim GUI</title>
+<meta name="description" content="My personal, experimental Neovim GUI. Recognize tabs by their splits and tell same-named buffers apart.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Nina · An experimental Neovim GUI">
+<meta property="og:description" content="Recognize tabs by their splits and tell same-named buffers apart.">
+<meta property="og:url" content="https://bugabinga.github.io/nina/">
+<meta property="og:image" content="https://bugabinga.github.io/nina/brand/social-card.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="A violet engraved rose with a burning gold tip beside the name Nina.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="brand/favicon.svg">
 <style>
-:root { font: 110%/1.6 system-ui, sans-serif; color-scheme: light dark; }
-main { max-width: 39rem; margin: clamp(2rem, 11vh, 7rem) auto; padding: 0 1.25rem; }
-h1 { font: bold clamp(3rem, 10vw, 5rem)/1 ui-monospace, monospace; margin: 0 0 1.5rem; }
-h2 { font-size: 1.1rem; margin-top: 2rem; }
-a { text-underline-offset: .16em; }
+:root { color-scheme: light dark; --surface: #f4f0e9; --ink: #281c2b; font: 112.5%/1.6 system-ui, sans-serif; }
+@media (prefers-color-scheme: dark) { :root { --surface: #101018; --ink: #f1e4ef; } }
+body { margin: 0; background: var(--surface); color: var(--ink); }
+main { max-width: 39rem; margin: clamp(1.5rem, 6vh, 5rem) auto; padding: 0 1.25rem 3rem; }
+h1 { margin: 0; line-height: 1; }
+h1 img { display: block; width: min(13rem, 75vw); height: auto; }
+h2 { font-size: 1.15rem; margin: 1.8rem 0 .4rem; }
+a { color: inherit; text-underline-offset: .18em; }
 </style>
 </head>
 <body><main>
-<h1>Nina</h1>
-<p>A GPU-rendered GUI for Neovim. Neovim runs your editor and configuration; Nina draws the workspace.</p>
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="brand/imprint-dark.svg"><img src="brand/imprint-light.svg" width="300" height="254" alt="Nina"></picture></h1>
+<p>Nina is my personal, experimental Neovim GUI.</p>
+<p>I want to recognize a tab by the splits I left open, not by its number.
+And when I have three buffers called <code>init.lua</code>, I want the part of the path that tells them apart to catch my eye.</p>
 <h2>Project status</h2>
-<p>Nina is in development, targeting Neovim 0.13 or later on Linux, macOS and Windows. There is no published release yet.</p>
+<p>Nina is in development for Neovim 0.13 or later with ui2 enabled on Linux, macOS and Windows.
+There is no installable release yet.</p>
 <p><a href="https://github.com/bugabinga/nina">Explore Nina on GitHub</a> · <a href="https://github.com/bugabinga/nina/blob/main/CONTRIBUTING.md">Contribute</a></p>
 </main></body>
 </html>
