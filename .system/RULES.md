@@ -29,7 +29,9 @@
 - Write commit messages that explain what changed and why.
 - Before merge, squash fixups when that makes the history easier to read; preserve independently useful commits.
 - Keep each PR focused on one reviewable outcome.
-- Give ordinary PRs reader-facing titles; describe why the change matters, how it was verified and what remains untested.
+- Give ordinary PRs reader-facing titles and write their descriptions to stand alone as squash commits: start with the problem and why it mattered, explain the decision and its trade-off, then show the outcome.
+- Use GFM and choose evidence that fits: a table for alternatives, a diagram for a flow, before-and-after screenshots for appearance, or a short clip for motion and interaction.
+- Say what was verified and what remains uncertain; write with personality and use dry humor where it fits.
 - Before merge, review the changelog preview and choose exactly one label: `release:breaking`, `release:feature`, `release:fix` or `release:internal`.
 - For breaking changes, describe what users must do under `## Migration`.
 - Generate public release notes from reviewed PR metadata at merge, not commit subjects or a manually edited changelog.

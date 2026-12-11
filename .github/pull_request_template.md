@@ -1,17 +1,9 @@
-## Change
-
-<!-- Use a reader-facing PR title. Describe what changed and why. -->
-
-## Verification
-
-<!-- How was this checked? Mention any missing coverage. -->
-
-## Issue
-
-<!-- Link a related GitHub issue, if any. -->
+<!-- Title: name the outcome, not the implementation task. -->
+<!-- What was awkward, broken or impossible before? Start there. -->
+<!-- What did you choose, and what did you give up? Link the issue if useful. -->
+<!-- Show the difference: screenshot pair, short clip, Mermaid flow or comparison table. -->
+<!-- Finish with evidence: what did you check, and what don't you know yet? -->
 
 ## Migration
 
-<!-- Required for release:breaking. Describe what users must change. -->
-
-<!-- Maintainer: select exactly one release:breaking, release:feature, release:fix or release:internal label before merge. -->
+<!-- For release:breaking, tell users exactly what to change. Otherwise remove this section. -->
