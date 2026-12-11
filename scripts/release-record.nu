@@ -45,9 +45,8 @@ export def classify [event: record] {
         let body = ($pr.body? | default '')
         let matches = ($body | parse --regex '(?ms)^## Migration[\t ]*\r?\n(?P<note>.*?)(?:^#{1,2}[\t ]+|\z)')
         if ($matches | is-empty) { fail 'breaking changes require a ## Migration heading' }
-        $migration = ($matches.0.note | str trim)
-        let meaningful = ($migration | str replace --all --regex '(?s)<!--.*?-->' '' | str trim)
-        if ($meaningful | is-empty) or ($meaningful =~ '(?i)^[\s*_`~\-\[\]().:!]*(tbd|todo|n/?a|none|placeholder|coming soon)[\s*_`~\-\[\]().:!]*$') { fail 'migration text is required, not a placeholder' }
+        $migration = ($matches.0.note | str replace --all --regex '(?s)<!--.*?-->' '' | str trim)
+        if ($migration | is-empty) or ($migration =~ '(?i)^[\s*_`~\-\[\]().:!]*(tbd|todo|n/?a|none|placeholder|coming soon)[\s*_`~\-\[\]().:!]*$') { fail 'migration text is required, not a placeholder' }
     }
     {number: $number, title: ($title | str trim), kind: $kind, migration: $migration}
 }

@@ -32,7 +32,7 @@ def run-tests [root: path] {
     for body in ['' '## Migration' "## Migration\nTBD\n## Testing\nOK" "## Migration\n<!-- placeholder -->"] {
         rejects { classify ((event breaking) | upsert pull_request.body $body) }
     }
-    let breaking = (classify ((event breaking) | upsert pull_request.body "## Migration\nUse new API.\n## Tests\nOK"))
+    let breaking = (classify ((event breaking) | upsert pull_request.body "## Migration\n<!-- Describe the upgrade. -->\nUse new API.\n<!-- Maintainer:\nselect a label. -->\n## Tests\nOK"))
     assert equal $breaking.migration 'Use new API.'
     assert ((public-entry $breaking 'owner/nina') | str contains 'Migration: Use new API')
 
