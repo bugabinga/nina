@@ -1,5 +1,8 @@
+#!/usr/bin/env -S nu --no-config-file
+#MISE description="Test draft release previews against isolated Git repositories"
+
 # Integration tests use isolated Git repositories and a local Nu gh double.
-use ../scripts/release-entry.nu public-entry
+use ../../scripts/release-entry.nu public-entry
 
 const DEFAULT_BASE = 'ab535d8b7a988e4438c7aecb4d87da3c5a0c6251'
 
@@ -19,7 +22,7 @@ def note [sha: string, number: int, title: string, kind: string, migration: stri
 }
 
 def main [] {
-    let script = ($env.NINA_PREVIEW_SCRIPT? | default ($env.FILE_PWD | path join ../scripts/release-preview.nu) | path expand)
+    let script = ($env.NINA_PREVIEW_SCRIPT? | default ($env.FILE_PWD | path join ../release/preview.nu) | path expand)
     let temp = (mktemp -d)
     let start = $env.PWD
     try {
@@ -29,7 +32,7 @@ def main [] {
         g init -q -b main | ignore
         g config user.name Test | ignore
         g config user.email test@example.org | ignore
-        g fetch -q ($env.FILE_PWD | path join .. | path expand) $DEFAULT_BASE | ignore
+        g fetch -q ($env.FILE_PWD | path join ../.. | path expand) $DEFAULT_BASE | ignore
         g checkout -q -B main FETCH_HEAD | ignore
         let default_gap = (commit 'after initial handoff')
         let default_preview = (^nu --no-config-file $script --repo example/nina | complete)

@@ -1,3 +1,6 @@
+#!/usr/bin/env -S nu --no-config-file
+#MISE description="Check the recorded Neovim split and wide-cell redraws"
+
 # Text-only projection of the canonical research redraw fixture, not Nina replay.
 
 def expect-cell [grids: record, frame: int, grid: string, row: int, column: int, expected: string] {
