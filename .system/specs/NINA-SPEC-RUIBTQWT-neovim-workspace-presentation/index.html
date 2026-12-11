@@ -1,0 +1,81 @@
+<article id="NINA-SPEC-RUIBTQWT" data-research="NINA-RESEARCH-WKMYO_YU NINA-RESEARCH-VNW_Q_5Z">
+<h1>Neovim workspace presentation</h1>
+<figure><a href="assets/workspace.html">Explore the interactive workspace mockup</a><figcaption>Left: target workspace. Right: reference for the <a href="../NINA-SPEC-LJZHA2XM-development-inspector-and-live-tuning/index.html">dev-only inspector and tuning controls</a>, not part of the rendered workspace. The mockup supplies reference tuning for motion, scale and color mixes; its scripted editor is not protocol evidence.</figcaption></figure>
+<p><a href="../NINA-SPEC-NCVDP_IC-session-lifecycle-and-deterministic-replay/index.html">Session lifecycle and deterministic replay</a> defines startup, settings precedence, input ordering and profile QA.</p>
+<h2>Tabs and buffers</h2>
+<p>A fixed-width sidebar outside the editor grid contains the title, one card per tab and a global buffer list.
+Keep title and card dimensions fixed at high tab counts; scroll overflow instead of shrinking previews.
+Each card shows its last known layout and content, label below; highlight the current tab and leave never-visited cards empty at the same size.
+Remember previews as historical snapshots; do not guess hidden-window membership or reinterpret stale colors as current evidence.
+Use handles for selection, not labels; a rename must not select a different object.
+Selecting a card switches tabs; selecting a buffer opens it in the current window.</p>
+<p>Right-align 1-based tab positions and buffer numbers in quiet columns (2 and 4 digits).
+Nina adds no filetype badge by default; icons supplied in Nvim cells remain untouched.
+When filetype metadata is wanted, display the row without waiting for it.
+Separate basename from directory; emphasize the nearest segments distinguishing duplicate names.
+Collapse only unmarked leading segments to <code>…/</code>; middle-ellipsize the basename, preserving its extension.
+Use <code>./</code> for a root-level peer; for URI names show the scheme separately and treat the rest as opaque.
+If distinguishing text cannot fit, expose the full name on focus or hover.</p>
+<p>Use TabLine, TabLineSel and TabLineFill, including themes with a distinct TabLine background.
+Keep name, distinguishing segment and remaining path in descending emphasis, with contrast floors of 4.5:1, 3:1 and 1.8:1 respectively; lift the current row on TabLineSel.
+When theme mixing cannot reach a floor, use a contrasting fallback for Nina-owned chrome only and expose the substitution in the inspector.</p>
+<h2>Command area and ui2 windows</h2>
+<figure><pre>cmdheight     idle                  command entry
+0             no reserved bar       editor cursor line:  [ :command ]
+N &gt; 0         N rows at bottom      same bottom area:    :command</pre><figcaption>Exactly one command surface. The interactive mockup shows the cursor-line variant; the positive-height variant stays at the bottom.</figcaption></figure>
+<table><thead><tr><th>Role</th><th>Presentation</th></tr></thead><tbody>
+<tr><td>Command</td><td>At zero height, center the active box on the last editor cursor line (≤84 columns) and grow it from the cursor. Scroll long input horizontally; expand long output up to maxheight with overflow indication and dismiss expanded output on the next key.</td></tr>
+<tr><td>Dialog</td><td>Scale up at center over a dimmed workspace. Leave choices as cells, never inferred buttons.</td></tr>
+<tr><td>Message</td><td>Slide and fade into a top-right card clear of the pager.</td></tr>
+<tr><td>Pager</td><td>Slide in at right, full height. Focused: accent edge and cursorline; peek: dimmed.</td></tr>
+</tbody></table>
+<p>Reserve the configured bottom height independently of a transient command float’s dimensions.
+Command dismissal alone does not clear or move still-visible output; follow the reported message, focused pager or peek state.
+Constrain narrow prompts to the viewport while keeping text and choices reachable without interpreting their contents.
+When a role window is replaced, do not transfer its identity by z-index alone; unfamiliar floats remain readable cells.</p>
+<h2>Completion and floats</h2>
+<p>Join command completion to the active command area with a shared background; keep it on-screen, including at the bottom edge.
+Use the reported anchor grid, row and column; do not assume every command completion uses grid −1.
+Insert completion grows from the completed word, which takes the menu background; flip above when needed.
+Keep the widest width seen while open; show ≤10 rows with a scrollbar.
+Emphasize word over kind over menu; attach a fixed-size info panel only if any item has info.
+Use Pmenu and PmenuSel.</p>
+<p>Plugin and LSP floats grow from a visible anchor cell, joined by a stem, then settle at the reported screen position.
+Use NormalFloat and FloatBorder; fade the last visible content on dismissal.
+Margins alone do not prove a border or justify stripping cells.
+Forward editor-area right-clicks according to Nvim mouse state; render Nvim’s menu without reconstructing actions.</p>
+<h2>Windows, motion and input</h2>
+<p>Draw statuslines, separators and winbars as reported cells.
+Honor reported cursor shape; glide between positions and hide while busy.
+Font changes resize affected grids without animation.
+External windows have their own draggable frame; closing one requests closure of that Nvim window, not the session.</p>
+<p>Glide between old and new rows on editor-driven scroll; wheel and trackpad input scroll by pixels, without animating editor acknowledgement twice.
+Limit overscroll and spring back when input stops.
+Stop when the last line reaches the bottom; partial rows must not hide the cursor, including at EOF with scrolloff enabled.</p>
+<p>Deliver editor keys, committed text and paste exactly once; leave editor mappings to Nvim.
+Confirming composition inserts once; cancelling inserts nothing.
+Anchor IME candidates at the visible cursor; loss of focus must not leave a modifier or drag active.
+Hit-test the frame the user saw, including during scrolling and scale changes.</p>
+<p>Respect reported per-highlight fonts and effective Nvim font settings before falling back to bundled text, Nerd icons and platform faces; show a missing-glyph marker if none covers the text.
+Fallback ink must not shift the following protocol cell or its hit target.</p>
+<h2>Feedback</h2>
+<p>Each effect is independently toggleable.
+Auto keeps interactive motion and follows OS reduce-motion for decoration; full enables both, reduced keeps only interactive motion, none disables both.
+Animate presentation size changes except font-driven grid resizing.</p>
+<table><thead><tr><th>Effect</th><th>Reference behavior</th></tr></thead><tbody>
+<tr><td>Cursor trail</td><td>Brief tapered streak on large jumps.</td></tr>
+<tr><td>Focus dim</td><td>With ≥2 windows, dim and desaturate inactive windows, excluding floats.</td></tr>
+<tr><td>Mode tint and elevation</td><td>Soft inner glow from MoreMsg/Question colors; shadows distinguish layers.</td></tr>
+<tr><td>Scroll fade</td><td>Fade top and bottom edges only while scrolling.</td></tr>
+<tr><td>Busy and bell</td><td>Busy shimmer becomes a static bar without decorative motion; cursor-origin bell ripple obeys the same policy.</td></tr>
+<tr><td>Change glow</td><td>Exclude insert mode and newly exposed scroll rows; suppress bulk redraws.</td></tr>
+<tr><td>Typing ghost</td><td>On insert advance in a changed row, briefly dim new text, then restore its color in typing order.</td></tr>
+</tbody></table>
+<h2>Acceptance</h2>
+<ul><li>With ≥14 tabs and ≥60 listed buffers, visit empty and remembered cards and switch between duplicate basenames, Unicode names and URIs without losing selection, distinguishing segments or stable geometry.</li>
+<li>With cmdheight=0 and then 2, compare idle, entry and dismissal. Only the latter reserves two bottom rows; completion stays attached to the active area and reachable at either screen edge.</li>
+<li>At constrained and wide sizes, enter long input, complete near an edge, open a dialog and inspect history; text, selection and focused target stay reachable without parsing cells.</li>
+<li>Change theme and font; check contrast, wide-cell alignment and cursor hit targets. On each target, commit and cancel composed text, paste, click during scrolling and change focus mid-chord.</li>
+<li>Disable decorative motion: no busy shimmer, bell ripple or typing ghost. Under redraw load shed nonessential effects first; skipped presentations must not lose input, protocol updates or final grid state.</li></ul>
+
+</article>
