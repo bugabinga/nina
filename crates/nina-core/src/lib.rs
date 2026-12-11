@@ -2,13 +2,18 @@
 //!
 //! This crate owns:
 //! - Launch-time configuration parsing and precedence resolution ([`config`]).
-//! - Typed Neovim UI protocol events, session lifecycle, non-blocking metadata correlation,
-//!   and deterministic replay (added incrementally in vertical slices).
+//! - Typed Neovim UI protocol events and eligibility records ([`protocol`]).
+//! - The single logical session/workspace/metadata state machine ([`state`]).
+//! - Versioned capture, offline replay, rebatching invariance, and first-divergence
+//!   diagnostics ([`replay`]).
 //!
 //! Platform I/O (process spawning, sockets, wall clocks, live clipboards, native windows)
 //! stays outside this crate so every state transition can be replayed deterministically.
 
 pub mod config;
+pub mod protocol;
+pub mod replay;
+pub mod state;
 
 /// Package version of `nina-core`, matching the Nina CLI version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,1229 @@
+//! Deterministic capture, offline replay, rebatching invariance checks, and
+//! first-divergence diagnostics.
+//!
+//! Captures store inputs strictly in observed order (never timestamp-sorted) and replay
+//! through the exact same [`SessionCore`] used by live sessions, without Nvim, a native
+//! window, GPU, or live OS queries.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::LaunchMode;
+use crate::protocol::{GridLineCell, NvimVersion, RedrawEvent};
+use crate::state::{
+    BufferMetadata, CoreEffect, CoreInput, HitTarget, PresentedFrame, SessionCore,
+    SessionLifecycleKind,
+};
+
+/// Current capture schema version.
+pub const CAPTURE_SCHEMA_VERSION: u32 = 1;
+
+/// Versioned, self-contained trace recorded from a development session or fixture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Capture {
+    /// Trace schema version (`1`).
+    pub schema_version: u32,
+    /// Producer Nina version string.
+    pub nina_version: String,
+    /// Neovim version observed when the capture was recorded, if known.
+    #[serde(default)]
+    pub nvim_version: Option<NvimVersion>,
+    /// Short identity describing the config profile used (e.g., `"clean+ui2"`).
+    pub config_identity: String,
+    /// Fixture provenance or origin description.
+    pub fixture_provenance: String,
+    /// Launch ownership mode for this session.
+    pub launch_mode: LaunchMode,
+    /// Initial viewport width in columns.
+    pub initial_columns: u16,
+    /// Initial viewport height in lines.
+    pub initial_lines: u16,
+    /// Whether `SessionCore::begin_launch` was invoked before stepping `inputs`.
+    #[serde(default)]
+    pub emit_initial_attach: bool,
+    /// Ordered external inputs in exact observed order (never timestamp-sorted).
+    pub inputs: Vec<CoreInput>,
+}
+
+/// Opt-in development recorder that appends observed [`CoreInput`] values in order.
+///
+/// Production launches never instantiate or persist a [`Recorder`] unless explicitly requested.
+#[derive(Debug, Clone)]
+pub struct Recorder {
+    capture: Capture,
+}
+
+impl Recorder {
+    /// Creates a new opt-in [`Recorder`] with the given metadata.
+    pub fn new(
+        launch_mode: LaunchMode,
+        initial_columns: u16,
+        initial_lines: u16,
+        config_identity: impl Into<String>,
+        fixture_provenance: impl Into<String>,
+    ) -> Self {
+        Self {
+            capture: Capture {
+                schema_version: CAPTURE_SCHEMA_VERSION,
+                nina_version: crate::VERSION.to_string(),
+                nvim_version: None,
+                config_identity: config_identity.into(),
+                fixture_provenance: fixture_provenance.into(),
+                launch_mode,
+                initial_columns,
+                initial_lines,
+                emit_initial_attach: true,
+                inputs: Vec::new(),
+            },
+        }
+    }
+
+    /// Sets the observed Neovim version once known.
+    pub fn set_nvim_version(&mut self, version: NvimVersion) {
+        self.capture.nvim_version = Some(version);
+    }
+
+    /// Appends one observed input in exact arrival order.
+    pub fn record(&mut self, input: CoreInput) {
+        self.capture.inputs.push(input);
+    }
+
+    /// Borrows the underlying [`Capture`].
+    pub fn capture(&self) -> &Capture {
+        &self.capture
+    }
+
+    /// Consumes the recorder and returns the finalized [`Capture`].
+    pub fn finish(self) -> Capture {
+        self.capture
+    }
+}
+
+/// Observation recorded for one executed [`CoreInput`] step during replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepObservation {
+    /// Zero-based index into `capture.inputs`.
+    pub step_index: usize,
+    /// Lifecycle kind immediately after this step.
+    pub lifecycle: SessionLifecycleKind,
+    /// Published flush index after this step.
+    pub flush_index: usize,
+    /// Outbound effects emitted by this step.
+    pub effects: Vec<CoreEffect>,
+    /// Pointer or click hit target computed during this step, if any.
+    pub hit_target: Option<HitTarget>,
+    /// Virtual clock after this step.
+    pub virtual_time_ms: u64,
+}
+
+/// Complete deterministic output of replaying a [`Capture`] through [`SessionCore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayRun {
+    /// Initial effects from [`SessionCore::begin_launch`] when `emit_initial_attach` is `true`.
+    pub initial_effects: Vec<CoreEffect>,
+    /// Per-input step observations in exact order.
+    pub steps: Vec<StepObservation>,
+    /// Every [`PresentedFrame`] published at each `RedrawEvent::Flush` (1-indexed by `flush_index`).
+    pub published_frames: Vec<PresentedFrame>,
+    /// All outbound effects flattened in exact emission order.
+    pub all_effects: Vec<CoreEffect>,
+    /// Final presented frame at the end of the trace.
+    pub final_frame: PresentedFrame,
+    /// Final lifecycle kind at the end of the trace.
+    pub final_lifecycle: SessionLifecycleKind,
+    /// Last clipboard read observation delivered through replay, if any.
+    pub last_clipboard_read: Option<Result<String, String>>,
+    /// Last refused quit error observation, if any.
+    pub last_quit_error: Option<String>,
+}
+
+/// Independent expectation verified against a [`ReplayRun`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "expect")]
+pub enum Expectation {
+    /// Assert exact number of published flush frames.
+    FlushCount {
+        /// Expected flush count.
+        expected: usize,
+    },
+    /// Assert cell text at a specific 1-based flush index, grid, row, and column.
+    CellEquals {
+        /// 1-based flush number.
+        flush: usize,
+        /// Grid handle.
+        grid: u64,
+        /// Zero-based row.
+        row: u32,
+        /// Zero-based column.
+        col: u32,
+        /// Expected UTF-8 cell text.
+        expected: String,
+    },
+    /// Assert that `grid` is absent (e.g., destroyed) at `flush`.
+    GridAbsent {
+        /// 1-based flush number.
+        flush: usize,
+        /// Grid handle expected to be absent.
+        grid: u64,
+    },
+    /// Assert hit-test target at a 1-based flush and screen cell coordinate.
+    HitTargetAtFlush {
+        /// 1-based flush number.
+        flush: usize,
+        /// Screen column to hit-test.
+        screen_col: u32,
+        /// Screen row to hit-test.
+        screen_row: u32,
+        /// Expected grid handle.
+        expected_grid: u64,
+        /// Expected grid-local row.
+        expected_row: u32,
+        /// Expected grid-local column.
+        expected_col: u32,
+        /// Expected cell text at target.
+        expected_text: String,
+    },
+    /// Assert exact lifecycle kind after a specific 0-based input step.
+    LifecycleAtStep {
+        /// Zero-based step index.
+        step: usize,
+        /// Expected lifecycle kind.
+        expected: SessionLifecycleKind,
+    },
+    /// Assert that a specific effect was emitted at a 0-based input step.
+    EffectEmittedAtStep {
+        /// Zero-based step index.
+        step: usize,
+        /// Expected effect.
+        expected: CoreEffect,
+    },
+    /// Assert the exact ordered sequence of all emitted effects across the replay.
+    EffectSequence {
+        /// Expected ordered effects.
+        expected: Vec<CoreEffect>,
+    },
+    /// Assert optional buffer metadata present (or absent) at the end of replay.
+    FinalBufferMetadata {
+        /// Neovim buffer handle.
+        buffer: i64,
+        /// Expected metadata (`None` asserts the buffer has no metadata entry).
+        expected: Option<BufferMetadata>,
+    },
+}
+
+/// First divergence found when verifying a replay against expectations or another replay run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstDivergence {
+    /// Zero-based input step index if applicable.
+    pub step_index: Option<usize>,
+    /// One-based flush index if applicable.
+    pub flush_index: Option<usize>,
+    /// Short category describing what diverged.
+    pub subject: String,
+    /// Expected state, cell, hit target, or effect.
+    pub expected: String,
+    /// Actual observed state, cell, hit target, or effect.
+    pub actual: String,
+}
+
+impl fmt::Display for FirstDivergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.step_index, self.flush_index) {
+            (Some(step), Some(flush)) => write!(
+                f,
+                "first divergence at step {step}, flush {flush} ({}): expected {}, got {}",
+                self.subject, self.expected, self.actual
+            ),
+            (Some(step), None) => write!(
+                f,
+                "first divergence at step {step} ({}): expected {}, got {}",
+                self.subject, self.expected, self.actual
+            ),
+            (None, Some(flush)) => write!(
+                f,
+                "first divergence at flush {flush} ({}): expected {}, got {}",
+                self.subject, self.expected, self.actual
+            ),
+            (None, None) => write!(
+                f,
+                "first divergence ({}): expected {}, got {}",
+                self.subject, self.expected, self.actual
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FirstDivergence {}
+
+/// Replays `capture` from a fresh [`SessionCore`] with zero Nvim, window, GPU, or OS queries.
+pub fn replay_capture(capture: &Capture) -> ReplayRun {
+    let mut core = SessionCore::new(
+        capture.launch_mode.clone(),
+        capture.initial_columns,
+        capture.initial_lines,
+    );
+    let initial_effects = if capture.emit_initial_attach {
+        core.begin_launch()
+    } else {
+        Vec::new()
+    };
+    let mut all_effects = initial_effects.clone();
+    let mut steps = Vec::with_capacity(capture.inputs.len());
+    let mut published_frames = Vec::new();
+
+    for (step_index, input) in capture.inputs.iter().cloned().enumerate() {
+        let (effects, flushes) = core.step_collecting_flushes(input);
+        all_effects.extend(effects.iter().cloned());
+        published_frames.extend(flushes);
+        steps.push(StepObservation {
+            step_index,
+            lifecycle: core.lifecycle().kind(),
+            flush_index: core.presented_frame().flush_index,
+            effects,
+            hit_target: core.last_hit_target().cloned(),
+            virtual_time_ms: core.virtual_time_ms(),
+        });
+    }
+
+    ReplayRun {
+        initial_effects,
+        steps,
+        published_frames,
+        all_effects,
+        final_frame: core.presented_frame().clone(),
+        final_lifecycle: core.lifecycle().kind(),
+        last_clipboard_read: core.last_clipboard_read().cloned(),
+        last_quit_error: core.last_quit_error().map(str::to_string),
+    }
+}
+
+/// Checks independent [`Expectation`] items against a [`ReplayRun`], returning the first mismatch.
+pub fn verify_expectations(
+    run: &ReplayRun,
+    expectations: &[Expectation],
+) -> Result<(), FirstDivergence> {
+    for exp in expectations {
+        match exp {
+            Expectation::FlushCount { expected } => {
+                if run.published_frames.len() != *expected {
+                    return Err(FirstDivergence {
+                        step_index: None,
+                        flush_index: Some(run.published_frames.len()),
+                        subject: "flush count".to_string(),
+                        expected: expected.to_string(),
+                        actual: run.published_frames.len().to_string(),
+                    });
+                }
+            }
+            Expectation::CellEquals {
+                flush,
+                grid,
+                row,
+                col,
+                expected,
+            } => {
+                let frame = get_flush(run, *flush)?;
+                let actual = frame.cell_text(*grid, *row, *col);
+                if actual != Some(expected.as_str()) {
+                    return Err(FirstDivergence {
+                        step_index: None,
+                        flush_index: Some(*flush),
+                        subject: format!("grid {grid}, row {row}, col {col}"),
+                        expected: format!("{expected:?}"),
+                        actual: format!("{actual:?}"),
+                    });
+                }
+            }
+            Expectation::GridAbsent { flush, grid } => {
+                let frame = get_flush(run, *flush)?;
+                if frame.grids.contains_key(grid) {
+                    return Err(FirstDivergence {
+                        step_index: None,
+                        flush_index: Some(*flush),
+                        subject: format!("grid {grid} presence"),
+                        expected: "absent".to_string(),
+                        actual: "present".to_string(),
+                    });
+                }
+            }
+            Expectation::HitTargetAtFlush {
+                flush,
+                screen_col,
+                screen_row,
+                expected_grid,
+                expected_row,
+                expected_col,
+                expected_text,
+            } => {
+                let frame = get_flush(run, *flush)?;
+                let actual = frame.hit_test(*screen_col, *screen_row);
+                let matches = actual.as_ref().is_some_and(|h| {
+                    h.grid == *expected_grid
+                        && h.row == *expected_row
+                        && h.col == *expected_col
+                        && h.cell_text == *expected_text
+                });
+                if !matches {
+                    return Err(FirstDivergence {
+                        step_index: None,
+                        flush_index: Some(*flush),
+                        subject: format!("hit_test(col={screen_col}, row={screen_row})"),
+                        expected: format!(
+                            "grid={expected_grid} row={expected_row} col={expected_col} text={expected_text:?}"
+                        ),
+                        actual: match actual {
+                            Some(h) => format!(
+                                "grid={} row={} col={} text={:?}",
+                                h.grid, h.row, h.col, h.cell_text
+                            ),
+                            None => "<none>".to_string(),
+                        },
+                    });
+                }
+            }
+            Expectation::LifecycleAtStep { step, expected } => {
+                let obs = run.steps.get(*step).ok_or_else(|| FirstDivergence {
+                    step_index: Some(*step),
+                    flush_index: None,
+                    subject: "step index".to_string(),
+                    expected: format!("step {step} present"),
+                    actual: format!("only {} steps", run.steps.len()),
+                })?;
+                if obs.lifecycle != *expected {
+                    return Err(FirstDivergence {
+                        step_index: Some(*step),
+                        flush_index: Some(obs.flush_index),
+                        subject: "lifecycle".to_string(),
+                        expected: format!("{expected:?}"),
+                        actual: format!("{:?}", obs.lifecycle),
+                    });
+                }
+            }
+            Expectation::EffectEmittedAtStep { step, expected } => {
+                let obs = run.steps.get(*step).ok_or_else(|| FirstDivergence {
+                    step_index: Some(*step),
+                    flush_index: None,
+                    subject: "step index".to_string(),
+                    expected: format!("step {step} present"),
+                    actual: format!("only {} steps", run.steps.len()),
+                })?;
+                if !obs.effects.contains(expected) {
+                    return Err(FirstDivergence {
+                        step_index: Some(*step),
+                        flush_index: Some(obs.flush_index),
+                        subject: "emitted effect".to_string(),
+                        expected: format!("{expected:?}"),
+                        actual: format!("{:?}", obs.effects),
+                    });
+                }
+            }
+            Expectation::EffectSequence { expected } => {
+                let len = expected.len().max(run.all_effects.len());
+                for idx in 0..len {
+                    if expected.get(idx) != run.all_effects.get(idx) {
+                        return Err(FirstDivergence {
+                            step_index: None,
+                            flush_index: None,
+                            subject: format!("effect sequence index {idx}"),
+                            expected: format!("{:?}", expected.get(idx)),
+                            actual: format!("{:?}", run.all_effects.get(idx)),
+                        });
+                    }
+                }
+            }
+            Expectation::FinalBufferMetadata { buffer, expected } => {
+                let actual = run.final_frame.buffer_metadata.get(buffer).cloned();
+                if actual != *expected {
+                    return Err(FirstDivergence {
+                        step_index: None,
+                        flush_index: Some(run.final_frame.flush_index),
+                        subject: format!("buffer {buffer} metadata"),
+                        expected: format!("{expected:?}"),
+                        actual: format!("{actual:?}"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn get_flush(run: &ReplayRun, flush: usize) -> Result<&PresentedFrame, FirstDivergence> {
+    if flush == 0 || flush > run.published_frames.len() {
+        return Err(FirstDivergence {
+            step_index: None,
+            flush_index: Some(flush),
+            subject: "flush index".to_string(),
+            expected: format!("flush {flush} present"),
+            actual: format!("only {} flushes", run.published_frames.len()),
+        });
+    }
+    Ok(&run.published_frames[flush - 1])
+}
+
+/// Splits every [`CoreInput::RedrawBatch`] into single-event batches while preserving
+/// exact event order, flush boundaries, and all non-redraw inputs.
+pub fn rebatch_redraws_single_event(capture: &Capture) -> Capture {
+    let mut inputs = Vec::new();
+    for input in &capture.inputs {
+        match input {
+            CoreInput::RedrawBatch { events } => {
+                for ev in events {
+                    inputs.push(CoreInput::RedrawBatch {
+                        events: vec![ev.clone()],
+                    });
+                }
+            }
+            other => inputs.push(other.clone()),
+        }
+    }
+    let mut out = capture.clone();
+    out.inputs = inputs;
+    out
+}
+
+/// Coalesces consecutive [`CoreInput::RedrawBatch`] inputs up to each `Flush` boundary
+/// without reordering across user actions, ticks, or async completions.
+pub fn rebatch_redraws_by_flush(capture: &Capture) -> Capture {
+    let mut inputs = Vec::new();
+    let mut acc: Vec<RedrawEvent> = Vec::new();
+
+    for input in &capture.inputs {
+        match input {
+            CoreInput::RedrawBatch { events } => {
+                for ev in events {
+                    let is_flush = matches!(ev, RedrawEvent::Flush);
+                    acc.push(ev.clone());
+                    if is_flush {
+                        inputs.push(CoreInput::RedrawBatch {
+                            events: std::mem::take(&mut acc),
+                        });
+                    }
+                }
+            }
+            other => {
+                if !acc.is_empty() {
+                    inputs.push(CoreInput::RedrawBatch {
+                        events: std::mem::take(&mut acc),
+                    });
+                }
+                inputs.push(other.clone());
+            }
+        }
+    }
+    if !acc.is_empty() {
+        inputs.push(CoreInput::RedrawBatch { events: acc });
+    }
+
+    let mut out = capture.clone();
+    out.inputs = inputs;
+    out
+}
+
+/// Compares two [`ReplayRun`] instances on observable results (published frames, final state,
+/// and emitted effects) and reports the first divergence if they differ.
+pub fn compare_observable_runs(
+    expected: &ReplayRun,
+    actual: &ReplayRun,
+) -> Result<(), FirstDivergence> {
+    let frame_count = expected
+        .published_frames
+        .len()
+        .max(actual.published_frames.len());
+    for i in 0..frame_count {
+        match (
+            expected.published_frames.get(i),
+            actual.published_frames.get(i),
+        ) {
+            (Some(ef), Some(af)) if ef == af => {}
+            (ef, af) => {
+                return Err(FirstDivergence {
+                    step_index: None,
+                    flush_index: Some(i + 1),
+                    subject: "published frame".to_string(),
+                    expected: format!("{ef:?}"),
+                    actual: format!("{af:?}"),
+                });
+            }
+        }
+    }
+
+    let effect_count = expected.all_effects.len().max(actual.all_effects.len());
+    for i in 0..effect_count {
+        if expected.all_effects.get(i) != actual.all_effects.get(i) {
+            return Err(FirstDivergence {
+                step_index: None,
+                flush_index: None,
+                subject: format!("emitted effect index {i}"),
+                expected: format!("{:?}", expected.all_effects.get(i)),
+                actual: format!("{:?}", actual.all_effects.get(i)),
+            });
+        }
+    }
+
+    if expected.final_lifecycle != actual.final_lifecycle {
+        return Err(FirstDivergence {
+            step_index: None,
+            flush_index: Some(actual.final_frame.flush_index),
+            subject: "final lifecycle".to_string(),
+            expected: format!("{:?}", expected.final_lifecycle),
+            actual: format!("{:?}", actual.final_lifecycle),
+        });
+    }
+
+    if expected.final_frame != actual.final_frame {
+        return Err(FirstDivergence {
+            step_index: None,
+            flush_index: Some(actual.final_frame.flush_index),
+            subject: "final frame".to_string(),
+            expected: format!("{:?}", expected.final_frame),
+            actual: format!("{:?}", actual.final_frame),
+        });
+    }
+
+    Ok(())
+}
+
+/// Verifies that replaying `capture` twice, as single-event redraw chunks, and as
+/// flush-coalesced chunks all produce identical published frames and outbound effects.
+pub fn verify_determinism_and_rebatch_invariance(
+    capture: &Capture,
+) -> Result<ReplayRun, FirstDivergence> {
+    let run1 = replay_capture(capture);
+    let run2 = replay_capture(capture);
+    compare_observable_runs(&run1, &run2)?;
+
+    let single = rebatch_redraws_single_event(capture);
+    let run_single = replay_capture(&single);
+    compare_observable_runs(&run1, &run_single)?;
+
+    let coalesced = rebatch_redraws_by_flush(capture);
+    let run_coalesced = replay_capture(&coalesced);
+    compare_observable_runs(&run1, &run_coalesced)?;
+
+    Ok(run1)
+}
+
+/// Converts the canonical research text-grid JSON fixture (`split-wide-grid.json`) into a
+/// [`Capture`] so it can be replayed through [`SessionCore`].
+pub fn capture_from_research_redraw_json(
+    json_text: &str,
+    provenance: impl Into<String>,
+) -> Result<Capture, String> {
+    let blocks: Vec<Vec<serde_json::Value>> =
+        serde_json::from_str(json_text).map_err(|e| format!("invalid redraw JSON: {e}"))?;
+
+    let mut events = Vec::new();
+    for block in blocks {
+        let name = block
+            .first()
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "redraw block missing event name".to_string())?;
+        for args in block.iter().skip(1) {
+            let arr = args
+                .as_array()
+                .ok_or_else(|| format!("event `{name}` arguments must be an array"))?;
+            match name {
+                "grid_resize" => {
+                    let grid = req_u64(arr, 0, name)?;
+                    let width = req_u64(arr, 1, name)? as u32;
+                    let height = req_u64(arr, 2, name)? as u32;
+                    events.push(RedrawEvent::GridResize {
+                        grid,
+                        width,
+                        height,
+                    });
+                }
+                "grid_clear" => {
+                    let grid = req_u64(arr, 0, name)?;
+                    events.push(RedrawEvent::GridClear { grid });
+                }
+                "grid_destroy" => {
+                    let grid = req_u64(arr, 0, name)?;
+                    events.push(RedrawEvent::GridDestroy { grid });
+                }
+                "grid_line" => {
+                    let grid = req_u64(arr, 0, name)?;
+                    let row = req_u64(arr, 1, name)? as u32;
+                    let col_start = req_u64(arr, 2, name)? as u32;
+                    let raw_cells = arr
+                        .get(3)
+                        .and_then(serde_json::Value::as_array)
+                        .ok_or_else(|| "grid_line missing cells array".to_string())?;
+                    let mut cells = Vec::with_capacity(raw_cells.len());
+                    for cell in raw_cells {
+                        let c = cell
+                            .as_array()
+                            .ok_or_else(|| "grid_line cell must be array".to_string())?;
+                        let text = c
+                            .first()
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| "grid_line cell missing text".to_string())?
+                            .to_string();
+                        let hl_id = c.get(1).and_then(serde_json::Value::as_u64);
+                        let repeat = c.get(2).and_then(serde_json::Value::as_u64).unwrap_or(1)
+                            as u32;
+                        cells.push(GridLineCell {
+                            text,
+                            hl_id,
+                            repeat,
+                        });
+                    }
+                    let wrap = arr
+                        .get(4)
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    events.push(RedrawEvent::GridLine {
+                        grid,
+                        row,
+                        col_start,
+                        cells,
+                        wrap,
+                    });
+                }
+                "flush" => events.push(RedrawEvent::Flush),
+                other => events.push(RedrawEvent::Unknown {
+                    name: other.to_string(),
+                }),
+            }
+        }
+    }
+
+    Ok(Capture {
+        schema_version: CAPTURE_SCHEMA_VERSION,
+        nina_version: crate::VERSION.to_string(),
+        nvim_version: Some(NvimVersion::new(0, 13, 0, false)),
+        config_identity: "clean+ui2".to_string(),
+        fixture_provenance: provenance.into(),
+        launch_mode: LaunchMode::Owned {
+            executable: None,
+            args: vec!["--clean".to_string()],
+        },
+        initial_columns: 80,
+        initial_lines: 24,
+        emit_initial_attach: false,
+        inputs: vec![CoreInput::RedrawBatch { events }],
+    })
+}
+
+fn req_u64(arr: &[serde_json::Value], idx: usize, event: &str) -> Result<u64, String> {
+    arr.get(idx)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("event `{event}` missing integer at index {idx}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{BufferEntry, TabEntry};
+    use crate::state::{
+        AsyncCompletion, BufferMetadata, DisconnectCause, MetadataTarget, RetryOffer, UserAction,
+    };
+
+    fn active_owned_prefix() -> Vec<CoreInput> {
+        vec![
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::UiAttached,
+            },
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::EligibilityChecked {
+                    version: NvimVersion::new(0, 13, 0, false),
+                    ui2: crate::protocol::Ui2ProbeStatus::Active,
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn canonical_research_fixture_replays_deterministically_and_detects_first_divergence() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.system/research/NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling/assets/split-wide-grid.json");
+        let raw = std::fs::read_to_string(&fixture_path).expect("canonical fixture exists");
+        let capture = capture_from_research_redraw_json(&raw, "canonical split-wide-grid.json")
+            .expect("parses research fixture");
+
+        let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        let expectations = vec![
+            Expectation::FlushCount { expected: 8 },
+            Expectation::GridAbsent { flush: 2, grid: 3 },
+            Expectation::CellEquals {
+                flush: 5,
+                grid: 1,
+                row: 0,
+                col: 40,
+                expected: "│".to_string(),
+            },
+            Expectation::CellEquals {
+                flush: 7,
+                grid: 4,
+                row: 0,
+                col: 4,
+                expected: "界".to_string(),
+            },
+            Expectation::CellEquals {
+                flush: 7,
+                grid: 4,
+                row: 0,
+                col: 5,
+                expected: "".to_string(),
+            },
+            Expectation::CellEquals {
+                flush: 7,
+                grid: 4,
+                row: 0,
+                col: 6,
+                expected: "Z".to_string(),
+            },
+            Expectation::CellEquals {
+                flush: 8,
+                grid: 2,
+                row: 0,
+                col: 6,
+                expected: "Z".to_string(),
+            },
+        ];
+        verify_expectations(&run, &expectations).unwrap();
+
+        // Deliberately wrong expectation must report the first divergence accurately.
+        let wrong = vec![Expectation::CellEquals {
+            flush: 7,
+            grid: 4,
+            row: 0,
+            col: 6,
+            expected: "WRONG".to_string(),
+        }];
+        let div = verify_expectations(&run, &wrong).unwrap_err();
+        assert_eq!(div.flush_index, Some(7));
+        assert!(div.subject.contains("grid 4, row 0, col 6"));
+        assert!(div.expected.contains("WRONG"));
+        assert!(div.actual.contains("Z"));
+    }
+
+    #[test]
+    fn rebatching_preserves_repeated_keys_and_click_between_pointer_moves_and_wide_glyph_hit_target()
+    {
+        let mut inputs = active_owned_prefix();
+        inputs.extend([
+            CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 1,
+                        width: 80,
+                        height: 24,
+                    },
+                    RedrawEvent::GridResize {
+                        grid: 2,
+                        width: 40,
+                        height: 22,
+                    },
+                    RedrawEvent::GridResize {
+                        grid: 4,
+                        width: 39,
+                        height: 22,
+                    },
+                    RedrawEvent::WinPos {
+                        grid: 2,
+                        win: 1000,
+                        start_row: 0,
+                        start_col: 0,
+                        width: 40,
+                        height: 22,
+                    },
+                    RedrawEvent::WinPos {
+                        grid: 4,
+                        win: 1001,
+                        start_row: 0,
+                        start_col: 41,
+                        width: 39,
+                        height: 22,
+                    },
+                    RedrawEvent::GridLine {
+                        grid: 4,
+                        row: 0,
+                        col_start: 0,
+                        cells: vec![
+                            GridLineCell {
+                                text: "n".into(),
+                                hl_id: Some(0),
+                                repeat: 1,
+                            },
+                            GridLineCell {
+                                text: "界".into(),
+                                hl_id: None,
+                                repeat: 1,
+                            },
+                            GridLineCell {
+                                text: "".into(),
+                                hl_id: None,
+                                repeat: 1,
+                            },
+                            GridLineCell {
+                                text: "Z".into(),
+                                hl_id: None,
+                                repeat: 1,
+                            },
+                        ],
+                        wrap: false,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            },
+            // Repeated identical keys must never be coalesced away.
+            CoreInput::UserAction {
+                action: UserAction::KeyInput {
+                    keys: "x".to_string(),
+                },
+            },
+            CoreInput::UserAction {
+                action: UserAction::KeyInput {
+                    keys: "x".to_string(),
+                },
+            },
+            // Pointer move -> click on the cell AFTER wide glyph `界` in right split (col 41 + 3 = 44) -> pointer move away.
+            CoreInput::UserAction {
+                action: UserAction::PointerMove {
+                    screen_col: 2,
+                    screen_row: 0,
+                },
+            },
+            CoreInput::UserAction {
+                action: UserAction::PointerClick {
+                    button: "left".to_string(),
+                    action: "press".to_string(),
+                    modifier: String::new(),
+                    screen_col: 44,
+                    screen_row: 0,
+                },
+            },
+            CoreInput::UserAction {
+                action: UserAction::PointerMove {
+                    screen_col: 10,
+                    screen_row: 5,
+                },
+            },
+        ]);
+
+        let capture = Capture {
+            schema_version: CAPTURE_SCHEMA_VERSION,
+            nina_version: crate::VERSION.to_string(),
+            nvim_version: Some(NvimVersion::new(0, 13, 0, false)),
+            config_identity: "clean+ui2".to_string(),
+            fixture_provenance: "unit:split-wide-click-and-keys".to_string(),
+            launch_mode: LaunchMode::Owned {
+                executable: None,
+                args: vec!["--clean".to_string()],
+            },
+            initial_columns: 80,
+            initial_lines: 24,
+            emit_initial_attach: true,
+            inputs,
+        };
+
+        let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+
+        // Both repeated 'x' keys and the click on grid 4, row 0, col 3 ('Z') must appear in exact order.
+        let key_and_mouse: Vec<&CoreEffect> = run
+            .all_effects
+            .iter()
+            .filter(|e| matches!(e, CoreEffect::SendInput { .. } | CoreEffect::SendMouse { .. }))
+            .collect();
+        assert_eq!(
+            key_and_mouse,
+            vec![
+                &CoreEffect::SendInput {
+                    keys: "x".to_string()
+                },
+                &CoreEffect::SendInput {
+                    keys: "x".to_string()
+                },
+                &CoreEffect::SendMouse {
+                    button: "left".to_string(),
+                    action: "press".to_string(),
+                    modifier: String::new(),
+                    grid: 4,
+                    row: 0,
+                    col: 3,
+                },
+            ]
+        );
+
+        verify_expectations(
+            &run,
+            &[Expectation::HitTargetAtFlush {
+                flush: 1,
+                screen_col: 44,
+                screen_row: 0,
+                expected_grid: 4,
+                expected_row: 0,
+                expected_col: 3,
+                expected_text: "Z".to_string(),
+            }],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn metadata_never_blocks_modal_prompt_and_late_or_failed_reply_cannot_corrupt_other_rows() {
+        let mut inputs = active_owned_prefix();
+        inputs.extend([
+            // Tabline lists buffers 1 and 2 -> core emits QueryMetadata (request_id 1 for buf 1, 2 for buf 2).
+            CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::TablineUpdate {
+                        current_tab: 1,
+                        tabs: vec![TabEntry {
+                            tab: 1,
+                            name: "a.rs".into(),
+                        }],
+                        current_buffer: 1,
+                        buffers: vec![
+                            BufferEntry {
+                                buffer: 1,
+                                name: "a.rs".into(),
+                            },
+                            BufferEntry {
+                                buffer: 2,
+                                name: "b.rs".into(),
+                            },
+                        ],
+                    },
+                    RedrawEvent::Flush,
+                ],
+            },
+            // While both metadata replies are still pending, a modal prompt float renders and user answers 'y'.
+            CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 10,
+                        width: 20,
+                        height: 1,
+                    },
+                    RedrawEvent::WinFloatPos {
+                        grid: 10,
+                        win: 1010,
+                        anchor: "NW".into(),
+                        anchor_grid: 1,
+                        anchor_row: 10.0,
+                        anchor_col: 5.0,
+                        focusable: true,
+                        zindex: 199,
+                        compindex: Some(1),
+                        screen_row: Some(10),
+                        screen_col: Some(5),
+                    },
+                    RedrawEvent::GridLine {
+                        grid: 10,
+                        row: 0,
+                        col_start: 0,
+                        cells: vec![GridLineCell {
+                            text: "?".into(),
+                            hl_id: Some(1),
+                            repeat: 1,
+                        }],
+                        wrap: false,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            },
+            CoreInput::UserAction {
+                action: UserAction::KeyInput {
+                    keys: "y".to_string(),
+                },
+            },
+            // Buffer 2 is closed and replaced by buffer 3 before the old replies arrive.
+            CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::TablineUpdate {
+                        current_tab: 1,
+                        tabs: vec![TabEntry {
+                            tab: 1,
+                            name: "a.rs".into(),
+                        }],
+                        current_buffer: 1,
+                        buffers: vec![
+                            BufferEntry {
+                                buffer: 1,
+                                name: "a.rs".into(),
+                            },
+                            BufferEntry {
+                                buffer: 3,
+                                name: "c.rs".into(),
+                            },
+                        ],
+                    },
+                    RedrawEvent::Flush,
+                ],
+            },
+            // Late reply for removed buffer 2 (request_id 2) -> must be ignored!
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Metadata {
+                    request_id: 2,
+                    result: Ok(BufferMetadata {
+                        modified: true,
+                        full_name: "/old/b.rs".into(),
+                    }),
+                },
+            },
+            // Failed read for current buffer 3 (request_id 4) -> must NOT decorate buffer 3 or buffer 1!
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Metadata {
+                    request_id: 4,
+                    result: Err("Invalid buffer id: 3".into()),
+                },
+            },
+            // Valid current reply for buffer 1 (request_id 3, epoch 2) -> accepted!
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Metadata {
+                    request_id: 3,
+                    result: Ok(BufferMetadata {
+                        modified: true,
+                        full_name: "/work/a.rs".into(),
+                    }),
+                },
+            },
+        ]);
+
+        let capture = Capture {
+            schema_version: CAPTURE_SCHEMA_VERSION,
+            nina_version: crate::VERSION.to_string(),
+            nvim_version: Some(NvimVersion::new(0, 13, 0, false)),
+            config_identity: "clean+ui2".to_string(),
+            fixture_provenance: "unit:metadata-nonblocking".to_string(),
+            launch_mode: LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            initial_columns: 80,
+            initial_lines: 24,
+            emit_initial_attach: true,
+            inputs,
+        };
+
+        let run = replay_capture(&capture);
+
+        // Prompt rendered at flush 2 and accepted 'y' at step 4 BEFORE any metadata completion arrived!
+        verify_expectations(
+            &run,
+            &[
+                Expectation::CellEquals {
+                    flush: 2,
+                    grid: 10,
+                    row: 0,
+                    col: 0,
+                    expected: "?".into(),
+                },
+                Expectation::EffectEmittedAtStep {
+                    step: 4,
+                    expected: CoreEffect::SendInput { keys: "y".into() },
+                },
+                Expectation::FinalBufferMetadata {
+                    buffer: 1,
+                    expected: Some(BufferMetadata {
+                        modified: true,
+                        full_name: "/work/a.rs".into(),
+                    }),
+                },
+                Expectation::FinalBufferMetadata {
+                    buffer: 2,
+                    expected: None,
+                },
+                Expectation::FinalBufferMetadata {
+                    buffer: 3,
+                    expected: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        // Confirm metadata queries targeted buffer handles directly.
+        assert!(run.all_effects.contains(&CoreEffect::QueryMetadata {
+            request_id: 2,
+            target: MetadataTarget::Buffer { buffer: 2 },
+            epoch: 1,
+        }));
+    }
+
+    #[test]
+    fn disconnect_stops_input_distinguishes_cause_and_retry_never_replays_stale_input() {
+        let mut inputs = active_owned_prefix();
+        inputs.extend([
+            CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 1,
+                        width: 40,
+                        height: 10,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            },
+            // Clipboard read is recorded as effect and completed from trace without touching OS.
+            CoreInput::UserAction {
+                action: UserAction::RequestClipboardRead,
+            },
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::ClipboardRead {
+                    request_id: 1,
+                    result: Ok("recorded-clipboard-text".into()),
+                },
+            },
+            // Unexpected child exit with input arriving right after.
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::TransportLost {
+                    cause: DisconnectCause::ChildExited {
+                        executable: "nvim".into(),
+                        exit_code: Some(137),
+                        signal: Some(9),
+                    },
+                },
+            },
+            CoreInput::UserAction {
+                action: UserAction::KeyInput {
+                    keys: "STALE_EDIT".into(),
+                },
+            },
+            // User clicks explicit retry -> emits RetrySession, never sends STALE_EDIT.
+            CoreInput::UserAction {
+                action: UserAction::RequestRetry,
+            },
+        ]);
+
+        let capture = Capture {
+            schema_version: CAPTURE_SCHEMA_VERSION,
+            nina_version: crate::VERSION.to_string(),
+            nvim_version: Some(NvimVersion::new(0, 13, 0, false)),
+            config_identity: "clean+ui2".to_string(),
+            fixture_provenance: "unit:disconnect-clipboard-retry".to_string(),
+            launch_mode: LaunchMode::Owned {
+                executable: None,
+                args: vec!["--clean".into()],
+            },
+            initial_columns: 40,
+            initial_lines: 10,
+            emit_initial_attach: true,
+            inputs,
+        };
+
+        let run = replay_capture(&capture);
+
+        assert_eq!(
+            run.last_clipboard_read,
+            Some(Ok("recorded-clipboard-text".to_string()))
+        );
+        assert!(run
+            .all_effects
+            .contains(&CoreEffect::ClipboardRead { request_id: 1 }));
+        assert!(!run.all_effects.iter().any(
+            |e| matches!(e, CoreEffect::SendInput { keys } if keys == "STALE_EDIT")
+        ));
+        assert!(run.all_effects.contains(&CoreEffect::RetrySession {
+            offer: RetryOffer::NewOwnedLaunch {
+                executable: None,
+                args: vec!["--clean".into()],
+            },
+        }));
+        assert_eq!(run.steps[5].lifecycle, SessionLifecycleKind::Disconnected);
+        assert_eq!(run.steps[7].lifecycle, SessionLifecycleKind::Starting);
+    }
+}

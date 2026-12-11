@@ -16,6 +16,15 @@ pub enum Command {
         /// CLI overrides to merge above environment, KDL v2 file, and defaults.
         overrides: CliConfigOverrides,
     },
+    /// Replay a recorded capture or canonical redraw fixture without Nvim, window, or GPU.
+    Replay {
+        /// Path to a versioned `Capture` JSON file or canonical research redraw JSON file.
+        trace_path: PathBuf,
+        /// Optional JSON file containing a list of independent [`nina_core::replay::Expectation`]s.
+        expect_path: Option<PathBuf>,
+        /// Verify double-replay determinism and redraw rebatching invariance.
+        check_rebatch: bool,
+    },
     /// Run a live Neovim session (owned or attached depending on resolved config).
     RunSession {
         /// CLI overrides to merge above environment, KDL v2 file, and defaults.
@@ -35,6 +44,9 @@ where
     S: Into<String>,
 {
     let items: Vec<String> = args.into_iter().map(Into::into).collect();
+    if items.first().map(String::as_str) == Some("replay") {
+        return parse_replay_args(&items[1..]);
+    }
     let mut overrides = CliConfigOverrides::default();
     let mut print_config = false;
     let mut capture_path: Option<PathBuf> = None;
@@ -161,7 +173,9 @@ fn next_value(items: &[String], index: &mut usize, flag: &str) -> Result<String,
 
 /// Returns concise CLI usage help text.
 pub fn usage_text() -> &'static str {
-    "Usage: nina [OPTIONS]\n\
+    "Usage:\n\
+  nina [OPTIONS]\n\
+  nina replay <TRACE.json> [--expect <EXPECT.json>] [--check-rebatch]\n\
 \n\
 Options:\n\
   -V, --version            Print installed Nina version without starting an editor\n\
@@ -175,4 +189,64 @@ Options:\n\
       --columns <N>        Initial UI width in columns (env: NINA_COLUMNS)\n\
       --lines <N>          Initial UI height in lines (env: NINA_LINES)\n\
       --capture <PATH>     Opt-in development trace output path (off by default)\n"
+}
+
+fn parse_replay_args(items: &[String]) -> Result<Command, ConfigError> {
+    let mut trace_path: Option<PathBuf> = None;
+    let mut expect_path: Option<PathBuf> = None;
+    let mut check_rebatch = false;
+    let mut i = 0;
+
+    while i < items.len() {
+        let arg = &items[i];
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help),
+            "--expect" => {
+                let val = next_value(items, &mut i, "--expect")?;
+                expect_path = Some(PathBuf::from(val));
+            }
+            "--check-rebatch" => {
+                check_rebatch = true;
+                i += 1;
+            }
+            other if other.starts_with("--expect=") => {
+                let val = &other["--expect=".len()..];
+                expect_path = Some(PathBuf::from(val));
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(ConfigError {
+                    key: other.to_string(),
+                    source: ConfigSource::Cli,
+                    value: other.to_string(),
+                    reason: format!("unknown replay CLI option `{other}`"),
+                });
+            }
+            path => {
+                if trace_path.is_some() {
+                    return Err(ConfigError {
+                        key: "trace".to_string(),
+                        source: ConfigSource::Cli,
+                        value: path.to_string(),
+                        reason: "unexpected extra positional trace argument".to_string(),
+                    });
+                }
+                trace_path = Some(PathBuf::from(path));
+                i += 1;
+            }
+        }
+    }
+
+    let trace_path = trace_path.ok_or_else(|| ConfigError {
+        key: "trace".to_string(),
+        source: ConfigSource::Cli,
+        value: String::new(),
+        reason: "missing trace JSON path after `replay`".to_string(),
+    })?;
+
+    Ok(Command::Replay {
+        trace_path,
+        expect_path,
+        check_rebatch,
+    })
 }
