@@ -1,0 +1,31 @@
+<article id="NINA-PLAN-KS5FMOOE" data-spec="NINA-SPEC-W_9__STT" data-status="approved">
+<h1>From reviewed contributions to verified releases</h1>
+<p>Capture what would be hard to reconstruct later: why each merged change matters to users. Defer automation that has no real input yet. No prerequisite plan or phase transition.</p>
+<figure><pre>A  Report and classify changes
+├──→ B  Generate a non-publishing release PR ─────┐
+├──→ C  Show reproducible checks as they exist ──┴──→ E  Publish a verified release
+└──→ D  Group updates as dependencies appear</pre><figcaption>B and C can advance independently. D uses the same PR checks as contributors and does not gate the first release.</figcaption></figure>
+<h2>A · Now: make ordinary contributions count</h2>
+<p>Give contributors issue forms, a private security-reporting route and a short PR template. Keep issue detail on GitHub; System mirrors remain pointers.
+Classify each ordinary PR by one release label, preview its exact public entry or internal status, and capture the reviewed title, class, migration note and PR identity at merge.
+Agree the first release range and account explicitly for pre-existing history; never silently discard unclassified changes.</p>
+<p><strong>Touches:</strong> GitHub issue forms, security policy, PR template, label catalog, classification check and merge record.
+<strong>Proof:</strong> a fix previews one entry; conflicting labels or a breaking change without a migration note block merge. Editing labels after merge does not alter the record.</p>
+<h2>B · Once merges accumulate: preview the release</h2>
+<p>Collect reviewed changes into one bot-managed release PR with a proposed version, grouped notes, PR links and migrations. Give it no path to publication yet.
+<strong>Touches:</strong> merge records, release-range comparison and release PR automation.
+<strong>Proof:</strong> a fix, an internal change and a breaking change update one candidate; the two public changes appear once, the internal change remains traceable, and a gap in history is reported.</p>
+<h2>C · Once checks can fail meaningfully: bring evidence to the PR</h2>
+<p>Expose a focused replay check when a replay fixture exists. Add separately named native checks as each supported target can exercise real behavior; absent coverage is not a pass.
+<strong>Touches:</strong> local replay entry point, fixture identity, CI check summaries and native runners.
+<strong>Proof:</strong> a failing PR gives the first divergent event or frame and a working local reproduction command. A native failure stays distinguishable from a replay failure.</p>
+<h2>D · Once manifests exist: batch dependency updates</h2>
+<p>Enable each broad routine group when its ecosystem is present: Cargo workspace or GitHub Actions. Apply ordinary PR classification and checks to the resolved batch; urgent security updates need not wait.
+<strong>Touches:</strong> Dependabot configuration, dependency manifests, lockfile where applicable and ordinary PR checks.
+<strong>Proof:</strong> compatible updates in one ecosystem share a PR; a failure can be narrowed without permanently fragmenting subsequent batches.</p>
+<h2>E · Once all three targets produce artifacts: authorize publication</h2>
+<p>Make current target checks mandatory on the candidate. Only an authorized merge of the managed release PR may tag the release commit and publish its verified artifacts. Ordinary PRs get no publication credentials.
+<strong>Touches:</strong> release PR checks, protected release authority, target artifacts, checksums, provenance, GitHub Releases and the landing page’s published-release link.
+<strong>Proof:</strong> an ordinary PR with the bot label cannot publish; one failed target blocks release. Interrupt verification after merge and retry: nothing partial is published, then exactly one release exposes artifacts for the tagged commit without replacing published binaries.</p>
+<p>Choose automation packages, runner details and packaging formats when the relevant chunk has real inputs. Maintenance reuses the same path; it needs no second publishing workflow.</p>
+</article>

@@ -1,0 +1,17 @@
+<article id="NINA-PHASE-R8P6RBRL" data-label="NativeParity">
+<h1>Establish native platform parity</h1>
+<p>Expose platform assumptions without splitting Nina into three products.</p>
+<h2>Priorities, highest first</h2>
+<ol><li>Preserve editor input, file contents and session ownership across Linux, macOS and Windows.</li>
+<li>Resolve native differences in composition, clipboard, focus, scale and font fallback.</li>
+<li>Keep platform exceptions local and explain which differences are intentional.</li></ol>
+<h2>Decision defaults</h2>
+<p>Use the same scenarios and expected editor state across targets; require native observations for native claims.
+Isolate platform differences from transport differences by comparing owned and attached behavior separately.</p>
+<h2>Non-goals</h2>
+<p>Identical pixels across operating systems, legacy hardware and new editor features are not priorities.</p>
+<h2>Exit evidence</h2>
+<p>Each target has native evidence for composition commit and cancel, paste, focus loss and clicking after a scale change.
+Owned sessions save the expected bytes; attached sessions detach without ending the server.
+Platform-specific glyph ink may differ, but cell positions and hit targets agree.</p>
+</article>
