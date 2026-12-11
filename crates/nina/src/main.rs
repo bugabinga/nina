@@ -1,17 +1,18 @@
 //! Nina CLI entry point.
 
-mod cli;
-
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
+use nina::cli::{Command, parse_args, usage_text};
+use nina::session::{LiveSession, SpawnEnv};
 use nina_core::config::{default_user_config_path, resolve_launch_config};
 use nina_core::replay::{
-    Capture, Expectation, capture_from_research_redraw_json, replay_capture,
+    Capture, Expectation, Recorder, capture_from_research_redraw_json, replay_capture,
     verify_determinism_and_rebatch_invariance, verify_expectations,
 };
-
-use crate::cli::{Command, parse_args, usage_text};
+use nina_core::state::{SessionLifecycle, UserAction};
 
 fn main() -> ExitCode {
     let command = match parse_args(std::env::args().skip(1)) {
@@ -52,30 +53,96 @@ fn main() -> ExitCode {
         } => run_replay(&trace_path, expect_path.as_deref(), check_rebatch),
         Command::RunSession {
             overrides,
-            capture_path: _,
+            capture_path,
         } => {
             let env_map: BTreeMap<String, String> = std::env::vars().collect();
             let default_path = default_user_config_path(&env_map);
-            match resolve_launch_config(&overrides, &env_map, default_path.as_deref()) {
-                Ok(resolved) => {
-                    eprintln!(
-                        "session host not yet wired for launch mode: {:?}",
-                        resolved.launch_mode()
-                    );
-                    ExitCode::from(1)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::from(2)
-                }
-            }
+            let resolved =
+                match resolve_launch_config(&overrides, &env_map, default_path.as_deref()) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::from(2);
+                    }
+                };
+            run_live_session(resolved, capture_path.as_deref())
         }
     }
 }
 
+fn run_live_session(
+    resolved: nina_core::config::ResolvedConfig,
+    capture_path: Option<&Path>,
+) -> ExitCode {
+    let recorder = capture_path.map(|_| {
+        Recorder::new(
+            resolved.launch_mode(),
+            resolved.columns.value,
+            resolved.lines.value,
+            "live-cli",
+            "nina cli --capture",
+        )
+    });
+
+    let mut session = LiveSession::start(resolved, SpawnEnv::default(), recorder);
+    let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
+
+    let exit_code = match lifecycle {
+        SessionLifecycle::Active => {
+            println!(
+                "ELIGIBLE: nvim={} mode={:?} flushes={}",
+                session
+                    .core()
+                    .nvim_version()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "unknown".into()),
+                session.config().launch_mode(),
+                session.presented_frame().flush_index
+            );
+            session.send_user_action(UserAction::RequestClose);
+            session.wait_until(Duration::from_secs(2), |s| {
+                matches!(
+                    s.lifecycle(),
+                    SessionLifecycle::Detached | SessionLifecycle::ExitedCleanly
+                )
+            });
+            ExitCode::SUCCESS
+        }
+        SessionLifecycle::Refused { reason } => {
+            eprintln!("REFUSED: {reason}");
+            ExitCode::from(1)
+        }
+        SessionLifecycle::Disconnected { info } => {
+            eprintln!("DISCONNECTED: {} ({:?})", info.session_id, info.cause);
+            ExitCode::from(1)
+        }
+        other => {
+            eprintln!("FAILED: session did not reach eligibility (state: {other:?})");
+            ExitCode::from(1)
+        }
+    };
+
+    if let (Some(path), Some(capture)) = (capture_path, session.finish_capture()) {
+        match serde_json::to_string_pretty(&capture) {
+            Ok(json) => {
+                if let Err(err) = std::fs::write(path, json) {
+                    eprintln!("failed to write capture `{}`: {err}", path.display());
+                    return ExitCode::from(2);
+                }
+            }
+            Err(err) => {
+                eprintln!("failed to serialize capture: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    exit_code
+}
+
 fn run_replay(
-    trace_path: &std::path::Path,
-    expect_path: Option<&std::path::Path>,
+    trace_path: &Path,
+    expect_path: Option<&Path>,
     check_rebatch: bool,
 ) -> ExitCode {
     let raw = match std::fs::read_to_string(trace_path) {
@@ -147,4 +214,3 @@ fn run_replay(
     );
     ExitCode::SUCCESS
 }
-

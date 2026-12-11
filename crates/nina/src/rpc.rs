@@ -1,0 +1,502 @@
+//! Asynchronous MsgPack-RPC transport and Neovim redraw decoder.
+//!
+//! A background reader thread demultiplexes responses and `redraw` notifications so
+//! outbound requests never block inbound redraws or user input forwarding.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, BufReader, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use nina_core::protocol::{
+    BufferEntry, GridLineCell, OptionValue, PopupmenuItem, RedrawEvent, TabEntry,
+};
+
+use crate::msgpack::{Value, decode, encode};
+
+/// Inbound RPC message delivered asynchronously to the session host.
+#[derive(Debug, Clone)]
+pub enum RpcEvent {
+    /// Decoded batch of ordered Neovim UI redraw events.
+    Redraw(Vec<RedrawEvent>),
+    /// Response to an asynchronous request sent via [`RpcClient::send_request_async`].
+    AsyncResponse {
+        /// RPC message ID returned by [`RpcClient::send_request_async`].
+        msgid: u64,
+        /// `Ok(result)` or `Err(error_string)`.
+        result: Result<Value, String>,
+    },
+    /// Underlying stream hit EOF or an I/O error.
+    TransportClosed {
+        /// Reason string describing EOF or error.
+        detail: String,
+    },
+}
+
+type SyncWaiter = mpsc::Sender<Result<Value, String>>;
+
+/// Thread-safe asynchronous MsgPack-RPC client.
+pub struct RpcClient {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    next_msgid: AtomicU64,
+    sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>>,
+    events_rx: mpsc::Receiver<RpcEvent>,
+    _reader_thread: thread::JoinHandle<()>,
+}
+
+impl RpcClient {
+    /// Starts an [`RpcClient`] over the given readable and writable byte streams.
+    pub fn start<R, W>(reader: R, writer: W) -> Self
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(writer)));
+        let sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, events_rx) = mpsc::channel();
+
+        let writer_for_reader = Arc::clone(&writer);
+        let waiters_for_reader = Arc::clone(&sync_waiters);
+        let reader_thread = thread::spawn(move || {
+            let mut buf_reader = BufReader::new(reader);
+            loop {
+                match decode(&mut buf_reader) {
+                    Ok(frame) => {
+                        dispatch_frame(
+                            frame,
+                            &writer_for_reader,
+                            &waiters_for_reader,
+                            &events_tx,
+                        );
+                    }
+                    Err(err) => {
+                        let detail = if err.kind() == io::ErrorKind::UnexpectedEof {
+                            "EOF".to_string()
+                        } else {
+                            err.to_string()
+                        };
+                        if let Ok(mut map) = waiters_for_reader.lock() {
+                            for (_, tx) in map.drain() {
+                                let _ = tx.send(Err(format!("transport closed: {detail}")));
+                            }
+                        }
+                        let _ = events_tx.send(RpcEvent::TransportClosed { detail });
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self {
+            writer,
+            next_msgid: AtomicU64::new(1),
+            sync_waiters,
+            events_rx,
+            _reader_thread: reader_thread,
+        }
+    }
+
+    /// Sends an RPC request asynchronously; its reply arrives as [`RpcEvent::AsyncResponse`].
+    pub fn send_request_async(&self, method: &str, params: Vec<Value>) -> io::Result<u64> {
+        let msgid = self.next_msgid.fetch_add(1, Ordering::Relaxed);
+        let msg = Value::Array(vec![
+            Value::Uint(0),
+            Value::Uint(msgid),
+            Value::Str(method.to_string()),
+            Value::Array(params),
+        ]);
+        self.write_value(&msg)?;
+        Ok(msgid)
+    }
+
+    /// Sends an RPC notification (no reply expected).
+    pub fn send_notification(&self, method: &str, params: Vec<Value>) -> io::Result<()> {
+        let msg = Value::Array(vec![
+            Value::Uint(2),
+            Value::Str(method.to_string()),
+            Value::Array(params),
+        ]);
+        self.write_value(&msg)
+    }
+
+    /// Sends an RPC request and waits up to `timeout` for its reply while inbound redraws
+    /// continue buffering cleanly in the event queue.
+    pub fn call_sync(
+        &self,
+        method: &str,
+        params: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let msgid = self.next_msgid.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut map = self
+                .sync_waiters
+                .lock()
+                .map_err(|_| "rpc waiter lock poisoned".to_string())?;
+            map.insert(msgid, tx);
+        }
+
+        let msg = Value::Array(vec![
+            Value::Uint(0),
+            Value::Uint(msgid),
+            Value::Str(method.to_string()),
+            Value::Array(params),
+        ]);
+        if let Err(err) = self.write_value(&msg) {
+            if let Ok(mut map) = self.sync_waiters.lock() {
+                map.remove(&msgid);
+            }
+            return Err(format!("failed to send `{method}`: {err}"));
+        }
+
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut map) = self.sync_waiters.lock() {
+                    map.remove(&msgid);
+                }
+                Err(format!("timed out waiting for `{method}` after {timeout:?}"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(format!("transport closed while waiting for `{method}`"))
+            }
+        }
+    }
+
+    /// Returns the next buffered [`RpcEvent`] without blocking.
+    pub fn try_recv_event(&self) -> Option<RpcEvent> {
+        self.events_rx.try_recv().ok()
+    }
+
+    /// Waits up to `timeout` for the next [`RpcEvent`].
+    pub fn recv_event_timeout(&self, timeout: Duration) -> Option<RpcEvent> {
+        self.events_rx.recv_timeout(timeout).ok()
+    }
+
+    fn write_value(&self, value: &Value) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(64);
+        encode(value, &mut bytes);
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| io::Error::other("rpc writer lock poisoned"))?;
+        guard.write_all(&bytes)?;
+        guard.flush()
+    }
+}
+
+fn dispatch_frame(
+    frame: Value,
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    sync_waiters: &Arc<Mutex<HashMap<u64, SyncWaiter>>>,
+    events_tx: &mpsc::Sender<RpcEvent>,
+) {
+    let Some(arr) = frame.as_array() else {
+        return;
+    };
+    let Some(kind) = arr.first().and_then(Value::as_u64) else {
+        return;
+    };
+
+    match kind {
+        // Response: [1, msgid, error, result]
+        1 if arr.len() >= 4 => {
+            let Some(msgid) = arr[1].as_u64() else {
+                return;
+            };
+            let outcome = if matches!(arr[2], Value::Nil) {
+                Ok(arr[3].clone())
+            } else {
+                Err(format_rpc_error(&arr[2]))
+            };
+            let waiter = sync_waiters
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&msgid));
+            if let Some(tx) = waiter {
+                let _ = tx.send(outcome);
+            } else {
+                let _ = events_tx.send(RpcEvent::AsyncResponse {
+                    msgid,
+                    result: outcome,
+                });
+            }
+        }
+        // Notification: [2, method, params]
+        2 if arr.len() >= 3 => {
+            if arr[1].as_str() == Some("redraw")
+                && let Some(params) = arr[2].as_array()
+            {
+                let events = decode_redraw_batch(params);
+                if !events.is_empty() {
+                    let _ = events_tx.send(RpcEvent::Redraw(events));
+                }
+            }
+        }
+        // Server-to-client request: [0, msgid, method, params] -> reject cleanly so Nvim never blocks.
+        0 if arr.len() >= 4 => {
+            if let Some(msgid) = arr[1].as_u64() {
+                let reply = Value::Array(vec![
+                    Value::Uint(1),
+                    Value::Uint(msgid),
+                    Value::Str("nina does not accept server-initiated RPC requests".into()),
+                    Value::Nil,
+                ]);
+                let mut bytes = Vec::new();
+                encode(&reply, &mut bytes);
+                if let Ok(mut guard) = writer.lock() {
+                    let _ = guard.write_all(&bytes);
+                    let _ = guard.flush();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_rpc_error(err: &Value) -> String {
+    if let Some(arr) = err.as_array() {
+        // Nvim RPC errors are typically [error_type_id, message_string].
+        if arr.len() >= 2
+            && let Some(msg) = arr[1].as_string_lossy()
+        {
+            return msg;
+        }
+    }
+    if let Some(s) = err.as_string_lossy() {
+        return s;
+    }
+    format!("{err:?}")
+}
+
+/// Decodes a Neovim `redraw` notification payload (`[ [event_name, args1, args2, ...], ... ]`)
+/// into ordered [`RedrawEvent`] values.
+pub fn decode_redraw_batch(params: &[Value]) -> Vec<RedrawEvent> {
+    let mut out = Vec::new();
+    for group in params {
+        let Some(items) = group.as_array() else {
+            continue;
+        };
+        let Some(name) = items.first().and_then(Value::as_str) else {
+            continue;
+        };
+        for raw_args in items.iter().skip(1) {
+            let Some(args) = raw_args.as_array() else {
+                continue;
+            };
+            if let Some(ev) = decode_single_redraw(name, args) {
+                out.push(ev);
+            }
+        }
+    }
+    out
+}
+
+fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
+    match name {
+        "grid_resize" => Some(RedrawEvent::GridResize {
+            grid: args.first()?.as_u64()?,
+            width: args.get(1)?.as_u64()? as u32,
+            height: args.get(2)?.as_u64()? as u32,
+        }),
+        "grid_clear" => Some(RedrawEvent::GridClear {
+            grid: args.first()?.as_u64()?,
+        }),
+        "grid_destroy" => Some(RedrawEvent::GridDestroy {
+            grid: args.first()?.as_u64()?,
+        }),
+        "grid_line" => {
+            let grid = args.first()?.as_u64()?;
+            let row = args.get(1)?.as_u64()? as u32;
+            let col_start = args.get(2)?.as_u64()? as u32;
+            let raw_cells = args.get(3)?.as_array()?;
+            let mut cells = Vec::with_capacity(raw_cells.len());
+            for cell in raw_cells {
+                let arr = cell.as_array()?;
+                let text = arr.first()?.as_string_lossy()?;
+                let hl_id = arr.get(1).and_then(Value::as_u64);
+                let repeat = arr.get(2).and_then(Value::as_u64).unwrap_or(1) as u32;
+                cells.push(GridLineCell {
+                    text,
+                    hl_id,
+                    repeat,
+                });
+            }
+            let wrap = args.get(4).and_then(Value::as_bool).unwrap_or(false);
+            Some(RedrawEvent::GridLine {
+                grid,
+                row,
+                col_start,
+                cells,
+                wrap,
+            })
+        }
+        "grid_scroll" => Some(RedrawEvent::GridScroll {
+            grid: args.first()?.as_u64()?,
+            top: args.get(1)?.as_u64()? as u32,
+            bot: args.get(2)?.as_u64()? as u32,
+            left: args.get(3)?.as_u64()? as u32,
+            right: args.get(4)?.as_u64()? as u32,
+            rows: args.get(5)?.as_i64()? as i32,
+            cols: args.get(6).and_then(Value::as_i64).unwrap_or(0) as i32,
+        }),
+        "grid_cursor_goto" => Some(RedrawEvent::GridCursorGoto {
+            grid: args.first()?.as_u64()?,
+            row: args.get(1)?.as_u64()? as u32,
+            col: args.get(2)?.as_u64()? as u32,
+        }),
+        "win_pos" => Some(RedrawEvent::WinPos {
+            grid: args.first()?.as_u64()?,
+            win: args.get(1)?.as_nvim_handle()?,
+            start_row: args.get(2)?.as_u64()? as u32,
+            start_col: args.get(3)?.as_u64()? as u32,
+            width: args.get(4)?.as_u64()? as u32,
+            height: args.get(5)?.as_u64()? as u32,
+        }),
+        "win_float_pos" => Some(RedrawEvent::WinFloatPos {
+            grid: args.first()?.as_u64()?,
+            win: args.get(1)?.as_nvim_handle()?,
+            anchor: args.get(2)?.as_string_lossy()?,
+            anchor_grid: args.get(3)?.as_u64()?,
+            anchor_row: args.get(4)?.as_f64()?,
+            anchor_col: args.get(5)?.as_f64()?,
+            focusable: args.get(6).and_then(Value::as_bool).unwrap_or(true),
+            zindex: args.get(7).and_then(Value::as_u64).unwrap_or(50) as u32,
+            compindex: args.get(8).and_then(Value::as_u64).map(|v| v as u32),
+            screen_row: args.get(9).and_then(Value::as_u64).map(|v| v as u32),
+            screen_col: args.get(10).and_then(Value::as_u64).map(|v| v as u32),
+        }),
+        "win_hide" => Some(RedrawEvent::WinHide {
+            grid: args.first()?.as_u64()?,
+        }),
+        "win_close" => Some(RedrawEvent::WinClose {
+            grid: args.first()?.as_u64()?,
+        }),
+        "win_viewport" => Some(RedrawEvent::WinViewport {
+            grid: args.first()?.as_u64()?,
+            win: args.get(1)?.as_nvim_handle()?,
+            topline: args.get(2)?.as_u64()?,
+            botline: args.get(3)?.as_u64()?,
+            curline: args.get(4)?.as_u64()?,
+            curcol: args.get(5)?.as_u64()?,
+            line_count: args.get(6).and_then(Value::as_u64),
+            scroll_delta: args.get(7).and_then(Value::as_i64),
+        }),
+        "win_viewport_margins" => Some(RedrawEvent::WinViewportMargins {
+            grid: args.first()?.as_u64()?,
+            win: args.get(1)?.as_nvim_handle()?,
+            top: args.get(2)?.as_u64()? as u32,
+            bottom: args.get(3)?.as_u64()? as u32,
+            left: args.get(4)?.as_u64()? as u32,
+            right: args.get(5)?.as_u64()? as u32,
+        }),
+        "option_set" => Some(RedrawEvent::OptionSet {
+            name: args.first()?.as_string_lossy()?,
+            value: value_to_option(args.get(1)?),
+        }),
+        "default_colors_set" => Some(RedrawEvent::DefaultColorsSet {
+            fg: args.first()?.as_u64()? as u32,
+            bg: args.get(1)?.as_u64()? as u32,
+            sp: args.get(2)?.as_u64()? as u32,
+        }),
+        "hl_attr_define" => {
+            let id = args.first()?.as_u64()?;
+            let mut rgb_attr = BTreeMap::new();
+            if let Some(entries) = args.get(1).and_then(Value::as_map) {
+                for (k, v) in entries {
+                    if let Some(ks) = k.as_str() {
+                        rgb_attr.insert(ks.to_string(), value_to_option(v));
+                    }
+                }
+            }
+            Some(RedrawEvent::HlAttrDefine { id, rgb_attr })
+        }
+        "hl_group_set" => Some(RedrawEvent::HlGroupSet {
+            name: args.first()?.as_string_lossy()?,
+            id: args.get(1)?.as_u64()?,
+        }),
+        "mode_info_set" => Some(RedrawEvent::ModeInfoSet {
+            cursor_style_enabled: args.first().and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "mode_change" => Some(RedrawEvent::ModeChange {
+            mode: args.first()?.as_string_lossy()?,
+            mode_idx: args.get(1).and_then(Value::as_u64).unwrap_or(0),
+        }),
+        "tabline_update" => {
+            let current_tab = args.first()?.as_nvim_handle()?;
+            let raw_tabs = args.get(1)?.as_array()?;
+            let mut tabs = Vec::with_capacity(raw_tabs.len());
+            for t in raw_tabs {
+                if let (Some(tab), Some(name)) = (
+                    t.map_get("tab").and_then(Value::as_nvim_handle),
+                    t.map_get("name").and_then(Value::as_string_lossy),
+                ) {
+                    tabs.push(TabEntry { tab, name });
+                }
+            }
+            let current_buffer = args.get(2)?.as_nvim_handle()?;
+            let raw_bufs = args.get(3)?.as_array()?;
+            let mut buffers = Vec::with_capacity(raw_bufs.len());
+            for b in raw_bufs {
+                if let (Some(buffer), Some(name)) = (
+                    b.map_get("buffer").and_then(Value::as_nvim_handle),
+                    b.map_get("name").and_then(Value::as_string_lossy),
+                ) {
+                    buffers.push(BufferEntry { buffer, name });
+                }
+            }
+            Some(RedrawEvent::TablineUpdate {
+                current_tab,
+                tabs,
+                current_buffer,
+                buffers,
+            })
+        }
+        "popupmenu_show" => {
+            let raw_items = args.first()?.as_array()?;
+            let mut items = Vec::with_capacity(raw_items.len());
+            for item in raw_items {
+                if let Some(arr) = item.as_array() {
+                    items.push(PopupmenuItem {
+                        word: arr.first().and_then(Value::as_string_lossy).unwrap_or_default(),
+                        kind: arr.get(1).and_then(Value::as_string_lossy).unwrap_or_default(),
+                        menu: arr.get(2).and_then(Value::as_string_lossy).unwrap_or_default(),
+                        info: arr.get(3).and_then(Value::as_string_lossy).unwrap_or_default(),
+                    });
+                }
+            }
+            Some(RedrawEvent::PopupmenuShow {
+                items,
+                selected: args.get(1)?.as_i64()?,
+                row: args.get(2)?.as_i64()?,
+                col: args.get(3)?.as_i64()?,
+                grid: args.get(4)?.as_i64()?,
+            })
+        }
+        "popupmenu_select" => Some(RedrawEvent::PopupmenuSelect {
+            selected: args.first()?.as_i64()?,
+        }),
+        "popupmenu_hide" => Some(RedrawEvent::PopupmenuHide),
+        "busy_start" => Some(RedrawEvent::BusyStart),
+        "busy_stop" => Some(RedrawEvent::BusyStop),
+        "flush" => Some(RedrawEvent::Flush),
+        other => Some(RedrawEvent::Unknown {
+            name: other.to_string(),
+        }),
+    }
+}
+
+fn value_to_option(v: &Value) -> OptionValue {
+    match v {
+        Value::Bool(b) => OptionValue::Bool(*b),
+        Value::Int(i) => OptionValue::Int(*i),
+        Value::Uint(u) => OptionValue::Int(*u as i64),
+        Value::Str(s) => OptionValue::String(s.clone()),
+        Value::Bin(b) => OptionValue::String(String::from_utf8_lossy(b).into_owned()),
+        other => OptionValue::Other(format!("{other:?}")),
+    }
+}
