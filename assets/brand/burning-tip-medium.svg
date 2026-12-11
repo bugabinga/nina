@@ -11,12 +11,13 @@
       <stop offset=".62" stop-color="#482b46"/><stop offset=".78" stop-color="#b495b4"/>
       <stop offset=".88" stop-color="#cbabcc"/><stop offset="1" stop-color="#633954"/>
     </radialGradient>
-    <path id="outer-petal" fill="url(#petal-face)" d="M-23-23 C-19-30-20-36-13-40 C-6-44 5-41 18-40 C14-33 9-30 1-29 C-9-28-15-28-23-23Z"/>
+    <path id="outer-petal" fill="url(#petal-face)" d="M-14-23 C-12-30-13-37-6-39 Q2-42 16-40 C12-32 6-31-1-29 Q-9-27-14-23Z"/>
   </defs>
   <g id="six-folds">
-    <use xlink:href="#outer-petal"/><use xlink:href="#outer-petal" transform="rotate(60)"/>
-    <use xlink:href="#outer-petal" transform="rotate(120)"/><use xlink:href="#outer-petal" transform="rotate(180)"/>
-    <use xlink:href="#outer-petal" transform="rotate(240)"/><use xlink:href="#outer-petal" transform="rotate(300)"/>
+    <!-- Three opposite pairs hug the bright faces of the octagon; NE belongs to fire, SW to shadow. -->
+    <use xlink:href="#outer-petal"/><use xlink:href="#outer-petal" transform="rotate(180)"/>
+    <use xlink:href="#outer-petal" transform="rotate(90)"/><use xlink:href="#outer-petal" transform="rotate(270)"/>
+    <use xlink:href="#outer-petal" transform="rotate(135)"/><use xlink:href="#outer-petal" transform="rotate(315)"/>
   </g>
   <path id="rose-heart" fill="url(#cupped-rose)" d="M-20-18 C-10-28 4-29 16-23 C28-17 31-4 26 9 C23 22 9 29-5 27 C-18 25-28 15-28 2 C-28-6-25-13-20-18Z"/>
   <path id="heart-fold" fill="#211624" d="M-23 13 C-28 1-20-15-6-21 Q7-27 19-17 C5-21-9-13-14-2 Q-19 9-12 18 Q-20 15-23 8Z M25-3 C28 10 18 23 5 26 Q-4 28-12 23 C1 25 14 15 16 6 Q19-3 13-12 Q23-8 24 6Z"/>
