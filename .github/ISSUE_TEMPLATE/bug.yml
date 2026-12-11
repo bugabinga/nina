@@ -1,0 +1,31 @@
+name: Bug report
+description: Report incorrect behavior.
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include OS, Nina revision and Neovim version.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction
+      description: List the smallest steps you know.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to see?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead?
+    validations:
+      required: true

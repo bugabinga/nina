@@ -1,0 +1,45 @@
+name: Regression
+description: Report something that used to work.
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include OS, Nina revision and Neovim version.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction
+      description: List the smallest steps you know.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to see?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: range
+    attributes:
+      label: Affected versions
+      description: Include last known good and first known bad versions, if known.
+    validations:
+      required: true
+  - type: textarea
+    id: replay
+    attributes:
+      label: Minimized replay
+      description: Optional; remove sensitive paths, buffer content and credentials before attaching.
+    validations:
+      required: false
