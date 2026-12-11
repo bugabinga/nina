@@ -48,6 +48,10 @@ def main [--source-dir: path, --out-dir: path] {
         mkdir $dest
         $palette | to json --indent 2 | save -f ($dest | path join 'palette.json')
         $logo | save -f ($dest | path join 'burning-tip.svg')
+        for name in ['burning-tip-medium.svg' 'burning-tip-small.svg'] {
+            let cut = (open --raw ($source | path join $name) | str replace --all "\r\n" "\n" | str trim)
+            paint-seal $cut $roles $palette | save -f ($dest | path join $name)
+        }
         $lettering | save -f ($dest | path join 'notch.svg')
         $template | str replace '<!-- fade-stops -->' $fade | str replace '<!-- burning-tip -->' $logo | str replace '<!-- notch -->' $lettering | save -f ($dest | path join 'imprint.svg')
     }

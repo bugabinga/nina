@@ -25,7 +25,9 @@ Edit `[base]` to change a paint for both modes without touching the master.
 `[light]` and `[dark]` override the shared palette and supply surface and lettering colors.
 The surface is a suggested backdrop, not a rectangle baked into the artwork.
 
-Each build writes `generated/{light,dark}/` under the brand folder: a resolved `palette.json`, themed `burning-tip.svg` and `notch.svg`, and a standalone `imprint.svg` containing both drawings.
+Each build writes `generated/{light,dark}/` under the brand folder: the resolved `palette.json`, themed seal and lettering, and a standalone `imprint.svg` combining the large master with Notch.
+For a standalone seal around 192 px use `burning-tip-medium.svg`; around 48 px use `burning-tip-small.svg`.
+These are separate optical drawings, not automatic reductions: palette edits propagate to all three, while silhouette changes need an intentional edit to each drawing.
 Future assets can consume that same palette and artwork without copying the master or its colors.
 Generated files are local outputs; commit the inputs and rebuild rather than editing the outputs.
 

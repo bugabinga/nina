@@ -10,7 +10,7 @@ def main [] {
         let source = ($temp | path join 'brand inputs')
         let out = ($temp | path join 'brand outputs')
         mkdir $source
-        for name in ['burning-tip.svg' 'notch.svg' 'palette.toml' 'imprint.svg.in'] {
+        for name in ['burning-tip.svg' 'burning-tip-medium.svg' 'burning-tip-small.svg' 'notch.svg' 'palette.toml' 'imprint.svg.in'] {
             cp ($root | path join assets brand $name) ($source | path join $name)
         }
         let run = {|| ^nu --no-config-file $build --source-dir $source --out-dir $out }
@@ -23,8 +23,8 @@ def main [] {
 
         let palette_file = ($source | path join 'palette.toml')
         let palette = (open $palette_file)
-        $palette | upsert base.ray_shadow '#223344' | upsert light.ink '#112233' | upsert light.lettering '#445566' | to toml | save -f $palette_file
-        for name in [burning-tip notch] {
+        $palette | upsert base.coil_gold '#774400' | upsert base.ray_shadow '#223344' | upsert light.ink '#112233' | upsert light.lettering '#445566' | to toml | save -f $palette_file
+        for name in [burning-tip burning-tip-medium burning-tip-small notch] {
             let f = ($source | path join $'($name).svg')
             open --raw $f | str replace '</svg>' $'<circle id="edited-($name)" cx="3" cy="3" r="1"/></svg>' | save -f $f
         }
@@ -40,6 +40,14 @@ def main [] {
             assert ($text | str contains 'edited-notch')
             assert ($combined | str contains $logo)
             assert ($combined | str contains $text)
+            for cut in [[name size]; [medium 192] [small 48]] {
+                let name = $'burning-tip-($cut.name)'
+                let mark = (open --raw ($dir | path join $'($name).svg'))
+                let attrs = ($mark | from xml | get attributes)
+                assert equal [($attrs.width | into int) ($attrs.height | into int)] [$cut.size $cut.size]
+                assert ($mark | str contains $'edited-($name)')
+                assert ($mark | str contains 'fill="#774400"')
+            }
             assert equal $tokens.ray_shadow '#223344'
             assert ($logo | str contains 'fill="#223344"')
             let expected = if $mode == light { '#112233' } else { $palette.master.ink }
