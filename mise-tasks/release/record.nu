@@ -104,12 +104,28 @@ export def preview-pr [number: int, repo?: string] {
     public-entry (classify {repository: {full_name: $full_repo}, pull_request: $pr}) $full_repo
 }
 
+def pr-fingerprint [pr: record] {
+    {
+        number: $pr.number
+        state: $pr.state
+        draft: $pr.draft
+        title: $pr.title
+        body: ($pr.body? | default '')
+        labels: ($pr.labels | get name | sort)
+        base_ref: $pr.base.ref
+        head_sha: $pr.head.sha
+        head_ref: ($pr.head.ref? | default '')
+        head_repo: ($pr.head.repo.full_name? | default '')
+    }
+}
+
 export def preview-live [event: record] {
     let repo = $event.repository.full_name
     let number = $event.pull_request.number
     if not ($repo =~ '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') or ($repo | str lowercase) != ($env.GITHUB_REPOSITORY? | default '' | str lowercase) or ($number | describe) != 'int' or $number <= 0 { fail 'invalid event repository or PR number' }
     for _ in 1..3 {
         let pr = (read-pr $repo $number)
+        let fp = (pr-fingerprint $pr)
         let sha = $pr.head.sha
         status $repo $sha pending 'Checking current PR metadata'
         let outcome = (try {
@@ -117,13 +133,13 @@ export def preview-live [event: record] {
             let record = (classify {repository: {full_name: $repo}, pull_request: $pr})
             {ok: true, text: (public-entry $record $repo)}
         } catch {|err| {ok: false, text: $err.msg} })
-        if (read-pr $repo $number) != $pr { continue }
+        if (pr-fingerprint (read-pr $repo $number)) != $fp { continue }
         if $outcome.ok { status $repo $sha success 'Classification valid' } else { status $repo $sha failure 'Classification invalid' }
         let latest = (try { read-pr $repo $number } catch {|err|
             status $repo $sha pending 'Could not recheck PR metadata'
             error make {msg: $err.msg}
         })
-        if $latest != $pr {
+        if (pr-fingerprint $latest) != $fp {
             status $repo $sha pending 'PR metadata changed; rechecking'
             continue
         }
