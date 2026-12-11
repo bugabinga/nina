@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/bugabinga/nina/blob/main/SECURITY.md
+    about: Do not include security-sensitive details in public issues or replays.

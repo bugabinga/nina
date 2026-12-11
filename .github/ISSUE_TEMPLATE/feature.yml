@@ -1,0 +1,17 @@
+name: Feature request
+description: Describe a missing capability.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Describe the workflow and what gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: Describe what success would look like.
+    validations:
+      required: true
