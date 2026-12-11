@@ -12,6 +12,11 @@
 - Check correctness against independent expectations at the boundary under test; replay cannot prove native integration.
 - Compare performance on comparable hardware and workloads; distinguish measured cost from conjecture.
 
+## Rust API documentation
+
+- Document public Rust APIs with rustdoc so callers can use them without reading the implementation.
+- Explain contracts, failure modes and relevant invariants; use tested examples where they clarify correct use.
+
 ## Issues
 
 - In Nina, `/system issue` means GitHub first: verify and reuse a supplied issue URL or number; otherwise search Nina’s GitHub repo for a match.
