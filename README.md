@@ -4,6 +4,7 @@ GPU-rendered Neovim GUI targeting Nvim ≥ 0.13 with ui2.
 End goal: a daily frontend for modern Linux, macOS and Windows.
 Release phases and renderer stack remain open.
 
+- [Developer tasks](docs/developer-tasks.md): replay checks, release previews and tasks that write to GitHub
 - [Project rules](.system/RULES.md)
 - [GitHub contributions and releases](.system/specs/NINA-SPEC-W_9__STT-github-contributions-and-releases/index.html)
 - [Session lifecycle and deterministic replay](.system/specs/NINA-SPEC-NCVDP_IC-session-lifecycle-and-deterministic-replay/index.html)
