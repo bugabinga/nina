@@ -7,7 +7,9 @@
 
 use std::fmt;
 
+use miette::Diagnostic;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::config::LaunchMode;
 use crate::protocol::{GridLineCell, NvimVersion, RedrawEvent};
@@ -213,7 +215,11 @@ pub enum Expectation {
 }
 
 /// First divergence found when verifying a replay against expectations or another replay run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Diagnostic)]
+#[diagnostic(
+    code(nina::replay::divergence),
+    help("inspect the step or flush index above against the recorded capture and expectation")
+)]
 pub struct FirstDivergence {
     /// Zero-based input step index if applicable.
     pub step_index: Option<usize>,
@@ -255,6 +261,19 @@ impl fmt::Display for FirstDivergence {
 }
 
 impl std::error::Error for FirstDivergence {}
+
+/// Error returned when decoding a research redraw JSON fixture into a [`Capture`].
+#[derive(Debug, Error, Diagnostic)]
+pub enum CaptureError {
+    /// Input text was not valid redraw JSON.
+    #[error("invalid redraw JSON: {0}")]
+    #[diagnostic(code(nina::replay::invalid_json))]
+    InvalidJson(#[from] serde_json::Error),
+    /// A redraw block or event had an unexpected shape.
+    #[error("malformed redraw fixture: {0}")]
+    #[diagnostic(code(nina::replay::malformed_fixture))]
+    MalformedFixture(String),
+}
 
 /// Replays `capture` from a fresh [`SessionCore`] with zero Nvim, window, GPU, or OS queries.
 pub fn replay_capture(capture: &Capture) -> ReplayRun {
@@ -299,6 +318,9 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
 }
 
 /// Checks independent [`Expectation`] items against a [`ReplayRun`], returning the first mismatch.
+///
+/// # Errors
+/// Returns [`FirstDivergence`] for the first expectation that does not match `run`.
 pub fn verify_expectations(
     run: &ReplayRun,
     expectations: &[Expectation],
@@ -370,7 +392,8 @@ pub fn verify_expectations(
                         flush_index: Some(*flush),
                         subject: format!("hit_test(col={screen_col}, row={screen_row})"),
                         expected: format!(
-                            "grid={expected_grid} row={expected_row} col={expected_col} text={expected_text:?}"
+                            "grid={expected_grid} row={expected_row} \
+                             col={expected_col} text={expected_text:?}"
                         ),
                         actual: match actual {
                             Some(h) => format!(
@@ -523,6 +546,9 @@ pub fn rebatch_redraws_by_flush(capture: &Capture) -> Capture {
 
 /// Compares two [`ReplayRun`] instances on observable results (published frames, final state,
 /// and emitted effects) and reports the first divergence if they differ.
+///
+/// # Errors
+/// Returns [`FirstDivergence`] on the first frame, effect, or lifecycle difference.
 pub fn compare_observable_runs(
     expected: &ReplayRun,
     actual: &ReplayRun,
@@ -587,6 +613,9 @@ pub fn compare_observable_runs(
 
 /// Verifies that replaying `capture` twice, as single-event redraw chunks, and as
 /// flush-coalesced chunks all produce identical published frames and outbound effects.
+///
+/// # Errors
+/// Returns [`FirstDivergence`] if repeated replay or redraw rebatching changes any observable frame or effect.
 pub fn verify_determinism_and_rebatch_invariance(
     capture: &Capture,
 ) -> Result<ReplayRun, FirstDivergence> {
@@ -607,28 +636,32 @@ pub fn verify_determinism_and_rebatch_invariance(
 
 /// Converts the canonical research text-grid JSON fixture (`split-wide-grid.json`) into a
 /// [`Capture`] so it can be replayed through [`SessionCore`].
+///
+/// # Errors
+/// Returns [`CaptureError`] if `json_text` is invalid JSON or any redraw entry is malformed.
 pub fn capture_from_research_redraw_json(
     json_text: &str,
     provenance: impl Into<String>,
-) -> Result<Capture, String> {
-    let blocks: Vec<Vec<serde_json::Value>> =
-        serde_json::from_str(json_text).map_err(|e| format!("invalid redraw JSON: {e}"))?;
+) -> Result<Capture, CaptureError> {
+    let blocks: Vec<Vec<serde_json::Value>> = serde_json::from_str(json_text)?;
 
     let mut events = Vec::new();
     for block in blocks {
         let name = block
             .first()
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "redraw block missing event name".to_string())?;
+            .ok_or_else(|| {
+                CaptureError::MalformedFixture("redraw block missing event name".into())
+            })?;
         for args in block.iter().skip(1) {
-            let arr = args
-                .as_array()
-                .ok_or_else(|| format!("event `{name}` arguments must be an array"))?;
+            let arr = args.as_array().ok_or_else(|| {
+                CaptureError::MalformedFixture(format!("event `{name}` arguments must be an array"))
+            })?;
             match name {
                 "grid_resize" => {
                     let grid = req_u64(arr, 0, name)?;
-                    let width = req_u64(arr, 1, name)? as u32;
-                    let height = req_u64(arr, 2, name)? as u32;
+                    let width = req_u32(arr, 1, name)?;
+                    let height = req_u32(arr, 2, name)?;
                     events.push(RedrawEvent::GridResize {
                         grid,
                         width,
@@ -645,25 +678,35 @@ pub fn capture_from_research_redraw_json(
                 }
                 "grid_line" => {
                     let grid = req_u64(arr, 0, name)?;
-                    let row = req_u64(arr, 1, name)? as u32;
-                    let col_start = req_u64(arr, 2, name)? as u32;
+                    let row = req_u32(arr, 1, name)?;
+                    let col_start = req_u32(arr, 2, name)?;
                     let raw_cells = arr
                         .get(3)
                         .and_then(serde_json::Value::as_array)
-                        .ok_or_else(|| "grid_line missing cells array".to_string())?;
+                        .ok_or_else(|| {
+                            CaptureError::MalformedFixture("grid_line missing cells array".into())
+                        })?;
                     let mut cells = Vec::with_capacity(raw_cells.len());
                     for cell in raw_cells {
-                        let c = cell
-                            .as_array()
-                            .ok_or_else(|| "grid_line cell must be array".to_string())?;
+                        let c = cell.as_array().ok_or_else(|| {
+                            CaptureError::MalformedFixture("grid_line cell must be array".into())
+                        })?;
                         let text = c
                             .first()
                             .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| "grid_line cell missing text".to_string())?
+                            .ok_or_else(|| {
+                                CaptureError::MalformedFixture("grid_line cell missing text".into())
+                            })?
                             .to_string();
                         let hl_id = c.get(1).and_then(serde_json::Value::as_u64);
-                        let repeat = c.get(2).and_then(serde_json::Value::as_u64).unwrap_or(1)
-                            as u32;
+                        let repeat = match c.get(2).and_then(serde_json::Value::as_u64) {
+                            Some(n) => u32::try_from(n).map_err(|_| {
+                                CaptureError::MalformedFixture(format!(
+                                    "grid_line repeat {n} exceeds u32"
+                                ))
+                            })?,
+                            None => 1,
+                        };
                         cells.push(GridLineCell {
                             text,
                             hl_id,
@@ -707,10 +750,23 @@ pub fn capture_from_research_redraw_json(
     })
 }
 
-fn req_u64(arr: &[serde_json::Value], idx: usize, event: &str) -> Result<u64, String> {
+fn req_u64(arr: &[serde_json::Value], idx: usize, event: &str) -> Result<u64, CaptureError> {
     arr.get(idx)
         .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| format!("event `{event}` missing integer at index {idx}"))
+        .ok_or_else(|| {
+            CaptureError::MalformedFixture(format!(
+                "event `{event}` missing integer at index {idx}"
+            ))
+        })
+}
+
+fn req_u32(arr: &[serde_json::Value], idx: usize, event: &str) -> Result<u32, CaptureError> {
+    let val = req_u64(arr, idx, event)?;
+    u32::try_from(val).map_err(|_| {
+        CaptureError::MalformedFixture(format!(
+            "event `{event}` integer {val} at index {idx} exceeds u32"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -738,7 +794,9 @@ mod tests {
     #[test]
     fn canonical_research_fixture_replays_deterministically_and_detects_first_divergence() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.system/research/NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling/assets/split-wide-grid.json");
+            .join("../../.system/research")
+            .join("NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling")
+            .join("assets/split-wide-grid.json");
         let raw = std::fs::read_to_string(&fixture_path).expect("canonical fixture exists");
         let capture = capture_from_research_redraw_json(&raw, "canonical split-wide-grid.json")
             .expect("parses research fixture");
@@ -766,7 +824,7 @@ mod tests {
                 grid: 4,
                 row: 0,
                 col: 5,
-                expected: "".to_string(),
+                expected: String::new(),
             },
             Expectation::CellEquals {
                 flush: 7,
@@ -797,12 +855,11 @@ mod tests {
         assert_eq!(div.flush_index, Some(7));
         assert!(div.subject.contains("grid 4, row 0, col 6"));
         assert!(div.expected.contains("WRONG"));
-        assert!(div.actual.contains("Z"));
+        assert!(div.actual.contains('Z'));
     }
 
     #[test]
-    fn rebatching_preserves_repeated_keys_and_click_between_pointer_moves_and_wide_glyph_hit_target()
-    {
+    fn rebatching_preserves_repeated_keys_click_between_moves_and_wide_hit_target() {
         let mut inputs = active_owned_prefix();
         inputs.extend([
             CoreInput::RedrawBatch {
@@ -854,7 +911,7 @@ mod tests {
                                 repeat: 1,
                             },
                             GridLineCell {
-                                text: "".into(),
+                                text: String::new(),
                                 hl_id: None,
                                 repeat: 1,
                             },
@@ -926,7 +983,12 @@ mod tests {
         let key_and_mouse: Vec<&CoreEffect> = run
             .all_effects
             .iter()
-            .filter(|e| matches!(e, CoreEffect::SendInput { .. } | CoreEffect::SendMouse { .. }))
+            .filter(|e| {
+                matches!(
+                    e,
+                    CoreEffect::SendInput { .. } | CoreEffect::SendMouse { .. }
+                )
+            })
             .collect();
         assert_eq!(
             key_and_mouse,
@@ -1211,12 +1273,15 @@ mod tests {
             run.last_clipboard_read,
             Some(Ok("recorded-clipboard-text".to_string()))
         );
-        assert!(run
-            .all_effects
-            .contains(&CoreEffect::ClipboardRead { request_id: 1 }));
-        assert!(!run.all_effects.iter().any(
-            |e| matches!(e, CoreEffect::SendInput { keys } if keys == "STALE_EDIT")
-        ));
+        assert!(
+            run.all_effects
+                .contains(&CoreEffect::ClipboardRead { request_id: 1 })
+        );
+        assert!(
+            !run.all_effects
+                .iter()
+                .any(|e| matches!(e, CoreEffect::SendInput { keys } if keys == "STALE_EDIT"))
+        );
         assert!(run.all_effects.contains(&CoreEffect::RetrySession {
             offer: RetryOffer::NewOwnedLaunch {
                 executable: None,

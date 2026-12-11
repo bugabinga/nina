@@ -1,3 +1,11 @@
+//! Profile acceptance and bounded fuzz-config tests against real Neovim v0.13.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test helpers panic on setup failure"
+)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -45,10 +53,22 @@ fn clean_spawn_env(root: &Path) -> SpawnEnv {
         .to_string();
     let mut vars = BTreeMap::new();
     vars.insert("HOME".into(), root.display().to_string());
-    vars.insert("XDG_CONFIG_HOME".into(), root.join("config").display().to_string());
-    vars.insert("XDG_DATA_HOME".into(), root.join("data").display().to_string());
-    vars.insert("XDG_STATE_HOME".into(), root.join("state").display().to_string());
-    vars.insert("XDG_CACHE_HOME".into(), root.join("cache").display().to_string());
+    vars.insert(
+        "XDG_CONFIG_HOME".into(),
+        root.join("config").display().to_string(),
+    );
+    vars.insert(
+        "XDG_DATA_HOME".into(),
+        root.join("data").display().to_string(),
+    );
+    vars.insert(
+        "XDG_STATE_HOME".into(),
+        root.join("state").display().to_string(),
+    );
+    vars.insert(
+        "XDG_CACHE_HOME".into(),
+        root.join("cache").display().to_string(),
+    );
     vars.insert("LC_ALL".into(), "C.UTF-8".into());
     vars.insert("PATH".into(), nvim_dir);
     SpawnEnv {
@@ -64,7 +84,11 @@ fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
     let init = dir.join("init-clean-ui2.lua");
     std::fs::write(
         &init,
-        "vim.o.showtabline = 2\nvim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function() require('vim._core.ui2').enable({}) end })\n",
+        "vim.o.showtabline = 2\n\
+         vim.api.nvim_create_autocmd('UIEnter', {\n\
+           once = true,\n\
+           callback = function() require('vim._core.ui2').enable({}) end,\n\
+         })\n",
     )
     .unwrap();
 
@@ -114,8 +138,7 @@ fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
         keys: ":echo 'clean_ui2_ok'<CR>".into(),
     });
     assert!(session.wait_until(Duration::from_secs(5), |s| {
-        s.core().observed_ext_messages() == Some(true)
-            && *s.lifecycle() == SessionLifecycle::Active
+        s.core().observed_ext_messages() == Some(true) && *s.lifecycle() == SessionLifecycle::Active
     }));
 
     // Discard scratch edit and exit cleanly.
@@ -212,7 +235,10 @@ fn bounded_config_fuzz_variations_do_not_crash() {
 
         let healthy = session.wait_until(Duration::from_secs(5), |s| {
             *s.lifecycle() == SessionLifecycle::Active
-                && s.presented_frame().grids.get(&1).is_some_and(|g| g.width == 92 && g.height == 28)
+                && s.presented_frame()
+                    .grids
+                    .get(&1)
+                    .is_some_and(|g| g.width == 92 && g.height == 28)
         });
         assert!(
             healthy,
@@ -233,7 +259,7 @@ fn bounded_config_fuzz_variations_do_not_crash() {
 }
 
 #[test]
-#[ignore = "Opt-in personal bugabinga profile check: run with `cargo test --test profiles -- --ignored`"]
+#[ignore = "Opt-in personal bugabinga profile check; run with `-- --ignored`"]
 fn bugabinga_profile_opt_in_verifies_real_config_without_mutating_it() {
     let dir = fresh_temp_dir("bugabinga");
     let real_nvim = resolve_real_nvim_path();
@@ -278,7 +304,10 @@ fn bugabinga_profile_opt_in_verifies_real_config_without_mutating_it() {
     let colors = session
         .rpc_call_sync(
             "nvim_exec_lua",
-            vec![Value::Str("return vim.g.colors_name or ''".into()), Value::Array(vec![])],
+            vec![
+                Value::Str("return vim.g.colors_name or ''".into()),
+                Value::Array(vec![]),
+            ],
             Duration::from_secs(5),
         )
         .unwrap();
@@ -296,12 +325,7 @@ fn bugabinga_profile_opt_in_verifies_real_config_without_mutating_it() {
     });
     assert!(session.wait_until(Duration::from_secs(5), |s| {
         let frame = s.presented_frame();
-        frame
-            .placements
-            .values()
-            .filter(|p| !p.floating)
-            .count()
-            >= 2
+        frame.placements.values().filter(|p| !p.floating).count() >= 2
     }));
 
     session.send_user_action(UserAction::KeyInput {

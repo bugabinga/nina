@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use miette::Diagnostic;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// Minimum Neovim version required by Nina (`0.13.0`).
 pub const MIN_NVIM_MAJOR: u64 = 0;
@@ -78,9 +80,14 @@ pub enum Ui2ProbeStatus {
 }
 
 /// Reason Nina refused a session or failed to start/connect.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error, Diagnostic)]
 pub enum RefusalReason {
     /// Configured or `PATH`-resolved Nvim executable could not be launched.
+    #[error("failed to start Nvim executable `{executable}`: {reason}")]
+    #[diagnostic(
+        code(nina::session::missing_executable),
+        help("verify the configured `--nvim` / `NINA_NVIM` path or ensure `nvim` is on PATH")
+    )]
     MissingExecutable {
         /// Selected executable path or `"nvim"` (when resolved on `PATH`).
         executable: String,
@@ -88,6 +95,11 @@ pub enum RefusalReason {
         reason: String,
     },
     /// Configured attach endpoint could not be reached.
+    #[error("failed to connect to Nvim server `{endpoint}`: {reason}")]
+    #[diagnostic(
+        code(nina::session::unreachable_endpoint),
+        help("confirm the Nvim server is listening on `{endpoint}` and accessible")
+    )]
     UnreachableEndpoint {
         /// Selected server endpoint.
         endpoint: String,
@@ -95,6 +107,11 @@ pub enum RefusalReason {
         reason: String,
     },
     /// Connected Nvim is older than `0.13.0`.
+    #[error("unsupported Nvim version {observed}: Nina requires Nvim >= {minimum}")]
+    #[diagnostic(
+        code(nina::session::unsupported_version),
+        help("install or point Nina at Neovim {minimum} or newer")
+    )]
     UnsupportedVersion {
         /// Version reported by Nvim.
         observed: NvimVersion,
@@ -102,6 +119,19 @@ pub enum RefusalReason {
         minimum: String,
     },
     /// Connected Nvim does not have `ui2` active; Nina never enables it automatically.
+    #[error(
+        "Nvim ui2 is inactive ({}): {detail}. \
+         Nina verifies ui2 and never enables it automatically.",
+        if *.module_loaded {
+            "module loaded but not active"
+        } else {
+            "module not loaded"
+        }
+    )]
+    #[diagnostic(
+        code(nina::session::ui2_inactive),
+        help("enable ui2 in your Neovim config via `require('vim._core.ui2').enable({{}})`")
+    )]
     Ui2Inactive {
         /// Whether `vim._core.ui2` was loaded in `package.loaded`.
         module_loaded: bool,
@@ -109,52 +139,18 @@ pub enum RefusalReason {
         detail: String,
     },
     /// Nina could not verify whether `ui2` is active; refuses rather than guessing or enabling.
+    #[error(
+        "Nvim ui2 activation is unverifiable: {detail}. Refusing session rather than enabling ui2."
+    )]
+    #[diagnostic(
+        code(nina::session::ui2_unverifiable),
+        help("ensure Neovim exposes `vim._core.ui2` and `option_set(ext_messages)` cleanly")
+    )]
     Ui2Unverifiable {
         /// Explanation of why verification failed.
         detail: String,
     },
 }
-
-impl fmt::Display for RefusalReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingExecutable { executable, reason } => {
-                write!(f, "failed to start Nvim executable `{executable}`: {reason}")
-            }
-            Self::UnreachableEndpoint { endpoint, reason } => {
-                write!(f, "failed to connect to Nvim server `{endpoint}`: {reason}")
-            }
-            Self::UnsupportedVersion { observed, minimum } => {
-                write!(
-                    f,
-                    "unsupported Nvim version {observed}: Nina requires Nvim >= {minimum}"
-                )
-            }
-            Self::Ui2Inactive {
-                module_loaded,
-                detail,
-            } => {
-                let loaded_note = if *module_loaded {
-                    "module loaded but not active"
-                } else {
-                    "module not loaded"
-                };
-                write!(
-                    f,
-                    "Nvim ui2 is inactive ({loaded_note}): {detail}. Nina verifies ui2 and never enables it automatically."
-                )
-            }
-            Self::Ui2Unverifiable { detail } => {
-                write!(
-                    f,
-                    "Nvim ui2 activation is unverifiable: {detail}. Refusing session rather than enabling ui2."
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for RefusalReason {}
 
 /// UI capabilities Nina requests in `nvim_ui_attach`.
 ///

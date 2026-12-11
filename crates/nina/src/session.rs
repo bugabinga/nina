@@ -6,11 +6,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,36 +24,52 @@ use nina_core::state::{
 };
 
 use crate::msgpack::Value;
-use crate::rpc::{RpcClient, RpcEvent};
+use crate::rpc::{RpcClient, RpcError, RpcEvent};
 
 /// Read-only Lua probe that inspects `vim._core.ui2` without ever calling `require` or `enable`.
-const READ_ONLY_UI2_PROBE_LUA: &str = r#"
+const READ_ONLY_UI2_PROBE_LUA: &str = "
 local mode = vim.api.nvim_get_mode()
 if vim.v.vim_did_enter == 0 or mode.blocking then
-  return { status = 'pending', loaded = false, reason = 'waiting for startup / modal prompt to finish' }
+  return {
+    status = 'pending',
+    loaded = false,
+    reason = 'waiting for startup / modal prompt to finish',
+  }
 end
 local m = package.loaded['vim._core.ui2']
 if m == nil then
   return { status = 'inactive', loaded = false, reason = 'vim._core.ui2 is not loaded' }
 end
 if type(m) ~= 'table' or type(m.cfg) ~= 'table' or type(m.augroup) ~= 'number' then
-  return { status = 'unverifiable', loaded = true, reason = 'vim._core.ui2 has unexpected internal structure' }
+  return {
+    status = 'unverifiable',
+    loaded = true,
+    reason = 'vim._core.ui2 has unexpected internal structure',
+  }
 end
 if m.cfg.enable == false then
   return { status = 'inactive', loaded = true, reason = 'vim._core.ui2.cfg.enable is false' }
 end
 if m.cmd == nil or m.msg == nil then
-  return { status = 'inactive', loaded = true, reason = 'vim._core.ui2 handlers are not initialized (enable() was not active with a UI)' }
+  return {
+    status = 'inactive',
+    loaded = true,
+    reason = 'vim._core.ui2 handlers not initialized (enable() had no attached UI)',
+  }
 end
 local ok, autocmds = pcall(vim.api.nvim_get_autocmds, { group = m.augroup })
 if not ok or type(autocmds) ~= 'table' then
-  return { status = 'unverifiable', loaded = true, reason = 'failed to inspect nvim.ui2 autocmd group' }
+  return {
+    status = 'unverifiable',
+    loaded = true,
+    reason = 'failed to inspect nvim.ui2 autocmd group',
+  }
 end
 if #autocmds == 0 then
   return { status = 'inactive', loaded = true, reason = 'nvim.ui2 autocmd group is empty' }
 end
 return { status = 'active', loaded = true, reason = 'ui2 handlers and autocmds active' }
-"#;
+";
 
 /// Environment overrides used when spawning an owned Nvim child process (primarily for isolated tests).
 #[derive(Debug, Default, Clone)]
@@ -115,11 +131,7 @@ impl LiveSession {
     ///
     /// Recording is disabled by default; pass `recorder = Some(...)` only for opt-in
     /// development captures.
-    pub fn start(
-        config: ResolvedConfig,
-        spawn_env: SpawnEnv,
-        recorder: Option<Recorder>,
-    ) -> Self {
+    pub fn start(config: ResolvedConfig, spawn_env: SpawnEnv, recorder: Option<Recorder>) -> Self {
         let mode = config.launch_mode();
         let core = SessionCore::new(mode.clone(), config.columns.value, config.lines.value);
         let mut session = Self {
@@ -190,16 +202,13 @@ impl LiveSession {
             .transport
             .rpc()
             .and_then(|rpc| rpc.recv_event_timeout(timeout));
-        match first {
-            Some(event) => {
-                self.handle_rpc_event(event);
-                self.poll();
-                true
-            }
-            None => {
-                self.maybe_recheck_pending_ui2();
-                false
-            }
+        if let Some(event) = first {
+            self.handle_rpc_event(event);
+            self.poll();
+            true
+        } else {
+            self.maybe_recheck_pending_ui2();
+            false
         }
     }
 
@@ -237,16 +246,22 @@ impl LiveSession {
     }
 
     /// Executes an explicit RPC call directly on the underlying transport (for test/inspector probes).
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] if no transport is active or the RPC call fails.
     pub fn rpc_call_sync(
         &self,
         method: &str,
         params: Vec<Value>,
         timeout: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RpcError> {
         let rpc = self
             .transport
             .rpc()
-            .ok_or_else(|| "no active RPC transport".to_string())?;
+            .ok_or_else(|| RpcError::TransportClosed {
+                context: method.to_string(),
+                detail: "no active RPC transport".to_string(),
+            })?;
         rpc.call_sync(method, params, timeout)
     }
 
@@ -278,6 +293,9 @@ impl LiveSession {
     }
 
     /// Terminates an owned child process forcefully (simulating an unexpected crash/kill in tests).
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if signaling the owned child process fails.
     pub fn kill_owned_child(&mut self) -> io::Result<()> {
         if let TransportHandle::Owned { child, .. } = &mut self.transport {
             child.kill()?;
@@ -321,8 +339,19 @@ impl LiveSession {
 
                 match cmd.spawn() {
                     Ok(mut child) => {
-                        let stdin = child.stdin.take().expect("piped stdin");
-                        let stdout = child.stdout.take().expect("piped stdout");
+                        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take())
+                        else {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let reason = RefusalReason::MissingExecutable {
+                                executable: selected,
+                                reason: "spawned child did not expose piped stdio".to_string(),
+                            };
+                            self.feed_core_input(CoreInput::AsyncCompletion {
+                                completion: AsyncCompletion::StartupFailed { reason },
+                            });
+                            return;
+                        };
                         let rpc = RpcClient::start(stdout, stdin);
                         self.transport = TransportHandle::Owned {
                             executable: selected,
@@ -343,74 +372,70 @@ impl LiveSession {
                     }
                 }
             }
-            LaunchMode::Attach { endpoint } => {
-                match connect_endpoint(&endpoint) {
-                    Ok(rpc) => {
-                        self.transport = TransportHandle::Attach {
-                            endpoint: endpoint.clone(),
-                            rpc,
-                        };
-                        // Check version BEFORE calling nvim_ui_attach so an unsupported server
-                        // is never disturbed at all.
-                        let version_check = self.transport.rpc().unwrap().call_sync(
-                            "nvim_get_api_info",
-                            vec![],
-                            Duration::from_secs(5),
-                        );
-                        match version_check {
-                            Ok(val) => match parse_api_info_version(&val) {
-                                Ok(ver) if !ver.is_supported() => {
-                                    self.feed_core_input(CoreInput::AsyncCompletion {
-                                        completion: AsyncCompletion::EligibilityChecked {
-                                            version: ver,
-                                            ui2: Ui2ProbeStatus::Unverifiable {
-                                                reason: "skipped ui2 probe for unsupported Nvim version"
-                                                    .into(),
-                                            },
-                                        },
-                                    });
-                                }
-                                Ok(ver) => {
-                                    if let Some(rec) = &mut self.recorder {
-                                        rec.set_nvim_version(ver);
-                                    }
-                                    let effects = self.core.begin_launch();
-                                    self.execute_effects(effects);
-                                }
-                                Err(reason) => {
-                                    self.feed_core_input(CoreInput::AsyncCompletion {
-                                        completion: AsyncCompletion::StartupFailed {
-                                            reason: RefusalReason::UnreachableEndpoint {
-                                                endpoint,
-                                                reason,
-                                            },
-                                        },
-                                    });
-                                }
-                            },
-                            Err(err) => {
+            LaunchMode::Attach { endpoint } => match connect_endpoint(&endpoint) {
+                Ok(rpc) => {
+                    // Check version BEFORE calling nvim_ui_attach so an unsupported server
+                    // is never disturbed at all.
+                    let version_check =
+                        rpc.call_sync("nvim_get_api_info", vec![], Duration::from_secs(5));
+                    self.transport = TransportHandle::Attach {
+                        endpoint: endpoint.clone(),
+                        rpc,
+                    };
+                    match version_check {
+                        Ok(val) => match parse_api_info_version(&val) {
+                            Ok(ver) if !ver.is_supported() => {
                                 self.feed_core_input(CoreInput::AsyncCompletion {
-                                    completion: AsyncCompletion::StartupFailed {
-                                        reason: RefusalReason::UnreachableEndpoint {
-                                            endpoint,
-                                            reason: err,
+                                    completion: AsyncCompletion::EligibilityChecked {
+                                        version: ver,
+                                        ui2: Ui2ProbeStatus::Unverifiable {
+                                            reason:
+                                                "skipped ui2 probe for unsupported Nvim version"
+                                                    .into(),
                                         },
                                     },
                                 });
                             }
+                            Ok(ver) => {
+                                if let Some(rec) = &mut self.recorder {
+                                    rec.set_nvim_version(ver);
+                                }
+                                let effects = self.core.begin_launch();
+                                self.execute_effects(effects);
+                            }
+                            Err(reason) => {
+                                self.feed_core_input(CoreInput::AsyncCompletion {
+                                    completion: AsyncCompletion::StartupFailed {
+                                        reason: RefusalReason::UnreachableEndpoint {
+                                            endpoint,
+                                            reason,
+                                        },
+                                    },
+                                });
+                            }
+                        },
+                        Err(err) => {
+                            self.feed_core_input(CoreInput::AsyncCompletion {
+                                completion: AsyncCompletion::StartupFailed {
+                                    reason: RefusalReason::UnreachableEndpoint {
+                                        endpoint,
+                                        reason: err.to_string(),
+                                    },
+                                },
+                            });
                         }
                     }
-                    Err(err) => {
-                        let reason = RefusalReason::UnreachableEndpoint {
-                            endpoint,
-                            reason: err.to_string(),
-                        };
-                        self.feed_core_input(CoreInput::AsyncCompletion {
-                            completion: AsyncCompletion::StartupFailed { reason },
-                        });
-                    }
                 }
-            }
+                Err(err) => {
+                    let reason = RefusalReason::UnreachableEndpoint {
+                        endpoint,
+                        reason: err.to_string(),
+                    };
+                    self.feed_core_input(CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::StartupFailed { reason },
+                    });
+                }
+            },
         }
     }
 
@@ -546,13 +571,11 @@ impl LiveSession {
                     }
                     self.cleanup_transport();
                 }
-                CoreEffect::RetrySession { offer } => {
-                    match offer {
-                        RetryOffer::RetryServer { .. } | RetryOffer::NewOwnedLaunch { .. } => {
-                            self.connect_current_mode();
-                        }
+                CoreEffect::RetrySession { offer } => match offer {
+                    RetryOffer::RetryServer { .. } | RetryOffer::NewOwnedLaunch { .. } => {
+                        self.connect_current_mode();
                     }
-                }
+                },
             }
         }
     }
@@ -595,38 +618,48 @@ impl LiveSession {
                             });
                         }
                     },
-                    PendingRpc::ApiInfo => match result.and_then(|v| parse_api_info_version(&v)) {
-                        Ok(version) => {
-                            if let Some(rec) = &mut self.recorder {
-                                rec.set_nvim_version(version.clone());
+                    PendingRpc::ApiInfo => {
+                        let parsed = result
+                            .map_err(|e| e.to_string())
+                            .and_then(|v| parse_api_info_version(&v));
+                        match parsed {
+                            Ok(version) => {
+                                if let Some(rec) = &mut self.recorder {
+                                    rec.set_nvim_version(version.clone());
+                                }
+                                if version.is_supported() {
+                                    self.send_ui2_probe(version);
+                                } else {
+                                    self.feed_core_input(CoreInput::AsyncCompletion {
+                                        completion: AsyncCompletion::EligibilityChecked {
+                                            version,
+                                            ui2: Ui2ProbeStatus::Unverifiable {
+                                                reason: "skipped ui2 probe for unsupported version"
+                                                    .into(),
+                                            },
+                                        },
+                                    });
+                                }
                             }
-                            if !version.is_supported() {
+                            Err(err) => {
                                 self.feed_core_input(CoreInput::AsyncCompletion {
                                     completion: AsyncCompletion::EligibilityChecked {
-                                        version,
+                                        version: NvimVersion::new(0, 13, 0, false),
                                         ui2: Ui2ProbeStatus::Unverifiable {
-                                            reason: "skipped ui2 probe for unsupported version"
-                                                .into(),
+                                            reason: format!(
+                                                "failed to query nvim_get_api_info: {err}"
+                                            ),
                                         },
                                     },
                                 });
-                            } else {
-                                self.send_ui2_probe(version);
                             }
                         }
-                        Err(err) => {
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::EligibilityChecked {
-                                    version: NvimVersion::new(0, 13, 0, false),
-                                    ui2: Ui2ProbeStatus::Unverifiable {
-                                        reason: format!("failed to query nvim_get_api_info: {err}"),
-                                    },
-                                },
-                            });
-                        }
-                    },
+                    }
                     PendingRpc::Ui2Probe { version } => {
-                        match parse_ui2_probe_result(result, self.core.observed_ext_messages()) {
+                        match parse_ui2_probe_result(
+                            result.map_err(|e| e.to_string()),
+                            self.core.observed_ext_messages(),
+                        ) {
                             ParsedUi2Probe::Pending => {
                                 // Owned Nvim is still in startup (possibly displaying a prompt);
                                 // recheck shortly without blocking prompt input or redraws.
@@ -635,13 +668,17 @@ impl LiveSession {
                             }
                             ParsedUi2Probe::Final(ui2) => {
                                 self.feed_core_input(CoreInput::AsyncCompletion {
-                                    completion: AsyncCompletion::EligibilityChecked { version, ui2 },
+                                    completion: AsyncCompletion::EligibilityChecked {
+                                        version,
+                                        ui2,
+                                    },
                                 });
                             }
                         }
                     }
                     PendingRpc::Metadata { core_request_id } => {
-                        let parsed = parse_atomic_buffer_metadata(result);
+                        let parsed =
+                            parse_atomic_buffer_metadata(result.map_err(|e| e.to_string()));
                         if self.hold_metadata_replies {
                             self.held_metadata_replies.push((core_request_id, parsed));
                         } else {
@@ -666,7 +703,7 @@ impl LiveSession {
                             self.feed_core_input(CoreInput::AsyncCompletion {
                                 completion: AsyncCompletion::QuitResult {
                                     ok: false,
-                                    error: Some(err),
+                                    error: Some(err.to_string()),
                                 },
                             });
                         }

@@ -6,7 +6,7 @@
 //! every external observation enters via [`CoreInput`], and every requested side effect
 //! leaves as a [`CoreEffect`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -230,7 +230,7 @@ impl Grid {
             return;
         }
         if delta_rows > 0 {
-            let shift = delta_rows as usize;
+            let shift = delta_rows.unsigned_abs() as usize;
             for dst in top..bot {
                 let src = dst + shift;
                 for col in left..right {
@@ -419,14 +419,9 @@ impl PresentedFrame {
     /// Floating windows are checked highest `(zindex, compindex, grid)` first, followed by
     /// tiled `win_pos` grids, falling back to default grid `1`.
     pub fn hit_test(&self, screen_col: u32, screen_row: u32) -> Option<HitTarget> {
-        let mut floats: Vec<&GridPlacement> = self
-            .placements
-            .values()
-            .filter(|p| p.floating)
-            .collect();
-        floats.sort_by(|a, b| {
-            (b.zindex, b.compindex, b.grid).cmp(&(a.zindex, a.compindex, a.grid))
-        });
+        let mut floats: Vec<&GridPlacement> =
+            self.placements.values().filter(|p| p.floating).collect();
+        floats.sort_by_key(|a| std::cmp::Reverse((a.zindex, a.compindex, a.grid)));
 
         for placement in floats {
             if let Some(hit) = self.hit_in_placement(placement, screen_col, screen_row) {
@@ -434,11 +429,8 @@ impl PresentedFrame {
             }
         }
 
-        let mut tiled: Vec<&GridPlacement> = self
-            .placements
-            .values()
-            .filter(|p| !p.floating)
-            .collect();
+        let mut tiled: Vec<&GridPlacement> =
+            self.placements.values().filter(|p| !p.floating).collect();
         tiled.sort_by_key(|a| std::cmp::Reverse(a.grid));
 
         for placement in tiled {
@@ -766,7 +758,7 @@ pub struct SessionCore {
     presented: PresentedFrame,
     buffer_metadata: BTreeMap<i64, BufferMetadata>,
     in_flight_metadata: BTreeMap<u64, PendingMetadataRequest>,
-    in_flight_clipboard: BTreeMap<u64, ()>,
+    in_flight_clipboard: BTreeSet<u64>,
     last_clipboard_read: Option<Result<String, String>>,
     last_quit_error: Option<String>,
     pointer_pos: Option<(u32, u32)>,
@@ -812,7 +804,7 @@ impl SessionCore {
             presented,
             buffer_metadata: BTreeMap::new(),
             in_flight_metadata: BTreeMap::new(),
-            in_flight_clipboard: BTreeMap::new(),
+            in_flight_clipboard: BTreeSet::new(),
             last_clipboard_read: None,
             last_quit_error: None,
             pointer_pos: None,
@@ -1078,23 +1070,21 @@ impl SessionCore {
                     .pending
                     .grids
                     .get(&grid)
-                    .map(|g| (g.width, g.height))
-                    .unwrap_or((0, 0));
-                let (resolved_row, resolved_col) = match (screen_row, screen_col) {
-                    (Some(r), Some(c)) => (r, c),
-                    _ => {
+                    .map_or((0, 0), |g| (g.width, g.height));
+                let (resolved_row, resolved_col) =
+                    if let (Some(r), Some(c)) = (screen_row, screen_col) {
+                        (r, c)
+                    } else {
                         let (base_row, base_col) = self
                             .pending
                             .placements
                             .get(&anchor_grid)
-                            .map(|p| (p.screen_row, p.screen_col))
-                            .unwrap_or((0, 0));
+                            .map_or((0, 0), |p| (p.screen_row, p.screen_col));
                         (
-                            base_row.saturating_add(anchor_row.max(0.0) as u32),
-                            base_col.saturating_add(anchor_col.max(0.0) as u32),
+                            base_row.saturating_add(float_coord_to_u32(anchor_row)),
+                            base_col.saturating_add(float_coord_to_u32(anchor_col)),
                         )
-                    }
-                };
+                    };
                 self.pending.placements.insert(
                     grid,
                     GridPlacement {
@@ -1136,8 +1126,7 @@ impl SessionCore {
                 buffers,
             } => {
                 let next_epoch = self.pending.tabline.epoch + 1;
-                let listed_ids: std::collections::BTreeSet<i64> =
-                    buffers.iter().map(|b| b.buffer).collect();
+                let listed_ids: BTreeSet<i64> = buffers.iter().map(|b| b.buffer).collect();
 
                 // Prune cached metadata for removed/unlisted buffers so stale replies cannot linger.
                 self.buffer_metadata
@@ -1247,7 +1236,7 @@ impl SessionCore {
             } => {
                 self.pointer_pos = Some((screen_col, screen_row));
                 let hit = self.presented.hit_test(screen_col, screen_row);
-                self.last_hit_target = hit.clone();
+                self.last_hit_target.clone_from(&hit);
                 if self.lifecycle.accepts_input() {
                     if let Some(target) = hit {
                         effects.push(CoreEffect::SendMouse {
@@ -1277,7 +1266,7 @@ impl SessionCore {
             UserAction::RequestClipboardRead => {
                 if self.lifecycle.accepts_input() {
                     let request_id = self.alloc_request_id();
-                    self.in_flight_clipboard.insert(request_id, ());
+                    self.in_flight_clipboard.insert(request_id);
                     effects.push(CoreEffect::ClipboardRead { request_id });
                 }
             }
@@ -1395,13 +1384,15 @@ impl SessionCore {
                             .any(|b| b.buffer == buffer);
                         if still_listed && pending.epoch == self.pending.tabline.epoch {
                             self.buffer_metadata.insert(buffer, metadata);
-                            self.presented.buffer_metadata = self.buffer_metadata.clone();
+                            self.presented
+                                .buffer_metadata
+                                .clone_from(&self.buffer_metadata);
                         }
                     }
                 }
             }
             AsyncCompletion::ClipboardRead { request_id, result } => {
-                if self.in_flight_clipboard.remove(&request_id).is_some() {
+                if self.in_flight_clipboard.remove(&request_id) {
                     self.last_clipboard_read = Some(result);
                 }
             }
@@ -1470,4 +1461,20 @@ impl SessionCore {
             detach_only: matches!(self.launch_mode, LaunchMode::Attach { .. }),
         });
     }
+}
+
+fn float_coord_to_u32(coord: f64) -> u32 {
+    if !coord.is_finite() || coord <= 0.0 {
+        return 0;
+    }
+    if coord >= f64::from(u32::MAX) {
+        return u32::MAX;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to finite range [0.0, u32::MAX] above"
+    )]
+    let rounded = coord as u32;
+    rounded
 }

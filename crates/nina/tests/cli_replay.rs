@@ -1,3 +1,10 @@
+//! Integration tests for offline `nina replay` CLI diagnostics.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration test helpers panic on setup failure"
+)]
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -24,7 +31,9 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
 fn cli_replay_verifies_canonical_fixture_with_rebatch_and_reports_first_divergence() {
     let dir = fresh_temp_dir("canonical");
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.system/research/NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling/assets/split-wide-grid.json");
+        .join("../../.system/research")
+        .join("NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling")
+        .join("assets/split-wide-grid.json");
 
     let good_exp = vec![
         Expectation::FlushCount { expected: 8 },
@@ -40,7 +49,7 @@ fn cli_replay_verifies_canonical_fixture_with_rebatch_and_reports_first_divergen
             grid: 4,
             row: 0,
             col: 5,
-            expected: "".into(),
+            expected: String::new(),
         },
         Expectation::CellEquals {
             flush: 7,
@@ -51,7 +60,11 @@ fn cli_replay_verifies_canonical_fixture_with_rebatch_and_reports_first_divergen
         },
     ];
     let good_exp_path = dir.join("good-expect.json");
-    std::fs::write(&good_exp_path, serde_json::to_string_pretty(&good_exp).unwrap()).unwrap();
+    std::fs::write(
+        &good_exp_path,
+        serde_json::to_string_pretty(&good_exp).unwrap(),
+    )
+    .unwrap();
 
     // Run offline with empty PATH/DISPLAY to prove zero Nvim, native window, or GPU dependency.
     let ok_out = Command::new(nina_bin())
@@ -85,7 +98,11 @@ fn cli_replay_verifies_canonical_fixture_with_rebatch_and_reports_first_divergen
         expected: "Q".into(),
     }];
     let bad_exp_path = dir.join("bad-expect.json");
-    std::fs::write(&bad_exp_path, serde_json::to_string_pretty(&bad_exp).unwrap()).unwrap();
+    std::fs::write(
+        &bad_exp_path,
+        serde_json::to_string_pretty(&bad_exp).unwrap(),
+    )
+    .unwrap();
 
     let bad_out = Command::new(nina_bin())
         .args([

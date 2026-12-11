@@ -1,3 +1,12 @@
+//! Live Neovim v0.13 session lifecycle, eligibility, metadata, disconnect, and replay tests.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test helpers panic on setup failure"
+)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -48,23 +57,32 @@ fn resolve_real_nvim_path() -> PathBuf {
 fn isolated_spawn_env(root: &Path, path_override: Option<&str>) -> SpawnEnv {
     let mut vars = BTreeMap::new();
     vars.insert("HOME".into(), root.display().to_string());
-    vars.insert("XDG_CONFIG_HOME".into(), root.join("config").display().to_string());
-    vars.insert("XDG_DATA_HOME".into(), root.join("data").display().to_string());
-    vars.insert("XDG_STATE_HOME".into(), root.join("state").display().to_string());
-    vars.insert("XDG_CACHE_HOME".into(), root.join("cache").display().to_string());
+    vars.insert(
+        "XDG_CONFIG_HOME".into(),
+        root.join("config").display().to_string(),
+    );
+    vars.insert(
+        "XDG_DATA_HOME".into(),
+        root.join("data").display().to_string(),
+    );
+    vars.insert(
+        "XDG_STATE_HOME".into(),
+        root.join("state").display().to_string(),
+    );
+    vars.insert(
+        "XDG_CACHE_HOME".into(),
+        root.join("cache").display().to_string(),
+    );
     vars.insert("LC_ALL".into(), "C.UTF-8".into());
-    match path_override {
-        Some(p) => {
-            vars.insert("PATH".into(), p.to_string());
-        }
-        None => {
-            let nvim_dir = resolve_real_nvim_path()
-                .parent()
-                .expect("nvim parent dir")
-                .display()
-                .to_string();
-            vars.insert("PATH".into(), nvim_dir);
-        }
+    if let Some(p) = path_override {
+        vars.insert("PATH".into(), p.to_string());
+    } else {
+        let nvim_dir = resolve_real_nvim_path()
+            .parent()
+            .expect("nvim parent dir")
+            .display()
+            .to_string();
+        vars.insert("PATH".into(), nvim_dir);
     }
     SpawnEnv {
         clear_inherited: true,
@@ -83,7 +101,12 @@ fn isolated_spawn_env(root: &Path, path_override: Option<&str>) -> SpawnEnv {
 fn write_ui2_init(dir: &Path, extra_lua: &str) -> PathBuf {
     let init = dir.join("init-ui2.lua");
     let script = format!(
-        "vim.api.nvim_create_autocmd('UIEnter', {{\n  once = true,\n  callback = function()\n    require('vim._core.ui2').enable({{}})\n  end,\n}})\n{extra_lua}\n"
+        "vim.api.nvim_create_autocmd('UIEnter', {{\n\
+         \x20 once = true,\n\
+         \x20 callback = function()\n\
+         \x20   require('vim._core.ui2').enable({{}})\n\
+         \x20 end,\n\
+         }})\n{extra_lua}\n"
     );
     std::fs::write(&init, script).unwrap();
     init
@@ -208,7 +231,10 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
     match s2.wait_for_eligibility(Duration::from_secs(5)) {
         SessionLifecycle::Refused {
             reason: RefusalReason::Ui2Inactive { module_loaded, .. },
-        } => assert!(module_loaded, "loaded-but-inactive must report module_loaded=true"),
+        } => assert!(
+            module_loaded,
+            "loaded-but-inactive must report module_loaded=true"
+        ),
         other => panic!("expected Ui2Inactive(loaded=true), got {other:?}"),
     }
     drop(s2);
@@ -280,7 +306,8 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         None,
     )
     .unwrap();
-    let mut refused_attach = LiveSession::start(cfg_plain, isolated_spawn_env(&dir, Some("")), None);
+    let mut refused_attach =
+        LiveSession::start(cfg_plain, isolated_spawn_env(&dir, Some("")), None);
     match refused_attach.wait_for_eligibility(Duration::from_secs(5)) {
         SessionLifecycle::Refused {
             reason: RefusalReason::Ui2Inactive { .. },
@@ -288,7 +315,10 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         other => panic!("expected Ui2Inactive refusal on plain server, got {other:?}"),
     }
     drop(refused_attach);
-    assert!(plain_sock.exists(), "refusing attach must leave server alive");
+    assert!(
+        plain_sock.exists(),
+        "refusing attach must leave server alive"
+    );
 
     // 3. Server WITH ui2 -> attach succeeds with empty PATH, edits survive detach + reattach!
     let ui2_dir = dir.join("ui2-server");
@@ -306,7 +336,11 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
     )
     .unwrap();
 
-    let mut s1 = LiveSession::start(cfg_attach.clone(), isolated_spawn_env(&ui2_dir, Some("")), None);
+    let mut s1 = LiveSession::start(
+        cfg_attach.clone(),
+        isolated_spawn_env(&ui2_dir, Some("")),
+        None,
+    );
     assert_eq!(
         s1.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
@@ -366,7 +400,9 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
             DisconnectCause::ServerStateUnknown { endpoint, .. } => {
                 assert_eq!(endpoint, &sock.display().to_string());
             }
-            other => panic!("expected ServerStateUnknown, got {other:?}"),
+            DisconnectCause::ChildExited { .. } => {
+                panic!("expected ServerStateUnknown, got {:?}", info.cause)
+            }
         },
         other => panic!("expected Disconnected, got {other:?}"),
     }
@@ -382,11 +418,11 @@ fn owned_startup_prompt_is_visible_and_answerable_while_eligibility_is_pending()
     let init = dir.join("prompt-init.lua");
     std::fs::write(
         &init,
-        r#"
+        "
 local ans = vim.fn.input('NINA_STARTUP_PROMPT: ')
 vim.g.nina_prompt_answer = ans
 require('vim._core.ui2').enable({})
-"#,
+",
     )
     .unwrap();
 
@@ -416,7 +452,10 @@ require('vim._core.ui2').enable({})
             })
         })
     });
-    assert!(saw_prompt, "startup prompt must be visible while eligibility is pending");
+    assert!(
+        saw_prompt,
+        "startup prompt must be visible while eligibility is pending"
+    );
     assert_eq!(*session.lifecycle(), SessionLifecycle::StartupPrompting);
 
     // Answer the prompt -> startup finishes, ui2 enables, eligibility transitions to Active!
@@ -429,7 +468,11 @@ require('vim._core.ui2').enable({})
     );
 
     let answer = session
-        .rpc_call_sync("nvim_get_var", vec![Value::Str("nina_prompt_answer".into())], Duration::from_secs(2))
+        .rpc_call_sync(
+            "nvim_get_var",
+            vec![Value::Str("nina_prompt_answer".into())],
+            Duration::from_secs(2),
+        )
         .unwrap();
     assert_eq!(answer.as_str(), Some("ok"));
 
@@ -478,9 +521,7 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
 
     // Wait until saved bytes exist on disk AND both split windows show `界` and `Z` in the presented frame.
     let ready = session.wait_until(Duration::from_secs(5), |s| {
-        let saved_ok = std::fs::read(&target_file)
-            .map(|b| b == "nina界Z\n".as_bytes())
-            .unwrap_or(false);
+        let saved_ok = std::fs::read(&target_file).is_ok_and(|b| b == "nina界Z\n".as_bytes());
         if !saved_ok {
             return false;
         }
@@ -495,7 +536,10 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
                 && frame.cell_text(p.grid, 0, 6) == Some("Z")
         })
     });
-    assert!(ready, "expected saved bytes and both splits displaying `nina界Z`");
+    assert!(
+        ready,
+        "expected saved bytes and both splits displaying `nina界Z`"
+    );
     assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "nina界Z\n");
 
     // Pick the right-hand split placement and click the cell right after wide glyph `界` (local col 6 -> `Z`).
@@ -566,7 +610,7 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     .unwrap_err();
     assert_eq!(bad.flush_index, Some(target_flush));
     assert!(bad.expected.contains("WRONG"));
-    assert!(bad.actual.contains("Z"));
+    assert!(bad.actual.contains('Z'));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -681,7 +725,10 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
             })
         })
     });
-    assert!(saw_modal, "modal prompt must render while metadata replies are held");
+    assert!(
+        saw_modal,
+        "modal prompt must render while metadata replies are held"
+    );
 
     // Answer modal prompt BEFORE releasing held metadata replies.
     session.send_user_action(UserAction::KeyInput {
@@ -850,11 +897,7 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
     assert!(capture_path.is_file());
 
     let replayed = Command::new(&nina_bin)
-        .args([
-            "replay",
-            capture_path.to_str().unwrap(),
-            "--check-rebatch",
-        ])
+        .args(["replay", capture_path.to_str().unwrap(), "--check-rebatch"])
         .env_clear()
         .output()
         .unwrap();
@@ -870,4 +913,3 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-

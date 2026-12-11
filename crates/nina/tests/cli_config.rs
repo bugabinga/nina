@@ -1,3 +1,10 @@
+//! Integration tests for `nina --version` and launch configuration precedence.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration test helpers panic on setup failure"
+)]
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -30,10 +37,17 @@ fn version_reports_installed_version_without_starting_editor_or_creating_config(
         .output()
         .unwrap();
 
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(stdout.trim(), format!("nina {}", nina_core::VERSION));
-    assert!(!xdg.exists(), "--version must not create or rewrite config directories");
+    assert!(
+        !xdg.exists(),
+        "--version must not create or rewrite config directories"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -67,7 +81,10 @@ fn four_value_override_cascade_across_successive_launches() {
     assert!(out1.status.success());
     let s1 = String::from_utf8(out1.stdout).unwrap();
     assert!(s1.contains("columns = 140 [source: cli]"), "{s1}");
-    assert!(s1.contains("nvim-args = [\"--cli-only\"] [source: cli]"), "{s1}");
+    assert!(
+        s1.contains("nvim-args = [\"--cli-only\"] [source: cli]"),
+        "{s1}"
+    );
 
     // 2. Remove CLI -> env wins (and replaces KDL list)
     let out2 = Command::new(nina_bin())
@@ -80,7 +97,10 @@ fn four_value_override_cascade_across_successive_launches() {
     assert!(out2.status.success());
     let s2 = String::from_utf8(out2.stdout).unwrap();
     assert!(s2.contains("columns = 120 [source: env]"), "{s2}");
-    assert!(s2.contains("nvim-args = [\"--env-only\"] [source: env]"), "{s2}");
+    assert!(
+        s2.contains("nvim-args = [\"--env-only\"] [source: env]"),
+        "{s2}"
+    );
 
     // 3. Remove env -> KDL v2 wins
     let out3 = Command::new(nina_bin())
@@ -91,7 +111,10 @@ fn four_value_override_cascade_across_successive_launches() {
     assert!(out3.status.success());
     let s3 = String::from_utf8(out3.stdout).unwrap();
     assert!(
-        s3.contains(&format!("columns = 100 [source: config-file:{}]", cfg_path.display())),
+        s3.contains(&format!(
+            "columns = 100 [source: config-file:{}]",
+            cfg_path.display()
+        )),
         "{s3}"
     );
     assert!(

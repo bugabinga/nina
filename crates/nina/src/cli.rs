@@ -36,8 +36,8 @@ pub enum Command {
 
 /// Parses command-line arguments (excluding `argv[0]`) into a [`Command`].
 ///
-/// Rejects unknown options or missing option values with a [`ConfigError`] whose
-/// `source` is [`ConfigSource::Cli`].
+/// # Errors
+/// Returns [`ConfigError`] (with `origin = ConfigSource::Cli`) for unknown flags or missing values.
 pub fn parse_args<I, S>(args: I) -> Result<Command, ConfigError>
 where
     I: IntoIterator<Item = S>,
@@ -139,7 +139,7 @@ where
                 }
                 return Err(ConfigError {
                     key: other.to_string(),
-                    source: ConfigSource::Cli,
+                    origin: ConfigSource::Cli,
                     value: other.to_string(),
                     reason: format!("unknown CLI argument `{other}`"),
                 });
@@ -161,7 +161,7 @@ fn next_value(items: &[String], index: &mut usize, flag: &str) -> Result<String,
     if *index + 1 >= items.len() {
         return Err(ConfigError {
             key: flag.trim_start_matches('-').to_string(),
-            source: ConfigSource::Cli,
+            origin: ConfigSource::Cli,
             value: String::new(),
             reason: format!("missing value after `{flag}`"),
         });
@@ -217,7 +217,7 @@ fn parse_replay_args(items: &[String]) -> Result<Command, ConfigError> {
             other if other.starts_with('-') => {
                 return Err(ConfigError {
                     key: other.to_string(),
-                    source: ConfigSource::Cli,
+                    origin: ConfigSource::Cli,
                     value: other.to_string(),
                     reason: format!("unknown replay CLI option `{other}`"),
                 });
@@ -226,7 +226,7 @@ fn parse_replay_args(items: &[String]) -> Result<Command, ConfigError> {
                 if trace_path.is_some() {
                     return Err(ConfigError {
                         key: "trace".to_string(),
-                        source: ConfigSource::Cli,
+                        origin: ConfigSource::Cli,
                         value: path.to_string(),
                         reason: "unexpected extra positional trace argument".to_string(),
                     });
@@ -239,7 +239,7 @@ fn parse_replay_args(items: &[String]) -> Result<Command, ConfigError> {
 
     let trace_path = trace_path.ok_or_else(|| ConfigError {
         key: "trace".to_string(),
-        source: ConfigSource::Cli,
+        origin: ConfigSource::Cli,
         value: String::new(),
         reason: "missing trace JSON path after `replay`".to_string(),
     })?;

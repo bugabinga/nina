@@ -16,7 +16,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use kdl::{KdlDocument, KdlValue};
+use miette::Diagnostic;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// Default initial UI width in columns.
 pub const DEFAULT_COLUMNS: u16 = 80;
@@ -130,63 +132,65 @@ impl ResolvedConfig {
 
     /// Formats a deterministic, human-readable summary showing every key, value, and winning source.
     pub fn format_report(&self) -> String {
+        use std::fmt::Write as _;
+
         let mut out = String::new();
         match &self.loaded_config_file {
-            Some(path) => out.push_str(&format!("config-file: {}\n", path.display())),
+            Some(path) => {
+                let _ = writeln!(out, "config-file: {}", path.display());
+            }
             None => out.push_str("config-file: <none>\n"),
         }
-        out.push_str(&format!(
-            "nvim = {} [source: {}]\n",
+        let _ = writeln!(
+            out,
+            "nvim = {} [source: {}]",
             self.nvim.value.as_deref().unwrap_or("<PATH:nvim>"),
             self.nvim.source
-        ));
-        out.push_str(&format!(
-            "nvim-args = {:?} [source: {}]\n",
+        );
+        let _ = writeln!(
+            out,
+            "nvim-args = {:?} [source: {}]",
             self.nvim_args.value, self.nvim_args.source
-        ));
-        out.push_str(&format!(
-            "server = {} [source: {}]\n",
+        );
+        let _ = writeln!(
+            out,
+            "server = {} [source: {}]",
             self.server.value.as_deref().unwrap_or("<none>"),
             self.server.source
-        ));
-        out.push_str(&format!(
-            "columns = {} [source: {}]\n",
+        );
+        let _ = writeln!(
+            out,
+            "columns = {} [source: {}]",
             self.columns.value, self.columns.source
-        ));
-        out.push_str(&format!(
-            "lines = {} [source: {}]\n",
+        );
+        let _ = writeln!(
+            out,
+            "lines = {} [source: {}]",
             self.lines.value, self.lines.source
-        ));
+        );
         out
     }
 }
 
 /// Structured diagnostic returned when any configuration surface contains invalid syntax or values.
 ///
-/// Always identifies the offending `key`, `source`, rejected `value`, and `reason`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Always identifies the offending `key`, `origin`, rejected `value`, and `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Diagnostic)]
+#[error("invalid config key `{key}` from {origin}: rejected value {value:?} ({reason})")]
+#[diagnostic(
+    code(nina::config::invalid),
+    help("check CLI flags, NINA_* environment variables, or KDL v2 config syntax")
+)]
 pub struct ConfigError {
     /// Configuration key or CLI option name involved.
     pub key: String,
     /// Input surface where the invalid value originated.
-    pub source: ConfigSource,
+    pub origin: ConfigSource,
     /// Rejected raw value or offending source snippet.
     pub value: String,
     /// Human-readable explanation of why the value was rejected.
     pub reason: String,
 }
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invalid config key `{}` from {}: rejected value {:?} ({})",
-            self.key, self.source, self.value, self.reason
-        )
-    }
-}
-
-impl std::error::Error for ConfigError {}
 
 /// Raw CLI overrides parsed from command-line arguments.
 ///
@@ -226,6 +230,10 @@ struct Layer {
 /// - The KDL file is read once if present; when `config_path` is explicitly provided via CLI
 ///   or `NINA_CONFIG` and does not exist, an error is returned rather than silently using defaults.
 /// - When no explicit config path is given and `default_config_path` is absent on disk, defaults apply.
+///
+/// # Errors
+/// Returns [`ConfigError`] when any CLI, environment, or KDL v2 setting is invalid, unknown,
+/// duplicated, or fails KDL v2 parsing.
 ///
 /// # Examples
 /// ```
@@ -320,6 +328,10 @@ pub fn resolve_launch_config_from_parts(
 /// 1. `cli.config_path` (must exist; missing file is an error)
 /// 2. `env["NINA_CONFIG"]` (must exist; missing file is an error)
 /// 3. `default_config_path` (optional; missing file is ignored)
+///
+/// # Errors
+/// Returns [`ConfigError`] if an explicit config file is unreadable/missing, `NINA_CONFIG` is
+/// empty, or any setting across CLI, env, or KDL v2 fails validation.
 pub fn resolve_launch_config(
     cli: &CliConfigOverrides,
     env: &BTreeMap<String, String>,
@@ -332,7 +344,7 @@ pub fn resolve_launch_config(
         if raw.trim().is_empty() {
             return Err(ConfigError {
                 key: "config".to_string(),
-                source: ConfigSource::Env,
+                origin: ConfigSource::Env,
                 value: raw.clone(),
                 reason: "NINA_CONFIG must be a non-empty path".to_string(),
             });
@@ -349,7 +361,7 @@ pub fn resolve_launch_config(
             Err(err) => {
                 return Err(ConfigError {
                     key: "config".to_string(),
-                    source,
+                    origin: source,
                     value: path.display().to_string(),
                     reason: format!("failed to read config file: {err}"),
                 });
@@ -380,9 +392,12 @@ pub fn default_user_config_path(env: &BTreeMap<String, String>) -> Option<PathBu
         if let Some(xdg) = env.get("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(xdg).join("nina").join("config.kdl"));
         }
-        env.get("HOME")
-            .filter(|v| !v.is_empty())
-            .map(|home| PathBuf::from(home).join(".config").join("nina").join("config.kdl"))
+        env.get("HOME").filter(|v| !v.is_empty()).map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("nina")
+                .join("config.kdl")
+        })
     }
 }
 
@@ -432,7 +447,7 @@ fn parse_non_empty_string(
     if raw.trim().is_empty() {
         Err(ConfigError {
             key: key.to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: raw.to_string(),
             reason: "must be a non-empty string".to_string(),
         })
@@ -444,14 +459,14 @@ fn parse_non_empty_string(
 fn parse_positive_u16(key: &str, raw: &str, source: &ConfigSource) -> Result<u16, ConfigError> {
     let parsed: u16 = raw.trim().parse().map_err(|_| ConfigError {
         key: key.to_string(),
-        source: source.clone(),
+        origin: source.clone(),
         value: raw.to_string(),
         reason: "expected an integer between 1 and 65535".to_string(),
     })?;
     if parsed == 0 {
         return Err(ConfigError {
             key: key.to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: raw.to_string(),
             reason: "must be at least 1".to_string(),
         });
@@ -494,7 +509,7 @@ fn parse_env_args(raw: &str, source: &ConfigSource) -> Result<Vec<String>, Confi
     if trimmed.starts_with('[') {
         let parsed: Vec<String> = serde_json::from_str(trimmed).map_err(|err| ConfigError {
             key: "nvim-args".to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: raw.to_string(),
             reason: format!("invalid JSON string array for NINA_NVIM_ARGS: {err}"),
         })?;
@@ -537,7 +552,7 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
 fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, ConfigError> {
     let doc = KdlDocument::parse_v2(text).map_err(|err| ConfigError {
         key: "config".to_string(),
-        source: source.clone(),
+        origin: source.clone(),
         value: text.lines().next().unwrap_or("").to_string(),
         reason: format!("KDL v2 parse error: {err}"),
     })?;
@@ -549,40 +564,40 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
         match name {
             "nvim" => {
                 if layer.nvim.is_some() {
-                    return Err(duplicate_key_error(name, source, node.to_string()));
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
                 }
                 let val = expect_single_string_arg(name, node, source)?;
                 layer.nvim = Some(parse_non_empty_string(name, val, source)?);
             }
             "server" => {
                 if layer.server.is_some() {
-                    return Err(duplicate_key_error(name, source, node.to_string()));
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
                 }
                 let val = expect_single_string_arg(name, node, source)?;
                 layer.server = Some(parse_non_empty_string(name, val, source)?);
             }
             "columns" => {
                 if layer.columns.is_some() {
-                    return Err(duplicate_key_error(name, source, node.to_string()));
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
                 }
                 layer.columns = Some(expect_single_positive_u16(name, node, source)?);
             }
             "lines" => {
                 if layer.lines.is_some() {
-                    return Err(duplicate_key_error(name, source, node.to_string()));
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
                 }
                 layer.lines = Some(expect_single_positive_u16(name, node, source)?);
             }
             "nvim-args" => {
                 if layer.nvim_args.is_some() {
-                    return Err(duplicate_key_error(name, source, node.to_string()));
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
                 }
                 layer.nvim_args = Some(parse_kdl_string_list(name, node, source)?);
             }
             other => {
                 return Err(ConfigError {
                     key: other.to_string(),
-                    source: source.clone(),
+                    origin: source.clone(),
                     value: node.to_string().trim().to_string(),
                     reason: format!("unknown configuration key `{other}`"),
                 });
@@ -593,10 +608,10 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
     Ok(layer)
 }
 
-fn duplicate_key_error(key: &str, source: &ConfigSource, raw: String) -> ConfigError {
+fn duplicate_key_error(key: &str, source: &ConfigSource, raw: &str) -> ConfigError {
     ConfigError {
         key: key.to_string(),
-        source: source.clone(),
+        origin: source.clone(),
         value: raw.trim().to_string(),
         reason: format!("duplicate `{key}` entry in KDL config"),
     }
@@ -610,7 +625,7 @@ fn expect_single_string_arg<'a>(
     if node.children().is_some() {
         return Err(ConfigError {
             key: key.to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: node.to_string().trim().to_string(),
             reason: "unexpected child block for scalar key".to_string(),
         });
@@ -619,7 +634,7 @@ fn expect_single_string_arg<'a>(
     if entries.len() != 1 || entries[0].name().is_some() {
         return Err(ConfigError {
             key: key.to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: node.to_string().trim().to_string(),
             reason: "expected exactly one positional string argument".to_string(),
         });
@@ -628,7 +643,7 @@ fn expect_single_string_arg<'a>(
         KdlValue::String(s) => Ok(s.as_str()),
         other => Err(ConfigError {
             key: key.to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: other.to_string(),
             reason: "expected a string value".to_string(),
         }),
@@ -643,7 +658,7 @@ fn expect_single_positive_u16(
     if node.children().is_some() {
         return Err(ConfigError {
             key: key.to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: node.to_string().trim().to_string(),
             reason: "unexpected child block for scalar key".to_string(),
         });
@@ -652,27 +667,29 @@ fn expect_single_positive_u16(
     if entries.len() != 1 || entries[0].name().is_some() {
         return Err(ConfigError {
             key: key.to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: node.to_string().trim().to_string(),
             reason: "expected exactly one positional integer argument".to_string(),
         });
     }
     match entries[0].value() {
         KdlValue::Integer(n) => {
-            if *n < 1 || *n > i128::from(u16::MAX) {
+            if let Ok(val) = u16::try_from(*n)
+                && val >= 1
+            {
+                Ok(val)
+            } else {
                 Err(ConfigError {
                     key: key.to_string(),
-                    source: source.clone(),
+                    origin: source.clone(),
                     value: n.to_string(),
                     reason: "expected an integer between 1 and 65535".to_string(),
                 })
-            } else {
-                Ok(*n as u16)
             }
         }
         other => Err(ConfigError {
             key: key.to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: other.to_string(),
             reason: "expected an integer between 1 and 65535".to_string(),
         }),
@@ -690,7 +707,7 @@ fn parse_kdl_string_list(
     if has_entries && has_children {
         return Err(ConfigError {
             key: key.to_string(),
-            source: source.clone(),
+            origin: source.clone(),
             value: node.to_string().trim().to_string(),
             reason: "use either positional string arguments or `arg` child nodes, not both"
                 .to_string(),
@@ -703,7 +720,7 @@ fn parse_kdl_string_list(
             if entry.name().is_some() {
                 return Err(ConfigError {
                     key: key.to_string(),
-                    source: source.clone(),
+                    origin: source.clone(),
                     value: entry.to_string(),
                     reason: "properties are not allowed in string list".to_string(),
                 });
@@ -713,7 +730,7 @@ fn parse_kdl_string_list(
                 other => {
                     return Err(ConfigError {
                         key: key.to_string(),
-                        source: source.clone(),
+                        origin: source.clone(),
                         value: other.to_string(),
                         reason: "every list element must be a string".to_string(),
                     });
@@ -728,7 +745,7 @@ fn parse_kdl_string_list(
             if child.name().value() != "arg" {
                 return Err(ConfigError {
                     key: key.to_string(),
-                    source: source.clone(),
+                    origin: source.clone(),
                     value: child.to_string().trim().to_string(),
                     reason: "list child nodes must be named `arg`".to_string(),
                 });
@@ -849,7 +866,7 @@ mod tests {
         };
         let r_empty =
             resolve_launch_config_from_parts(&cli_empty, &env, Some((path, kdl))).unwrap();
-        assert!(r_empty.nvim_args.value.is_empty());
+        assert_eq!(r_empty.nvim_args.value, Vec::<String>::new());
         assert_eq!(r_empty.nvim_args.source, ConfigSource::Cli);
     }
 
@@ -866,7 +883,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.key, "columns");
-        assert_eq!(err.source, ConfigSource::Cli);
+        assert_eq!(err.origin, ConfigSource::Cli);
         assert_eq!(err.value, "0");
 
         let mut env = BTreeMap::new();
@@ -874,7 +891,7 @@ mod tests {
         let err = resolve_launch_config_from_parts(&CliConfigOverrides::default(), &env, None)
             .unwrap_err();
         assert_eq!(err.key, "lines");
-        assert_eq!(err.source, ConfigSource::Env);
+        assert_eq!(err.origin, ConfigSource::Env);
         assert_eq!(err.value, "not-a-number");
 
         let err = resolve_launch_config_from_parts(
@@ -884,7 +901,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.key, "unknown-option");
-        assert_eq!(err.source, ConfigSource::ConfigFile(path.to_path_buf()));
+        assert_eq!(err.origin, ConfigSource::ConfigFile(path.to_path_buf()));
         assert!(err.value.contains("unknown-option"));
 
         // KDL v2 rejects bare v1 boolean/invalid syntax cleanly.
@@ -895,7 +912,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.key, "columns");
-        assert_eq!(err.source, ConfigSource::ConfigFile(path.to_path_buf()));
+        assert_eq!(err.origin, ConfigSource::ConfigFile(path.to_path_buf()));
         assert_eq!(err.value, "#true");
     }
 

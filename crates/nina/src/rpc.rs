@@ -13,8 +13,47 @@ use std::time::Duration;
 use nina_core::protocol::{
     BufferEntry, GridLineCell, OptionValue, PopupmenuItem, RedrawEvent, TabEntry,
 };
+use thiserror::Error;
 
 use crate::msgpack::{Value, decode, encode};
+
+/// Typed error returned by [`RpcClient`] operations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RpcError {
+    /// Failed to serialize or write an RPC frame to the transport.
+    #[error("failed to send `{method}`: {detail}")]
+    SendFailed {
+        /// RPC method name.
+        method: String,
+        /// Underlying I/O error message.
+        detail: String,
+    },
+    /// Timed out waiting for the response to a synchronous RPC call.
+    #[error("timed out waiting for `{method}` after {timeout:?}")]
+    Timeout {
+        /// RPC method name.
+        method: String,
+        /// Elapsed timeout duration.
+        timeout: Duration,
+    },
+    /// Transport closed before a response arrived.
+    #[error("transport closed while waiting for `{context}`: {detail}")]
+    TransportClosed {
+        /// Operation or method name in flight.
+        context: String,
+        /// Underlying EOF or I/O error detail.
+        detail: String,
+    },
+    /// Neovim returned an explicit RPC error object.
+    #[error("{message}")]
+    Remote {
+        /// Human-readable error message from Neovim.
+        message: String,
+    },
+    /// Internal synchronization lock was poisoned.
+    #[error("internal RPC lock poisoned: {0}")]
+    LockPoisoned(&'static str),
+}
 
 /// Inbound RPC message delivered asynchronously to the session host.
 #[derive(Debug, Clone)]
@@ -25,8 +64,8 @@ pub enum RpcEvent {
     AsyncResponse {
         /// RPC message ID returned by [`RpcClient::send_request_async`].
         msgid: u64,
-        /// `Ok(result)` or `Err(error_string)`.
-        result: Result<Value, String>,
+        /// `Ok(result)` or typed [`RpcError`].
+        result: Result<Value, RpcError>,
     },
     /// Underlying stream hit EOF or an I/O error.
     TransportClosed {
@@ -35,7 +74,7 @@ pub enum RpcEvent {
     },
 }
 
-type SyncWaiter = mpsc::Sender<Result<Value, String>>;
+type SyncWaiter = mpsc::Sender<Result<Value, RpcError>>;
 
 /// Thread-safe asynchronous MsgPack-RPC client.
 pub struct RpcClient {
@@ -65,12 +104,7 @@ impl RpcClient {
             loop {
                 match decode(&mut buf_reader) {
                     Ok(frame) => {
-                        dispatch_frame(
-                            frame,
-                            &writer_for_reader,
-                            &waiters_for_reader,
-                            &events_tx,
-                        );
+                        dispatch_frame(&frame, &writer_for_reader, &waiters_for_reader, &events_tx);
                     }
                     Err(err) => {
                         let detail = if err.kind() == io::ErrorKind::UnexpectedEof {
@@ -80,7 +114,10 @@ impl RpcClient {
                         };
                         if let Ok(mut map) = waiters_for_reader.lock() {
                             for (_, tx) in map.drain() {
-                                let _ = tx.send(Err(format!("transport closed: {detail}")));
+                                let _ = tx.send(Err(RpcError::TransportClosed {
+                                    context: "rpc call".to_string(),
+                                    detail: detail.clone(),
+                                }));
                             }
                         }
                         let _ = events_tx.send(RpcEvent::TransportClosed { detail });
@@ -100,7 +137,10 @@ impl RpcClient {
     }
 
     /// Sends an RPC request asynchronously; its reply arrives as [`RpcEvent::AsyncResponse`].
-    pub fn send_request_async(&self, method: &str, params: Vec<Value>) -> io::Result<u64> {
+    ///
+    /// # Errors
+    /// Returns [`RpcError::SendFailed`] if encoding or writing the request fails.
+    pub fn send_request_async(&self, method: &str, params: Vec<Value>) -> Result<u64, RpcError> {
         let msgid = self.next_msgid.fetch_add(1, Ordering::Relaxed);
         let msg = Value::Array(vec![
             Value::Uint(0),
@@ -108,35 +148,48 @@ impl RpcClient {
             Value::Str(method.to_string()),
             Value::Array(params),
         ]);
-        self.write_value(&msg)?;
+        self.write_value(&msg).map_err(|err| RpcError::SendFailed {
+            method: method.to_string(),
+            detail: err.to_string(),
+        })?;
         Ok(msgid)
     }
 
     /// Sends an RPC notification (no reply expected).
-    pub fn send_notification(&self, method: &str, params: Vec<Value>) -> io::Result<()> {
+    ///
+    /// # Errors
+    /// Returns [`RpcError::SendFailed`] if writing the notification fails.
+    pub fn send_notification(&self, method: &str, params: Vec<Value>) -> Result<(), RpcError> {
         let msg = Value::Array(vec![
             Value::Uint(2),
             Value::Str(method.to_string()),
             Value::Array(params),
         ]);
-        self.write_value(&msg)
+        self.write_value(&msg).map_err(|err| RpcError::SendFailed {
+            method: method.to_string(),
+            detail: err.to_string(),
+        })
     }
 
     /// Sends an RPC request and waits up to `timeout` for its reply while inbound redraws
     /// continue buffering cleanly in the event queue.
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] if writing fails, the transport closes, the remote returns an error,
+    /// or `timeout` elapses before a reply arrives.
     pub fn call_sync(
         &self,
         method: &str,
         params: Vec<Value>,
         timeout: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RpcError> {
         let msgid = self.next_msgid.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
             let mut map = self
                 .sync_waiters
                 .lock()
-                .map_err(|_| "rpc waiter lock poisoned".to_string())?;
+                .map_err(|_| RpcError::LockPoisoned("sync_waiters"))?;
             map.insert(msgid, tx);
         }
 
@@ -150,7 +203,10 @@ impl RpcClient {
             if let Ok(mut map) = self.sync_waiters.lock() {
                 map.remove(&msgid);
             }
-            return Err(format!("failed to send `{method}`: {err}"));
+            return Err(RpcError::SendFailed {
+                method: method.to_string(),
+                detail: err.to_string(),
+            });
         }
 
         match rx.recv_timeout(timeout) {
@@ -159,11 +215,15 @@ impl RpcClient {
                 if let Ok(mut map) = self.sync_waiters.lock() {
                     map.remove(&msgid);
                 }
-                Err(format!("timed out waiting for `{method}` after {timeout:?}"))
+                Err(RpcError::Timeout {
+                    method: method.to_string(),
+                    timeout,
+                })
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(format!("transport closed while waiting for `{method}`"))
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RpcError::TransportClosed {
+                context: method.to_string(),
+                detail: "reader thread stopped".to_string(),
+            }),
         }
     }
 
@@ -190,7 +250,7 @@ impl RpcClient {
 }
 
 fn dispatch_frame(
-    frame: Value,
+    frame: &Value,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
     sync_waiters: &Arc<Mutex<HashMap<u64, SyncWaiter>>>,
     events_tx: &mpsc::Sender<RpcEvent>,
@@ -211,7 +271,9 @@ fn dispatch_frame(
             let outcome = if matches!(arr[2], Value::Nil) {
                 Ok(arr[3].clone())
             } else {
-                Err(format_rpc_error(&arr[2]))
+                Err(RpcError::Remote {
+                    message: format_rpc_error(&arr[2]),
+                })
             };
             let waiter = sync_waiters
                 .lock()
@@ -300,8 +362,8 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
     match name {
         "grid_resize" => Some(RedrawEvent::GridResize {
             grid: args.first()?.as_u64()?,
-            width: args.get(1)?.as_u64()? as u32,
-            height: args.get(2)?.as_u64()? as u32,
+            width: args.get(1)?.as_u32()?,
+            height: args.get(2)?.as_u32()?,
         }),
         "grid_clear" => Some(RedrawEvent::GridClear {
             grid: args.first()?.as_u64()?,
@@ -311,15 +373,15 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
         }),
         "grid_line" => {
             let grid = args.first()?.as_u64()?;
-            let row = args.get(1)?.as_u64()? as u32;
-            let col_start = args.get(2)?.as_u64()? as u32;
+            let row = args.get(1)?.as_u32()?;
+            let col_start = args.get(2)?.as_u32()?;
             let raw_cells = args.get(3)?.as_array()?;
             let mut cells = Vec::with_capacity(raw_cells.len());
             for cell in raw_cells {
                 let arr = cell.as_array()?;
                 let text = arr.first()?.as_string_lossy()?;
                 let hl_id = arr.get(1).and_then(Value::as_u64);
-                let repeat = arr.get(2).and_then(Value::as_u64).unwrap_or(1) as u32;
+                let repeat = arr.get(2).and_then(Value::as_u32).unwrap_or(1);
                 cells.push(GridLineCell {
                     text,
                     hl_id,
@@ -337,25 +399,25 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
         }
         "grid_scroll" => Some(RedrawEvent::GridScroll {
             grid: args.first()?.as_u64()?,
-            top: args.get(1)?.as_u64()? as u32,
-            bot: args.get(2)?.as_u64()? as u32,
-            left: args.get(3)?.as_u64()? as u32,
-            right: args.get(4)?.as_u64()? as u32,
-            rows: args.get(5)?.as_i64()? as i32,
-            cols: args.get(6).and_then(Value::as_i64).unwrap_or(0) as i32,
+            top: args.get(1)?.as_u32()?,
+            bot: args.get(2)?.as_u32()?,
+            left: args.get(3)?.as_u32()?,
+            right: args.get(4)?.as_u32()?,
+            rows: args.get(5)?.as_i32()?,
+            cols: args.get(6).and_then(Value::as_i32).unwrap_or(0),
         }),
         "grid_cursor_goto" => Some(RedrawEvent::GridCursorGoto {
             grid: args.first()?.as_u64()?,
-            row: args.get(1)?.as_u64()? as u32,
-            col: args.get(2)?.as_u64()? as u32,
+            row: args.get(1)?.as_u32()?,
+            col: args.get(2)?.as_u32()?,
         }),
         "win_pos" => Some(RedrawEvent::WinPos {
             grid: args.first()?.as_u64()?,
             win: args.get(1)?.as_nvim_handle()?,
-            start_row: args.get(2)?.as_u64()? as u32,
-            start_col: args.get(3)?.as_u64()? as u32,
-            width: args.get(4)?.as_u64()? as u32,
-            height: args.get(5)?.as_u64()? as u32,
+            start_row: args.get(2)?.as_u32()?,
+            start_col: args.get(3)?.as_u32()?,
+            width: args.get(4)?.as_u32()?,
+            height: args.get(5)?.as_u32()?,
         }),
         "win_float_pos" => Some(RedrawEvent::WinFloatPos {
             grid: args.first()?.as_u64()?,
@@ -365,10 +427,10 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
             anchor_row: args.get(4)?.as_f64()?,
             anchor_col: args.get(5)?.as_f64()?,
             focusable: args.get(6).and_then(Value::as_bool).unwrap_or(true),
-            zindex: args.get(7).and_then(Value::as_u64).unwrap_or(50) as u32,
-            compindex: args.get(8).and_then(Value::as_u64).map(|v| v as u32),
-            screen_row: args.get(9).and_then(Value::as_u64).map(|v| v as u32),
-            screen_col: args.get(10).and_then(Value::as_u64).map(|v| v as u32),
+            zindex: args.get(7).and_then(Value::as_u32).unwrap_or(50),
+            compindex: args.get(8).and_then(Value::as_u32),
+            screen_row: args.get(9).and_then(Value::as_u32),
+            screen_col: args.get(10).and_then(Value::as_u32),
         }),
         "win_hide" => Some(RedrawEvent::WinHide {
             grid: args.first()?.as_u64()?,
@@ -389,19 +451,19 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
         "win_viewport_margins" => Some(RedrawEvent::WinViewportMargins {
             grid: args.first()?.as_u64()?,
             win: args.get(1)?.as_nvim_handle()?,
-            top: args.get(2)?.as_u64()? as u32,
-            bottom: args.get(3)?.as_u64()? as u32,
-            left: args.get(4)?.as_u64()? as u32,
-            right: args.get(5)?.as_u64()? as u32,
+            top: args.get(2)?.as_u32()?,
+            bottom: args.get(3)?.as_u32()?,
+            left: args.get(4)?.as_u32()?,
+            right: args.get(5)?.as_u32()?,
         }),
         "option_set" => Some(RedrawEvent::OptionSet {
             name: args.first()?.as_string_lossy()?,
             value: value_to_option(args.get(1)?),
         }),
         "default_colors_set" => Some(RedrawEvent::DefaultColorsSet {
-            fg: args.first()?.as_u64()? as u32,
-            bg: args.get(1)?.as_u64()? as u32,
-            sp: args.get(2)?.as_u64()? as u32,
+            fg: args.first()?.as_u32()?,
+            bg: args.get(1)?.as_u32()?,
+            sp: args.get(2)?.as_u32()?,
         }),
         "hl_attr_define" => {
             let id = args.first()?.as_u64()?;
@@ -462,10 +524,22 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
             for item in raw_items {
                 if let Some(arr) = item.as_array() {
                     items.push(PopupmenuItem {
-                        word: arr.first().and_then(Value::as_string_lossy).unwrap_or_default(),
-                        kind: arr.get(1).and_then(Value::as_string_lossy).unwrap_or_default(),
-                        menu: arr.get(2).and_then(Value::as_string_lossy).unwrap_or_default(),
-                        info: arr.get(3).and_then(Value::as_string_lossy).unwrap_or_default(),
+                        word: arr
+                            .first()
+                            .and_then(Value::as_string_lossy)
+                            .unwrap_or_default(),
+                        kind: arr
+                            .get(1)
+                            .and_then(Value::as_string_lossy)
+                            .unwrap_or_default(),
+                        menu: arr
+                            .get(2)
+                            .and_then(Value::as_string_lossy)
+                            .unwrap_or_default(),
+                        info: arr
+                            .get(3)
+                            .and_then(Value::as_string_lossy)
+                            .unwrap_or_default(),
                     });
                 }
             }
@@ -494,7 +568,9 @@ fn value_to_option(v: &Value) -> OptionValue {
     match v {
         Value::Bool(b) => OptionValue::Bool(*b),
         Value::Int(i) => OptionValue::Int(*i),
-        Value::Uint(u) => OptionValue::Int(*u as i64),
+        Value::Uint(u) => {
+            i64::try_from(*u).map_or_else(|_| OptionValue::Other(u.to_string()), OptionValue::Int)
+        }
         Value::Str(s) => OptionValue::String(s.clone()),
         Value::Bin(b) => OptionValue::String(String::from_utf8_lossy(b).into_owned()),
         other => OptionValue::Other(format!("{other:?}")),
