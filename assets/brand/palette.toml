@@ -5,6 +5,8 @@ ink = "#0c0b15"
 fold_base = "#17101c"
 ray_shadow = "#211624"
 petal_incisions = "#412b40"
+# Average of lilac face and engraved shadow in the optical-size drawings.
+petal_halftone = "#876981"
 ray_engraving = "#c6a9c2"
 fold_deep = "#2b1d30"
 fold_plum = "#633954"
