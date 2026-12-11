@@ -116,7 +116,7 @@ def sync [repo: string, head: string, candidate: record] {
     let lookup = (^gh api --method GET $'repos/($repo)/labels/automation%3Arelease' | complete)
     if $lookup.exit_code != 0 {
         if not ($lookup.stderr | str contains 'HTTP 404') { error make {msg: $lookup.stderr} }
-        api $repo labels POST {name: 'automation:release', color: '5319e7'} | ignore
+        api $repo labels POST {name: 'automation:release', color: 'C59AFF'} | ignore
     }
     let labels = (api $repo $'issues/($updated.number)/labels' POST {labels: ['automation:release']})
     if 'automation:release' not-in ($labels | get name) { error make {msg: 'GitHub did not add automation:release.'} }
