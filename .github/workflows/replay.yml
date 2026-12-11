@@ -1,0 +1,21 @@
+name: Text-only replay evidence
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  text-grid-probe:
+    name: Research text-grid replay (not native Nina)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db
+      - name: Test replay checker
+        run: mise run test:replay
+      - name: Check canonical replay fixture
+        if: success() || failure()
+        run: mise run replay
