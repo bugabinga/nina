@@ -48,13 +48,14 @@ See the link:docs/branding.adoc[brand guide] for output paths, updating the READ
 
 === Inspect release notes locally
 
-`mise run release:record preview event.json` prints the release entry for a PR event, or indicates that the change is internal.
-Without a filename, it reads `GITHUB_EVENT_PATH`.
-
 `mise run release:preview --repo bugabinga/nina` prints a draft from local history and Git notes without fetching or publishing anything.
 Missing notes appear as unclassified commits.
 The default range starts after the initial handoff at version `0.0.0` and ends at `HEAD`.
 Use `--head REV` for a different endpoint; set `--baseline SHA` (a full first-parent commit SHA) and `--base-version VERSION` together to change the starting point.
+
+`mise run release:record preview --pr <NUMBER>` fetches a PR read-only via `gh` and prints its release entry without posting a GitHub status.
+Pass `--repo OWNER/REPO` or set `GH_REPO` if `gh` cannot infer the repository.
+To test a saved GitHub `pull_request` webhook payload file offline, run `mise run release:record preview <EVENT_JSON>` (or omit the path to read `GITHUB_EVENT_PATH`).
 
 === Tasks that write to GitHub
 

@@ -2,7 +2,7 @@
 #MISE description="Test release classification and merge capture"
 
 use std/assert
-use ../release/record.nu [classify capture preview-live]
+use ../release/record.nu [classify capture preview-live preview-pr]
 use ../../scripts/release-entry.nu public-entry
 
 def event [kind = 'fix'] {
@@ -111,6 +111,14 @@ def --wrapped main [...args: string] {
         let states = (open --raw $log)
         assert ($states | str contains 'failure nina/release-classification')
         assert (not ($states | str contains 'success nina/release-classification'))
+
+        '' | save --force $log
+        let readonly_entry = (preview-pr 12 'owner/nina')
+        assert equal $readonly_entry '- Fix \*unsafe\* &lt;tag&gt; ([#12](https://github.com/owner/nina/pull/12))'
+        assert equal (open --raw $log) ''
+        let draft_pr = ($root | path join draft.json)
+        $fix.pull_request | upsert draft true | to json --raw | save $draft_pr
+        with-env {LIVE_PR: $draft_pr} { rejects { preview-pr 12 'owner/nina' } }
     }
     print 'release-record tests passed'
 }
