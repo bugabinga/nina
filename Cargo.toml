@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nina-core",
+    "crates/nina",
+]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/bugabinga/nina"
+rust-version = "1.95"
+
+[workspace.dependencies]
+kdl = { version = "6.7.1", default-features = false, features = ["span"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
