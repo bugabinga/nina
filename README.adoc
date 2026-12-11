@@ -2,9 +2,12 @@
 
 == For Neovim users
 
-Nina is a GPU-rendered GUI for Neovim in development for Linux, macOS and Windows.
-The goal is to use your existing Neovim configuration in a native window: Neovim handles editing; Nina draws the workspace.
-Nina targets Neovim 0.13 or later with ui2 enabled.
+Nina is my personal, experimental Neovim GUI.
+I want to recognize a tab by the splits I left open, not by its number.
+And when I have three buffers called `init.lua`, I want the part of the path that tells them apart to catch my eye.
+Those are the kinds of UI choices I’m trying out in Nina.
+
+The target is Neovim 0.13 or later with ui2 enabled, on Linux, macOS and Windows.
 
 There is no installable release yet.
 Visit the https://bugabinga.github.io/nina/[project website] for project status.
