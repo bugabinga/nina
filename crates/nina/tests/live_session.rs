@@ -123,18 +123,19 @@ fn start_headless_server(dir: &Path, init_lua: Option<&Path>) -> (ServerGuard, P
         .env_remove("NVIM_LISTEN_ADDRESS")
         .env_remove("VIMINIT");
 
-    let mut child = cmd.spawn().expect("spawn headless nvim server");
+    let mut guard = ServerGuard {
+        child: cmd.spawn().expect("spawn headless nvim server"),
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if sock.exists() {
-            return (ServerGuard { child }, sock);
+            return (guard, sock);
         }
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = guard.child.try_wait().unwrap() {
             panic!("headless nvim exited early with {status}");
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    let _ = child.kill();
     panic!("timed out waiting for server socket {}", sock.display());
 }
 

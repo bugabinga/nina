@@ -439,7 +439,7 @@ impl PresentedFrame {
             .values()
             .filter(|p| !p.floating)
             .collect();
-        tiled.sort_by(|a, b| b.grid.cmp(&a.grid));
+        tiled.sort_by_key(|a| std::cmp::Reverse(a.grid));
 
         for placement in tiled {
             if let Some(hit) = self.hit_in_placement(placement, screen_col, screen_row) {

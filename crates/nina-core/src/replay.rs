@@ -1226,4 +1226,43 @@ mod tests {
         assert_eq!(run.steps[5].lifecycle, SessionLifecycleKind::Disconnected);
         assert_eq!(run.steps[7].lifecycle, SessionLifecycleKind::Starting);
     }
+
+    #[test]
+    fn unsupported_version_refuses_and_marks_attach_detach_only() {
+        let capture = Capture {
+            schema_version: CAPTURE_SCHEMA_VERSION,
+            nina_version: crate::VERSION.to_string(),
+            nvim_version: Some(NvimVersion::new(0, 12, 9, false)),
+            config_identity: "old-nvim".to_string(),
+            fixture_provenance: "unit:unsupported-version".to_string(),
+            launch_mode: LaunchMode::Attach {
+                endpoint: "/tmp/old.sock".into(),
+            },
+            initial_columns: 80,
+            initial_lines: 24,
+            emit_initial_attach: false,
+            inputs: vec![CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::EligibilityChecked {
+                    version: NvimVersion::new(0, 12, 9, false),
+                    ui2: crate::protocol::Ui2ProbeStatus::Unverifiable {
+                        reason: "skipped".into(),
+                    },
+                },
+            }],
+        };
+
+        let run = replay_capture(&capture);
+        assert_eq!(run.final_lifecycle, SessionLifecycleKind::Refused);
+        assert!(!run.final_frame.editable);
+        assert_eq!(
+            run.all_effects,
+            vec![CoreEffect::RefuseAndClose {
+                reason: crate::protocol::RefusalReason::UnsupportedVersion {
+                    observed: NvimVersion::new(0, 12, 9, false),
+                    minimum: "0.13.0".into(),
+                },
+                detach_only: true,
+            }]
+        );
+    }
 }
