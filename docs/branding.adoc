@@ -1,0 +1,42 @@
+= Using Nina’s marks
+
+image::../assets/brand/docs/seal.svg[Burning Tip,48,48]
+
+Burning Tip is the emblem; Notch is the lettering; Imprint places the name over the rose.
+The three seal drawings are siblings, not shrinking copies of the large engraving.
+Choose by the size the reader sees, not the pixel density of the screen.
+
+== Build once, use where needed
+
+`mise run brand:build` needs only the pinned Nushell and writes themed SVGs and their resolved palette under `assets/brand/generated/{light,dark}/`.
+`mise run brand:kit` adds the deliverables below and prints the path to the GitHub banner.
+The kit needs librsvg’s `rsvg-convert` on `PATH`; the normal SVG build does not.
+Neither task publishes anything.
+
+[cols="1,3",options="header"]
+|===
+|Surface |Artwork and placement
+|README |`assets/brand/docs/imprint.svg` carries its own dark background so the name stays readable on either GitHub theme.
+|Contributor docs |Use `assets/brand/docs/seal.svg` at 48 px; leave the reading area clear.
+|Landing page |`generated/site/index.html` selects Imprint for the reader’s color scheme and links a padded-for-tabs small seal as its favicon.
+|GitHub and website previews |`generated/site/brand/social-card.png` is an opaque 1280 × 640 card with the emblem and wordmark inside the downloaded template’s 80 px guides.
+|Desktop identity, when packaged |`generated/desktop/{light,dark}/nina-<size>.png` provides transparent 16–1024 px raster candidates for launcher, dock and app switcher; choose the optical source for the intended logical size when preparing high-density icons.
+|About and offline Help, when implemented |Use the matching themed `burning-tip.svg` beside the version in About and `burning-tip-small.svg` in the manual header; bundle files locally, never fetch them at runtime.
+|===
+
+Paths beginning with `generated/` are relative to `assets/brand/`.
+Native `.icns` and `.ico` bundles, package metadata and OS integration belong to packaging, not this kit.
+Do not put the logo in editor grids, tabline or statusline.
+
+== Change or publish artwork
+
+Edit the drawings, palette or composition under `assets/brand/`, then run `mise run brand:kit --sync-docs` and commit the two GitHub-facing SVGs if they changed.
+A plain kit build checks those copies rather than silently updating them.
+The social card has no external font or template dependency; `social-card.svg.in` arranges the existing emblem and wordmark.
+Upload the PNG in GitHub repository settings under *Social preview*.
+Website link previews use the same PNG via Open Graph after the site is deployed.
+
+The site source lives in `site/index.html.in`.
+To stage Pages, run `mise run brand:stage-pages -- /path/to/gh-pages-worktree` against a clean checkout of this repository’s `gh-pages` branch.
+Review the diff, commit and publish through the normal Git workflow.
+Staging updates only the landing page and its assets; it does not replace other content such as a future `help/` directory.

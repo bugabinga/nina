@@ -1,5 +1,7 @@
 # Contributing to Nina
 
+<img src="assets/brand/docs/seal.svg" width="48" height="48" alt="">
+
 Use GitHub issue forms for bugs, regressions and feature requests.
 Send security reports [privately](SECURITY.md).
 

@@ -2,5 +2,5 @@
 nushell = "0.117.0"
 
 [tasks.test]
-description = "Run all release and replay tests"
+description = "Run all project tests"
 depends = ["test:*"]

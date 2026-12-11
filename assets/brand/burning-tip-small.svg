@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="-100 -100 200 200" width="48" height="48">
+  <title>Nina · Burning Tip, small</title>
+  <defs>
+    <radialGradient id="rose-to-tips" gradientUnits="userSpaceOnUse" cx="-2" cy="2" r="66" fx="-3" fy="3">
+      <stop stop-color="#17101c"/>
+      <stop offset=".22" stop-color="#482b46"/>
+      <stop offset=".48" stop-color="#876981"/>
+      <stop offset=".62" stop-color="#633954"/>
+      <stop offset=".80" stop-color="#482b46"/>
+      <stop offset="1" stop-color="#211624"/>
+    </radialGradient>
+    <radialGradient id="heated-tip" gradientUnits="userSpaceOnUse" cx="50" cy="-48" r="60">
+      <stop stop-color="#ffe07b"/>
+      <stop offset=".36" stop-color="#e5ac3c"/>
+      <stop offset=".78" stop-color="#d89931" stop-opacity=".2"/>
+      <stop offset="1" stop-color="#d89931" stop-opacity="0"/>
+    </radialGradient>
+    <path id="optical-seal" d="M-14.8-40 C-10 -47 -4.3 -54.4 0 -68.4 C3.5 -56 10.7 -46.8 14.8 -40 Q15.8 -38.5 17.8 -38.7 C27 -39 31 -43 38 -50 Q38 -46 36 -42 C45 -45 51 -55 60 -57 C54 -50 56 -41 47 -33 Q51 -34 54 -38 C52 -29 42 -25 38.7 -17.8 Q38.4 -16.1 40 -14.8 C47 -10 54.4 -4.3 68.4 0.2 C56 3.5 46.8 10.7 40 14.8 Q38.5 15.8 38.7 17.8 C40.3 26.2 41.5 35.4 48.6 48.1 C37.1 42.1 25.5 40.7 17.8 38.7 Q16.1 38.4 14.8 40 C10 47 4.3 54.4 -0.4 69.4 C-3.5 56 -10.7 46.8 -14.8 40 Q-15.8 38.5 -17.8 38.7 C-26.2 40.3 -35.4 41.5 -48.6 48.9 C-42.1 37.1 -40.7 25.5 -38.7 17.8 Q-38.4 16.1 -40 14.8 C-47 10 -54.4 4.3 -68.4 0 C-56 -3.5 -46.8 -10.7 -40 -14.8 Q-38.5 -15.8 -38.7 -17.8 C-40.3 -26.2 -41.5 -35.4 -48.9 -48.5 C-37.1 -42.1 -25.5 -40.7 -17.8 -38.7 Q-16.1 -38.4 -14.8 -40Z"/>
+  </defs>
+  <use xlink:href="#optical-seal" fill="url(#rose-to-tips)" stroke="#876981" stroke-width="2.8" stroke-linejoin="miter" stroke-miterlimit="5"/>
+  <use xlink:href="#optical-seal" fill="url(#heated-tip)" stroke="url(#heated-tip)" stroke-width="2.8" stroke-linejoin="miter" stroke-miterlimit="5"/>
+</svg>

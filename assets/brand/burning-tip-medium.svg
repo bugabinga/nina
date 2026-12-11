@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="-100 -100 200 200" width="192" height="192">
+  <title>Nina · Burning Tip, medium</title>
+  <path id="optical-seal" fill="url(#rose-to-tips)" stroke="#876981" stroke-width="1" stroke-linejoin="miter" stroke-miterlimit="5" d="M-14.8-40 C-10 -47 -4.3 -54.4 -0.4 -67.3 Q0 -68.4 0.4 -67.3 C3.5 -56 10.7 -46.8 14.8 -40 Q15.8 -38.5 17.8 -38.7 C26.2 -40.3 35.4 -41.5 42.6 -42.7 Q43.6 -43.2 43.1 -42.1 C42.1 -37.1 40.7 -25.5 38.7 -17.8 Q38.4 -16.1 40 -14.8 C47 -10 54.4 -4.3 67.3 -0.2 Q68.4 0.2 67.3 0.6 C56 3.5 46.8 10.7 40 14.8 Q38.5 15.8 38.7 17.8 C40.3 26.2 41.5 35.4 48.2 47 Q48.6 48.1 47.6 47.6 C37.1 42.1 25.5 40.7 17.8 38.7 Q16.1 38.4 14.8 40 C10 47 4.3 54.4 0 68.3 Q-0.4 69.4 -0.8 68.3 C-3.5 56 -10.7 46.8 -14.8 40 Q-15.8 38.5 -17.8 38.7 C-26.2 40.3 -35.4 41.5 -47.5 48.4 Q-48.6 48.9 -48.1 47.8 C-42.1 37.1 -40.7 25.5 -38.7 17.8 Q-38.4 16.1 -40 14.8 C-47 10 -54.4 4.3 -67.3 0.4 Q-68.4 0 -67.3 -0.4 C-56 -3.5 -46.8 -10.7 -40 -14.8 Q-38.5 -15.8 -38.7 -17.8 C-40.3 -26.2 -41.5 -35.4 -48.4 -47.4 Q-48.9 -48.5 -47.9 -48 C-37.1 -42.1 -25.5 -40.7 -17.8 -38.7 Q-16.1 -38.4 -14.8 -40Z"/>
+  <defs>
+    <radialGradient id="rose-to-tips" gradientUnits="userSpaceOnUse" cx="-2" cy="2" r="66">
+      <stop stop-color="#2b1d30"/><stop offset=".22" stop-color="#482b46"/>
+      <stop offset=".48" stop-color="#876981"/><stop offset=".62" stop-color="#633954"/>
+      <stop offset=".80" stop-color="#482b46"/><stop offset="1" stop-color="#2b1d30"/>
+    </radialGradient>
+    <linearGradient id="firelight" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="54" y2="-54">
+      <stop stop-color="#e1ac55"/><stop offset=".40" stop-color="#e5ac3c"/>
+      <stop offset=".67" stop-color="#edba36"/><stop offset=".88" stop-color="#f8d164"/>
+      <stop offset="1" stop-color="#ffe07b"/>
+    </linearGradient>
+    <linearGradient id="petal-face" gradientUnits="userSpaceOnUse" x1="-19" y1="-24" x2="8" y2="-42">
+      <stop stop-color="#633954"/><stop offset=".36" stop-color="#876981"/>
+      <stop offset=".72" stop-color="#b495b4"/><stop offset="1" stop-color="#876981"/>
+    </linearGradient>
+    <radialGradient id="cupped-rose" cx="45%" cy="47%" r="58%">
+      <stop stop-color="#633954"/><stop offset=".38" stop-color="#633954"/>
+      <stop offset=".62" stop-color="#876981"/><stop offset=".83" stop-color="#876981"/>
+      <stop offset="1" stop-color="#633954"/>
+    </radialGradient>
+    <path id="outer-petal" fill="url(#petal-face)" d="M-14-23 C-12-30-13-37-6-39 Q2-42 16-40 C12-32 6-31-1-29 Q-9-27-14-23Z"/>
+  </defs>
+  <g id="six-folds">
+    <!-- Three opposite pairs hug the bright faces of the octagon; NE belongs to fire, SW to shadow. -->
+    <use xlink:href="#outer-petal"/><use xlink:href="#outer-petal" transform="rotate(180)"/>
+    <use xlink:href="#outer-petal" transform="rotate(90)"/><use xlink:href="#outer-petal" transform="rotate(270)"/>
+    <use xlink:href="#outer-petal" transform="rotate(135)"/><use xlink:href="#outer-petal" transform="rotate(315)"/>
+  </g>
+  <path id="rose-heart" fill="url(#cupped-rose)" d="M-20-18 C-10-28 4-29 16-23 C28-17 31-4 26 9 C23 22 9 29-5 27 C-18 25-28 15-28 2 C-28-6-25-13-20-18Z"/>
+  <path id="heart-fold" fill="#482b46" d="M-23 13 C-28 1-20-15-6-21 Q7-27 19-17 C5-21-9-13-14-2 Q-19 9-12 18 Q-20 15-23 8Z M25-3 C28 10 18 23 5 26 Q-4 28-12 23 C1 25 14 15 16 6 Q19-3 13-12 Q23-8 24 6Z"/>
+  <path id="optical-fire" fill="url(#firelight)" d="M-1.6-2 C3.8-4.9 6.1 2.2 2.4 4.8 C-1.5 8-8.2 4.3-9.6-.6 C-13.9-14.3-1.6-21.1 12.8-20.6 C22.1-22.3 26.4-29.8 23.2-34.4 Q19.5-38.4 14.7-35.2 Q19.7-39.4 21.3-45.5 Q21.9-40 25.7-42.5 Q31-46.3 34.6-53 Q34.1-47.4 31.7-43.4 C37.8-44.8 42.6-51.2 45.6-60.2 C47.6-54.9 45.5-49.7 41.6-45.6 C50-47.3 52-57.5 63.5-60.1 C54.5-55.6 56.9-44.1 46.5-36.5 Q54-37.3 58.9-45.2 C59.7-35.8 53.1-31.3 48.4-28.3 Q53.2-28.3 56.4-31 Q54.1-25.3 49-23 Q44.6-21.1 41.7-15.6 Q39.3-20.6 33.6-22.8 Q38.6-26.2 40.1-31.9 Q33.3-31.5 28.5-25.8 C23.1-18.9 17.8-17.5 10.6-17.5 C-1.2-17.2-11.4-10.3-8.3-1.4 C-6.5 4-1.7 6.7 1.5 3.8 Q5.4-.7-1.6-2Z M-.9-3.5 C2.7-7.9 10.1-4.2 9.1 3.9 C8.2 12.3 2.1 17.3-7.3 20.2 C4 14.5 8.6 7.3 7.9 1 C7.4-4.5 3.6-6.1-.9-3.5Z M25 0 C27.4 17.2 8.6 30.6-10.7 24 C7.1 27.1 21.3 15.3 25 0Z"/>
+</svg>

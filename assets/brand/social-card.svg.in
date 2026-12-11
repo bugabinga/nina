@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <title>Nina · repository social preview</title>
+  <!-- Keep visible artwork inside the template's 80 px inset, not just its centre crop. -->
+  <rect width="1280" height="640" fill="CARD_SURFACE"/>
+  <svg x="20" y="8" width="624" height="624" viewBox="SEAL_VIEWPORT"><!-- seal --></svg>
+  <svg x="622" y="208" width="552" height="219" viewBox="WORD_VIEWPORT"><!-- lettering --></svg>
+</svg>
