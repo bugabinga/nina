@@ -1,4 +1,7 @@
-use release-entry.nu public-entry
+#!/usr/bin/env -S nu --no-config-file
+#MISE description="Classify a PR or capture its reviewed merge record"
+
+use ../../scripts/release-entry.nu public-entry
 
 const NOTES = 'refs/notes/nina-release'
 const CONTEXT = 'nina/release-classification'

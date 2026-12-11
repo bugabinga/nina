@@ -1,26 +1,6 @@
 [tools]
 nushell = "0.117.0"
 
-[tasks.replay]
-run = "nu --no-config-file scripts/check-replay.nu"
-
-[tasks."release:record"]
-run = "nu --no-config-file scripts/release-record.nu"
-
-[tasks."release:preview"]
-run = "nu --no-config-file scripts/release-preview.nu"
-
-[tasks."release:labels"]
-run = "nu --no-config-file scripts/release-labels.nu"
-
-[tasks."test:replay"]
-run = "nu --no-config-file tests/check-replay.nu"
-
-[tasks."test:record"]
-run = "nu --no-config-file tests/release-record.nu"
-
-[tasks."test:preview"]
-run = "nu --no-config-file tests/release-preview.nu"
-
 [tasks.test]
-depends = ["test:record", "test:preview", "test:replay"]
+description = "Run all release and replay tests"
+depends = ["test:*"]

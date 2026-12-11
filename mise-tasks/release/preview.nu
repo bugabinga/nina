@@ -1,4 +1,7 @@
-use release-entry.nu public-entry
+#!/usr/bin/env -S nu --no-config-file
+#MISE description="Render release notes; pass --sync to update the draft PR"
+
+use ../../scripts/release-entry.nu public-entry
 
 const NOTES = 'refs/notes/nina-release'
 const BRANCH = 'automation/nina-release-preview'

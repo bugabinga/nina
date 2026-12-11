@@ -1,6 +1,9 @@
+#!/usr/bin/env -S nu --no-config-file
+#MISE description="Test replay diagnostics against valid and damaged fixtures"
+
 def main [] {
-    let root = ($env.FILE_PWD | path join '..' | path expand)
-    let checker = ($root | path join 'scripts' 'check-replay.nu')
+    let root = ($env.FILE_PWD | path join '../..' | path expand)
+    let checker = ($env.FILE_PWD | path join '../replay.nu' | path expand)
     let fixture = ($root | path join '.system' 'research' 'NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling' 'assets' 'split-wide-grid.json')
     let temp = (mktemp -d | str trim)
     let failure = (try {

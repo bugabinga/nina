@@ -1,6 +1,9 @@
+#!/usr/bin/env -S nu --no-config-file
+#MISE description="Test release classification and merge capture"
+
 use std/assert
-use ../scripts/release-record.nu [classify capture preview-live]
-use ../scripts/release-entry.nu public-entry
+use ../release/record.nu [classify capture preview-live]
+use ../../scripts/release-entry.nu public-entry
 
 def event [kind = 'fix'] {
     {action: closed, repository: {full_name: 'owner/nina'}, pull_request: {
