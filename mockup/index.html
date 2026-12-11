@@ -1,0 +1,1238 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Neovim 3D UI lab</title>
+<meta name="claude:search" content="A Neovim GUI frontend mockup split into a canvas-rendered target UI and a developer helper panel. Tabs sit in a sidebar as cards with live or remembered miniature pictures of their windows, built only from Nvim UI protocol events (ui2 assumed). A fake Nvim emits the events while you type vim keys or click tabs and buffers. Resembles a GUI prototype with built-in devtools.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: two worlds: TARGET (the product, free to experiment) and HELPER (devtools, looks irrelevant)
+   IDEA: a GUI with its devtools docked beside it, never overlapping
+   PICTURE: the target canvas: tab sidebar with window miniatures + grids
+   COLOUR/TYPE: target colours come only from Nvim (default_colors_set, hl_attr_define); helper is plain system UI
+   LAYOUT: target | helper panel; inspector overlay is a separate canvas, pointer-events none */
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden;background:#000}
+*{scrollbar-width:thin;scrollbar-color:transparent transparent}*:hover{scrollbar-color:#444 transparent}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+#app{display:grid;grid-template-columns:minmax(0,1fr) min(400px,36vw);grid-template-rows:minmax(0,1fr);height:100%}
+</style></head><body>
+<!-- ================= TARGET UI (only what the real GUI would render) ================= -->
+<style>
+#target{position:relative;overflow:hidden;outline:none}
+#target canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+#overlay,#fx{pointer-events:none}
+</style>
+<div id="app">
+<div id="target" tabindex="0" aria-label="Neovim target UI"><canvas id="gpu"></canvas><canvas id="fx" style="display:none"></canvas><canvas id="overlay"></canvas></div>
+
+<!-- ================= HELPER (devtools for understanding; never touches the target) ================= -->
+<style>
+#helper{display:flex;flex-direction:column;min-height:0;border-left:1px solid #333;background:#161616;color:#ccc;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace}
+#helper header{padding:8px 10px;border-bottom:1px solid #333;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+#helper button{min-height:30px;background:#222;color:#ccc;border:1px solid #3a3a3a;border-radius:4px;font:inherit;cursor:pointer;padding:0 10px}
+#helper button[aria-pressed=true]{border-color:#8af;color:#8af}
+#helper input{background:#222;color:#ccc;border:1px solid #3a3a3a;border-radius:4px;font:inherit}
+#helper select{background:#222;color:#ccc;border:1px solid #3a3a3a;border-radius:4px;font:inherit}#helper code{color:#8af}
+#helper .keys{padding:8px 10px;border-bottom:1px solid #333;color:#888}#helper .keys b{color:#ddd;font-weight:600}
+#events{overflow:auto;padding:6px 10px;flex:1;min-height:0;scrollbar-gutter:stable}
+#events p{margin:0 0 6px;white-space:pre-wrap;word-break:break-all;color:#999}#events b{color:#ddd}#events .api{color:#e0b050}
+@media(max-width:700px){#app{grid-template-columns:1fr}#helper{display:none}}
+</style>
+<aside id="helper">
+  <header><strong>helper</strong><button id="insp" aria-pressed="false">inspector</button><button id="clr">clear log</button><button id="worst" aria-pressed="false">worst-case data</button><select id="scheme" style="min-height:30px;background:#222;color:#ccc;border:1px solid #3a3a3a;border-radius:4px;font:inherit"><option>dark</option><option>light</option><option>gruvboxish</option></select></header>
+  <div class="keys">ui2 targets: messages → <select id="tdef"><option>cmd</option><option>msg</option></select> · progress → <select id="tprog"><option value="">(default)</option><option>msg</option><option>cmd</option></select> <code id="tjson"></code><br>'cmdheight' <select id="ch"><option>0</option><option>1</option></select> · 'messagesopt' timeout <input id="mto" type="number" value="4000" step="500" min="0" style="width:6em"> ms · maxheight <input id="mmh" type="number" value="50" min="10" max="100" step="10" style="width:4.5em"> %<br>font scale: win <input class="sc" data-r="win" type="range" min="0.7" max="1.6" step="0.05" value="1" style="width:5em;vertical-align:middle"><span id="sv-win">1</span> · cmd <input class="sc" data-r="cmd" type="range" min="0.7" max="1.6" step="0.05" value="1.15" style="width:5em;vertical-align:middle"><span id="sv-cmd">1.15</span> · dialog <input class="sc" data-r="dialog" type="range" min="0.7" max="1.6" step="0.05" value="1.1" style="width:5em;vertical-align:middle"><span id="sv-dialog">1.1</span> · msg <input class="sc" data-r="msg" type="range" min="0.7" max="1.6" step="0.05" value="0.9" style="width:5em;vertical-align:middle"><span id="sv-msg">0.9</span> · pager <input class="sc" data-r="pager" type="range" min="0.7" max="1.6" step="0.05" value="0.95" style="width:5em;vertical-align:middle"><span id="sv-pager">0.95</span> · pum <input class="sc" data-r="pum" type="range" min="0.7" max="1.6" step="0.05" value="1" style="width:5em;vertical-align:middle"><span id="sv-pum">1</span><br>shaders: <label><input type="checkbox" class="fxc" data-k="trail" checked> cursor trail</label> <label><input type="checkbox" class="fxc" data-k="focus" checked> focus dim</label> <label><input type="checkbox" class="fxc" data-k="mode" checked> mode tint</label> <label><input type="checkbox" class="fxc" data-k="elev" checked> elevation</label> <label><input type="checkbox" class="fxc" data-k="scroll" checked> scroll fade</label> <label><input type="checkbox" class="fxc" data-k="busy" checked> busy shimmer</label> <label><input type="checkbox" class="fxc" data-k="ripple" checked> bell ripple</label> <label><input type="checkbox" class="fxc" data-k="glow" checked> change glow</label> <label><input type="checkbox" class="fxc" data-k="type" checked> typing ghost</label> debounce <input id="tdeb" type="number" value="300" step="50" min="100" style="width:5em"> ms<br>scroll input: <code id="wheeldiag">–</code> · render: <b id="fpsdiag">–</b> (while animating) · OS reduced motion: <b id="rmo"></b> · motion (GUI config) <select id="motion"><option value="auto">auto: OS limits decorative only</option><option value="full">full</option><option value="reduced">reduced: interactive only</option><option value="none">none</option></select><br>move <b>hjkl G gg PageUp/Down</b>, wheel / click in windows, <b>Tab</b> next window (tab 3 = long file, h-split) · <b>gt gT</b><br>insert <b>i a</b>: type · <b>Ctrl+Space</b> completion (↑↓ Enter) · <b>(</b> signature · normal <b>K</b> hover · <b>]d</b> diagnostic · <b>x ~</b> edit (change glow) · <b>z=</b> list dialog (digits, PageDown, Enter/Esc)<br><b>:set laststatus=3 · :set winbar=%f · :set title · :set mouse= · :set guifont=X:h18 · :set linespace=4 · :set belloff= </b>(then Esc) · <b>:make</b> (busy) · <b>:Detach</b> (external, fake)<br>try <b>:foo :w :echo hi :Progress</b> (msg/cmd) · <b>:confirm</b> (dialog) · <b>:ls :hi</b> (expanded cmd, next key closes) · <b>g&lt;</b> / <b>:messages</b> (enter pager: <b>j k gg G</b>, close <b>q</b>) · <b>:t</b>+Tab (pum)<br>
+  <span style="color:#e0b050">yellow</span> = API call GUI → nvim · white = redraw event nvim → GUI</div>
+  <div id="events"></div>
+</aside>
+</div>
+<script>
+{
+// ================= PROTOCOL STATE (Nvim 0.13: linegrid + multigrid + ext_tabline + ext_popupmenu; ui2 owns msg/cmdline) =================
+const UI={extraAsked:{},vp:{},margins:{},ext:{},scrollA:{},prevRows:{},ghosts:{},opts:{},mouse:true,busy:false,title:'',groups:{},attrs:{0:{}},defFg:0xd4d4d4,defBg:0x16181d,tab:null,pum:null,grids:{},wins:{},floats:{},cursor:null,modes:[],modeIdx:0,
+  tabGrids:{},batch:null}; // tabGrids: tab -> Set(grid), INFERRED (protocol has no window->tab mapping)
+const G=id=>UI.grids[id]??=({w:0,h:0,rows:[]});
+const blank=()=>[' ',0];
+const H={
+  default_colors_set(fg,bg){UI.defFg=fg;UI.defBg=bg},
+  hl_attr_define(id,rgb){UI.attrs[id]=rgb},
+  hl_group_set(name,id){UI.groups[name]=id},
+  mode_info_set(en,modes){UI.modes=modes},
+  mode_change(name,idx){UI.modeIdx=idx;UI.modeName=name},
+  tabline_update(curtab,tabs,curbuf,bufs){UI.batch.tabChanged=UI.tab?.curtab!==curtab;UI.batch.prevTab=UI.tab?.curtab;UI.tab={curtab,tabs,curbuf,bufs}},
+  grid_resize(g,w,h){const x=G(g);x.rows=Array.from({length:h},(_,r)=>Array.from({length:w},(_,c)=>x.rows[r]?.[c]||blank()));x.w=w;x.h=h},
+  grid_clear(g){const x=G(g);x.rows=x.rows.map(r=>r.map(blank))},
+  grid_destroy(g){delete UI.margins[g];delete UI.ext[g];delete UI.grids[g];delete UI.floats[g];delete UI.wins[g];for(const s of Object.values(UI.tabGrids))s.delete(+g)},
+  grid_line(g,row,col,cells){const r=G(g).rows[row];if(!r)return;let hl=0,c=col;const track=(UI.wins[g]||UI.ext[g])&&!UI.batch.scrolled.has(g+':'+row);
+    for(const [t,h,rep=1] of cells){if(h!=null)hl=h;for(let i=0;i<rep;i++){if(track&&r[c]&&r[c][0]!==t&&(t!==' '||r[c][0]!==' '))UI.batch.changed.push([+g,row,c]);r[c++]=[t,hl]}}},
+  grid_cursor_goto(g,row,col){UI.cursor={g:+g,row,col};if(UI.wins[g])UI.lastWinCursor={g:+g,row,col}},
+  win_pos(g,win,row,col,w,h){UI.wins[g]={win,row,col,w,h,hidden:false};UI.batch.shown.add(+g);
+    const gr=UI.grids[g];if(gr&&gr.h!==h+1&&UI.extraAsked[g]!==w+'x'+h){UI.extraAsked[g]=w+'x'+h;queueMicrotask(()=>Fake.api.nvim_ui_try_resize_grid(+g,w,h+1))}}, // 1 extra row for pixel scrolling
+  win_float_pos(g,win,anchor,ag,ar,ac,mouse,zindex,compindex,srow,scol){UI.floats[g]={win,srow,scol,zindex,compindex,hidden:false,anchor,ag,ar,ac}},
+  win_viewport(g,win,top,bot,curline,curcol,count,delta){UI.vp[g]={top,bot,curline,curcol,count};const s=SS[g];
+    if(s&&s.waiting){s.waiting=false;s.top=top;return} // our own pixel scroll: already animated by the renderer
+    if(s){s.top=top;s.pos=s.target=top*LH}
+    if(delta&&UI.grids[g]&&IANIM_MS){UI.scrollA[g]={d:delta,t0:performance.now()};kick()}},
+  win_viewport_margins(g,win,t,b,l,r){UI.margins[g]={t,b,l,r}},
+  win_external_pos(g,win){UI.ext[g]={win};delete UI.wins[g]},
+  grid_scroll(g,top,bot,left,right,rows){const x=UI.grids[g];if(!x)return;const ex=rows>0?[bot-rows,bot]:[top,top-rows];for(let r=ex[0];r<ex[1];r++)UI.batch.scrolled.add(g+':'+r); // exposed rows: new content, not a change
+    if(rows>0){for(let r=top;r<bot-rows;r++)for(let c=left;c<right;c++)x.rows[r][c]=x.rows[r+rows][c]}
+    else{for(let r=bot-1;r>=top-rows;r--)for(let c=left;c<right;c++)x.rows[r][c]=x.rows[r+rows][c]}},
+  busy_start(){UI.busy=true;kick()},busy_stop(){UI.busy=false},
+  bell(){pulse('bell');FX.ripple={x:CUR.x+CW/2,y:CUR.y+LH/2,t:performance.now()}},visual_bell(){pulse('vbell')},
+  set_title(t){UI.title=t},
+  mouse_on(){UI.mouse=true},mouse_off(){UI.mouse=false},
+  option_set(name,val){UI.opts[name]=val;if(name==='guifont'){const m=String(val).match(/:h(\d+(?:\.\d+)?)/);if(m){GUI_PX=+m[1];queueResize()}}else if(name==='linespace'){LS=+val||0;queueResize()}},
+  win_hide(g){if(UI.wins[g])UI.wins[g].hidden=true;if(UI.floats[g])UI.floats[g].hidden=true;UI.batch.hidden.add(+g)},
+  win_close(g){const f=UI.floats[g];if(f&&!UI2ROLE[f.zindex]&&UI.grids[g]){UI.ghosts[g]={rows:UI.grids[g].rows.map(r=>r.slice()),f:{...f},m:UI.margins[g]};animTo('f'+g,0)}delete UI.ext[g];delete UI.floats[g];delete UI.wins[g];for(const s of Object.values(UI.tabGrids))s.delete(+g)},
+  popupmenu_show(items,selected,row,col,grid){UI.pum={items,selected,row,col,grid}},
+  popupmenu_select(s){if(UI.pum)UI.pum.selected=s},
+  popupmenu_hide(){UI.pum=null},
+  flush(){inferTabs();syncUI2();syncFloats();typingTrack();noteChanges();if(!UI.pum)PUMG.open=false;drawTarget();drawOverlay()}
+};
+// heuristic: grids hidden in the batch that changed curtab belonged to the previous tab; grids positioned belong to curtab
+function inferTabs(){const b=UI.batch,t=UI.tab?.curtab;if(t==null)return;
+  if(b.tabChanged&&b.prevTab!=null&&b.hidden.size){const s=UI.tabGrids[b.prevTab]??=new Set();b.hidden.forEach(g=>s.add(g))}
+  if(b.shown.size){for(const [k,s] of Object.entries(UI.tabGrids))if(+k!==t)b.shown.forEach(g=>s.delete(g));const s=UI.tabGrids[t]??=new Set();b.shown.forEach(g=>s.add(g))}
+  for(const k of Object.keys(UI.tabGrids))if(!UI.tab.tabs.some(x=>x.tab===+k))delete UI.tabGrids[k]}
+function redraw(updates){Helper.log(updates);snapshotForScroll(updates);UI.batch={hidden:new Set(),shown:new Set(),tabChanged:false,changed:[],scrolled:new Set(),curBefore:UI.cursor&&{...UI.cursor}};
+  for(const [name,...calls] of updates){const f=H[name];if(f)for(const a of calls)f(...a)}}
+
+// ================= TARGET RENDERER (Canvas2D stand-in for the GPU renderer — this is what we experiment on) =================
+const tgt=document.getElementById('target'),cv=document.getElementById('gpu'),ctx=cv.getContext('2d');
+let BASE_PX=15,LH=Math.round(BASE_PX*1.45),FONT=`${BASE_PX}px "JetBrains Mono", ui-monospace, monospace`;const SMALL=`12px "JetBrains Mono", ui-monospace, monospace`;
+const SBW=260; // sidebar width (renderer-owned space; Nvim's grid area starts right of it)
+let CW=9,DPR=1,W=0,Hpx=0,GX=SBW;
+const hex=n=>'#'+(n>>>0).toString(16).padStart(6,'0');
+const rgba=(n,a)=>`rgba(${n>>16&255},${n>>8&255},${n&255},${a})`;
+const fgOf=a=>a.foreground!=null?a.foreground:UI.defFg;
+function sizeCanvas(c){c.width=Math.round(W*DPR);c.height=Math.round(Hpx*DPR);c.getContext('2d').setTransform(DPR,0,0,DPR,0,0)}
+function metrics(){DPR=devicePixelRatio||1;const r=tgt.getBoundingClientRect();W=r.width;Hpx=r.height;
+  sizeCanvas(cv);sizeCanvas(ov);ctx.font=FONT;CW=ctx.measureText('M').width;GX=SBW;
+  return {cols:Math.max(20,Math.floor((W-GX)/CW)),rows:Math.max(6,Math.floor(Hpx/LH))}}
+// per-role font scale (multigrid: a UI may use a different font size per grid). Windows scale changes cols/rows → nvim_ui_try_resize.
+const SC={win:1,cmd:1.15,dialog:1.1,msg:.9,pager:.95,pum:1};
+let LS=0,GUI_PX=15; // 'linespace' and 'guifont' :h size via option_set
+function setBase(px){BASE_PX=px;LH=Math.round(px*1.45)+LS;FONT=`${px}px "JetBrains Mono", ui-monospace, monospace`}
+function withScale(s,fn){const save=[CW,LH,FONT],px=BASE_PX*s;FONT=`${px}px "JetBrains Mono", ui-monospace, monospace`;LH=Math.round(px*1.45)+LS;ctx.font=FONT;CW=ctx.measureText('M').width;
+  try{return fn()}finally{[CW,LH,FONT]=save}}
+function rr(c,x,y,w,h,r){c.beginPath();c.roundRect(x,y,w,h,r)}
+function drawCells(x,y,cells,curCol,shape,ghost){
+  ctx.textBaseline='middle';
+  cells.forEach(([t,hl],i)=>{const a=UI.attrs[hl]||{},px=x+i*CW,gh=ghost&&ghost.get(i);if(gh){ctx.save();ctx.globalAlpha=gh.a;ctx.translate(0,gh.dy)}
+    if(a.background!=null){ctx.fillStyle=hex(a.background);ctx.fillRect(px,y,CW+.5,LH)}
+    if(t&&t!==' '){ctx.font=(a.italic?'italic ':'')+(a.bold?'700 ':'')+FONT;ctx.fillStyle=hex(fgOf(a));const wide=cells[i+1]?.[0]==='';
+      if(wide){const gw=ctx.measureText(t).width;ctx.fillText(t,px+Math.max(0,(2*CW-gw)/2),y+LH/2+1)}else ctx.fillText(t,px,y+LH/2+1)}if(gh)ctx.restore()});
+  if(curCol>=0){const px=x+curCol*CW;ctx.fillStyle=hex(UI.defFg);
+    if(shape==='vertical')ctx.fillRect(px,y+2,2,LH-4);
+    else{ctx.fillRect(px,y,CW,LH);const ch=cells[curCol]?.[0];if(ch&&ch!==' '){ctx.font=FONT;ctx.fillStyle=hex(UI.defBg);ctx.fillText(ch,px,y+LH/2+1)}}}
+}
+function drawGrid(g,ox,oy,shape){const x=UI.grids[g];if(!x)return;
+  x.rows.forEach((r,ri)=>drawCells(ox,oy+ri*LH,r,UI.cursor&&UI.cursor.g===+g&&UI.cursor.row===ri?UI.cursor.col:-1,shape))}
+// miniature of a tab from its (possibly stale) grids at their last win_pos
+function drawMini(tab,x,y,w,h){const gs=[...(UI.tabGrids[tab]||[])].filter(g=>UI.grids[g]&&UI.wins[g]);
+  if(!gs.length)return; // never visited: no grids exist yet -> neutral empty box (same size, no layout jump)
+  const C=Math.max(...gs.map(g=>UI.wins[g].col+UI.wins[g].w)),R=Math.max(...gs.map(g=>UI.wins[g].row+UI.wins[g].h));
+  const cw=w/C,ch=Math.min(h/R,cw*LH/CW);
+  for(const g of gs){const p=UI.wins[g],grid=UI.grids[g],gx=x+p.col*cw,gy=y+p.row*ch;
+    ctx.fillStyle=rgba(UI.defFg,.04);ctx.fillRect(gx,gy,p.w*cw-1,p.h*ch-1);
+    grid.rows.forEach((row,ri)=>{if(ri>=p.h)return;let run=-1,col=0;
+      row.forEach(([t,hl],ci)=>{if(t!==' '&&run<0){run=ci;col=fgOf(UI.attrs[hl]||{})}
+        if((t===' '||ci===row.length-1)&&run>=0){ctx.fillStyle=rgba(col,.55);ctx.fillRect(gx+run*cw,gy+ri*ch+ch*.25,(ci-run+(t!==' '))*cw,Math.max(1,ch*.5));run=-1}})})}}
+const hits=[];
+// two-level label: basename + dir; segments that tell same-basename peers apart are emphasised (stable: dir always shown)
+function distinguishing(name,all){
+  // URI-like names (term://, oil://, fugitive://) are not paths: scheme as dir, rest opaque
+  const uri=name.match(/^([a-z][\w+.-]*):\/\/(.*)$/i);if(uri)return {base:uri[2].replace(/\/+$/,'')||uri[2],segs:[uri[1]+':'],mark:new Set(),uri:true};
+  const segs=name.replace(/\/+$/,'').split('/'),base=segs.pop(),mark=new Set();
+  if(!segs.length&&all.some(o=>o!==name&&o.split('/').pop()===base)){segs.push('.');mark.add(0)} // root-level file with peers
+  for(const o of all){if(o===name)continue;const os=o.split('/');if(os.pop()!==base)continue;
+    for(let i=1;i<=Math.max(segs.length,os.length);i++){const a=segs[segs.length-i],b=os[os.length-i];if(a!==b){if(a!=null)mark.add(segs.length-i);break}}}
+  return {base,segs,mark}}
+// colour helpers: built-in groups via hl_group_set; ladder = fg mixed toward bg, with a minimum contrast per level
+const grp=n=>UI.attrs[UI.groups[n]]||{};
+const ch=(n,s)=>n>>s&255;
+const mix=(f,b,a)=>(Math.round(ch(f,16)*a+ch(b,16)*(1-a))<<16)|(Math.round(ch(f,8)*a+ch(b,8)*(1-a))<<8)|Math.round(ch(f,0)*a+ch(b,0)*(1-a));
+const lum=n=>{const l=v=>{v/=255;return v<=.03928?v/12.92:((v+.055)/1.055)**2.4};return .2126*l(ch(n,16))+.7152*l(ch(n,8))+.0722*l(ch(n,0))};
+const contrast=(a,b)=>{const x=lum(a),y=lum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)};
+const MINC={base:4.5,uniq:3,rest:1.8};
+const fillBg=()=>grp('TabLineFill').background??mix(UI.defFg,UI.defBg,.03);
+function lad(level,on){const g=on?grp('TabLineSel'):grp('TabLine'),f=g.foreground??UI.defFg,b=g.background??(on?mix(UI.defFg,fillBg(),.09):fillBg());
+  let a=EMPH[level][on?1:0],c=mix(f,b,a);while(contrast(c,b)<MINC[level]&&a<1){a=Math.min(1,a+.04);c=mix(f,b,a)}return hex(c)}
+// emphasis ladder (alpha of default fg). Row "on" lifts every level.
+const EMPH={base:[.72,1],uniq:[.5,.72],rest:[.24,.4]};
+function drawLabel(name,all,x,y,maxW,on,dirOnNewLine){const L=k=>EMPH[k][on?1:0];
+  const {base,segs,mark}=distinguishing(name,all);ctx.textBaseline='middle';
+  ctx.font=(on?'700 ':'')+'13px "JetBrains Mono", monospace';ctx.fillStyle=lad('base',on);
+  let shown=base;const lim=dirOnNewLine?maxW:maxW*0.62;
+  if(ctx.measureText(shown).width>lim){const dot=base.lastIndexOf('.'),ext=dot>0&&base.length-dot<=6?base.slice(dot):'',stem=base.slice(0,base.length-ext.length),chars=[...stem];
+    let k=chars.length;while(k>2&&ctx.measureText(chars.slice(0,Math.ceil(k/2)).join('')+'…'+chars.slice(chars.length-Math.floor(k/2)).join('')+ext).width>lim)k--;
+    shown=chars.slice(0,Math.ceil(k/2)).join('')+'…'+chars.slice(chars.length-Math.floor(k/2)).join('')+ext}
+  ctx.fillText(shown,x,y);const bw=ctx.measureText(shown).width;
+  if(!segs.length)return;let dx=dirOnNewLine?x:x+bw+8,dy=dirOnNewLine?y+16:y,room=maxW-(dx-x);
+  ctx.font=SMALL;const w=t=>ctx.measureText(t).width;
+  // drop leading unmarked segments until it fits; keep every marked one
+  let parts=segs.map((t,i)=>({t:t.endsWith(':')?t:t+'/',m:mark.has(i)}));
+  const total=()=>parts.reduce((a,p)=>a+w(p.t),0);
+  while(total()>room&&parts.some((p,i)=>!p.m&&p.t!=='…/')){const i=parts.findIndex(p=>!p.m&&p.t!=='…/');parts.splice(i,1,{t:'…/',m:false});
+    parts=parts.filter((p,i,a)=>!(p.t==='…/'&&a[i-1]?.t==='…/'))}
+  for(const p of parts){ctx.font=SMALL;ctx.fillStyle=lad(p.m?'uniq':'rest',on);ctx.fillText(p.t,dx,dy);dx+=ctx.measureText(p.t).width}}
+let sbScroll=0,sbContent=0;
+function drawSidebar(){hits.length=0;if(!UI.tab)return;
+  ctx.fillStyle=hex(fillBg());ctx.fillRect(0,0,SBW,Hpx);ctx.fillStyle=hex(mix(UI.defFg,fillBg(),.08));ctx.fillRect(SBW-1,0,1,Hpx);
+  ctx.save();ctx.beginPath();ctx.rect(0,0,SBW-1,Hpx);ctx.clip();ctx.translate(0,-sbScroll);
+  const pad=12,cw=SBW-pad*2,mh=Math.round(cw*0.45);let y=pad+30;
+  if(UI.title){ctx.font='600 12px "JetBrains Mono", monospace';ctx.textBaseline='middle';ctx.fillStyle=lad('base',false);let tt=UI.title;while(ctx.measureText(tt).width>cw&&tt.length>3)tt=tt.slice(0,-2)+'…';ctx.fillText(tt,pad+2,pad+10)} // set_title
+  const allNames=[...new Set([...UI.tab.bufs.map(b=>b.name),...UI.tab.tabs.map(t=>t.name)])];
+  ctx.font=SMALL;const TNW=ctx.measureText('00').width,BNW=ctx.measureText('0000').width,GAP=8;
+  const num=(n,xr,yy,on)=>{ctx.font=SMALL;ctx.textAlign='right';ctx.textBaseline='middle';ctx.fillStyle=lad('rest',on);ctx.fillText(String(n),xr,yy);ctx.textAlign='left'};
+  UI.tab.tabs.forEach((t,ti)=>{const on=t.tab===UI.tab.curtab,h=mh+40;
+    if(on){ctx.fillStyle=hex(grp('TabLineSel').background??mix(UI.defFg,fillBg(),.09));rr(ctx,pad-4,y-4,cw+8,h+8,10);ctx.fill()}
+    ctx.fillStyle=rgba(UI.defBg,1);rr(ctx,pad,y,cw,mh,6);ctx.fill();
+    ctx.save();rr(ctx,pad,y,cw,mh,6);ctx.clip();drawMini(t.tab,pad+6,y+6,cw-12,mh-12);ctx.restore();
+    num(ti+1,pad+2+TNW,y+mh+14,on);drawLabel(t.name,allNames,pad+2+TNW+GAP,y+mh+14,cw-4-TNW-GAP,on,true);
+    hits.push({x:pad,y:y-sbScroll,w:cw,h,act:()=>Fake.api.nvim_set_current_tabpage(t.tab)});y+=h+16});
+  y+=6;ctx.font=SMALL;ctx.fillStyle=lad('rest',false);ctx.fillText('buffers',pad+2,y);y+=18;
+  for(const b of UI.tab.bufs){const on=b.buffer===UI.tab.curbuf;if(on){ctx.fillStyle=hex(grp('TabLineSel').background??mix(UI.defFg,fillBg(),.09));rr(ctx,pad-4,y-11,cw+8,22,6);ctx.fill()}num(b.buffer,pad+2+BNW,y,on);drawLabel(b.name,allNames,pad+2+BNW+GAP,y,cw-4-BNW-GAP,on,false);
+    hits.push({x:pad,y:y-10-sbScroll,w:cw,h:20,act:()=>Fake.api.nvim_set_current_buf(b.buffer)});y+=22}
+  sbContent=y+pad;ctx.restore();
+  if(sbContent>Hpx){const th=Math.max(24,Hpx*Hpx/sbContent),ty=sbScroll/(sbContent-Hpx)*(Hpx-th);ctx.fillStyle=rgba(UI.defFg,.15);rr(ctx,SBW-6,ty+2,3,th-4,2);ctx.fill()}}
+tgt.addEventListener('wheel',e=>{const r=tgt.getBoundingClientRect();if(e.clientX-r.left>SBW)return;e.preventDefault();
+  sbScroll=Math.max(0,Math.min(sbContent-Hpx,sbScroll+e.deltaY));if(sbContent<=Hpx)sbScroll=0;drawTarget();drawOverlay()},{passive:false});
+// ---- ui2 windows: identified by zindex (ui2.lua: zindex = 201 - i for cmd, dialog, msg, pager) — implementation detail, not a contract ----
+const UI2ROLE={200:'cmd',199:'dialog',198:'msg',197:'pager'};
+// motion policy (future GUI config): INTERACTIVE motion = directly user-driven (scroll glide, rubber band, cursor);
+// DECORATIVE motion = popups growing, trail, ripple, shimmer, glow. 'auto' follows the OS only for decorative motion.
+const OS_REDUCED=matchMedia('(prefers-reduced-motion: reduce)').matches;let MOTION='auto';
+let ANIM_MS=OS_REDUCED?0:190,IANIM_MS=190; // ANIM_MS = decorative, IANIM_MS = interactive
+const A={},lastGrid={},lastRects={};let cmdOrigin=null,raf=0;
+function animTo(k,v){const now=performance.now(),a=A[k]??={from:0,to:0,t0:0};if(a.to===v)return;a.from=animVal(k,now);a.to=v;a.t0=now;kick()}
+function animVal(k,now=performance.now()){const a=A[k];if(!a)return 0;const t=ANIM_MS?Math.min(1,(now-a.t0)/ANIM_MS):1;return a.from+(a.to-a.from)*(1-Math.pow(1-t,3))}
+let lastFrame=0,fpsEma=0;function kick(){if(!raf)raf=requestAnimationFrame(()=>{raf=0;{const n=performance.now(),d=n-lastFrame;lastFrame=n;if(d<500){fpsEma=fpsEma?fpsEma*.85+(1000/d)*.15:1000/d;const el=document.getElementById('fpsdiag');if(el)el.textContent=Math.round(fpsEma)+' fps'}}drawTarget();drawOverlay();const now=performance.now();if(Object.values(A).some(a=>now-a.t0<ANIM_MS))kick()})}
+const roleGrid=r=>{for(const [g,f] of Object.entries(UI.floats))if(UI2ROLE[f.zindex]===r)return +g;return null};
+function syncUI2(){
+  for(const r of ['cmd','dialog','msg','pager']){const g=roleGrid(r);let vis=g!=null&&!UI.floats[g].hidden;
+    if(r==='cmd'&&vis&&!UI.modeName?.startsWith('cmdline')&&UI.grids[g].rows.every(row=>row.every(c=>c[0]===' '||c[0]==='')))vis=false; /* renderer choice: idle blank cmd window (cmdheight>=1) stays hidden */
+    if(g!=null)lastGrid[r]=g;
+    if(r==='cmd'&&vis&&A.cmd?.to!==1){const c=UI.lastWinCursor,p=c&&UI.wins[c.g];cmdOrigin=p?{x:GX+(p.col+c.col)*CW,y:(p.row+c.row)*LH}:null}
+    animTo(r,vis?1:0)}
+  animTo('pum',UI.pum&&UI.pum.items.length?1:0);if(UI.pum)lastGrid.pumData=UI.pum}
+const lerp=(a,b,t)=>a+(b-a)*t;
+const contentCols=x=>Math.max(1,...x.rows.map(r=>{let i=r.length;while(i>0&&(r[i-1][0]===' '||r[i-1][0]===''))i--;return i}));
+function panelBg(){return hex(grp('Pmenu').background??mix(UI.defFg,UI.defBg,.08))}
+function drawBoxCells(g,x,y,start,ncols,shape){const grid=UI.grids[g];if(!grid)return;
+  grid.rows.forEach((r,ri)=>{const cur=UI.cursor&&UI.cursor.g===g&&UI.cursor.row===ri?UI.cursor.col-start:-1;
+    drawCells(x,y+ri*LH,r.slice(start,start+ncols),cur>=0&&cur<ncols?cur:-1,shape)})}
+function shadow(x,y,w,h,r,a){ctx.fillStyle=`rgba(0,0,0,${a})`;rr(ctx,x+2,y+5,w,h,r);ctx.fill()}
+function drawUI2(shape){
+  const areaW=W-GX;let t,cmdBox=null;
+  // ---- pager: right sidebar, slides in/out ----
+  withScale(SC.pager,()=>{
+  t=animVal('pager');if(t>.001&&UI.grids[lastGrid.pager]){const g=lastGrid.pager,pw=Math.min(620,areaW*.55),x=W-pw*t,focused=UI.cursor?.g===g;
+    ctx.save();ctx.globalAlpha=Math.min(1,t*1.5);ctx.fillStyle='rgba(0,0,0,.25)';ctx.fillRect(x-10,0,10,Hpx);ctx.fillStyle=panelBg();ctx.fillRect(x,0,pw,Hpx);if(focused){ctx.fillStyle=hex(grp('TabLineSel').background??mix(UI.defFg,UI.defBg,.3));ctx.fillRect(x,0,3,Hpx)}else ctx.globalAlpha*=.85;
+    ctx.beginPath();ctx.rect(x,0,pw,Hpx);ctx.clip();if(focused){ctx.fillStyle=hex(mix(UI.defFg,grp('Pmenu').background??UI.defBg,.07));ctx.fillRect(x,14+UI.cursor.row*LH,pw,LH)}drawBoxCells(g,x+14,14,0,Math.floor((pw-28)/CW),shape);ctx.restore();lastRects.pager={x,y:0,w:pw,h:Hpx,g}}else delete lastRects.pager;
+  });
+  // ---- msg: notification toast, top right, slides + fades ----
+  withScale(SC.msg,()=>{
+  t=animVal('msg');if(t>.001&&UI.grids[lastGrid.msg]){const g=lastGrid.msg,grid=UI.grids[g],right=lastRects.pager?lastRects.pager.x:W,w=Math.min((contentCols(grid)+3)*CW,520,right-GX-32),h=grid.h*LH+20,x=right-16-w+(1-t)*48,y=16; // never under the pager
+    ctx.save();ctx.globalAlpha=t;shadow(x,y,w,h,10,.3);ctx.fillStyle=panelBg();rr(ctx,x,y,w,h,10);ctx.fill();ctx.clip();drawBoxCells(g,x+CW*1.5,y+10,0,Math.floor((w-CW*3)/CW),shape);ctx.restore();lastRects.msg={x,y,w,h,g}}else delete lastRects.msg;
+  });
+  // ---- dialog: centered, scales up from center ----
+  withScale(SC.dialog,()=>{
+  t=animVal('dialog');if(t>.001&&UI.grids[lastGrid.dialog]){const g=lastGrid.dialog,grid=UI.grids[g],fw=Math.min((contentCols(grid)+3)*CW,areaW-20),fh=grid.h*LH+28,
+    s=.92+.08*t,w=fw*s,h=fh*s,x=GX+(areaW-w)/2,y=(Hpx-h)/2;
+    ctx.save();ctx.globalAlpha=t;ctx.fillStyle=`rgba(0,0,0,${.25*t})`;ctx.fillRect(GX,0,areaW,Hpx);shadow(x,y,w,h,12,.35);ctx.fillStyle=panelBg();rr(ctx,x,y,w,h,12);ctx.fill();ctx.clip();
+    ctx.translate(x,y);ctx.scale(s,s);drawBoxCells(g,CW*2,14,0,Math.floor((fw-CW*4)/CW),shape);ctx.restore();lastRects.dialog={x,y,w,h,g}}else delete lastRects.dialog;
+  });
+  // ---- cmd: at the cursor line, horizontally centered, grows out of the cursor cell ----
+  withScale(SC.cmd,()=>{
+  t=animVal('cmd');cmdBox=null;
+  if(t>.001&&UI.grids[lastGrid.cmd]){const g=lastGrid.cmd,grid=UI.grids[g],bw=Math.min(84*CW,areaW-48),bh0=grid.h*LH+14,bh=(A.cmdh&&t>=.999?(animTo('cmdh',bh0),animVal('cmdh')):(A.cmdh={from:bh0,to:bh0,t0:0},bh0)),
+    o=cmdOrigin||{x:GX+areaW/2,y:Hpx/2},fx=GX+(areaW-bw)/2,fy=Math.max(8,Math.min(Hpx-bh-8,o.y-7));
+    const x=lerp(o.x,fx,t),y=lerp(o.y,fy,t),w=lerp(CW,bw,t),h=lerp(LH,bh,t),pumOpen=animVal('pum')>.001&&lastGrid.pumData?.grid===-1;
+    const ncols=Math.floor((bw-24)/CW),cc=UI.cursor?.g===g?UI.cursor.col:0,start=Math.max(0,cc-ncols+1);
+    ctx.save();ctx.globalAlpha=Math.min(1,t*1.4);shadow(x,y,w,h,10,.35);ctx.fillStyle=panelBg();rr(ctx,x,y,w,h,pumOpen?[10,10,10,0]:10);ctx.fill();ctx.clip();
+    drawBoxCells(g,fx+12,fy+7,start,ncols,shape);ctx.restore();cmdBox={x:fx,y:fy,w:bw,h:bh,start,t,cw:CW};lastRects.cmd={x,y,w,h,g}}else delete lastRects.cmd;
+  });
+  // ---- popupmenu: grows out of its anchor; merged into the cmd box when anchored to the cmdline (grid -1) ----
+  withScale(SC.pum,()=>{
+  t=animVal('pum');const p=lastGrid.pumData;
+  if(t>.001&&p&&p.items.length&&p.grid!==-1){drawInsertPum(p,t);return}
+  if(t>.001&&p&&p.items.length){ctx.font=FONT;const pm=grp('Pmenu'),ps=grp('PmenuSel'),pw=Math.max(...p.items.map(i=>ctx.measureText(i[0]).width))+28,ph=p.items.length*LH+8;
+    let ax,ay,merged=false;
+    if(p.grid===-1&&cmdBox){ax=Math.max(cmdBox.x,cmdBox.x+12+(p.col-cmdBox.start)*cmdBox.cw-14);ay=cmdBox.y+cmdBox.h;merged=true}
+    else{const win=UI.wins[p.grid]||UI.floats[p.grid];const r=(win?.row??win?.srow??0)+p.row,c=(win?.col??win?.scol??0)+p.col;ax=GX+c*CW-14;ay=(r+1)*LH}
+    const h=ph*t;ctx.save();if(!merged)shadow(ax,ay,pw,h,8,.3);ctx.fillStyle=merged?panelBg():hex(pm.background??mix(UI.defFg,UI.defBg,.08));
+    rr(ctx,ax,ay-(merged?1:0),pw,h+(merged?1:0),merged?[0,0,10,10]:8);ctx.fill();ctx.clip();
+    p.items.forEach(([word],i)=>{const iy=ay+4+i*LH;if(i===p.selected){ctx.fillStyle=hex(ps.background??mix(UI.defFg,UI.defBg,.18));rr(ctx,ax+4,iy,pw-8,LH,5);ctx.fill()}
+      ctx.fillStyle=hex((i===p.selected?ps.foreground:pm.foreground)??UI.defFg);ctx.textBaseline='middle';ctx.fillText(word,ax+14,iy+LH/2+1)});
+    ctx.restore();lastRects.pum={x:ax,y:ay,w:pw,h,g:p.grid}}else delete lastRects.pum;
+  });
+}
+
+// ================= windows, grid 1, floats, external windows, cursor, global state =================
+const CUR={x:0,y:0,fx:0,fy:0,tx:null,ty:null,t0:0};let CUR_MS=IANIM_MS?85:0;
+const EXTPOS={};let drag=null;
+function pulse(k){A[k]={from:1,to:0,t0:performance.now()};kick()}
+let resizeQueued=false;
+function queueResize(){if(resizeQueued)return;resizeQueued=true;setTimeout(()=>{resizeQueued=false;setBase(GUI_PX*SC.win);uiResize()},0)}
+function winOrigin(g){const p=UI.wins[g];if(p&&!p.hidden)return {x:GX+p.col*CW,y:p.row*LH,p};const e=UI.ext[g];if(e)return {x:e.x,y:e.y+EXT_BAR,p:{w:UI.grids[g]?.w||0,h:UI.grids[g]?.h||0}};return null}
+const EXT_BAR=26;
+function snapshotForScroll(updates){for(const [name,...calls] of updates)if(name==='win_viewport')for(const a of calls)if(a[7]&&UI.grids[a[0]])UI.prevRows[a[0]]=UI.grids[a[0]].rows.map(r=>r.slice())}
+// ---- typing animation (decorative): freshly typed cells are ghosted; after a pause they take their colour in a quick sweep, in typing order ----
+// detection uses protocol data only: in insert mode, the cursor advanced on the same row of the same grid and that row changed
+const TYPE={debounce:300};let RUN=null;
+function typingTrack(){const b=UI.batch.curBefore,a=UI.cursor,now=performance.now();
+  if(!FX.on.type||!ANIM_MS){RUN=null;return}
+  if(RUN&&UI.batch.scrolled.size){RUN=null;return} // content moved under us: drop quietly
+  if(!UI.modeName?.startsWith('insert')){if(RUN&&!RUN.s0)RUN.s0=now;return}
+  if(!b||!a||!UI.wins[a.g])return;
+  if(b.g!==a.g||b.row!==a.row){if(RUN&&!RUN.s0)RUN.s0=now;return} // new line / other window: let the current run settle
+  const rowChanged=UI.batch.changed.some(c=>c[0]===a.g&&c[1]===a.row);if(!rowChanged)return;
+  const k=a.col-b.col;if(!k)return;
+  if(!RUN||RUN.s0||RUN.g!==a.g||RUN.row!==a.row)RUN={g:a.g,row:a.row,cells:[],n:0,t:now,s0:0};
+  if(k>0){for(const c of RUN.cells)if(c.c>=b.col)c.c+=k;for(let c=b.col;c<a.col;c++)RUN.cells.push({c,i:RUN.n++})}
+  else{RUN.cells=RUN.cells.filter(c=>c.c<a.col||c.c>=b.col);for(const c of RUN.cells)if(c.c>=b.col)c.c+=k}
+  RUN.t=now;kick()}
+const GHOST_A=.38;
+function ghostRow(g,r){if(!RUN||RUN.g!==+g||RUN.row!==r||!RUN.cells.length)return null;const now=performance.now();
+  if(!RUN.s0&&now-RUN.t>TYPE.debounce)RUN.s0=now;
+  const n=Math.max(1,RUN.n),D=Math.max(110,Math.min(300,80+n*14)),w=.35,m=new Map();let done=true;
+  for(const c of RUN.cells){let l=0;if(RUN.s0){const p=(now-RUN.s0)/D;l=Math.max(0,Math.min(1,(p*(1+w)-c.i/n)/w));l=l*l*(3-2*l)}
+    if(l<1)done=false;m.set(c.c,{a:GHOST_A+(1-GHOST_A)*l,dy:RUN.s0?(1-l)*1.2:0})}
+  if(done){RUN=null;return null}kick();return m}
+// ---- macOS-like scrolling: pixel position chased with an exponential spring, rubber band at the ends, whole lines sent to Nvim ----
+const SS={};let TAU=IANIM_MS?60:0;
+function ssMax(g){const v=UI.vp[g],p=UI.wins[g];if(!v||!p)return 0;const m=UI.margins[g]||{t:0};return Math.max(0,v.count-(p.h-m.t))*LH} // stop when the last line reaches the bottom (renderer choice)
+function ssGet(g){return SS[g]??=({pos:(UI.vp[g]?.top||0)*LH,target:(UI.vp[g]?.top||0)*LH,top:UI.vp[g]?.top||0,lt:performance.now(),li:0,waiting:false})}
+function ssInput(g,dy){const s=ssGet(g),max=ssMax(g),now=performance.now();s.tau=Math.abs(dy)>=LH*1.5?120:TAU;let nt=s.target+dy;
+  if(nt<0||nt>max){const over=nt<0?-nt:nt-max;nt=s.target+dy*Math.max(.08,.35*(1-over/(4*LH)))} // rubber band resistance
+  s.target=Math.max(-4*LH,Math.min(max+4*LH,nt));s.li=now;kick()}
+function ssStep(){const now=performance.now();let moving=false;
+  for(const [g,s] of Object.entries(SS)){if(!UI.wins[g]||UI.wins[g].hidden)continue;const dt=Math.min(64,now-s.lt);s.lt=now;const max=ssMax(+g);
+    if(now-s.li>90){if(s.target<0)s.target=0;if(s.target>max)s.target=max} // released: spring back into bounds
+    const tau=TAU?(s.tau||TAU):0;s.pos=tau?s.pos+(s.target-s.pos)*(1-Math.exp(-dt/tau)):s.target;if(Math.abs(s.target-s.pos)<.25)s.pos=s.target;
+    if(s.pos!==s.target||now-s.li<120)moving=true;
+    const want=Math.max(0,Math.min(Math.floor(max/LH),Math.floor(Math.max(0,s.pos)/LH)));
+    if(want!==s.top&&!s.waiting){s.waiting=true;const n=want-s.top;queueMicrotask(()=>Fake.api.nvim_win_scroll(+g,n))}}
+  if(moving)kick();return moving}
+const ssFrac=g=>{const s=SS[g];return s?s.pos-s.top*LH:0};
+function drawWindow(g,ox,oy,w,h){const grid=UI.grids[g];if(!grid)return;const m=UI.margins[g]||{t:0},s=UI.scrollA[g],fr=UI.wins[g]?ssFrac(g):0;
+  if(fr&&!s){ctx.save();ctx.beginPath();ctx.rect(ox,oy,w*CW,h*LH);ctx.clip();for(let r=0;r<m.t;r++)drawCells(ox,oy+r*LH,grid.rows[r]||[],-1);
+    ctx.beginPath();ctx.rect(ox,oy+m.t*LH,w*CW,(h-m.t)*LH);ctx.clip();for(let r=m.t;r<grid.h;r++)drawCells(ox,oy+r*LH-fr,grid.rows[r]||[],-1,null,ghostRow(g,r));ctx.restore();return}
+  ctx.save();ctx.beginPath();ctx.rect(ox,oy,w*CW,h*LH);ctx.clip();
+  let e=1;if(s){const t=IANIM_MS?Math.min(1,(performance.now()-s.t0)/(IANIM_MS*1.2)):1;e=1-Math.pow(1-t,3);if(t>=1)delete UI.scrollA[g]}
+  for(let r=0;r<m.t;r++)drawCells(ox,oy+r*LH,grid.rows[r]||[],-1);
+  if(e<1&&s){const d=s.d,off=d*LH*(1-e),prev=UI.prevRows[g]||[];ctx.save();ctx.beginPath();ctx.rect(ox,oy+m.t*LH,w*CW,(h-m.t)*LH);ctx.clip();
+    for(let r=m.t;r<h;r++){drawCells(ox,oy+r*LH+off,grid.rows[r]||[],-1);const pr=prev[r];if(pr)drawCells(ox,oy+r*LH+off-d*LH,pr,-1)}ctx.restore()}
+  else for(let r=m.t;r<Math.min(h,grid.h);r++)drawCells(ox,oy+r*LH,grid.rows[r]||[],-1,null,ghostRow(g,r));
+  ctx.restore()}
+function drawWindows(){
+  if(UI.grids[1])withClip(GX,0,W-GX,Hpx,()=>UI.grids[1].rows.forEach((r,ri)=>drawCells(GX,ri*LH,r,-1))); // grid 1: statuslines + separators as Nvim drew them
+  for(const [g,p] of Object.entries(UI.wins))if(!p.hidden){ctx.fillStyle=hex(UI.defBg);ctx.fillRect(GX+p.col*CW,p.row*LH,p.w*CW,p.h*LH);drawWindow(+g,GX+p.col*CW,p.row*LH,p.w,p.h)}}
+function withClip(x,y,w,h,fn){ctx.save();ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();fn();ctx.restore()}
+// window cursor: animated position (renderer), shape from mode_info_set; hidden while busy
+function drawCursor(shape){const c=UI.cursor;if(!c||UI.busy)return;const o=winOrigin(c.g);if(!o)return;
+  const s=UI.scrollA[c.g];let off=0;if(s){const t=Math.min(1,(performance.now()-s.t0)/(IANIM_MS*1.2||1));off=s.d*LH*(1-(1-Math.pow(1-t,3)))}
+  const tx=o.x+c.col*CW,ty=o.y+c.row*LH+off-(UI.wins[c.g]?ssFrac(c.g):0),now=performance.now();
+  if(CUR.tx===null){Object.assign(CUR,{x:tx,y:ty,fx:tx,fy:ty,tx,ty,t0:0})}
+  else if(tx!==CUR.tx||ty!==CUR.ty){if(!s&&!(SS[c.g]&&SS[c.g].pos!==SS[c.g].target)){if(Math.hypot(tx-CUR.x,ty-CUR.y)>CW*3)FX.trail={ax:CUR.x+CW/2,ay:CUR.y+LH/2,t:now};CUR.fx=CUR.x;CUR.fy=CUR.y;CUR.t0=now}else{CUR.fx=tx;CUR.fy=ty;CUR.t0=0}CUR.tx=tx;CUR.ty=ty}
+  const t=CUR_MS?Math.min(1,(now-CUR.t0)/CUR_MS):1,e=1-Math.pow(1-t,3);CUR.x=lerp(CUR.fx,CUR.tx,e);CUR.y=lerp(CUR.fy,CUR.ty,e);if(t<1)kick();
+  ctx.fillStyle=hex(UI.defFg);
+  if(shape==='vertical')ctx.fillRect(CUR.x,CUR.y+2,2,LH-4);
+  else{ctx.fillRect(CUR.x,CUR.y,CW,LH);if(t>=1){const cell=UI.grids[c.g]?.rows[c.row]?.[c.col];if(cell&&cell[0]&&cell[0]!==' '){ctx.font=FONT;ctx.textBaseline='middle';ctx.fillStyle=hex(UI.defBg);ctx.fillText(cell[0],CUR.x,CUR.y+LH/2+1)}}}}
+// non-ui2 floats (LSP hover, diagnostics, signature help…): own panel instead of border cells, grows out of the anchor cell and stays attached to it
+function floatBorderHeuristic(m){return m&&(m.l>0||m.r>0)} // winbar only ever adds a top margin; left/right margins mean a border
+function syncFloats(){for(const [g,f] of Object.entries(UI.floats))if(!UI2ROLE[f.zindex])animTo('f'+g,f.hidden?0:1)}
+function drawFloat(g,f,rows,m,a){if(a<.01)return;const grid={w:rows[0]?.length||0,h:rows.length},bd=floatBorderHeuristic(m)?m:{t:0,b:0,l:0,r:0};
+  const fg=grp('NormalFloat'),bgc=fg.background??(grp('Pmenu').background??mix(UI.defFg,UI.defBg,.08)),bc=grp('FloatBorder').foreground??mix(UI.defFg,bgc,.25);
+  const ix=GX+(f.scol+bd.l)*CW,iy=(f.srow+bd.t)*LH,iw=(grid.w-bd.l-bd.r)*CW,ih=(grid.h-bd.t-bd.b)*LH,px=ix-8,py=iy-6,pw=iw+16,ph=ih+12;
+  const aw=winOrigin(f.ag),trow=f.anchor[0]==='N'?f.ar-1:f.ar,tcol=f.ac;let tr=null;
+  if(aw&&trow>=0){tr={x:aw.x+tcol*CW,y:aw.y+trow*LH}}
+  const ax=tr?tr.x+CW/2:px,ay=tr?(f.anchor[0]==='N'?tr.y+LH:tr.y):py,s=.86+.14*a;
+  ctx.save();ctx.globalAlpha=a;ctx.translate(ax,ay);ctx.scale(s,s);ctx.translate(-ax,-ay);
+  shadow(px,py,pw,ph,9,.3);ctx.fillStyle=hex(bgc);
+  if(tr){const sx=tr.x-3,sw=CW+6;rr(ctx,sx,tr.y,sw,LH,5);ctx.fill();const top=f.anchor[0]==='N'?tr.y+LH/2:py+ph-4,bot=f.anchor[0]==='N'?py+4:tr.y+LH/2;ctx.fillRect(sx,Math.min(top,bot),sw,Math.abs(bot-top))}
+  rr(ctx,px,py,pw,ph,9);ctx.fill();ctx.strokeStyle=hex(mix(bc,bgc,.6));ctx.lineWidth=1;rr(ctx,px+.5,py+.5,pw-1,ph-1,9);ctx.stroke();
+  if(tr){const cell=UI.grids[f.ag]?.rows[trow]?.[tcol];if(cell&&cell[0]&&cell[0]!==' '){const at=UI.attrs[cell[1]]||{};ctx.font=(at.bold?'700 ':'')+FONT;ctx.textBaseline='middle';ctx.fillStyle=hex(fgOf(at));ctx.fillText(cell[0],tr.x,tr.y+LH/2+1)}}
+  for(let r=bd.t;r<grid.h-bd.b;r++)drawCells(ix,iy+(r-bd.t)*LH,rows[r].slice(bd.l,grid.w-bd.r),-1);
+  ctx.restore();lastRects['float '+g]={x:px,y:py,w:pw,h:ph,g:+g}}
+function drawFloats(){for(const k of Object.keys(lastRects))if(k.startsWith('float '))delete lastRects[k];
+  for(const [g,f] of Object.entries(UI.floats).sort((a,b)=>a[1].compindex-b[1].compindex)){if(UI2ROLE[f.zindex]||!UI.grids[g])continue;drawFloat(g,f,UI.grids[g].rows,UI.margins[g],animVal('f'+g))}
+  for(const [g,gh] of Object.entries(UI.ghosts)){const a=animVal('f'+g);if(a<.01){delete UI.ghosts[g];continue}drawFloat(g,gh.f,gh.rows,gh.m,a)}}
+// external windows (win_external_pos): renderer-owned frame, draggable; closing asks Nvim (nvim_win_close)
+function drawExternal(){for(const [g,e] of Object.entries(UI.ext)){const grid=UI.grids[g];if(!grid)continue;
+  const pos=EXTPOS[g]??=({x:Math.max(GX+20,W-grid.w*CW-40),y:40});e.x=pos.x;e.y=pos.y;const w=grid.w*CW,h=grid.h*LH+EXT_BAR;
+  shadow(pos.x,pos.y,w,h,10,.45);ctx.fillStyle=hex(mix(UI.defFg,UI.defBg,.1));rr(ctx,pos.x,pos.y,w,h,10);ctx.fill();
+  ctx.fillStyle=hex(UI.defBg);ctx.fillRect(pos.x,pos.y+EXT_BAR,w,h-EXT_BAR);
+  ctx.fillStyle=rgba(UI.defFg,.35);ctx.beginPath();ctx.arc(pos.x+16,pos.y+13,5,0,7);ctx.fill();// close
+  ctx.fillStyle=rgba(UI.defFg,.18);for(let i=0;i<3;i++)ctx.fillRect(pos.x+w/2-12,pos.y+9+i*4,24,1.5);// grip
+  drawWindow(+g,pos.x,pos.y+EXT_BAR,grid.w,grid.h);lastRects['external '+g]={x:pos.x,y:pos.y,w,h,g:+g}}}
+function drawGlobal(){ // busy indicator + bell flashes, over the current window
+  const c=UI.cursor,o=c&&winOrigin(c.g);if(!o)return;const w=o.p.w*CW,h=o.p.h*LH;
+  if(UI.busy&&!(FX.ok&&FX.on.busy&&ANIM_MS)){const t=ANIM_MS?(performance.now()%1200)/1200:.5;withClip(o.x,o.y,w,2,()=>{ctx.fillStyle=rgba(UI.defFg,.12);ctx.fillRect(o.x,o.y,w,2);ctx.fillStyle=hex(grp('TabLineSel').foreground??UI.defFg);ctx.fillRect(o.x+w*t-w*.15,o.y,w*.3,2)});kick()}
+  const b=animVal('bell');if(b>.01&&!(FX.ok&&FX.on.ripple)){ctx.strokeStyle=rgba(UI.defFg,.45*b);ctx.lineWidth=2;ctx.strokeRect(o.x+1,o.y+1,w-2,h-2);kick()}
+  const v=animVal('vbell');if(v>.01){ctx.fillStyle=rgba(UI.defFg,.12*v);ctx.fillRect(o.x,o.y,w,h);kick()}}
+// insert-mode popupmenu: attached to the completed word, grows out of it, fixed size while open, info panel merged at the side
+const PUMG={open:false,wordW:0,kindW:0,menuW:0,rows:0,scroll:0,hasInfo:false};
+function drawInsertPum(p,t){const o=winOrigin(p.grid);if(!o)return;ctx.font=FONT;
+  const pm=grp('Pmenu'),ps=grp('PmenuSel'),bgc=pm.background??mix(UI.defFg,UI.defBg,.08),fgc=pm.foreground??UI.defFg;
+  if(!PUMG.open){Object.assign(PUMG,{open:true,wordW:0,kindW:0,menuW:0,rows:0,scroll:0,hasInfo:false})}
+  for(const [w,k,m,i] of p.items){PUMG.wordW=Math.max(PUMG.wordW,Math.min(ctx.measureText(w).width,46*CW));PUMG.kindW=Math.max(PUMG.kindW,ctx.measureText(k).width);PUMG.menuW=Math.max(PUMG.menuW,ctx.measureText(m).width);if(i)PUMG.hasInfo=true}
+  PUMG.rows=Math.max(PUMG.rows,Math.min(10,p.items.length));const rows=PUMG.rows,sel=p.selected;
+  if(sel>=0){if(sel<PUMG.scroll)PUMG.scroll=sel;if(sel>=PUMG.scroll+rows)PUMG.scroll=sel-rows+1}PUMG.scroll=Math.max(0,Math.min(PUMG.scroll,p.items.length-rows));
+  const ax=o.x+p.col*CW,ay=o.y+p.row*LH,cc=UI.cursor?.g===p.grid?UI.cursor.col:p.col+1,ww=Math.max(1,cc-p.col)*CW;
+  const pw=14+PUMG.wordW+18+PUMG.kindW+14+PUMG.menuW+16,ph=rows*LH+8,below=ay+LH+ph<=Hpx-8,px=Math.max(GX+4,Math.min(W-pw-(PUMG.hasInfo?46*CW:0)-8,ax-12)),py=below?ay+LH:ay-ph;
+  const hh=ph*t;ctx.save();shadow(px,below?py:py+ph-hh,pw,hh,9,.3);ctx.fillStyle=hex(bgc);
+  // merged shape: completed word + bridge + menu
+  rr(ctx,ax-4,ay,ww+8,LH,5);ctx.fill();ctx.fillRect(ax-4,below?ay+LH/2:py+ph-hh,ww+8,below?LH/2+6:ay+LH/2-(py+ph-hh));
+  rr(ctx,px,below?py:py+ph-hh,pw,hh,9);ctx.fill();
+  const cells=UI.grids[p.grid]?.rows[p.row]?.slice(p.col,cc)||[];drawCells(ax,ay,cells,-1);
+  ctx.beginPath();ctx.rect(px,below?py:py+ph-hh,pw,hh);ctx.clip();
+  const y0=below?py:py+ph-hh-(ph-hh)*0;
+  for(let i=0;i<rows;i++){const it=p.items[PUMG.scroll+i];if(!it)continue;const iy=y0+4+i*LH,on=PUMG.scroll+i===sel;
+    if(on){ctx.fillStyle=hex(ps.background??mix(UI.defFg,bgc,.18));rr(ctx,px+4,iy,pw-8,LH,5);ctx.fill()}
+    const f=on?(ps.foreground??fgc):fgc;ctx.textBaseline='middle';
+    ctx.font=FONT;ctx.fillStyle=hex(f);let wtxt=it[0];while(ctx.measureText(wtxt).width>PUMG.wordW&&wtxt.length>2)wtxt=wtxt.slice(0,-2)+'…';ctx.fillText(wtxt,px+14,iy+LH/2+1);
+    ctx.fillStyle=hex(mix(f,bgc,.6));ctx.fillText(it[1],px+14+PUMG.wordW+18,iy+LH/2+1);
+    ctx.fillStyle=hex(mix(f,bgc,.38));ctx.fillText(it[2],px+14+PUMG.wordW+18+PUMG.kindW+14,iy+LH/2+1)}
+  if(p.items.length>rows){const th=Math.max(12,hh*rows/p.items.length),ty=(below?py:py+ph-hh)+(hh-th)*PUMG.scroll/(p.items.length-rows);ctx.fillStyle=hex(mix(fgc,bgc,.25));rr(ctx,px+pw-5,ty+3,3,th-6,2);ctx.fill()}
+  ctx.restore();lastRects.pum={x:px,y:py,w:pw,h:ph,g:p.grid};
+  // info panel: same background, seamless at the menu's side; fixed size while any item has info
+  if(PUMG.hasInfo){const iw=46*CW,ix=px+pw-1>W-iw-4?px-iw+1:px+pw-1,iy=below?py:py+ph-hh,info=(p.items[sel]?.[3]||'').split('\n');
+    ctx.save();ctx.fillStyle=hex(mix(UI.defFg,bgc,.035));rr(ctx,ix,iy,iw,hh,ix>px?[0,9,9,0]:[9,0,0,9]);ctx.fill();ctx.clip();
+    const wrap=[];for(const l of info){let s=l;while(s.length>43){wrap.push(s.slice(0,43));s=s.slice(43)}wrap.push(s)}
+    wrap.slice(0,rows).forEach((l,i)=>{ctx.font=(i===0?'700 ':'')+FONT;ctx.textBaseline='middle';ctx.fillStyle=hex(i===0?fgc:mix(fgc,bgc,l.startsWith('@')?.55:.75));ctx.fillText(l||(i===0&&!info[0]?'—':''),ix+12,iy+4+i*LH+LH/2+1)});
+    ctx.restore();lastRects.info={x:ix,y:iy,w:iw,h:hh,g:p.grid}}else delete lastRects.info}
+// pointer: external frames (drag/close), sidebar hits, windows → nvim_input_mouse (only if mouse_on)
+function gridAt(x,y){for(const [g,e] of Object.entries(UI.ext)){const grid=UI.grids[g];if(!grid)continue;const w=grid.w*CW,h=grid.h*LH+EXT_BAR;if(x>=e.x&&x<e.x+w&&y>=e.y&&y<e.y+h)return {g:+g,ext:e,bar:y<e.y+EXT_BAR,close:Math.hypot(x-e.x-16,y-e.y-13)<9}}
+  for(const [g,p] of Object.entries(UI.wins)){if(p.hidden)continue;const ox=GX+p.col*CW,oy=p.row*LH;if(x>=ox&&x<ox+p.w*CW&&y>=oy&&y<oy+p.h*LH)return {g:+g,row:Math.floor((y-oy)/LH),col:Math.floor((x-ox)/CW)}}return null}
+tgt.addEventListener('pointerdown',e=>{tgt.focus();const r=tgt.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;
+  const hit=gridAt(x,y);
+  if(hit?.ext){e.preventDefault();if(hit.close){Fake.api.nvim_win_close(hit.ext.win,false);return}if(hit.bar){drag={g:hit.g,dx:x-hit.ext.x,dy:y-hit.ext.y};tgt.setPointerCapture(e.pointerId);return}
+    if(UI.mouse){const grid=UI.grids[hit.g];Fake.api.nvim_input_mouse('left','press','',hit.g,Math.floor((y-hit.ext.y-EXT_BAR)/LH),Math.floor((x-hit.ext.x)/CW))}return}
+  const h=hits.find(h=>x>=h.x&&x<=h.x+h.w&&y>=h.y&&y<=h.y+h.h);if(h){e.preventDefault();h.act();return}
+  if(hit&&UI.mouse){e.preventDefault();Fake.api.nvim_input_mouse('left','press','',hit.g,hit.row,hit.col)}});
+tgt.addEventListener('pointermove',e=>{if(!drag)return;const r=tgt.getBoundingClientRect();EXTPOS[drag.g]={x:e.clientX-r.left-drag.dx,y:Math.max(0,e.clientY-r.top-drag.dy)};drawTarget();drawOverlay()});
+tgt.addEventListener('pointerup',()=>{drag=null});
+let wheelAcc=0;
+tgt.addEventListener('wheel',e=>{const r=tgt.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;document.getElementById('wheeldiag').textContent=`deltaMode ${e.deltaMode} · deltaY ${Math.round(e.deltaY*10)/10}`;if(x<=SBW)return;e.preventDefault();if(!UI.mouse)return;
+  const hit=gridAt(x,y);if(!hit)return;if(!hit.ext&&UI.wins[hit.g]){ssInput(hit.g,e.deltaMode===1?e.deltaY*LH:e.deltaMode===2?e.deltaY*Hpx:e.deltaY);return}
+  wheelAcc+=e.deltaY;if(Math.abs(wheelAcc)<40)return;const dir=wheelAcc>0?'down':'up';wheelAcc=0;
+  const row=hit.ext?Math.floor((y-hit.ext.y-EXT_BAR)/LH):hit.row,col=hit.ext?Math.floor((x-hit.ext.x)/CW):hit.col;Fake.api.nvim_input_mouse('wheel',dir,'',hit.g,row,col)},{passive:false});
+
+// ================= FX: WebGL post-process over the target canvas (all effects driven by protocol data only) =================
+const FX={on:{type:true,trail:true,focus:true,mode:true,elev:true,scroll:true,busy:true,ripple:true,glow:true},gl:null,ok:false,trail:null,ripple:null,changed:[]};
+const fxc=document.getElementById('fx');const glowC=document.createElement('canvas'),gctx=glowC.getContext('2d');
+const anyFx=()=>Object.values(FX.on).some(Boolean);
+(()=>{const gl=fxc.getContext('webgl',{premultipliedAlpha:false,alpha:false});if(!gl)return;FX.gl=gl;
+  const vs=`attribute vec2 p;varying vec2 v;void main(){v=p*.5+.5;gl_Position=vec4(p,0.,1.);}`;
+  const fs=`precision mediump float;varying vec2 v;
+uniform sampler2D T,Gl;uniform vec2 R;uniform float t,dpr,gx;uniform vec3 fg,bg,modeC;
+uniform vec4 cw;uniform float focus,modeOn;
+uniform vec4 pr[16];uniform float pz[16];uniform int np;
+uniform vec4 trail;uniform float trailA,cellH;
+uniform vec4 sr;uniform float sAmt,lh;
+uniform vec4 br;uniform float busy;
+uniform vec3 rip;uniform float glowOn,elevOn;
+float sdBox(vec2 p,vec4 r,float rad){vec2 c=r.xy+r.zw*.5,h=r.zw*.5-rad;vec2 q=abs(p-c)-h;return length(max(q,0.))+min(max(q.x,q.y),0.)-rad;}
+bool inR(vec2 p,vec4 r){return p.x>=r.x&&p.y>=r.y&&p.x<r.x+r.z&&p.y<r.y+r.w;}
+void main(){vec2 uv=vec2(v.x,1.-v.y);vec2 P=uv*R/dpr;vec3 c=texture2D(T,uv).rgb;
+ bool prot=false;float sh=0.;
+ for(int i=0;i<16;i++){if(i>=np)break;vec4 r=pr[i];if(inR(P,r))prot=true;
+   if(elevOn>.5){float d=sdBox(P-vec2(0.,pz[i]*3.),r,10.);if(d>0.)sh=max(sh,exp(-d/(8.+pz[i]*9.))*(.16+pz[i]*.06));}}
+ if(!prot)c*=1.-sh;
+ // focus: dim + desaturate everything in the grid area outside the current window and floats
+ if(focus>0.&&P.x>gx&&!prot&&!inR(P,cw)){float l=dot(c,vec3(.299,.587,.114));c=mix(c,mix(vec3(l),bg,.35),focus*.5);}
+ // mode tint: soft inner glow along the current window's edges
+ if(modeOn>0.&&inR(P,cw)){float d=min(min(P.x-cw.x,cw.x+cw.z-P.x),min(P.y-cw.y,cw.y+cw.w-P.y));c=mix(c,modeC,exp(-d/5.)*.35*modeOn);}
+ // scroll edge fade (only while scrolling)
+ if(sAmt>0.&&inR(P,sr)){float b=lh*2.5;float f=smoothstep(0.,b,P.y-sr.y)*smoothstep(0.,b,sr.y+sr.w-P.y);c=mix(c,mix(bg,c,f),sAmt);}
+ // busy shimmer: a diagonal band of light sweeping across the current window
+ if(busy>0.&&inR(P,br)){float pos=br.x-200.+fract(t/1.5)*(br.z+400.);float s=exp(-pow((P.x+(P.y-br.y)*.35-pos)/70.,2.));c=mix(c,fg,s*.07*busy);}
+ // bell ripple from the cursor cell
+ if(rip.z>=0.&&rip.z<1.){float rr=rip.z*260.;float d=abs(length(P-rip.xy)-rr);c=mix(c,fg,exp(-d*d/60.)*(1.-rip.z)*.35);}
+ // cursor trail: tapered streak from where the cursor jumped from
+ if(trailA>0.){vec2 a=trail.xy,b2=trail.zw,ab=b2-a;float h=clamp(dot(P-a,ab)/max(dot(ab,ab),1.),0.,1.);float d=length(P-a-ab*h);float w=cellH*.42*h;
+   c=mix(c,fg,(1.-smoothstep(w-1.,w+1.,d))*h*trailA*.45);}
+ if(glowOn>0.)c+=texture2D(Gl,uv).rgb*glowOn;
+ gl_FragColor=vec4(c,1.);}`;
+  const sh=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(o));return o};
+  try{const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);gl.useProgram(p);FX.p=p;
+    const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+    const loc=gl.getAttribLocation(p,'p');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+    const mk=u=>{const tx=gl.createTexture();gl.activeTexture(gl.TEXTURE0+u);gl.bindTexture(gl.TEXTURE_2D,tx);for(const [k,v2] of [[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,k,v2);return tx};
+    FX.t0=mk(0);FX.t1=mk(1);gl.uniform1i(gl.getUniformLocation(p,'T'),0);gl.uniform1i(gl.getUniformLocation(p,'Gl'),1);FX.ok=true}catch(e){console.warn('fx disabled',e)}})();
+const U=n=>FX.gl.getUniformLocation(FX.p,n);
+const v3=n=>[ch(n,16)/255,ch(n,8)/255,ch(n,0)/255];
+// change glow: cells whose content changed (not by scrolling / view switches) glow briefly
+function noteChanges(){const b=UI.batch;if(!b.changed?.length)return;if(UI.modeName?.startsWith('insert'))return;if(new Set(b.changed.map(c=>c[0]+':'+c[1])).size>6)return;if(FX.on.type&&ANIM_MS&&UI.modeName?.startsWith('insert')&&UI.cursor)b.changed=b.changed.filter(c=>!(c[0]===UI.cursor.g&&c[1]===UI.cursor.row)); /* typing has its own effect */ const per={};for(const c of b.changed)(per[c[0]]??=[]).push(c);const now=performance.now();
+  for(const [g,list] of Object.entries(per)){const grid=UI.grids[g];if(!grid||list.length>grid.w*grid.h*.4)continue;for(const [gg,r,cl] of list)FX.changed.push({g:+gg,r,c:cl,t:now})}
+  if(FX.changed.length>4000)FX.changed=FX.changed.slice(-4000)}
+function fxAnimating(){const now=performance.now();return FX.ok&&anyFx()&&((FX.trail&&now-FX.trail.t<260)||(FX.ripple&&now-FX.ripple.t<700)||UI.busy&&FX.on.busy||FX.changed.some(c=>now-c.t<900)||Object.keys(UI.scrollA).length)}
+function fxRender(){if(!FX.ok||!anyFx()){fxc.style.display='none';cv.style.opacity=1;return}
+  fxc.style.display='block';cv.style.opacity=0;const gl=FX.gl,now=performance.now();
+  if(fxc.width!==cv.width||fxc.height!==cv.height){fxc.width=cv.width;fxc.height=cv.height;glowC.width=Math.ceil(cv.width/4);glowC.height=Math.ceil(cv.height/4)}
+  gl.viewport(0,0,fxc.width,fxc.height);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,FX.t0);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,cv);
+  // glow layer (2D, blurred) — color from MoreMsg if the user's scheme defines it
+  FX.changed=FX.changed.filter(c=>now-c.t<900);const glowNow=FX.on.glow&&ANIM_MS&&FX.changed.length>0;
+  if(glowNow||FX.glowDirty){gctx.setTransform(1,0,0,1,0,0);gctx.clearRect(0,0,glowC.width,glowC.height);FX.glowDirty=glowNow}
+  if(glowNow){gctx.setTransform(DPR/4,0,0,DPR/4,0,0);gctx.filter='blur(1.5px)';const gc=grp('MoreMsg').foreground??UI.defFg;
+    for(const c of FX.changed){const o=winOrigin(c.g);if(!o)continue;gctx.fillStyle=rgba(gc,.55*(1-(now-c.t)/900));gctx.fillRect(o.x+c.c*CW,o.y+c.r*LH+2,CW,LH-4)}gctx.filter='none'}
+  gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,FX.t1);if(glowNow||!FX.glowUp){gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,glowC);FX.glowUp=true}
+  gl.uniform2f(U('R'),fxc.width,fxc.height);gl.uniform1f(U('t'),now/1000);gl.uniform1f(U('dpr'),DPR);gl.uniform1f(U('gx'),GX);
+  gl.uniform3fv(U('fg'),v3(UI.defFg));gl.uniform3fv(U('bg'),v3(UI.defBg));
+  const c=UI.cursor,o=c&&winOrigin(c.g),cwr=o?[o.x,o.y,o.p.w*CW,o.p.h*LH]:[0,0,0,0];
+  gl.uniform4fv(U('cw'),cwr);gl.uniform1f(U('focus'),FX.on.focus&&o&&Object.keys(UI.wins).filter(g=>!UI.wins[g].hidden).length+Object.keys(UI.ext).length>1?1:0);
+  const mn=UI.modeName||'',mc=mn.startsWith('insert')?grp('MoreMsg').foreground:mn.startsWith('cmdline')?grp('Question').foreground:mn.startsWith('visual')?grp('Question').foreground:null;
+  gl.uniform3fv(U('modeC'),v3(mc??UI.defFg));gl.uniform1f(U('modeOn'),FX.on.mode&&mc!=null&&o?1:0);
+  const Z={cmd:3,dialog:4,msg:2,pager:2,pum:3,info:3};const rects=Object.entries(lastRects).slice(0,16);
+  const pr=new Float32Array(64),pz=new Float32Array(16);rects.forEach(([k,r],i)=>{pr.set([r.x,r.y,r.w,r.h],i*4);pz[i]=Z[k]??(k.startsWith('external')?5:k.startsWith('float')?1.5:1)});
+  gl.uniform4fv(U('pr'),pr);gl.uniform1fv(U('pz'),pz);gl.uniform1i(U('np'),rects.length);gl.uniform1f(U('elevOn'),FX.on.elev?1:0);
+  const tr=FX.trail,ta=FX.on.trail&&tr&&ANIM_MS?Math.max(0,1-(now-tr.t)/260):0;gl.uniform4fv(U('trail'),tr?[tr.ax,tr.ay,CUR.x+CW/2,CUR.y+LH/2]:[0,0,0,0]);gl.uniform1f(U('trailA'),ta);gl.uniform1f(U('cellH'),LH);
+  let sg=Object.keys(UI.scrollA)[0],sAmt=0;if(sg!=null&&FX.on.scroll){const s=UI.scrollA[sg];sAmt=ANIM_MS?Math.max(0,1-(now-s.t0)/(IANIM_MS*1.6||1)):0}
+  for(const [g,s] of Object.entries(SS))if(FX.on.scroll&&ANIM_MS&&Math.abs(s.target-s.pos)>1){sg=g;sAmt=Math.max(sAmt,Math.min(1,Math.abs(s.target-s.pos)/(LH*3)))}
+  const so=sg!=null&&winOrigin(+sg);
+  gl.uniform4fv(U('sr'),so?[so.x,so.y,so.p.w*CW,so.p.h*LH]:[0,0,0,0]);gl.uniform1f(U('sAmt'),sAmt);gl.uniform1f(U('lh'),LH);
+  gl.uniform4fv(U('br'),cwr);gl.uniform1f(U('busy'),FX.on.busy&&UI.busy&&ANIM_MS?1:0);
+  const rp=FX.ripple;gl.uniform3fv(U('rip'),FX.on.ripple&&rp&&ANIM_MS?[rp.x,rp.y,(now-rp.t)/700]:[0,0,-1]);
+  gl.uniform1f(U('glowOn'),glowNow?1:0);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+  if(fxAnimating())kick()}
+
+function drawTarget(){
+  ssStep();
+  ctx.fillStyle=hex(UI.defBg);ctx.fillRect(0,0,W,Hpx);
+  drawSidebar();
+  const shape=UI.modes[UI.modeIdx]?.cursor_shape||'block';
+  drawWindows();drawExternal();drawCursor(shape);drawFloats();drawGlobal();
+  drawUI2(shape);
+  fxRender();
+}
+
+// ================= HELPER (inspector overlay + log; separate canvas, never changes the target) =================
+const ov=document.getElementById('overlay'),octx=ov.getContext('2d');
+const Helper={inspect:false,
+  push(p){const ev=document.getElementById('events');ev.append(p);ev.scrollTop=ev.scrollHeight;while(ev.childElementCount>200)ev.firstChild.remove()},
+  log(u){const p=document.createElement('p');u.forEach(([n,...calls],i)=>{const b=document.createElement('b');b.textContent=n;p.append(b,document.createTextNode(' '+JSON.stringify(calls)+(i<u.length-1?'\n':'')))});this.push(p)},
+  api(name,args){const p=document.createElement('p');p.className='api';p.textContent='→ '+name+'('+args.map(a=>JSON.stringify(a)).join(', ')+')';this.push(p)}};
+function drawOverlay(){octx.clearRect(0,0,W,Hpx);if(!Helper.inspect)return;
+  octx.font='11px ui-monospace,monospace';octx.textBaseline='top';
+  const box=(x,y,w,h,label,c)=>{octx.strokeStyle=c;octx.setLineDash([4,3]);octx.strokeRect(x+.5,y+.5,w-1,h-1);octx.setLineDash([]);
+    const tw=octx.measureText(label).width+8;octx.fillStyle=c;octx.fillRect(x+w-tw,y,tw,15);octx.fillStyle='#000';octx.fillText(label,x+w-tw+4,y+2)};
+  box(0,0,SBW,Hpx,'widget · tabline_update','#e0b050');
+  for(const [g,p] of Object.entries(UI.wins))if(!p.hidden)box(GX+p.col*CW,p.row*LH,p.w*CW,p.h*LH,`grid ${g} · win ${p.win} · win_pos`,'#7c7');
+  if(UI.grids[1])box(GX,0,UI.grids[1].w*CW,UI.grids[1].h*LH,'grid 1 · default grid: statuslines + separators (cells)','#999');
+  for(const [r,b] of Object.entries(lastRects)){const lab=r==='pum'?`widget · popupmenu_show (anchor grid ${b.g})`:r==='info'?'popupmenu item info (renderer panel)':r.startsWith('float')?`grid ${b.g} · float · border cells replaced (margins l/r heuristic) · grows from anchor`:r.startsWith('external')?`grid ${b.g} · win_external_pos · frame by renderer (drag)`:`grid ${b.g} · ui2 ${r} (zindex ${UI.floats[b.g]?.zindex}) · placed by renderer`;
+    box(b.x,b.y,b.w,b.h,lab,r==='pum'||r==='info'?'#d070d0':r.startsWith('float')?'#e08050':r.startsWith('external')?'#50c0c0':'#6aa0ff')}
+  for(const [g,f] of Object.entries(UI.floats)){if(f.hidden||!UI.grids[g])continue;const x=UI.grids[g];octx.globalAlpha=.5;box(GX+f.scol*CW,f.srow*LH,x.w*CW,x.h*LH,`nvim pos · grid ${g}`,'#888');octx.globalAlpha=1}
+  octx.fillStyle='#e0b050';octx.textBaseline='bottom';
+  const lines=['ui2 role = zindex (200 cmd · 199 dialog · 198 msg · 197 pager) — ui2.lua detail','cmd origin = last cursor in a window grid before cmdline','tab→grids (inferred from win_hide/win_pos batches):',...Object.entries(UI.tabGrids).map(([t,s])=>`  tab ${t}: grids ${[...s].join(',')||'–'}`)];
+  lines.forEach((l,i)=>octx.fillText(l,8,Hpx-8-(lines.length-1-i)*14))}
+document.getElementById('insp').onclick=e=>{Helper.inspect=!Helper.inspect;e.currentTarget.setAttribute('aria-pressed',Helper.inspect);drawOverlay();tgt.focus()};
+document.getElementById('worst').onclick=e=>{const on=e.currentTarget.getAttribute('aria-pressed')!=='true';e.currentTarget.setAttribute('aria-pressed',on);sbScroll=0;Helper.api('(helper) load dataset',[on?'worst':'normal']);send(loadDataset(on));tgt.focus()};
+document.getElementById('scheme').onchange=e=>{const n=e.currentTarget.value;Helper.api('nvim_command',['colorscheme '+n]);send(run('colorscheme '+n));tgt.focus()};
+const syncT=()=>{targets.default=document.getElementById('tdef').value;const pv=document.getElementById('tprog').value;if(pv)targets.progress=pv;else delete targets.progress;
+  document.getElementById('tjson').textContent=JSON.stringify(targets);Helper.api('(helper) ui2 cfg.msg.targets =',[targets]);tgt.focus()};
+document.querySelectorAll('.sc').forEach(el=>el.oninput=e=>{const r=e.target.dataset.r,v=+e.target.value;SC[r]=v;document.getElementById('sv-'+r).textContent=v.toFixed(2);
+  if(r==='win'){setBase(GUI_PX*v);uiResize()}else{drawTarget();drawOverlay()}});
+document.querySelectorAll('.fxc').forEach(el=>el.onchange=e=>{FX.on[e.target.dataset.k]=e.target.checked;drawTarget();drawOverlay();tgt.focus()});
+document.getElementById('rmo').textContent=OS_REDUCED?'ON':'off';
+document.getElementById('motion').onchange=e=>{MOTION=e.target.value;
+  ANIM_MS=MOTION==='full'||(MOTION==='auto'&&!OS_REDUCED)?190:0;IANIM_MS=MOTION==='none'?0:190;CUR_MS=IANIM_MS?85:0;TAU=IANIM_MS?60:0;
+  Helper.api('(helper) GUI motion =',[MOTION,{decorative:!!ANIM_MS,interactive:!!IANIM_MS}]);tgt.focus()};
+document.getElementById('tdeb').onchange=e=>{TYPE.debounce=Math.max(50,+e.target.value||300)};
+document.getElementById('tdef').onchange=syncT;
+document.getElementById('mto').onchange=e=>{MO.timeout=+e.target.value||0;Helper.api('nvim_set_option_value',['messagesopt',`hit-enter,history:500,timeout:${MO.timeout},maxheight:${MO.maxheight}`])};
+document.getElementById('mmh').onchange=e=>{MO.maxheight=Math.max(10,Math.min(100,+e.target.value||50));Helper.api('nvim_set_option_value',['messagesopt',`hit-enter,history:500,timeout:${MO.timeout},maxheight:${MO.maxheight}`])};
+document.getElementById('ch').onchange=e=>{cmdheight=+e.target.value;Helper.api('nvim_set_option_value',['cmdheight',cmdheight]);
+  send([...showTab(T[curT]),...(cmdheight?u2Show('cmd',[[]],Fake.cols):[u2Hide('cmd')])]);tgt.focus()};document.getElementById('tprog').onchange=syncT;
+document.getElementById('clr').onclick=()=>{document.getElementById('events').textContent='';tgt.focus()};
+
+// ================= FAKE NVIM + ui2 (scripted stand-in; layouts, ui2 floats and highlighting approximated) =================
+const HL={Error:1,Warning:2,Comment:4,ModeMsg:5,String:6,Keyword:7,EOB:8,Number:9,Function:10,Type:11,Title:12,
+  TabLine:20,TabLineSel:21,TabLineFill:22,Pmenu:23,PmenuSel:24,StatusLine:25,StatusLineNC:26,WinSep:27,WinBar:28,NormalFloat:29,FloatBorder:30,DiagError:31,DiagWarn:32,MoreMsg:33,LspParam:34,Question:35};
+// colorschemes the fake can switch to (:colorscheme NAME or helper buttons). 'gruvboxish' gives TabLine its own bg = hard case.
+const SCHEMES={
+ dark:{fg:0xd4d4d4,bg:0x16181d,a:{1:{foreground:0xff6b6b,bold:true},2:{foreground:0xf0b45a},4:{foreground:0x6b7280,italic:true},5:{bold:true},6:{foreground:0x98c379},7:{foreground:0xc678dd},8:{foreground:0x3b4048},9:{foreground:0xd19a66},10:{foreground:0x61afef},11:{foreground:0xe5c07b},12:{foreground:0x61afef,bold:true},
+   20:{foreground:0xabb2bf},21:{foreground:0xffffff,background:0x2c313c,bold:true},22:{background:0x111317},23:{foreground:0xd4d4d4,background:0x22252c},24:{foreground:0xffffff,background:0x3a3f4b}}},
+ light:{fg:0x24292f,bg:0xfafafa,a:{1:{foreground:0xcf222e,bold:true},2:{foreground:0x9a6700},4:{foreground:0x8c959f,italic:true},5:{bold:true},6:{foreground:0x116329},7:{foreground:0x8250df},8:{foreground:0xd0d7de},9:{foreground:0x953800},10:{foreground:0x0550ae},11:{foreground:0x0a3069},12:{foreground:0x0550ae,bold:true},
+   20:{foreground:0x57606a},21:{foreground:0x111111,background:0xe4e7eb,bold:true},22:{background:0xf0f1f3},23:{foreground:0x24292f,background:0xffffff},24:{foreground:0x111111,background:0xddf4ff}}},
+ gruvboxish:{fg:0xebdbb2,bg:0x282828,a:{1:{foreground:0xfb4934,bold:true},2:{foreground:0xfabd2f},4:{foreground:0x928374,italic:true},5:{bold:true},6:{foreground:0xb8bb26},7:{foreground:0xfb4934},8:{foreground:0x504945},9:{foreground:0xd3869b},10:{foreground:0x8ec07c},11:{foreground:0xfabd2f},12:{foreground:0x83a598,bold:true},
+   20:{foreground:0xa89984,background:0x3c3836},21:{foreground:0xfbf1c7,background:0x665c54,bold:true},22:{background:0x3c3836},23:{foreground:0xebdbb2,background:0x3c3836},24:{foreground:0x282828,background:0x83a598}}}};
+let scheme='dark';
+const EXTRA={
+ dark:{25:{foreground:0xd4d4d4,background:0x2a2e37},26:{foreground:0x7f848e,background:0x1d2027},27:{foreground:0x2c313c},28:{foreground:0x8b93a3,italic:true},29:{foreground:0xd4d4d4,background:0x1f2229},30:{foreground:0x3e4451,background:0x1f2229},31:{foreground:0xff6b6b},32:{foreground:0xf0b45a},33:{foreground:0x98c379},34:{foreground:0xe5c07b,bold:true,underline:true},35:{foreground:0x61afef,bold:true}},
+ light:{25:{foreground:0x24292f,background:0xdfe3e8},26:{foreground:0x6e7781,background:0xeef0f2},27:{foreground:0xd0d7de},28:{foreground:0x57606a,italic:true},29:{foreground:0x24292f,background:0xffffff},30:{foreground:0xd0d7de,background:0xffffff},31:{foreground:0xcf222e},32:{foreground:0x9a6700},33:{foreground:0x116329},34:{foreground:0x0550ae,bold:true,underline:true},35:{foreground:0x0550ae,bold:true}},
+ gruvboxish:{25:{foreground:0xebdbb2,background:0x504945},26:{foreground:0xa89984,background:0x3c3836},27:{foreground:0x504945},28:{foreground:0xa89984,italic:true},29:{foreground:0xebdbb2,background:0x32302f},30:{foreground:0x665c54,background:0x32302f},31:{foreground:0xfb4934},32:{foreground:0xfabd2f},33:{foreground:0xb8bb26},34:{foreground:0xfabd2f,bold:true,underline:true},35:{foreground:0x83a598,bold:true}}};
+for(const k in EXTRA)Object.assign(SCHEMES[k].a,EXTRA[k]);
+const GROUPS={MoreMsg:33,Question:35,TabLine:20,TabLineSel:21,TabLineFill:22,Pmenu:23,PmenuSel:24,StatusLine:25,StatusLineNC:26,WinSeparator:27,WinBar:28,NormalFloat:29,FloatBorder:30};
+function schemeEvents(name){const S=SCHEMES[name];return [['default_colors_set',[S.fg,S.bg,0xffffff,-1,-1]],
+  ['hl_attr_define',...Object.entries(S.a).map(([id,a])=>[+id,a,{},[]])],['hl_group_set',...Object.entries(GROUPS).map(([n,id])=>[n,id])]]}
+
+const TEXT={
+'nvim/init.lua':`-- Neovim config entry point
+local opt = vim.opt
+
+opt.number = true
+opt.relativenumber = true
+opt.signcolumn = "yes"
+opt.tabstop = 2
+opt.shiftwidth = 2
+opt.expandtab = true
+opt.undofile = true
+opt.updatetime = 250
+
+vim.g.mapleader = " "
+
+local function map(mode, lhs, rhs, desc)
+  vim.keymap.set(mode, lhs, rhs, { silent = true, desc = desc })
+end
+
+map("n", "]b", "<cmd>bnext<cr>", "Next buffer")
+map("n", "[b", "<cmd>bprevious<cr>", "Previous buffer")
+map("n", "<leader>w", "<cmd>write<cr>", "Write")
+
+vim.api.nvim_create_autocmd("TextYankPost", {
+  group = vim.api.nvim_create_augroup("yank_highlight", { clear = true }),
+  callback = function()
+    vim.hl.on_yank({ timeout = 150 })
+  end,
+})
+
+require("lab.core").setup({ verbose = false, retries = 3 })`,
+'src/main.rs':`use std::collections::HashMap;
+use std::io::{self, BufRead};
+
+/// Count word frequencies from stdin and print the top N.
+fn main() -> io::Result<()> {
+    let top: usize = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    for line in io::stdin().lock().lines() {
+        for word in line?.split_whitespace() {
+            let w = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+            if !w.is_empty() {
+                *counts.entry(w).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut sorted: Vec<_> = counts.into_iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (word, n) in sorted.into_iter().take(top) {
+        println!("{n:>8}  {word}");
+    }
+    Ok(())
+}`,
+'src/lab/App.java':`package lab;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Optional;
+
+public final class App {
+
+    private static final Duration TIMEOUT = Duration.ofSeconds(30);
+
+    record Invoice(String id, long cents, Optional<String> note) {
+        Invoice {
+            if (cents < 0) {
+                throw new IllegalArgumentException("negative amount: " + cents);
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        var invoices = List.of(
+            new Invoice("INV-001", 12_500, Optional.empty()),
+            new Invoice("INV-002", 990, Optional.of("discount")));
+
+        long total = invoices.stream().mapToLong(Invoice::cents).sum();
+        System.out.printf("total: %d.%02d EUR (timeout %s)%n",
+            total / 100, total % 100, TIMEOUT);
+    }
+}`,
+'README.md':`# lab
+
+Scratch project for **GUI experiments** with the Nvim UI protocol.
+
+## Layout
+
+- \`nvim/init.lua\` — editor config
+- \`src/main.rs\` — word counter
+- \`src/lab/App.java\` — invoice sample
+- \`crates/*\` — CLI and LSP binaries
+
+## Build
+
+    cargo build --workspace
+    ./gradlew build
+
+> Note: nothing here is production code.`,
+'lua/lab/core/init.lua':`---@class lab.core.Opts
+---@field verbose? boolean
+---@field retries? integer
+
+local M = {}
+
+---@type lab.core.Opts
+local defaults = { verbose = false, retries = 3 }
+
+--- Configure the core module.
+---@param opts? lab.core.Opts
+function M.setup(opts)
+  M.opts = vim.tbl_deep_extend("force", defaults, opts or {})
+  if M.opts.verbose then
+    vim.notify(("lab.core: retries=%d"):format(M.opts.retries))
+  end
+end
+
+--- Run fn with retries; returns ok, result.
+function M.retry(fn)
+  local last
+  for i = 1, M.opts.retries do
+    local ok, res = pcall(fn, i)
+    if ok then return true, res end
+    last = res
+  end
+  return false, last
+end
+
+return M`,
+'test/lab/core/init.lua':`local core = require("lab.core")
+
+describe("lab.core", function()
+  before_each(function()
+    core.setup({ retries = 2 })
+  end)
+
+  it("merges defaults", function()
+    assert.are.equal(2, core.opts.retries)
+    assert.is_false(core.opts.verbose)
+  end)
+
+  it("retries until success", function()
+    local calls = 0
+    local ok, res = core.retry(function(i)
+      calls = calls + 1
+      if i < 2 then error("flaky") end
+      return "done"
+    end)
+    assert.is_true(ok)
+    assert.are.equal("done", res)
+    assert.are.equal(2, calls)
+  end)
+end)`,
+'crates/cli/src/main.rs':`use clap::Parser;
+
+/// lab command line
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Args {
+    /// Path to the workspace
+    #[arg(short, long, default_value = ".")]
+    path: std::path::PathBuf,
+
+    /// Verbosity (-v, -vv)
+    #[arg(short, action = clap::ArgAction::Count)]
+    verbose: u8,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    lab_cli::init_logging(args.verbose)?;
+    lab_cli::run(&args.path)
+}`,
+'crates/lsp/src/main.rs':`use tower_lsp::{LspService, Server};
+
+mod backend;
+
+#[tokio::main]
+async fn main() {
+    let stdin = tokio::io::stdin();
+    let stdout = tokio::io::stdout();
+
+    let (service, socket) = LspService::new(|client| backend::Backend::new(client));
+    Server::new(stdin, stdout, socket).serve(service).await;
+}`};
+TEXT['lua/lab/big.lua']=(()=>{const out=['-- big.lua: long generated module to test scrolling','local M = {}',''];
+  const verbs=['parse','format','resolve','validate','render','index','merge','flush'];
+  for(let i=1;i<=48;i++){const v=verbs[i%verbs.length];out.push(`--- ${v} step ${i}: handles part ${i} of the pipeline.`,`function M.${v}_${i}(input, opts)`,'  opts = opts or {}',
+    `  local result = { id = ${i}, name = "${v}_${i}", items = {} }`,'  for idx, item in ipairs(input or {}) do',`    if item.weight > ${i%7} then`,'      table.insert(result.items, item)','    end','  end','  return result','end','')}
+  out.push('return M');return out.join('\n')})();
+let BUFS=Object.keys(TEXT).map((name,i)=>({buffer:i+1,name,listed:true}));
+
+// generated but plausible content for worst-case buffers, by extension
+function sampleFor(name){const ext=(name.match(/\.(\w+)$/)||[])[1]||'',base=name.split('/').pop().replace(/\.\w+$/,'');
+  const cls=base.replace(/[^A-Za-z0-9]/g,'')||'Thing';
+  switch(ext){
+  case 'ts':case 'tsx':return `import { createLogger } from "../../shared/log";
+import type { Config } from "./types";
+
+const log = createLogger("${name}");
+
+export interface Options {
+  retries: number;
+  timeoutMs: number;
+}
+
+export async function start(config: Config, opts: Options = { retries: 3, timeoutMs: 5000 }) {
+  for (let attempt = 1; attempt <= opts.retries; attempt++) {
+    try {
+      await config.connect({ timeout: opts.timeoutMs });
+      log.info("connected", { attempt });
+      return;
+    } catch (err) {
+      log.warn("connect failed", { attempt, err });
+    }
+  }
+  throw new Error("could not connect after " + opts.retries + " attempts");
+}`;
+  case 'go':return `package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	srv := &http.Server{Addr: ":8080", ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdown)
+}`;
+  case 'java':return `package com.example.platform.billing.internal.service;
+
+import java.util.Objects;
+
+public class ${cls} {
+
+    private final Repository repository;
+
+    public ${cls}(Repository repository) {
+        this.repository = Objects.requireNonNull(repository);
+    }
+
+    public Invoice issue(String customerId, long cents) {
+        if (cents <= 0) {
+            throw new IllegalArgumentException("amount must be positive");
+        }
+        var invoice = new Invoice(customerId, cents);
+        repository.save(invoice);
+        return invoice;
+    }
+}`;
+  case 'c':return `#include <stdio.h>
+#include <stdlib.h>
+
+/* Read numbers from stdin and print their sum. */
+int main(void) {
+    long sum = 0;
+    char buf[256];
+    while (fgets(buf, sizeof buf, stdin)) {
+        sum += strtol(buf, NULL, 10);
+    }
+    printf("%ld\\n", sum);
+    return 0;
+}`;
+  case 'rs':return `/// Deeply nested module, still just Rust.
+pub fn depth() -> usize {
+    26
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn it_is_deep() {
+        assert_eq!(super::depth(), 26);
+    }
+}`;
+  case 'md':return `# ${base}\n\n- Point one\n- Point two with **bold** and \`code\`\n\n> Quoted remark.`;
+  case 'lua':return `local M = {}\n\nfunction M.run(args)\n  for i, a in ipairs(args) do\n    print(i, a)\n  end\nend\n\nreturn M`;
+  default:return `# ${name}\n# (sample content)\n\n127.0.0.1   localhost\n::1         localhost`;}}
+const bufById=n=>BUFS.find(b=>b.buffer===n);
+const textOf=n=>(TEXT[n]??sampleFor(n)).replace(/\t/g,'    ');
+
+// tiny fake "treesitter": comments, strings, numbers, keywords, function calls, types
+const KWS=new Set(('local function end return if then else elseif for in do not and or nil true false while repeat until '+
+ 'use fn let mut pub mod struct enum impl match self Self async await where crate move '+
+ 'package import public private protected final class static void var record new throw throws try catch extends implements interface '+
+ 'const export async from type func go defer chan select range break continue switch case default int long char sizeof include').split(' '));
+function hlLine(s,name){const ext=(name.match(/\.(\w+)$/)||[])[1]||'';
+  if(ext==='md'){if(/^#/.test(s))return [[s,HL.Title]];if(/^>/.test(s))return [[s,HL.Comment]];
+    return [...s.matchAll(/`[^`]*`|\*\*[^*]+\*\*|[^`*]+|./g)].map(m=>[m[0],m[0][0]==='`'?HL.String:m[0][0]==='*'?HL.Keyword:0])}
+  const cp=ext==='lua'?'--':['rs','java','ts','tsx','go','c'].includes(ext)?'//':'#';
+  const out=[];const re=/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*.*?\*\/|\d[\d_.]*|[A-Za-z_]\w*|\s+|./g;let m,i=0;
+  const ci=(()=>{let q=null;for(let k=0;k<s.length;k++){const c=s[k];if(q){if(c==='\\')k++;else if(c===q)q=null}else if(c==='"'||c==="'")q=c;else if(s.startsWith(cp,k))return k}return -1})();
+  const code=ci>=0?s.slice(0,ci):s;
+  while((m=re.exec(code))){const t=m[0];let h=0;
+    if(t[0]==='"'||(t[0]==="'"&&t.length>2&&ext!=='rs'))h=HL.String;else if(t.startsWith('/*'))h=HL.Comment;
+    else if(/^\d/.test(t))h=HL.Number;else if(KWS.has(t))h=HL.Keyword;
+    else if(/^[A-Za-z_]/.test(t)&&code[re.lastIndex]==='(')h=HL.Function;else if(/^[A-Z][a-z]\w*$/.test(t))h=HL.Type;
+    out.push([t,h])}
+  if(ci>=0)out.push([s.slice(ci),HL.Comment]);return out}
+
+const Fake={cols:100,rows:30,api:{}};
+// ---------- state ----------
+const BL={}; // mutable buffer lines
+const bl=b=>BL[b]??=textOf(bufById(b).name).split('\n');
+const modified=new Set();
+const W_=(grid,win,buf)=>({grid,win,buf,top:0,cr:0,cc:0});
+const BIG=BUFS.find(b=>b.name==='lua/lab/big.lua')?.buffer;
+let nextGrid=20,nextWin=1100,nextTab=4;
+let T=[{tab:1,cur:0,split:'v',wins:[W_(2,1000,1),W_(4,1001,2)]},{tab:2,cur:0,split:'v',wins:[W_(6,1002,3)]},{tab:3,cur:0,split:'h',wins:[W_(9,1003,BIG),W_(10,1004,4)]}];
+let curT=0,mode='normal',line='',pos=0,firstc=':',pending='',pumItems=null,pumSel=-1,hist=[],cmdHoldsMsg=false,dialogFor=null,dialogKind=null;
+const opts={laststatus:2,winbar:false,title:false,mouse:true,belloff:'all',visualbell:false,guifont:'JetBrains Mono:h15',linespace:0};
+let EXT=null,focusExt=false; // one external window at most (fake)
+// ui2 windows (ui2.lua: cmd, dialog, msg, pager; zindex 201-i)
+const U2={cmd:{grid:3,win:2000,z:200},dialog:{grid:7,win:2001,z:199},msg:{grid:8,win:2002,z:198,lines:[],timer:0},pager:{grid:5,win:2003,z:197}};
+const targets={default:'cmd'};
+const MO={timeout:4000,maxheight:50};let cmdheight=0;
+const CMDS=['set','colorscheme','confirm','messages','make','Detach','write','ls','hi','echo','Progress','tabnew','tabclose','tabnext','tabprev','buffer','bnext','quit'];
+const tab=()=>T[curT];
+const curWin=()=>focusExt&&EXT?EXT:tab().wins[tab().cur];
+const nameOf=w=>bufById(w.buf).name;
+const tabline=()=>['tabline_update',[tab().tab,T.map(t=>({tab:t.tab,name:nameOf(t.wins[t.cur])})),curWin().buf,BUFS.filter(b=>b.listed).map(({buffer,name})=>({buffer,name}))]];
+const isWide=c=>(c>=0x1100&&c<=0x115F)||(c>=0x2E80&&c<=0xA4CF)||(c>=0xAC00&&c<=0xD7A3)||(c>=0xF900&&c<=0xFAFF)||(c>=0xFE30&&c<=0xFE4F)||(c>=0xFF00&&c<=0xFF60)||(c>=0xFFE0&&c<=0xFFE6)||(c>=0x1F300&&c<=0x1FAFF)||(c>=0x20000&&c<=0x3FFFD);
+// double-width chars take 2 cells: [ch] + [''] (api-ui-events.txt grid_line)
+function rowLine(g,row,chunks,width,col=0){const cells=[];let n=0;for(const [t,h] of chunks)for(const ch of t){const w=isWide(ch.codePointAt(0))?2:1;if(n+w>width)break;cells.push([ch,h]);if(w===2)cells.push(['',h]);n+=w}
+  if(n<width)cells.push([' ',0,width-n]);return [g,row,col,cells,false]}
+// ---------- layout (Nvim's, simplified): windows + grid-1 statuslines/separators ----------
+function layout(t){const R=Fake.rows-cmdheight,C=Fake.cols,n=t.wins.length,ls=opts.laststatus,AR=ls===3?R-1:R,out={wins:[],stl:[],vsep:[],hsep:[],R,C};
+  if(t.split==='v'||n===1){const w=Math.floor((C-(n-1))/n),h=AR-(ls===2?1:0);
+    t.wins.forEach((x,i)=>{const col=i*(w+1),ww=i===n-1?C-col:w;out.wins.push({...x,ref:x,row:0,col,w:ww,h});if(ls===2)out.stl.push({row:h,col,w:ww+(i<n-1?1:0),ref:x});if(i<n-1)out.vsep.push({col:col+ww,row:0,h})})}
+  else{const per=ls===2?1:0,avail=AR-(ls===3?n-1:0),each=Math.floor(avail/n);let row=0;
+    t.wins.forEach((x,i)=>{const hh=(i===n-1?avail-each*(n-1):each)-per;out.wins.push({...x,ref:x,row,col:0,w:C,h:hh});row+=hh;
+      if(ls===2){out.stl.push({row,col:0,w:C,ref:x});row++}else if(i<n-1){out.hsep.push({row,col:0,w:C});row++}})}
+  if(ls===3)out.stl.push({row:R-1,col:0,w:C,ref:curWin(),global:true});
+  return out}
+const wbRows=()=>opts.winbar?1:0;
+function stlChunks(w,width,isCur){const name=nameOf(w),lines=bl(w.buf),mod=modified.has(w.buf)?' [+]':'';
+  const pct=w.top===0?'Top':w.top+(width>0?0:0)>=lines.length-1?'Bot':Math.round(w.top/Math.max(1,lines.length-1)*100)+'%';
+  const left=` ${name}${mod}`,right=`${w.cr+1},${w.cc+1}   ${pct} `,hl=isCur?HL.StatusLine:HL.StatusLineNC;
+  return [[left+' '.repeat(Math.max(1,width-[...left].length-right.length))+right,hl]]}
+function grid1(L){const ev=[['grid_resize',[1,L.C,L.R]],['grid_clear',[1]]];const cw=curWin();
+  for(const s of L.stl)ev.push(['grid_line',rowLine(1,s.row,stlChunks(s.ref,s.w,s.global||s.ref===cw),s.w,s.col)]);
+  for(const v of L.vsep)ev.push(['grid_line',...Array.from({length:v.h},(_,r)=>[1,v.row+r,v.col,[['│',HL.WinSep]],false])]);
+  for(const h of L.hsep)ev.push(['grid_line',[1,h.row,h.col,[['─',HL.WinSep,h.w]],false]]);
+  return ev}
+function textRowCells(w,r,width){const lines=bl(w.buf),i=w.top+r;return i<lines.length?hlLine(lines[i],nameOf(w)):[['~',HL.EOB]]}
+const XROWS={}; // extra grid rows the UI asked for via nvim_ui_try_resize_grid (multigrid: UI owns the grid size)
+const gridH=L=>L.h+(XROWS[L.grid]||0);
+function drawWin(L,delta=0){const w=L.ref,wb=wbRows(),th=L.h-wb+(XROWS[L.grid]||0),lines=bl(w.buf),ev=[];
+  w.top=Math.max(0,Math.min(w.top,Math.max(0,lines.length-1)));
+  ev.push(['grid_resize',[L.grid,L.w,gridH(L)]]);
+  const rows=[];if(wb)rows.push(rowLine(L.grid,0,[[` ${nameOf(w).split('/').join(' › ')}`,HL.WinBar]],L.w));
+  for(let r=0;r<th;r++)rows.push(rowLine(L.grid,wb+r,textRowCells(w,r,L.w),L.w));
+  ev.push(['grid_line',...rows],['win_pos',[L.grid,L.win,L.row,L.col,L.w,L.h]],['win_viewport_margins',[L.grid,L.win,wb,0,0,0]],viewport(L,delta));
+  return ev}
+const viewport=(L,delta)=>{const w=L.ref,th=L.h-wbRows();return ['win_viewport',[L.grid,L.win,w.top,Math.min(bl(w.buf).length,w.top+th),w.cr,w.cc,bl(w.buf).length,delta]]};
+const curL=()=>focusExt&&EXT?{...EXT,ref:EXT,row:0,col:0}:layout(tab()).wins[tab().cur];
+const winCursor=()=>{const w=curWin();return ['grid_cursor_goto',[w.grid,wbRows()+w.cr-w.top,w.cc]]};
+function showTab(t){const L=layout(t);return [...grid1(L),...L.wins.flatMap(x=>drawWin(x)),...(EXT?extDraw():[]),winCursor(),...titleEv()]}
+const hideTab=t=>t.wins.map(w=>['win_hide',[w.grid]]);
+const titleEv=()=>[['set_title',[opts.title?`${nameOf(curWin())}${modified.has(curWin().buf)?' +':''} (~/lab) - Nvim`:'']]];
+// scroll current window by n lines: grid_scroll + only the newly exposed rows (like Nvim)
+function scrollCur(n,moveCursor=true){const L=curL(),w=L.ref,lines=bl(w.buf),th=L.h-wbRows(),gh=th+(XROWS[L.grid]||0),old=w.top;
+  w.top=Math.max(0,Math.min(lines.length-1,w.top+n));const d=w.top-old;if(!d)return [];
+  if(moveCursor)w.cr=Math.max(w.top,Math.min(w.top+th-1,w.cr));w.cr=Math.min(w.cr,lines.length-1);w.cc=Math.min(w.cc,Math.max(0,(lines[w.cr]||'').length-1));
+  const ev=[];if(Math.abs(d)<gh){ev.push(['grid_scroll',[L.grid,wbRows(),gridH(L),0,L.w,d,0]]);
+    const fresh=d>0?Array.from({length:d},(_,i)=>gh-d+i):Array.from({length:-d},(_,i)=>i);
+    ev.push(['grid_line',...fresh.map(r=>rowLine(L.grid,wbRows()+r,textRowCells(w,r,L.w),L.w))])}
+  else ev.push(...drawWin(L).filter(e=>e[0]==='grid_line'));
+  ev.push(viewport(L,d),...stlEv(),winCursor());return ev}
+const stlEv=()=>{if(focusExt)return [];const L=layout(tab());return L.stl.map(s=>['grid_line',rowLine(1,s.row,stlChunks(s.ref,s.w,s.global||s.ref===curWin()),s.w,s.col)])};
+function moveCur(dr,dc){const L=curL(),w=L.ref,lines=bl(w.buf),th=L.h-wbRows();
+  w.cr=Math.max(0,Math.min(lines.length-1,w.cr+dr));const len=(lines[w.cr]||'').length;w.cc=Math.max(0,Math.min(mode==='insert'?len:Math.max(0,len-1),w.cc+dc));
+  if(w.cr<w.top)return scrollCur(w.cr-w.top,false);if(w.cr>=w.top+th)return scrollCur(w.cr-w.top-th+1,false);
+  return [viewport(L,0),...stlEv(),winCursor()]}
+const redrawCurLine=()=>{const L=curL(),w=L.ref;return [['grid_line',rowLine(L.grid,wbRows()+w.cr-w.top,textRowCells(w,w.cr-w.top,L.w),L.w)],...stlEv(),winCursor()]};
+// ---------- ui2 windows ----------
+function u2Pos(n){const u=U2[n],h=u.h,w=u.w;const srow=n==='msg'?Fake.rows-1-h:Fake.rows-h,scol=n==='msg'?Fake.cols-w:0;
+  return ['win_float_pos',[u.grid,u.win,n==='msg'?'SE':'SW',1,Fake.rows,0,n==='pager',u.z,{cmd:4,dialog:3,msg:2,pager:1}[n],srow,scol]]}
+function u2Show(n,lines,width){const u=U2[n];u.h=Math.max(1,lines.length);u.w=width;u.lines=lines;u.shown=true;
+  return [['grid_resize',[u.grid,width,u.h]],['grid_clear',[u.grid]],['grid_line',...lines.map((l,i)=>rowLine(u.grid,i,l,width))],u2Pos(n)]}
+const u2Hide=n=>{U2[n].shown=false;return ['win_hide',[U2[n].grid]]};
+const cmdIdle=()=>cmdheight===0?[u2Hide('cmd')]:u2Show('cmd',[[]],Fake.cols);
+function cmdSet(chunks){return U2.cmd.shown?[['grid_line',rowLine(U2.cmd.grid,0,chunks,Fake.cols)]]:u2Show('cmd',[chunks],Fake.cols)}
+const cmdline=()=>[...cmdSet([[firstc+line,0]]),['grid_cursor_goto',[U2.cmd.grid,0,1+pos]]];
+let lastOutput=[];
+function message(kind,chunks,id){if(kind!=='progress'){hist.push(chunks);lastOutput=[chunks]}const tgt=targets[kind]??targets.default;
+  if(tgt==='cmd'){cmdHoldsMsg=true;return cmdSet(chunks)}
+  const m=U2.msg;const i=id!=null?m.lines.findIndex(l=>l.id===id):-1;const entry=Object.assign(chunks.slice(),{id});
+  if(i>=0)m.lines[i]=entry;else m.lines.push(entry);m.lines=m.lines.slice(-5);
+  clearTimeout(m.timer);m.timer=setTimeout(()=>{m.lines=[];send([u2Hide('msg')])},MO.timeout);
+  const width=Math.min(Fake.cols,Math.max(...m.lines.map(l=>l.reduce((a,c)=>a+[...c[0]].length,0))));
+  return u2Show('msg',m.lines,width)}
+// pager (entered for :messages / g<)
+const P={all:[],top:0,cr:0,focus:false};
+function pagerView(){const h=Math.min(P.all.length,Fake.rows-1);P.top=Math.max(0,Math.min(P.top,P.all.length-h));
+  return [...u2Show('pager',P.all.slice(P.top,P.top+h),Fake.cols),...(P.focus?[['grid_cursor_goto',[U2.pager.grid,P.cr-P.top,0]]]:[])]}
+function enterPager(lines){P.all=lines.length?lines:[[['(no messages)',HL.Comment]]];P.top=0;P.cr=0;P.focus=true;return pagerView()}
+function leavePager(){P.focus=false;return [u2Hide('pager'),winCursor()]}
+function cmdExpand(lines){lastOutput=lines;const tgt=targets.list_cmd??targets.default;if(tgt!=='cmd')return enterPager(lines);
+  const cap=Math.max(3,Math.floor(Fake.rows*MO.maxheight/100));const shown=lines.length>cap?[...lines.slice(0,cap-1),[[` [+${lines.length-cap+1}]`,HL.MoreMsg]]]:lines;
+  cmdHoldsMsg=true;return u2Show('cmd',shown,Fake.cols)}
+// dialog: confirm() or a numbered list (inputlist / z= via vim.ui.select); paging like ui2 dialog_on_key; height capped at 50%
+const D={all:[],top:0,input:'',prompt:''};
+function dialogView(){const cap=Math.max(4,Math.floor(Fake.rows*.5)),body=D.all,h=Math.min(body.length,cap-1);D.top=Math.max(0,Math.min(D.top,body.length-h));
+  const view=body.slice(D.top,D.top+h).map(l=>l.slice());
+  if(D.top>0)view[0]=[...view[0],[`  [+${D.top}]`,HL.MoreMsg]];const below=body.length-D.top-h;if(below>0)view[h-1]=[...view[h-1],[`  [+${below}]`,HL.MoreMsg]];
+  const prompt=[[D.prompt,HL.Question],[D.input,0]];
+  return [...u2Show('dialog',[...view,prompt],Fake.cols),['grid_cursor_goto',[U2.dialog.grid,view.length,[...D.prompt].length+D.input.length]]]}
+function openConfirm(name){mode='dialog';dialogKind='confirm';dialogFor=name;D.all=[[[`Save changes to "${name}"?`,HL.Title]],[['',0]]];D.top=0;D.input='';D.prompt='[Y]es, (N)o, (C)ancel: ';return [['mode_change',['cmdline_normal',2]],...dialogView()]}
+function openList(word){mode='dialog';dialogKind='list';dialogFor=word;const sug=[];const base=word.toLowerCase();
+  const alts=['the','then','than','them','they','these','theme','thee','tee','teh','ten','thy','tech','tea','text','tex','that','this','tho','tie','toe','tweet','teethe','the-','tehran','teheran','tetrahedron-shaped-word-that-is-very-long'];
+  alts.forEach((a,i)=>sug.push([[`${String(i+1).padStart(2)} "${a}"`,0]]));
+  D.all=[[[`Change "${word}" to:`,HL.Title]],...sug];D.top=0;D.input='';D.prompt='Type number and <Enter> or click with the mouse (q or empty cancels): ';
+  return [['mode_change',['cmdline_normal',2]],...dialogView()]}
+// ---------- floats (LSP-like): border cells + win_viewport_margins; anchored to the cursor cell ----------
+const FL={};let nextFloat=60;
+const BORDER=['╭','─','╮','│','╯','─','╰','│'];
+function wrapChunks(lines,maxW){const out=[];for(const l of lines){let cur=[],n=0;for(const [t,h] of l){let rest=[...t];while(rest.length){const take=Math.min(rest.length,maxW-n);cur.push([rest.slice(0,take).join(''),h]);n+=take;rest=rest.slice(take);if(n>=maxW&&rest.length){out.push(cur);cur=[];n=0}}}out.push(cur)}return out}
+function openFloat(id,lines,anchor,maxW=72){closeFloatQuiet(id);lines=wrapChunks(lines,maxW-2);const w=curWin(),L=curL(),inner=Math.min(maxW,Math.max(...lines.map(l=>l.reduce((a,c)=>a+[...c[0]].length,0))))+2,
+  W2=inner+2,H2=lines.length+2,grid=nextFloat++,win=3000+grid;FL[id]={grid,win};
+  const ar=wbRows()+w.cr-w.top+(anchor==='NW'?1:0),ac=w.cc,sr0=L.row+ar,sc0=L.col+ac;
+  let srow=anchor==='NW'?sr0:sr0-H2,scol=Math.min(sc0,Fake.cols-W2);srow=Math.max(0,Math.min(Fake.rows-H2,srow));
+  const B=HL.FloatBorder,N=HL.NormalFloat;
+  const rows=[rowLine(grid,0,[[BORDER[0],B],[BORDER[1].repeat(inner),B],[BORDER[2],B]],W2),
+    ...lines.map((l,i)=>rowLine(grid,i+1,[[BORDER[7],B],[' ',N],...l.map(([t,h])=>[t,h||N]),[' '.repeat(Math.max(0,inner-1-l.reduce((a,c)=>a+[...c[0]].length,0))),N],[BORDER[3],B]],W2)),
+    rowLine(grid,H2-1,[[BORDER[6],B],[BORDER[5].repeat(inner),B],[BORDER[4],B]],W2)];
+  return [['grid_resize',[grid,W2,H2]],['grid_line',...rows],['win_float_pos',[grid,win,anchor,L.grid,ar,ac,true,50,5,srow,scol]],['win_viewport_margins',[grid,win,1,1,1,1]]]}
+function closeFloatQuiet(id){const f=FL[id];if(!f)return [];delete FL[id];return [['win_close',[f.grid]],['grid_destroy',[f.grid]]]}
+const closeFloats=()=>Object.keys(FL).flatMap(closeFloatQuiet);
+function wordAt(w){const l=bl(w.buf)[w.cr]||'';let a=w.cc,b=w.cc;while(a>0&&/[\w.]/.test(l[a-1]))a--;while(b<l.length&&/[\w.]/.test(l[b]))b++;return l.slice(a,b)||'?'}
+function hover(){const w=curWin(),word=wordAt(w),c=COMPL.find(x=>x[0]===word||x[0].endsWith('.'+word));
+  const sig=c?c[3].split('\n')[0]:`${word}: unknown`,doc=c?c[3].split('\n').slice(1):['No documentation (fake hover).'];
+  return openFloat('hover',[hlLine(sig,'x.lua'),[['─'.repeat(Math.min(60,Math.max(8,[...sig].length))),HL.FloatBorder]],...doc.map(d=>[[d,d.startsWith('@')?HL.Keyword:0]])],'NW')}
+function diagFloat(){return openFloat('diag',[[['lua_ls: ',HL.Comment],["Undefined global `vim2`.",HL.DiagError]],[['lua_ls: ',HL.Comment],['Unused local `opts`. ',HL.DiagWarn],['(unused-local)',HL.Comment]],
+  [['a very long diagnostic message that keeps going to test wrapping and the maximum width of floating windows in the worst case',HL.DiagWarn]]],'NW',64)}
+function signature(){return openFloat('sig',[[['map(',0],['mode',HL.LspParam],[', lhs, rhs, desc)',0]],[['mode: string|string[]  — mode short-name',HL.Comment]]],'SW')}
+// ---------- completion (insert mode) ----------
+const COMPL=[
+ ['vim.keymap.set','Function','[LSP]','vim.keymap.set(mode, lhs, rhs, opts)\nDefines a mapping of keycodes to a function or keycodes.\n@param mode string|string[]\n@param lhs string\n@param rhs string|function'],
+ ['vim.keymap.del','Function','[LSP]','vim.keymap.del(modes, lhs, opts)\nRemove an existing mapping.'],
+ ['vim.api.nvim_create_autocmd','Function','[LSP]','vim.api.nvim_create_autocmd(event, opts): integer\nCreates an autocommand event handler.'],
+ ['vim.api.nvim_create_augroup','Function','[LSP]','vim.api.nvim_create_augroup(name, opts): integer\nCreate or get an autocommand group.'],
+ ['vim.api.nvim_buf_set_extmark','Function','[LSP]','vim.api.nvim_buf_set_extmark(buffer, ns_id, line, col, opts): integer\nCreates or updates an extmark.'],
+ ['vim.api.nvim_open_win','Function','[LSP]','vim.api.nvim_open_win(buffer, enter, config): integer\nOpens a new split window, or a floating window.'],
+ ['vim.lsp.util.make_floating_popup_options_with_an_unreasonably_long_name','Function','[LSP]','(worst case) very long completion item name\n@return table'],
+ ['vim.opt','Variable','[LSP]','vim.opt: vim.Option\nLua-friendly option access.'],
+ ['vim.notify','Function','[LSP]','vim.notify(msg, level, opts)\nDisplays a notification to the user.'],
+ ['vim.tbl_deep_extend','Function','[LSP]','vim.tbl_deep_extend(behavior, ...): table\nMerges recursively two or more tables.'],
+ ['vim.hl.on_yank','Function','[LSP]','vim.hl.on_yank(opts)\nHighlight the yanked text.'],
+ ['M.setup','Method','[LSP]','function M.setup(opts)\nConfigure the core module.\n@param opts? lab.core.Opts'],
+ ['M.retry','Method','[LSP]','function M.retry(fn): boolean, any\nRun fn with retries.'],
+ ['map','Function','[LSP]','local function map(mode, lhs, rhs, desc)\nLocal helper for keymaps.'],
+ ['opt','Variable','[Buffer]',''],['opts','Variable','[Buffer]',''],['option','Text','[Buffer]',''],['optional','Text','[Buffer]',''],
+ ...Array.from({length:22},(_,i)=>[`local_variable_${String(i+1).padStart(2,'0')}`,'Variable','[Buffer]',''])];
+const P2={on:false,items:[],sel:-1,start:0};
+function wordStart(w){const l=bl(w.buf)[w.cr]||'';let a=w.cc;while(a>0&&/[\w.]/.test(l[a-1]))a--;return a}
+function pumUpdate(){const w=curWin(),l=bl(w.buf)[w.cr]||'',start=wordStart(w),prefix=l.slice(start,w.cc).toLowerCase();
+  const items=COMPL.filter(c=>c[0].toLowerCase().startsWith(prefix)||(prefix&&c[0].toLowerCase().includes('.'+prefix)));
+  if(!items.length){P2.on=false;return [['popupmenu_hide',[]]]}
+  P2.on=true;P2.items=items;P2.sel=0;P2.start=start;
+  return [['popupmenu_show',[items.map(c=>[c[0],c[1],c[2],c[3]]),0,wbRows()+w.cr-w.top,start,curL().grid]]]}
+function pumAccept(){const w=curWin(),lines=bl(w.buf),l=lines[w.cr]||'',word=P2.items[P2.sel]?.[0];if(!word)return [];
+  lines[w.cr]=l.slice(0,P2.start)+word+l.slice(w.cc);w.cc=P2.start+word.length;modified.add(w.buf);P2.on=false;return [['popupmenu_hide',[]],...redrawCurLine()]}
+// ---------- misc ----------
+function gotoTab(i){if(i===curT)return [];const ev=[...closeFloats(),...hideTab(tab())];curT=(i+T.length)%T.length;return [...ev,...showTab(tab()),tabline()]}
+function setBuf(b){const w=curWin();w.buf=b;w.top=0;w.cr=0;w.cc=0;return [...closeFloats(),...showTab(tab()),tabline()]}
+function send(ev){redraw([...ev,['flush',[]]])}
+function extDraw(){const e=EXT,L={...e,ref:e,row:0,col:0},wb=0,rows=[];
+  for(let r=0;r<e.h;r++)rows.push(rowLine(e.grid,r,textRowCells(e,r,e.w),e.w));
+  return [['grid_resize',[e.grid,e.w,e.h]],['grid_line',...rows],['win_external_pos',[e.grid,e.win]],['win_viewport',[e.grid,e.win,e.top,e.top+e.h,e.cr,e.cc,bl(e.buf).length,0]]]}
+Fake.api.nvim_set_current_tabpage=t=>{Helper.api('nvim_set_current_tabpage',[t]);send(gotoTab(T.findIndex(x=>x.tab===t)))};
+Fake.api.nvim_set_current_buf=b=>{Helper.api('nvim_set_current_buf',[b]);send(setBuf(b))};
+Fake.api.nvim_input_mouse=(button,action,mods,grid,row,col)=>{Helper.api('nvim_input_mouse',[button,action,mods,grid,row,col]);if(!opts.mouse)return;
+  const ev=[...closeFloats()];
+  if(button==='wheel'){const isExt=EXT&&EXT.grid===grid,i=tab().wins.findIndex(w=>w.grid===grid);if(!isExt&&i<0)return;
+    const prevFocus=[focusExt,tab().cur];focusExt=isExt;if(!isExt)tab().cur=i;ev.push(...scrollCur(action==='down'?3:-3));
+    focusExt=prevFocus[0];tab().cur=prevFocus[1];ev.push(winCursor());send(ev);return}
+  if(button==='left'&&action==='press'){if(EXT&&EXT.grid===grid){focusExt=true}else{const i=tab().wins.findIndex(w=>w.grid===grid);if(i<0)return;focusExt=false;tab().cur=i}
+    const w=curWin(),lines=bl(w.buf);w.cr=Math.max(0,Math.min(lines.length-1,w.top+row-wbRows()));w.cc=Math.max(0,Math.min(Math.max(0,(lines[w.cr]||'').length-1),col));
+    ev.push(...showTab(tab()),tabline());send(ev)}};
+Fake.api.nvim_ui_try_resize_grid=(grid,w,h)=>{Helper.api('nvim_ui_try_resize_grid',[grid,w,h]);const L=layout(tab()).wins.find(x=>x.grid===grid);if(!L)return;
+  XROWS[grid]=Math.max(0,h-L.h);send([...drawWin(L),winCursor()])};
+// renderer-driven pixel scrolling asks Nvim to scroll by whole lines (e.g. nvim_win_call(win, normal! N<C-e>/<C-y>))
+Fake.api.nvim_win_scroll=(grid,n)=>{const i=tab().wins.findIndex(w=>w.grid===grid);if(i<0||!n)return;const w=tab().wins[i];
+  Helper.api('nvim_win_call',[w.win,`normal! ${Math.abs(n)}${n>0?'<C-e>':'<C-y>'}`]);
+  const prev=[focusExt,tab().cur];focusExt=false;tab().cur=i;const ev=[...closeFloats(),...scrollCur(n)];focusExt=prev[0];tab().cur=prev[1];ev.push(winCursor());send(ev)};
+Fake.api.nvim_win_close=(win,force)=>{Helper.api('nvim_win_close',[win,force]);if(!EXT||EXT.win!==win)return;const g=EXT.grid;EXT=null;focusExt=false;
+  send([['win_close',[g]],['grid_destroy',[g]],...showTab(tab()),tabline()])};
+function uiResize(){const {cols,rows}=metrics();Fake.cols=cols;Fake.rows=rows;Helper.api('nvim_ui_try_resize',[cols,rows]);
+  send([...showTab(tab()),...Object.keys(U2).filter(n=>U2[n].shown).flatMap(n=>u2Show(n,U2[n].lines,n==='msg'?U2[n].w:cols))])}
+// ---- worst-case dataset (pathological names + many tabs/buffers) ----
+function worstNames(){const n=[
+ 'src/main/java/com/example/platform/billing/internal/service/impl/InvoiceServiceImpl.java',
+ 'src/test/java/com/example/platform/billing/internal/service/impl/InvoiceServiceImpl.java',
+ 'src/main/java/com/example/platform/billing/internal/service/api/InvoiceService.java',
+ 'x/same/same/same/same/same/same/file.c','y/same/same/same/same/same/same/file.c',
+ 'packages/ui/components/Button/index.tsx','packages/ui-legacy/components/Button/index.tsx',
+ 'AVeryLongFileNameThatGoesOnAndOnWithoutAnyReasonWhatsoever_v2_final_FINAL_reallyfinal.ts',
+ 'a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/deep.rs',
+ '~/notes/今日のメモと長い日本語のファイル名.md','docs/réunion été — compte rendu.md','path with spaces/my file (copy) (2).txt','🚀 launch/🔥hot.lua',
+ '/etc/hosts','~/.config/nvim/init.lua','lua/init.lua','init.lua','nvim/init.lua','lua/lab/core/init.lua','test/lab/core/init.lua',
+ 'Makefile','makefile','dir.with.dots/archive.tar.gz','[No Name]','term://~/code//48213:/bin/zsh','oil:///home/user/code/',
+ 'a_very_long_directory_name_that_never_ends_and_keeps_going/x.lua'];
+ for(let i=1;i<=24;i++)n.push(`modules/mod${String(i).padStart(2,'0')}/src/index.ts`);
+ for(let i=1;i<=8;i++)n.push(`services/svc-${'abcdefgh'[i-1]}/cmd/server/main.go`);
+ return n}
+function loadDataset(worst){const ev=[...closeFloats()];for(const t of T)for(const w of t.wins)ev.push(['win_close',[w.grid]],['grid_destroy',[w.grid]]);if(EXT){ev.push(['win_close',[EXT.grid]],['grid_destroy',[EXT.grid]]);EXT=null;focusExt=false}for(const k in BL)delete BL[k];modified.clear();
+  if(worst){const names=worstNames();BUFS=names.map((name,i)=>({buffer:i<12?i+1:40+i*41,name,listed:true})); // gaps + 4-digit numbers
+    BUFS.push({buffer:2999,name:'/usr/share/nvim/runtime/doc/api.txt',listed:false}); // unlisted help buffer, shown in a window
+    T=[];let g=20,w=1100;const pick=i=>BUFS[(i*7)%names.length].buffer;
+    for(let i=0;i<14;i++){const n=1+(i%3);T.push({tab:i+1,cur:n-1,split:i%4===3?'h':'v',wins:Array.from({length:n},(_,j)=>W_(g++,w++,pick(i*3+j)))})}
+    T[2].wins[T[2].cur].buf=2999; nextGrid=g;nextWin=w;nextTab=15}
+  else{BUFS=Object.keys(TEXT).map((name,i)=>({buffer:i+1,name,listed:true}));
+    T=[{tab:1,cur:0,split:'v',wins:[W_(2,1000,1),W_(4,1001,2)]},{tab:2,cur:0,split:'v',wins:[W_(6,1002,3)]},{tab:3,cur:0,split:'h',wins:[W_(9,1003,BUFS.find(b=>b.name==='lua/lab/big.lua').buffer),W_(10,1004,4)]}];nextGrid=20;nextWin=1100;nextTab=4}
+  curT=0;UI.tabGrids={};return [...ev,...showTab(T[0]),tabline()]}
+function setOpt(arg){const ev=[];
+  for(const raw of arg.match(/(?:\\ |\S)+/g)||[]){const a=raw.replace(/\\ /g,' '),m=a.match(/^(no)?(\w+)(?:=(.*))?$/);if(!m)continue;const [,no,k,v]=m;
+    if(k==='title'){opts.title=!no;ev.push(...titleEv())}
+    else if(k==='mouse'){opts.mouse=!!v;ev.push([opts.mouse?'mouse_on':'mouse_off',[]])}
+    else if(k==='guifont'){opts.guifont=v;ev.push(['option_set',['guifont',v]])}
+    else if(k==='linespace'){opts.linespace=+v||0;ev.push(['option_set',['linespace',opts.linespace]])}
+    else if(k==='laststatus'){opts.laststatus=+v===3?3:2;ev.push(...showTab(tab()))}
+    else if(k==='winbar'){opts.winbar=!!v;ev.push(...showTab(tab()))}
+    else if(k==='belloff'){opts.belloff=v??''}
+    else if(k==='visualbell'){opts.visualbell=!no}
+    else ev.push(...message('emsg',[[`E518: Unknown option: ${k} (fake :set knows title mouse guifont linespace laststatus winbar belloff visualbell)`,HL.Error]]))}
+  return ev}
+function run(cmd){
+  const [c,...rest]=cmd.trim().split(/\s+/),arg=rest.join(' '),name=nameOf(curWin());
+  if(!c)return [];
+  if(c==='set'||c==='se')return setOpt(cmd.trim().replace(/^se(t)?\s*/,''));
+  if(c==='w'||c==='write'){modified.delete(curWin().buf);return [...message('bufwrite',[[`"${name}" ${bl(curWin().buf).length}L written`,0]]),...stlEv(),...titleEv()]}
+  if(c==='ls')return cmdExpand([[[':ls',HL.Title]],...BUFS.filter(b=>b.listed).map(b=>[[`${String(b.buffer).padStart(5)} ${b.buffer===curWin().buf?'%a':'  '}${modified.has(b.buffer)?' +':'  '} "${b.name}"`,0]])]);
+  if(c==='mes'||c==='messages')return enterPager(hist.slice());
+  if(c==='hi')return cmdExpand([[[':hi',HL.Title]],...Object.entries(HL).map(([n,id])=>[[n.padEnd(14),0],['xxx',id],[`  attr ${id}`,HL.Comment]])]);
+  if(c==='echo')return message('echo',[[arg,0]]);
+  if(c==='conf'||c==='confirm')return openConfirm(name);
+  if(c==='make'){setTimeout(()=>send([['busy_stop',[]],...message('',[['make: build finished (fake, 1.6 s)',HL.MoreMsg]])]),1600);return [['busy_start',[]]]}
+  if(c==='Detach'){if(EXT)return message('emsg',[['(fake) one external window at a time',HL.Error]]);const t=tab();if(t.wins.length<2)return message('emsg',[['(fake) need a split to detach a window',HL.Error]]);
+    const L=layout(t).wins[t.cur];const w=t.wins.splice(t.cur,1)[0];t.cur=0;EXT={...w,w:Math.min(80,L.w),h:Math.min(20,L.h)};focusExt=false;
+    Helper.api('nvim_win_set_config',[w.win,{external:true,width:EXT.w,height:EXT.h}]);return [...showTab(t),tabline()]}
+  if(c==='Progress'){const id='demo.progress';let p=0;const iv=setInterval(()=>{p+=20;send(message('progress',[[p<100?`indexing ${p}%`:'indexing done',p<100?HL.Comment:HL.String]],id));if(p>=100)clearInterval(iv)},450);
+    return message('progress',[['indexing 0%',HL.Comment]],id)}
+  if(c==='colo'||c==='colorscheme'){if(SCHEMES[arg]){scheme=arg;return [...schemeEvents(arg),...showTab(tab()),tabline()]}
+    return message('emsg',[[`E185: Cannot find color scheme '${arg}'`,HL.Error]])}
+  if(c==='tabnew'){const ev=[...closeFloats(),...hideTab(tab())];T.splice(curT+1,0,{tab:nextTab++,cur:0,split:'v',wins:[W_(nextGrid++,nextWin++,4)]});curT++;focusExt=false;return [...ev,...showTab(tab()),tabline()]}
+  if(c==='tabclose'||c==='tabc'){if(T.length===1)return message('emsg',[['E784: Cannot close last tab page',HL.Error]]);
+    const gone=T.splice(curT,1)[0];curT=Math.min(curT,T.length-1);return [...gone.wins.flatMap(w=>[['win_close',[w.grid]],['grid_destroy',[w.grid]]]),...showTab(tab()),tabline()]}
+  if(c==='tabnext'||c==='tabn')return gotoTab(curT+1);
+  if(c==='tabprev'||c==='tabp')return gotoTab(curT-1);
+  if(c==='b'||c==='buffer'){const b=+arg;if(bufById(b))return setBuf(b);return message('emsg',[[`E86: Buffer ${arg} does not exist`,HL.Error]])}
+  return message('emsg',[['E492: Not an editor command: '+cmd,HL.Error]]);
+}
+const pumFor=()=>CMDS.filter(x=>x.startsWith(line.split(/\s+/)[0])).map(x=>[x,'','',''])
+metrics();
+send([...schemeEvents(scheme),
+  ['mode_info_set',[true,[{name:'normal',cursor_shape:'block'},{name:'insert',cursor_shape:'vertical',cell_percentage:25},{name:'cmdline_normal',cursor_shape:'vertical',cell_percentage:25}]]],
+  ['option_set',['guifont',opts.guifont],['linespace',0],['mousemoveevent',false]],['mouse_on',[]],
+  ['mode_change',['normal',0]],...showTab(tab()),tabline()]);
+new ResizeObserver(()=>uiResize()).observe(tgt);
+
+tgt.addEventListener('keydown',e=>{
+  const k=e.key,u=[];if(['Shift','Control','Alt','Meta','CapsLock'].includes(k))return;
+  if(mode==='normal'&&cmdHoldsMsg){cmdHoldsMsg=false;u.push(...cmdIdle())}
+  // floats close on cursor-moving / most keys (like LSP CursorMoved autocmds)
+  if(mode==='normal'&&Object.keys(FL).length&&k!=='K')u.push(...closeFloats());
+  if(P.focus&&mode==='normal'&&k!==':'){const h=Math.min(P.all.length,Fake.rows-1);let used=true;
+    if(pending==='g'){pending='';if(k==='g'){P.cr=0;P.top=0}else used=false}
+    else if(k==='q')u.push(...leavePager());
+    else if(k==='j'||k==='ArrowDown'){P.cr=Math.min(P.all.length-1,P.cr+1);if(P.cr>=P.top+h)P.top++}
+    else if(k==='k'||k==='ArrowUp'){P.cr=Math.max(0,P.cr-1);if(P.cr<P.top)P.top--}
+    else if(k==='G'){P.cr=P.all.length-1;P.top=P.all.length-h}
+    else if(k==='g'){pending='g';e.preventDefault();return}
+    else used=false;
+    if(used){if(P.focus)u.push(...pagerView());e.preventDefault();send(u);return}
+    e.preventDefault();return}
+  if(mode==='dialog'){e.preventDefault();
+    if(dialogKind==='confirm'){const a=k.toLowerCase();if(!['y','n','c','escape'].includes(a))return;mode='normal';
+      u.push(u2Hide('dialog'),['mode_change',['normal',0]],winCursor());if(a==='y'){modified.delete(curWin().buf);u.push(...message('bufwrite',[[`"${dialogFor}" written`,0]]),...stlEv())}send(u);return}
+    if(/^\d$/.test(k)){D.input+=k;send(dialogView());return}
+    if(k==='Backspace'){D.input=D.input.slice(0,-1);send(dialogView());return}
+    if(['PageDown','ArrowDown','PageUp','ArrowUp','Home','End'].includes(k)){const cap=Math.max(4,Math.floor(Fake.rows*.5))-1,step=k.startsWith('Page')?cap:1;
+      D.top+=k==='Home'?-1e9:k==='End'?1e9:(k==='PageDown'||k==='ArrowDown'?step:-step);send(dialogView());return}
+    if(k==='Enter'||k==='Escape'||k==='q'){const n=+D.input;mode='normal';u.push(u2Hide('dialog'),['mode_change',['normal',0]],winCursor());
+      if(k==='Enter'&&n>0&&n<D.all.length){const pick=D.all[n][0][0].replace(/^\s*\d+ /,'');u.push(...message('echo',[[`(fake) "${dialogFor}" → ${pick}`,0]]))}
+      send(u);return}
+    return}
+  if(mode==='cmdline'){
+    const leave=make=>{mode='normal';pumItems=null;cmdHoldsMsg=false;const out=make();u.push(['popupmenu_hide',[]]);
+      if(mode!=='dialog')u.push(['mode_change',['normal',0]]);u.push(...out);if(!cmdHoldsMsg)u.push(...cmdIdle());if(mode==='normal')u.push(P.focus?['grid_cursor_goto',[U2.pager.grid,P.cr-P.top,0]]:winCursor())};
+    if(k==='Escape')leave(()=>[]);
+    else if(k==='Enter'){const l=line;leave(()=>firstc===':'?run(l):message('wmsg',[['search hit BOTTOM, continuing at TOP',HL.Warning]]))}
+    else if(k==='Tab'&&firstc===':'){if(!pumItems){pumItems=pumFor();pumSel=-1;u.push(['popupmenu_show',[pumItems,-1,0,1,-1]])}
+      if(pumItems.length){pumSel=(pumSel+1)%pumItems.length;line=pumItems[pumSel][0];pos=line.length;u.push(['popupmenu_select',[pumSel]],...cmdline())}}
+    else if(k==='Backspace'){if(!line)leave(()=>[]);else if(pos>0){line=line.slice(0,pos-1)+line.slice(pos);pos--;u.push(...cmdline())}}
+    else if(k==='ArrowLeft'){pos=Math.max(0,pos-1);u.push(...cmdline())}
+    else if(k==='ArrowRight'){pos=Math.min(line.length,pos+1);u.push(...cmdline())}
+    else if(k.length===1&&!e.ctrlKey&&!e.metaKey){if(pumItems){pumItems=null;u.push(['popupmenu_hide',[]])}line=line.slice(0,pos)+k+line.slice(pos);pos++;u.push(...cmdline())}
+    else return;
+  } else if(mode==='insert'){
+    const w=curWin(),lines=bl(w.buf),l=lines[w.cr]||'';
+    if(P2.on&&(k==='ArrowDown'||k==='ArrowUp')){P2.sel=(P2.sel+(k==='ArrowDown'?1:-1)+P2.items.length)%P2.items.length;u.push(['popupmenu_select',[P2.sel]])}
+    else if(P2.on&&(k==='Enter'||k==='Tab'))u.push(...pumAccept());
+    else if(k==='Escape'){mode='normal';if(P2.on){P2.on=false;u.push(['popupmenu_hide',[]])}u.push(...closeFloats());w.cc=Math.max(0,w.cc-1);u.push(['mode_change',['normal',0]],...stlEv(),winCursor())}
+    else if(k===' '&&e.ctrlKey)u.push(...pumUpdate());
+    else if(k==='Backspace'){if(w.cc>0){lines[w.cr]=l.slice(0,w.cc-1)+l.slice(w.cc);w.cc--;modified.add(w.buf);u.push(...redrawCurLine());if(P2.on)u.push(...pumUpdate())}
+      else if(w.cr>0){const pv=lines[w.cr-1];lines.splice(w.cr,1);w.cr--;w.cc=pv.length;lines[w.cr]=pv+l;modified.add(w.buf);const L=curL(),wb=wbRows(),gh=gridH(L);
+        if(w.cr<w.top){w.top=w.cr;u.push(...drawWin(L),winCursor())}else{const r0=wb+w.cr-w.top;u.push(['grid_scroll',[L.grid,r0+1,gh,0,L.w,1,0]],['grid_line',rowLine(L.grid,r0,textRowCells(w,r0-wb,L.w),L.w),rowLine(L.grid,gh-1,textRowCells(w,gh-1-wb,L.w),L.w)],viewport(L,0),...stlEv(),winCursor())}}}
+    else if(k==='Enter'){const ind=l.match(/^\s*/)[0];lines.splice(w.cr,1,l.slice(0,w.cc),ind+l.slice(w.cc));w.cr++;w.cc=ind.length;modified.add(w.buf);
+      const L=curL(),wb=wbRows(),th=L.h-wb;if(w.cr>=w.top+th){w.top++;u.push(...drawWin(L),...stlEv(),winCursor())}
+      else{const r0=wb+w.cr-1-w.top;u.push(['grid_scroll',[L.grid,r0+1,gridH(L),0,L.w,-1,0]],['grid_line',rowLine(L.grid,r0,textRowCells(w,r0-wb,L.w),L.w),rowLine(L.grid,r0+1,textRowCells(w,r0+1-wb,L.w),L.w)],viewport(L,0),...stlEv(),winCursor())}}
+    else if(k.startsWith('Arrow')){const d={ArrowLeft:[0,-1],ArrowRight:[0,1],ArrowDown:[1,0],ArrowUp:[-1,0]}[k];u.push(...moveCur(d[0],d[1]))}
+    else if(k.length===1&&!e.ctrlKey&&!e.metaKey){lines[w.cr]=l.slice(0,w.cc)+k+l.slice(w.cc);w.cc++;modified.add(w.buf);u.push(...redrawCurLine(),...titleEv());
+      if(k==='(')u.push(...signature());else if(k===')')u.push(...closeFloatQuiet('sig'));
+      if(P2.on||/[\w.]/.test(k)&&wordStart(w)<w.cc-1)u.push(...(P2.on||(w.cc-wordStart(w))>=3?pumUpdate():[]))}
+    else return;
+  } else {
+    const w=curWin(),L=curL(),th=L.h-wbRows();
+    if(e.ctrlKey||e.metaKey||e.altKey){if(!u.length)return}
+    else if(pending==='g'){pending='';if(k==='t')u.push(...gotoTab(curT+1));else if(k==='T')u.push(...gotoTab(curT-1));else if(k==='<'){cmdHoldsMsg=false;u.push(...cmdIdle(),...enterPager(lastOutput.slice()))}
+      else if(k==='g')u.push(...moveCur(-1e9,0))}
+    else if(pending==='z'){pending='';if(k==='=')u.push(...openList(wordAt(w)))}
+    else if(pending===']'){pending='';if(k==='d')u.push(...diagFloat())}
+    else if(k==='g'||k==='z'||k===']')pending=k;
+    else if('hjkl'.includes(k)||k.startsWith('Arrow')){const d={h:[0,-1],l:[0,1],j:[1,0],k:[-1,0],ArrowLeft:[0,-1],ArrowRight:[0,1],ArrowDown:[1,0],ArrowUp:[-1,0]}[k];if(!d)return;u.push(...moveCur(d[0],d[1]))}
+    else if(k==='G')u.push(...moveCur(1e9,0));
+    else if(k==='PageDown')u.push(...scrollCur(th-2));
+    else if(k==='PageUp')u.push(...scrollCur(-(th-2)));
+    else if(k==='K')u.push(...hover());
+    else if(k==='Tab'){focusExt=false;tab().cur=(tab().cur+1)%tab().wins.length;u.push(...showTab(tab()),tabline())}
+    else if(k===':'||k==='/'){mode='cmdline';firstc=k;line='';pos=0;u.push(['mode_change',['cmdline_normal',2]],...cmdline())}
+    else if(k==='i'||k==='a'){mode='insert';if(k==='a')w.cc=Math.min((bl(w.buf)[w.cr]||'').length,w.cc+1);u.push(['mode_change',['insert',1]],winCursor())}
+    else if(k==='u')u.push(...message('undo',[['1 change; before #3  2 seconds ago',0]]));
+    else if(k==='x'||k==='~'){const lines=bl(w.buf),l=lines[w.cr]||'';if(l.length){const ch=l[w.cc];lines[w.cr]=k==='x'?l.slice(0,w.cc)+l.slice(w.cc+1):l.slice(0,w.cc)+(ch===ch.toUpperCase()?ch.toLowerCase():ch.toUpperCase())+l.slice(w.cc+1);
+      if(k==='~')w.cc=Math.min(w.cc+1,Math.max(0,l.length-1));else w.cc=Math.min(w.cc,Math.max(0,lines[w.cr].length-1));modified.add(w.buf);u.push(...redrawCurLine())}}
+    else if(k==='Escape'){if(opts.belloff!=='all')u.push([opts.visualbell?'visual_bell':'bell',[]]);else if(!u.length)return}
+    else if(!u.length)return;
+  }
+  e.preventDefault();send(u);
+});
+document.fonts.ready.then(()=>uiResize());
+tgt.focus();
+}
+</script>
+</body></html>
