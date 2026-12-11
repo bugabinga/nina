@@ -19,42 +19,118 @@ Nina is licensed under the link:LICENSE[MIT License].
 
 === Check a change
 
-From a trusted checkout, use https://mise.jdx.dev/[mise] to list the tasks, run the tests or inspect a recorded redraw:
+From a trusted checkout, all build, format, lint, test, and dependency workflows go through https://mise.jdx.dev/[mise].
+List every available task:
 
 [source,nu]
 ----
 mise tasks
-mise run test
-mise run replay
+----
+
+Run the local verification gate (format check, strict lints, and all tests), or pass `--all` to include dependency hygiene (`audit`, `deny`, `machete`):
+
+[source,nu]
+----
+mise run check
+----
+
+[source,nu]
+----
+mise run check --all
+----
+
+Every core task accepts files, folders, crates, `--staged`, or `--diff <REV>` to run only what you touched:
+
+[source,nu]
+----
+mise run fmt crates/nina-core/src/config.rs
+----
+
+[source,nu]
+----
+mise run lint --staged
+----
+
+[source,nu]
+----
+mise run test:rust crates/nina/tests/live_session.rs
 ----
 
 Local development and CI run the same link:mise-tasks/[task files] with the Nushell version pinned in link:mise.toml[mise.toml], without loading your Nu configuration.
-To narrow a failure, run `mise run test:record`, `mise run test:preview` or `mise run test:replay`.
+Run all test suites, or narrow to `test:rust`, `test:record`, `test:preview`, `test:replay`, or `test:brand`:
+
+[source,nu]
+----
+mise run test
+----
+
 The release tests use temporary Git repositories; they do not write to GitHub.
 
-The replay checks a wide character and its continuation cell in two Neovim splits.
-To replay a different fixture, use `mise run replay -- 'fixtures/split grid.json'`.
+Inspect the canonical split and wide-character replay fixture:
+
+[source,nu]
+----
+mise run replay
+----
+
+To replay a different fixture:
+
+[source,nu]
+----
+mise run replay -- 'fixtures/split grid.json'
+----
+
 A mismatch reports the failed expectation and how to reproduce it; a pass does not verify native rendering.
 
 === Build the artwork
 
-`mise run brand:build` resolves the shared and per-theme paints in link:assets/brand/palette.toml[the palette] and writes light and dark SVGs to `assets/brand/generated/`.
+Resolve the shared and per-theme paints in link:assets/brand/palette.toml[the palette] and write light and dark SVGs to `assets/brand/generated/`:
+
+[source,nu]
+----
+mise run brand:build
+----
+
 Imprint combines Burning Tip with the Notch lettering.
 Use the independent medium drawing around 192 px and the small drawing around 48 px; edit their sources, not the generated files.
 
-`mise run brand:kit` also builds the website, social card and desktop artwork with `rsvg-convert` from librsvg.
+Build the website, social card, and desktop artwork with `rsvg-convert` from librsvg:
+
+[source,nu]
+----
+mise run brand:kit
+----
+
 Open `assets/brand/generated/site/index.html` to preview the site locally.
 See the link:docs/branding.adoc[brand guide] for output paths, updating the README artwork and staging a Pages change.
 
 === Inspect release notes locally
 
-`mise run release:record preview event.json` prints the release entry for a PR event, or indicates that the change is internal.
-Without a filename, it reads `GITHUB_EVENT_PATH`.
+Print a draft from local history and Git notes without fetching or publishing anything:
 
-`mise run release:preview --repo bugabinga/nina` prints a draft from local history and Git notes without fetching or publishing anything.
+[source,nu]
+----
+mise run release:preview --repo bugabinga/nina
+----
+
 Missing notes appear as unclassified commits.
 The default range starts after the initial handoff at version `0.0.0` and ends at `HEAD`.
 Use `--head REV` for a different endpoint; set `--baseline SHA` (a full first-parent commit SHA) and `--base-version VERSION` together to change the starting point.
+
+Fetch an existing PR read-only via `gh` and print its release entry without posting a GitHub status:
+
+[source,nu]
+----
+mise run release:record preview --pr <NUMBER>
+----
+
+Pass `--repo OWNER/REPO` or set `GH_REPO` if `gh` cannot infer the repository.
+To test a saved GitHub `pull_request` webhook payload file offline (or omit the path to read `GITHUB_EVENT_PATH`):
+
+[source,nu]
+----
+mise run release:record preview <EVENT_JSON>
+----
 
 === Tasks that write to GitHub
 

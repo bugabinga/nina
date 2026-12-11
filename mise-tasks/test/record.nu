@@ -2,7 +2,7 @@
 #MISE description="Test release classification and merge capture"
 
 use std/assert
-use ../release/record.nu [classify capture preview-live]
+use ../release/record.nu [classify capture preview-live preview-pr]
 use ../../scripts/release-entry.nu public-entry
 
 def event [kind = 'fix'] {
@@ -111,6 +111,25 @@ def --wrapped main [...args: string] {
         let states = (open --raw $log)
         assert ($states | str contains 'failure nina/release-classification')
         assert (not ($states | str contains 'success nina/release-classification'))
+
+        # Ephemeral GitHub fields (mergeable_state, updated_at) changing mid-run must not abort classification.
+        let ephemeral = ($root | path join ephemeral.json)
+        $fix.pull_request | upsert mergeable_state 'clean' | upsert updated_at '2026-12-11T23:59:59Z' | to json --raw | save $ephemeral
+        '0' | save --force $count
+        '' | save --force $log
+        with-env {RACE_PR: $ephemeral, RACE_COUNT: $count} {
+            let rendered_ephemeral = (preview-live $fix)
+            assert ($rendered_ephemeral | str contains 'https://github.com/owner/nina/pull/12')
+        }
+        assert ((open --raw $log) | str contains 'success nina/release-classification')
+
+        '' | save --force $log
+        let readonly_entry = (preview-pr 12 'owner/nina')
+        assert equal $readonly_entry '- Fix \*unsafe\* &lt;tag&gt; ([#12](https://github.com/owner/nina/pull/12))'
+        assert equal (open --raw $log) ''
+        let draft_pr = ($root | path join draft.json)
+        $fix.pull_request | upsert draft true | to json --raw | save $draft_pr
+        with-env {LIVE_PR: $draft_pr} { rejects { preview-pr 12 'owner/nina' } }
     }
     print 'release-record tests passed'
 }

@@ -83,12 +83,49 @@ def read-pr [repo: string, number: int] {
     $pr
 }
 
+def resolve-repo [explicit?: string] {
+    let from_arg = ($explicit | default '' | str trim)
+    if $from_arg != '' { return $from_arg }
+    for key in ['GH_REPO' 'GITHUB_REPOSITORY'] {
+        let val = ($env | get -o $key | default '' | str trim)
+        if $val != '' { return $val }
+    }
+    let res = (^gh repo view --json nameWithOwner --jq .nameWithOwner | complete)
+    if $res.exit_code != 0 { fail 'could not determine GitHub repository; pass --repo OWNER/REPO or set GH_REPO' }
+    $res.stdout | str trim
+}
+
+export def preview-pr [number: int, repo?: string] {
+    if $number <= 0 { fail 'invalid PR number' }
+    let full_repo = (resolve-repo $repo)
+    if not ($full_repo =~ '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { fail 'invalid GitHub repository name' }
+    let pr = (read-pr $full_repo $number)
+    if $pr.base.ref != 'main' or $pr.draft? == true { fail 'PR must target main and not be draft' }
+    public-entry (classify {repository: {full_name: $full_repo}, pull_request: $pr}) $full_repo
+}
+
+def pr-fingerprint [pr: record] {
+    {
+        number: $pr.number
+        state: $pr.state
+        draft: $pr.draft
+        title: $pr.title
+        body: ($pr.body? | default '')
+        labels: ($pr.labels | get name | sort)
+        base_ref: $pr.base.ref
+        head_sha: $pr.head.sha
+        head_ref: ($pr.head.ref? | default '')
+        head_repo: ($pr.head.repo.full_name? | default '')
+    }
+}
+
 export def preview-live [event: record] {
     let repo = $event.repository.full_name
     let number = $event.pull_request.number
     if not ($repo =~ '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') or ($repo | str lowercase) != ($env.GITHUB_REPOSITORY? | default '' | str lowercase) or ($number | describe) != 'int' or $number <= 0 { fail 'invalid event repository or PR number' }
     for _ in 1..3 {
         let pr = (read-pr $repo $number)
+        let fp = (pr-fingerprint $pr)
         let sha = $pr.head.sha
         status $repo $sha pending 'Checking current PR metadata'
         let outcome = (try {
@@ -96,13 +133,13 @@ export def preview-live [event: record] {
             let record = (classify {repository: {full_name: $repo}, pull_request: $pr})
             {ok: true, text: (public-entry $record $repo)}
         } catch {|err| {ok: false, text: $err.msg} })
-        if (read-pr $repo $number) != $pr { continue }
+        if (pr-fingerprint (read-pr $repo $number)) != $fp { continue }
         if $outcome.ok { status $repo $sha success 'Classification valid' } else { status $repo $sha failure 'Classification invalid' }
         let latest = (try { read-pr $repo $number } catch {|err|
             status $repo $sha pending 'Could not recheck PR metadata'
             error make {msg: $err.msg}
         })
-        if $latest != $pr {
+        if (pr-fingerprint $latest) != $fp {
             status $repo $sha pending 'PR metadata changed; rechecking'
             continue
         }
@@ -112,22 +149,33 @@ export def preview-live [event: record] {
     fail 'PR metadata kept changing; classification remains pending'
 }
 
-export def main [mode: string, event_path?: string] {
-    let path = ($event_path | default ($env.GITHUB_EVENT_PATH? | default ''))
-    if $path == '' { fail 'event JSON path or GITHUB_EVENT_PATH is required' }
-    let event = (open --raw $path | from json)
-    let result = match $mode {
-        'preview-live' => { preview-live $event }
-        'preview' => {
-            if $event.pull_request.base.ref != 'main' or $event.pull_request.draft? == true { fail 'PR must target main and not be draft' }
-            public-entry (classify $event) $event.repository.full_name
+export def main [
+    mode: string
+    event_path?: string
+    --pr: int              # Preview an existing PR read-only via `gh` (preview mode only)
+    --repo: string         # GitHub repository `OWNER/REPO` when using `--pr`
+] {
+    let result = if $mode == 'preview' and $pr != null {
+        if $event_path != null { fail 'pass either --pr or an event JSON path, not both' }
+        preview-pr $pr $repo
+    } else {
+        if $pr != null { fail '--pr is only supported with preview' }
+        let path = ($event_path | default ($env.GITHUB_EVENT_PATH? | default ''))
+        if $path == '' { fail 'event JSON path, --pr <NUMBER>, or GITHUB_EVENT_PATH is required' }
+        let event = (open --raw $path | from json)
+        match $mode {
+            'preview-live' => { preview-live $event }
+            'preview' => {
+                if $event.pull_request.base.ref != 'main' or $event.pull_request.draft? == true { fail 'PR must target main and not be draft' }
+                public-entry (classify $event) $event.repository.full_name
+            }
+            'capture' => {
+                let record = (classify $event)
+                capture $event $record
+                'Merge record captured.'
+            }
+            _ => { fail 'expected preview, preview-live or capture' }
         }
-        'capture' => {
-            let record = (classify $event)
-            capture $event $record
-            'Merge record captured.'
-        }
-        _ => { fail 'expected preview, preview-live or capture' }
     }
     if ($env.GITHUB_STEP_SUMMARY? | default '') != '' { $'($result)\n' | save --append $env.GITHUB_STEP_SUMMARY }
     print $result
