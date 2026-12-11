@@ -1,0 +1,18 @@
+<article id="NINA-PHASE-0PQ9JGNW" data-label="ReleaseReady">
+<h1>Establish release confidence</h1>
+<p>Make the release decision from evidence another agent can reproduce, not from a successful developer-machine run.</p>
+<h2>Priorities, highest first</h2>
+<ol><li>Block data loss, crashes and broken config-dependent behavior before optimizing or promoting the release.</li>
+<li>Make correctness, bounded fuzz failures and performance regressions independently diagnosable.</li>
+<li>Make supported artifacts, prerequisites, first launch and updates understandable without repository knowledge.</li></ol>
+<h2>Decision defaults</h2>
+<p>Favor a small reproducer over repeated random retries.
+Compare performance on like hardware and workloads; correctness gates are hard, cross-machine timing thresholds are not.
+User-facing instructions and the landing page must describe the actual artifacts.</p>
+<h2>Non-goals</h2>
+<p>Feature expansion, benchmark-score chasing and publication with unexplained release-blocking failures are out of scope.</p>
+<h2>Exit evidence</h2>
+<p>Clean and bugabinga correctness results are distinguishable from crash-only fuzz results; seeded failures can be reproduced.
+Large-workspace, idle and input-latency reports name the workload, environment and baseline.
+Following the public instructions on each supported OS installs and updates Nina without changing Nvim config.</p>
+</article>

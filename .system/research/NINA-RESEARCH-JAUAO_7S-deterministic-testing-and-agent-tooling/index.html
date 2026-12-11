@@ -1,0 +1,86 @@
+<article id="NINA-RESEARCH-JAUAO_7S">
+<h1>Deterministic testing and agent tooling</h1>
+<h2>Test the boundary that can fail</h2>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/dev_test.txt">Nvim’s test guide</a> supports one file or filtered case; its <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/test/functional/ui/screen.lua">Screen harness</a> consumes UI events and waits for expected screen state with a bounded timeout.
+Its <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/test/functional/terminal/tui_spec.lua">TUI suite</a> uses a terminal to send keys and assert visible state.
+A PTY tests a terminal frontend; it does not exercise Nina’s native keyboard translation, glyph rendering or compositor focus.</p>
+<p>✓ Oliver already has an <a href="file:///home/me/Workspace/dotfiles/neovim/tests/drive/neovide.lua">RPC-driven Neovide test</a> that explicitly separates observed focus events from assertions it can drive.
+Useful precedent: assert the saved file for edit/save; inspect actual window input separately rather than injecting RPC and calling it keyboard coverage.</p>
+<h2>Replay what the renderer received</h2>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt">Redraw ordering</a>: messages can span batches before flush; only flushed state should be presented.
+Conclusion: record ordered redraws from initialization, not just keystrokes or a screenshot.
+Split or coalesce transport batches without changing event order or flush boundaries: published frame states should remain identical.</p>
+<p>Proposed deterministic boundary: ordered redraws + input + explicit frame ticks + environment changes → scene and outbound requests.
+Supply monotonic time, animation delta, scale, viewport, focus, reduce-motion, font resolution and asynchronous completions as input; inject random seed and scheduling choices if used.
+No wall clock, OS queries, unrecorded timers or unordered iteration deciding paint order inside replay.
+A seed cannot reconstruct plugin I/O or scheduler timing after the fact.</p>
+<p>For agents: default replay needs neither Nvim, display nor GPU.
+Assert grid cells, attrs, cursor and hit targets at named flushes; report first divergent frame and coordinates.
+One live pinned-Nvim smoke catches attach and input routing; a small offscreen image set catches ink errors; native-window smoke catches focus, IME and clipboard.
+Keep exact pixel baselines platform-specific.
+Captures can contain buffer contents and paths; prefer synthetic fixtures and minimize private captures locally.</p>
+<h2>Why vary configs?</h2>
+<p>✓ <a href="https://github.com/antithesishq/bombadil/blob/dcf10359b387675b498cceb6b4eb2b98921ff120/docs/manual/src/04-workflows.md">Antithesis Bombadil</a> explores web and terminal UIs, can reproduce a violation from its trace, and has experimental shrinking.
+No native Nina driver established; borrow action generation, properties and shrinking rather than treating a passing TUI run as a GUI test.</p>
+<p>Scope: configuration fuzzing is <strong>crash only</strong>, using bounded combinations of known settings and trusted fixtures, never random untrusted executable configs.
+Clean Nvim and bugabinga’s actual config must each pass no-crash plus feature QA for every config-dependent Nina feature under that profile’s effective settings.
+Example: check the effective TabLine colors and contrast policy in each profile, not screenshot equality between themes.
+Missing or not-yet-migrated personal config means not tested, not passed.</p>
+<p>For crash exploration, vary bounded trusted settings and action sequences such as resize during completion or rapid split/close.
+Detect unexpected process exit, signal, and time-bounded hangs with explicit expected-exit rules; capture stderr and distinguish harness timeout from proven deadlock.
+Record exact config revision, plugin lock state, resolved settings, seed, actions, versions and trace; minimize while preserving failure.
+Do not treat finite generation as exhaustive coverage.</p>
+<h2>Pin tools once; expose one test entry point</h2>
+<p>✓ <a href="https://mise.jdx.dev/tasks/">mise</a> manages tool environments and named tasks; <a href="https://github.com/matklad/cargo-xtask/tree/1559f86ece1f32ce1c41ed00fc15bbff2a386217">cargo xtask</a> is a repository-owned Rust binary behind a Cargo alias, not a required plugin.
+Conclusion: mise can select a project Nvim without replacing the daily editor; verify exact binary and runtime before interpreting results.
+If Rust is chosen, xtask earns its build cost when capture, replay or artifact comparison needs real code; avoid duplicating orchestration in two runners.</p>
+<p>✓ Host mise 2026.12.6 lists vfox and aqua providers for Neovim.
+Its <a href="https://github.com/jdx/mise/blob/00cafc1f01a81c0bf6b3a8797495576043b2dc0d/docs/cli/lock.md">lockfile</a> can record per-platform versions, download URLs and checksums; <code>mise install --locked</code> requires locked download URLs.
+Pin the provider as well as version and check the launched runtime, not just the executable banner.
+Keep OS tests explicit: a tool lockfile does not fix a compositor, graphics driver, fonts or locale.</p>
+<p>✓ Linux probe: Cargo 1.100.1, dependency-free temporary package, alias <code>xtask = "run --quiet --offline --package xtask --"</code>, mise task forwarding to <code>cargo xtask</code>.
+Success and intentional exit 7 reached the caller as 0 and 7 respectively, both directly and via mise.
+Conclusion: one harness can own assertions, timeouts and artifacts while a thin task exposes the same result locally and in CI.
+Do not enable timestamp-based skipping for live QA unless config, Nvim, fixture and font dependencies are modeled; stale green is worse than a skipped run reported as skipped.</p>
+<h2>Replay contract and agent loop</h2>
+<p>✓ Nvim’s <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt#L70">UI protocol</a> orders events and permits multiple redraw notifications before flush.
+A flush marks a consistent presentation boundary, not a guarantee of application quiescence.</p>
+<p>Record initial negotiated capabilities, geometry, ordered inbound events with flushes, ticks and all relevant environment inputs; separately record user actions and outbound requests for assertions, not as duplicate stimuli.
+Record observed async completions and their order; a seed alone does not recreate OS scheduling, plugin I/O or font resolution.
+Replay without Nvim against a fresh core, then compare frame-by-frame scene state and outbound effects against independent expected results.
+Specify tick times and resource identities; retain a versioned trace schema, producer version, Nvim version, config identity and fixture provenance.
+Sanitize private buffers and paths before sharing.</p>
+<p>Agent loop: select smallest failing deterministic fixture → replay → report first divergent flush, event, grid/cell or scene property and expected/actual outbound effects → fix → rerun fixture and relevant regressions → run integration and OS checks as appropriate.
+A passing replay proves only that modeled boundary; it cannot establish GPU rasterization, font ink, IME, clipboard, real keyboard routing or compositor behavior.
+Review image snapshots rather than auto-accepting them; keep pixel baselines scoped to pinned fonts, scale, OS and renderer.</p>
+<h2>Real redraw replay: split with a wide character</h2>
+<p>✓ Isolated official Linux x86-64 Nvim 0.13.0 (archive SHA-256 <code>c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0</code>), empty HOME/XDG directories, <code>--clean --embed</code>, 80×24 multigrid UI, ui2 explicitly enabled.
+Opened synthetic.txt, split vertically, set buffer lines to <code>nina界Z</code> and <code>end</code>, requested a full redraw.
+Full sampled event list was 14,780 bytes when re-encoded as MessagePack; not a wire bandwidth measurement.</p>
+<p>Retained <a href="assets/split-wide-grid.json">text-grid projection</a> (10,019 bytes): 166 calls covering resize, clear, destroy, line and flush; omitted styles from comparison, other event types, clocks and input.
+<a href="assets/replay_probe.py">Offline Python check</a> compares all eight published text-grid states using one chunk versus one chunk per call.
+Independent check on final frame: both split grids contain <code>界</code>, empty continuation, then <code>Z</code> in columns 4–6 (zero-based).
+Publishing after each artificial chunk produces a different frame sequence as predicted.
+Proves chunk invariance on this stored fixture, not deterministic Nina animation, pixel equality, latency or exhaustive protocol coverage.</p>
+<h2>Upstream synchronization and efficient gates</h2>
+<p>✓ At pinned Nvim v0.13.0, <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/test/functional/ui/screen.lua">Screen</a> consumes asynchronous updates and <code>expect</code> waits for an eventual matching state with a bounded timeout; <code>expect_unchanged</code> tests a bounded period, not eternity.
+The <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/test/functional/terminal/tui_spec.lua">TUI suite</a> drives terminal input and uses screen expectations and bounded retries.
+A matching eventual screen can miss transient errors; retain per-flush assertions when transitions matter.</p>
+<p>Prefer explicit ready acknowledgements, matching observed state and bounded timeouts over fixed sleeps; distinguish RPC request completion from UI flush and from async plugin completion.
+Use virtual ticks for deterministic animations; for real native tests wait on observable predicates and give timeout diagnostics, not silent retries.
+Upstream <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/dev_test.txt">test guide</a> documents file selection, name filtering, repeats and parallel functional tests.</p>
+<p>Suggested gates: per edit, focused core/replay regression; before handoff, relevant deterministic feature suite plus pinned-Nvim attach/input smoke; scheduled or release, bounded config crash campaigns and platform-native smoke.
+Every gate needs explicit timeout, first-failure artifact and nonzero exit; do not make probabilistic exploration a substitute for saved regressions.
+No timings or gate costs for Nina exist yet.</p>
+<h2>Bombadil: actual driver boundary</h2>
+<p>✓ <a href="https://antithesishq.github.io/bombadil/browser/1.2-how-it-works.html">Browser Bombadil</a> drives DOM-based applications with action generators and properties; terminal mode exercises terminal applications, not native Nina.
+Its <a href="https://github.com/antithesishq/bombadil/blob/dcf10359b387675b498cceb6b4eb2b98921ff120/docs/manual/src/04-workflows.md">workflow</a> can reproduce action traces but explicitly does not guarantee reproduction; shrinking is experimental and calibrates flakiness.</p>
+<p>✓ The separate <a href="https://github.com/antithesishq/bombadil-drivers">external drivers repository</a> describes a prototype RPC protocol: Flutter and Rune instrumented framework drivers, Android, macOS Accessibility and iOS platform drivers.
+Its <a href="https://github.com/antithesishq/bombadil-drivers/blob/main/docs/GET_STARTED.md">setup guide</a> describes experimental RPC branch setup; Rune headless does not test native OS input or compositor, and macOS requires Accessibility permission.
+No generic Linux native desktop driver is listed there; no compatibility with an undecided Nina stack is established.
+A custom external driver is a possible future integration, not an already demonstrated Nina capability; examine version, maintenance and licensing before adoption.</p>
+<h2>Unresolved</h2>
+<p>Which native checks work on a headless compositor versus a real desktop?
+How large is a representative trace, how fast is replay, and which minimal fixture detects font or driver drift?
+No Nina harness or benchmark exists yet.</p>
+</article>

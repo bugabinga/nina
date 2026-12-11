@@ -1,0 +1,78 @@
+<article id="NINA-RESEARCH-VNW_Q_5Z">
+<h1>Neovim UI protocol evidence and limits</h1>
+<p>Scope: Nvim v0.13.0, commit <code>16d7f0183c8213197910de9c444f7e918d30cf30</code>, RGB linegrid, multigrid, external tabline and popupmenu, ui2 baseline.
+Documented UI events describe the client contract; C and Lua source describe this revision, not future guarantees.
+Mockup output is not evidence.</p>
+<h2>Five source checks that affect what Nina may infer</h2>
+<table><thead><tr><th>Question</th><th>Finding</th><th>Limit for Nina</th></tr></thead><tbody>
+<tr><td>Can a tabline update reconstruct every tab layout?</td><td>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/statusline.c#L536-L605">ui_ext_tabline_update and draw_tabline</a> send tab handles/names, listed buffer handles/names and separate current handles; the external path returns before evaluating the internal tabline.</td><td>No window membership, modified flag or tab cwd; an unlisted current buffer can be absent from the list.</td></tr>
+<tr><td>Does ui2 consume every UI event?</td><td>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/lua/vim/_core/ui2.lua#L237-L248">ui2 callback</a> returns early without a handler and returns true for handled events; <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ui.c#L802-L841">ui_call_event</a> forwards to remote UIs only when not handled.</td><td>Render handled command/message content as window cells; “the GUI never gets any such event” is too broad.</td></tr>
+<tr><td>Does an extmark event identify a stable buffer coordinate?</td><td>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt#L721-L730">win_extmark</a> reports a currently visible watched mark, window, grid, row and column.</td><td>Identity is not geometry: the event is not a persistent buffer-coordinate feed for invisible marks.</td></tr>
+<tr><td>Can a colorscheme change leave stale IDs?</td><td>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt#L382-L398">hl_attr_define and hl_group_set</a> documents possible ID reuse when the highlight table fills and redraws of affected screen cells.</td><td>No freshness promise here for a Nina-owned thumbnail of a hidden grid; a colorscheme switch is not itself proof of ID reuse.</td></tr>
+<tr><td>Must Nina query every option?</td><td>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt#L201-L228">option_set</a> enumerates UI options, including guifont, guifontwide, linespace, pumblend and active extensions, on attach and on changes.</td><td>Not a general option feed; mouse enablement has its own events. Font resolution on each host is separate.</td></tr>
+</tbody></table>
+<h2>Grid state and presentation boundaries</h2>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt">UI event reference</a>: consume redraws in order and publish at flush, not at every notification.
+A grid_line changes only the supplied span; the first cell supplies a highlight ID, subsequent omissions inherit within that call, and repeat includes the first copy.
+Cell text is UTF-8, not one code point; a double-width glyph has an empty continuation and never uses repeat.
+Positive grid_scroll rows move the specified region up.</p>
+<p>✓ Multigrid separates window grids from default grid 1; win_pos is a layout recommendation, win_float_pos supplies anchor grid/position, z-index, composition index and final screen position, and win_external_pos designates an external window.
+Windows can use different font sizes; after taking control of a grid’s dimensions, the UI maintains them until it requests (0, 0).
+<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/statusline.c#L253">Statusline grid selection</a> uses the default grid except a floating window’s nonglobal statusline; tiled separators are default-grid cells, while a winbar occupies rows of the window grid.
+There is no external statusline or winbar capability.</p>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt#L703-L725">win_viewport and win_viewport_margins</a>: scroll_delta counts displayed lines and is approximate for moves larger than a screen.
+Updates belong to the new viewport even if win_viewport arrives afterward; scrolling between old and new content requires retaining the old view.
+Margins identify non-viewport cells, not why a margin exists.</p>
+<h2>Buffers, windows and tab previews</h2>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/windows.txt">Windows</a> display one buffer at a time; a buffer may have zero or many views, across <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/tabpage.txt">tabpages</a>.
+Buffer handles identify buffer numbers; tab IDs persist across reorder while Ex tab numbers follow current 1-based position (nvim_tabpage_get_number converts).
+Closing the last tab with :tabclose gives E784.
+:buffer operates in the current window; switchbuf instead applies to operations such as :sbuffer, quickfix and CTRL-W f.</p>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/statusline.c#L130">get_trans_bufname</a> derives display names including special names and home replacement; tab labels use that tab’s current window buffer.
+Names are display strings, not keys.
+<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/window.c">win_ui_flush and enter_tabpage</a> hide grids of noncurrent tabs and invalidate redraw on entry; <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/drawscreen.c">drawscreen</a> draws the current tab.
+No preview content can be inferred for a tab never drawn for this UI.
+⚠ Matching hide/position batches to tab transitions is a heuristic; nvim_tabpage_list_wins is an extra API lookup, not tabline payload.</p>
+<h2>Theme, input and global events</h2>
+<p>✓ hl_attr_define and default_colors_set provide cell styles and defaults; hl_group_set maps built-in names for UI-owned widgets, not arbitrary user group names.
+A custom name may require an extra nvim_get_hl call.
+<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api.txt">nvim_set_hl</a> supports a GUI font name; that alone does not establish that the name is present in transmitted grid attrs.
+A font change must preserve the grid’s cell geometry.</p>
+<p>✓ mode_info_set and mode_change describe cursor shapes and current mode; use attr_id/attr_id_lm, not deprecated hl_id/id_lm.
+busy_start/stop, bell/visual_bell, set_title, mouse_on/off and chdir carry distinct signals; bell delivery depends on belloff.
+nvim_input and nvim_input_mouse send input; nvim_ui_try_resize and nvim_ui_try_resize_grid request sizes.
+Legacy ui-grid-old events are not the linegrid contract.</p>
+<h2>Command line, messages and completion</h2>
+<p>⚗ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/lua/vim/_core/ui2.lua">ui2.enable</a> subscribes with ext_messages and set_cmdheight=false.
+Its command, dialog, message and pager windows use z-indices 200/199/198/197 in this revision; these are neither unique role IDs nor a public identification API.
+The implementation takes remote extension negotiation and internal Lua subscribers into account (<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ui.c">ui_refresh</a>).
+Routing can vary with msg.targets; default target is cmd.</p>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/lua/vim/_core/ui2/messages.lua">ui2 message handling</a> and <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/lua/vim/_core/ui2/cmdline.lua">command handling</a> distinguish focused history from a transient pager: history enters the pager, q closes it, a peek can be dismissed on the next key.
+Dialog paging has its own key handling.
+messagesopt controls timeout, maxheight, pager and history; the reference defaults include 4000 ms and 50% maxheight.
+cmdheight zero hides the idle command window; a positive value reserves an idle window.
+Expanded output may show a spill count; this is rendered content, not a string for Nina to parse.</p>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L328-L333">Popup anchor selection</a> uses −1 for external cmdline completion, not the ID of a ui2 float.
+popupmenu_show carries word/kind/menu/info items, selection, row, column and grid.
+Deprecated ext_wildmenu is unnecessary.
+The right-click PopUp path in pum_show_popupmenu draws cells and waits for input with vgetc; it is not the external completion menu.</p>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/vimfn.txt">confirm()</a> encodes shortcuts and default choices in displayed text.
+<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/news.txt">0.13 changes</a> include :tselect, z=, :recover and :browse oldfiles delegating to vim.ui.select; a user override can change presentation.
+Other changes include msg_show.progress replacing completion, vim.ui.img, and float z-index influencing cursor dimming.</p>
+<h2>Session lifetime</h2>
+<p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/starting.txt">Startup</a> distinguishes --embed (normally waits for UI attach) from --headless.
+<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api.txt">nvim_chan_set</a> distinguishes UI detach from closing the last controlling RPC channel.
+In the isolated Linux 0.13 probe, ordinary quit refused dirty data, closing owned stdio ended the process, and a separate listening server retained dirty data after both UIs disconnected.
+<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/remote.txt">Remote clients</a> distinguishes a terminal UI from a one-shot command client; 0.13 restricts server-to-client API calls by default for the shipped clients.</p>
+<h2>Unresolved</h2>
+<ul><li>How reliably can role, command completion anchor and borders be identified when plugin floats share the same z-index or margins?
+Actual ui2 geometry, message timing, expanded command sizing and pager focus sequences need live input traces.</li>
+<li>Does every rename, :file and cwd change refresh external tab names?
+What happens to cached colors across hidden-tab revisits and statuslines across every laststatus mode?</li>
+<li>Can a partial extra scroll row coexist with scrolloff and a visible cursor?
+Which input or API preserves editor scroll semantics without duplicate animation?</li>
+<li>Which guifont families resolve in practice, and can per-highlight font names reach the frontend?
+What redraw volume occurs on large grids?</li>
+<li>Change-glow thresholds and “typing” inferred from cursor advance and row change are visual heuristics, not editor events.</li>
+<li>Language, GPU/window/text/RPC stack, supported platforms and owned-process versus existing-server scope remain undecided; this evidence does not select them.</li></ul>
+</article>
