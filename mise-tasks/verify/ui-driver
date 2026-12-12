@@ -1,5 +1,6 @@
 #!/usr/bin/env -S uv run --no-project --script
 # MISE description="Exercise the local UI driver against Nina on an isolated Linux accessibility bus"
+# USAGE flag "--screenshots" help="Keep four Weston PNGs in a new private temporary directory"
 # /// script
 # requires-python = ">=3.11"
 # dependencies = []
@@ -31,7 +32,7 @@ def stop(process):
             process.wait()
 
 
-def verify(pid):
+def verify(pid, capture):
     def drive(*args, reject=None):
         run = sp.run(
             ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
@@ -48,13 +49,14 @@ def verify(pid):
             raise RuntimeError(run.stderr.strip())
         return json.loads(run.stdout)
 
-    def selected(role, name):
+    def selected(role, name, path=None):
         drive(
             "wait",
             "--role",
             role,
             "--name",
             name,
+            *(["--path", path] if path else []),
             "--state",
             "selected",
             "--timeout",
@@ -76,6 +78,7 @@ def verify(pid):
         reject="no matching node",
     )
     selected("tab", "beta.txt")
+    capture("01-initial")
     drive("act", "activate", "--role", "tab", "--name", "alpha.txt")
     selected("tab", "alpha.txt")
     selected("item", "alpha.txt")
@@ -93,11 +96,24 @@ def verify(pid):
         raise RuntimeError(
             "visible rows or wide character did not survive native text access"
         )
+    capture("02-tab-activated")
     drive("act", "activate", "--role", "item", "--name", "beta.txt")
     selected("item", "beta.txt")
     content = drive("text", "--role", "entry", "--name", "beta.txt")["text"]
     if content.splitlines()[0].rstrip() != "Beta":
         raise RuntimeError("buffer switch left stale accessible text")
+    capture("03-buffer-activated")
+
+    # Both tabs now show the same buffer. A name alone cannot identify either.
+    tabs = drive("tree", "--role", "tab", "--name", "beta.txt")
+    if len(tabs) != 2 or "selected" not in tabs[0]["states"]:
+        raise RuntimeError("expected two same-name tabs with the first selected")
+    target = tabs[1]["path"]
+    selector = ["--role", "tab", "--name", "beta.txt"]
+    drive("act", "activate", *selector, reject="ambiguous selector")
+    drive("act", "activate", *selector, "--path", target)
+    selected("tab", "beta.txt", target)
+    capture("04-same-name-tab")
     print(
         "AT-SPI: verified target guards, tab and buffer activation, cursor and visible text."
     )
@@ -115,6 +131,9 @@ def main():
     )
     if not registry or not shutil.which("weston"):
         raise SystemExit("Install Weston and AT-SPI2 before running this desktop test.")
+    screenshots = os.environ.get("usage_screenshots") == "true"
+    if screenshots and not shutil.which("weston-screenshooter"):
+        raise SystemExit("--screenshots requires weston-screenshooter")
     sp.run(["mise", "run", "build", "nina-gpui"], check=True)
     with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
         work = Path(temp)
@@ -131,6 +150,7 @@ def main():
             XDG_CONFIG_HOME=temp,
         )
         env.pop("DISPLAY", None)
+        env.pop("WAYLAND_SOCKET", None)
 
         def start(*command, **kwargs):
             proc = sp.Popen(
@@ -187,6 +207,7 @@ def main():
             "-B",
             "headless",
             "--fake-seat",
+            *(["--debug"] if screenshots else []),
             "--shell=kiosk",
             "--width=1200",
             "--height=760",
@@ -221,7 +242,19 @@ end})
         )
         os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
         os.environ["AT_SPI_BUS_ADDRESS"] = env["AT_SPI_BUS_ADDRESS"]
-        verify(app.pid)
+        if screenshots:
+            output = Path(tempfile.mkdtemp(prefix="nina-ui-"))
+            print(f"Weston screenshots: {output}", flush=True)
+
+        def capture(stage):
+            if not screenshots:
+                return
+            # Weston names files by wall-clock second. Move each before taking the next.
+            sp.run(["weston-screenshooter"], cwd=work, env=env, check=True, timeout=5)
+            (png,) = work.glob("wayland-screenshot*.png")
+            png.rename(output / f"{stage}.png")
+
+        verify(app.pid, capture)
 
 
 if __name__ == "__main__":
