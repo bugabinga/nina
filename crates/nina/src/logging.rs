@@ -2,6 +2,8 @@
 //!
 //! Libraries emit `tracing` events without installing a global subscriber. Binaries call
 //! [`init_logging`] once from `main()` using the resolved launch configuration:
+//! - Built on composable `tracing_subscriber::registry()` layers so future in-memory ring
+//!   capture layers (e.g., `:NinaBug`) attach via `.with(...)` without rewriting setup.
 //! - Default output is `stderr` (never `stdout`, keeping `--version`, `--print-config`, and
 //!   `replay` output clean).
 //! - When `config.log_file` is explicitly configured, logs flow through a non-blocking file
@@ -16,6 +18,8 @@ use nina_core::config::{LogFormat, ResolvedConfig};
 use thiserror::Error;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// Guard keeping any non-blocking file logging worker alive until process shutdown.
 ///
@@ -54,7 +58,7 @@ pub enum LoggingError {
     },
 }
 
-/// Initializes the global `tracing` subscriber once according to `config`.
+/// Initializes the global composable `tracing` subscriber once according to `config`.
 ///
 /// # Errors
 /// Returns [`LoggingError`] if `config.log` is not a valid `EnvFilter` directive or if an
@@ -86,19 +90,23 @@ pub fn init_logging(config: &ResolvedConfig) -> Result<LogGuard, LoggingError> {
         let (non_blocking, guard) = tracing_appender::non_blocking(file);
         match config.log_format.value {
             LogFormat::Compact => {
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(filter)
+                let fmt_layer = tracing_subscriber::fmt::layer()
                     .with_writer(non_blocking)
                     .with_ansi(false)
-                    .compact()
+                    .compact();
+                let _ = tracing_subscriber::registry()
+                    .with(filter)
+                    .with(fmt_layer)
                     .try_init();
             }
             LogFormat::Json => {
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(filter)
+                let fmt_layer = tracing_subscriber::fmt::layer()
                     .with_writer(non_blocking)
                     .with_ansi(false)
-                    .json()
+                    .json();
+                let _ = tracing_subscriber::registry()
+                    .with(filter)
+                    .with(fmt_layer)
                     .try_init();
             }
         }
@@ -109,17 +117,21 @@ pub fn init_logging(config: &ResolvedConfig) -> Result<LogGuard, LoggingError> {
 
     match config.log_format.value {
         LogFormat::Compact => {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
+            let fmt_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
-                .compact()
+                .compact();
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt_layer)
                 .try_init();
         }
         LogFormat::Json => {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
+            let fmt_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
-                .json()
+                .json();
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt_layer)
                 .try_init();
         }
     }
