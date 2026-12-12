@@ -7,8 +7,10 @@
 //! leaves as a [`CoreEffect`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 
 use crate::config::LaunchMode;
 use crate::protocol::{
@@ -147,10 +149,13 @@ pub enum SessionLifecycleKind {
 }
 
 /// Single cell stored in a Neovim UI grid.
+///
+/// Uses [`SmolStr`] so ASCII, CJK wide glyphs, combining marks, and emoji up to 23 UTF-8 bytes
+/// live inline with zero heap allocation and `O(1)` cloning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GridCell {
     /// UTF-8 cell text (`""` for wide-character continuation cells).
-    pub text: String,
+    pub text: SmolStr,
     /// Highlight attribute ID.
     pub hl_id: u64,
 }
@@ -158,108 +163,143 @@ pub struct GridCell {
 impl Default for GridCell {
     fn default() -> Self {
         Self {
-            text: " ".to_string(),
+            text: SmolStr::new_static(" "),
             hl_id: 0,
         }
     }
 }
 
-/// Two-dimensional cell grid managed by linegrid events.
+/// Cache-friendly flat two-dimensional cell grid managed by linegrid events.
+///
+/// Cells are stored contiguously in row-major order (`cells[row * width + col]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grid {
     /// Width in cells.
     pub width: u32,
     /// Height in cells.
     pub height: u32,
-    /// Row-major cells (`rows[row][col]`).
-    pub rows: Vec<Vec<GridCell>>,
+    /// Flat row-major cells (`len == width * height`).
+    pub cells: Vec<GridCell>,
 }
 
 impl Grid {
-    /// Creates a new grid filled with space cells.
+    /// Creates a new grid filled with space cells in a single contiguous allocation.
     pub fn new(width: u32, height: u32) -> Self {
-        let rows = (0..height)
-            .map(|_| vec![GridCell::default(); width as usize])
-            .collect();
+        let len = (width as usize).saturating_mul(height as usize);
         Self {
             width,
             height,
-            rows,
+            cells: vec![GridCell::default(); len],
         }
     }
 
     /// Resizes the grid, preserving existing cells within the overlapping rectangle.
     pub fn resize(&mut self, width: u32, height: u32) {
-        let mut next = Vec::with_capacity(height as usize);
-        for y in 0..height as usize {
-            let mut row = Vec::with_capacity(width as usize);
-            for x in 0..width as usize {
-                let cell = self
-                    .rows
-                    .get(y)
-                    .and_then(|r| r.get(x))
-                    .cloned()
-                    .unwrap_or_default();
-                row.push(cell);
-            }
-            next.push(row);
+        if self.width == width && self.height == height {
+            return;
+        }
+        let old_w = self.width as usize;
+        let old_h = self.height as usize;
+        let new_w = width as usize;
+        let new_h = height as usize;
+        let mut next = vec![GridCell::default(); new_w.saturating_mul(new_h)];
+        let copy_h = old_h.min(new_h);
+        let copy_w = old_w.min(new_w);
+        for y in 0..copy_h {
+            let src_start = y * old_w;
+            let dst_start = y * new_w;
+            next[dst_start..dst_start + copy_w]
+                .clone_from_slice(&self.cells[src_start..src_start + copy_w]);
         }
         self.width = width;
         self.height = height;
-        self.rows = next;
+        self.cells = next;
     }
 
-    /// Clears every cell to a space with default highlight ID `0`.
+    /// Clears every cell to a space with default highlight ID `0` without reallocating.
     pub fn clear(&mut self) {
-        for row in &mut self.rows {
-            for cell in row {
-                cell.text.clear();
-                cell.text.push(' ');
-                cell.hl_id = 0;
-            }
-        }
+        self.cells.fill(GridCell::default());
     }
 
     /// Scrolls `[top, bot) x [left, right)` vertically by `rows` (positive moves content up).
     pub fn scroll(&mut self, top: u32, bot: u32, left: u32, right: u32, delta_rows: i32) {
+        let w = self.width as usize;
         let top = (top as usize).min(self.height as usize);
         let bot = (bot as usize).min(self.height as usize);
-        let left = (left as usize).min(self.width as usize);
-        let right = (right as usize).min(self.width as usize);
-        if top >= bot || left >= right || delta_rows == 0 {
+        let left = (left as usize).min(w);
+        let right = (right as usize).min(w);
+        if top >= bot || left >= right || delta_rows == 0 || w == 0 {
             return;
         }
+        let span = right - left;
+        let shift = delta_rows.unsigned_abs() as usize;
         if delta_rows > 0 {
-            let shift = delta_rows.unsigned_abs() as usize;
             for dst in top..bot {
                 let src = dst + shift;
-                for col in left..right {
-                    if src < bot {
-                        let moved = self.rows[src][col].clone();
-                        self.rows[dst][col] = moved;
-                    } else {
-                        self.rows[dst][col] = GridCell::default();
+                let dst_off = dst * w + left;
+                if src < bot {
+                    let src_off = src * w + left;
+                    for c in 0..span {
+                        self.cells[dst_off + c] = self.cells[src_off + c].clone();
                     }
+                } else {
+                    self.cells[dst_off..dst_off + span].fill(GridCell::default());
                 }
             }
         } else {
-            let shift = delta_rows.unsigned_abs() as usize;
             for dst in (top..bot).rev() {
-                for col in left..right {
-                    if dst >= top + shift {
-                        let moved = self.rows[dst - shift][col].clone();
-                        self.rows[dst][col] = moved;
-                    } else {
-                        self.rows[dst][col] = GridCell::default();
+                let dst_off = dst * w + left;
+                if dst >= top + shift {
+                    let src_off = (dst - shift) * w + left;
+                    for c in 0..span {
+                        self.cells[dst_off + c] = self.cells[src_off + c].clone();
                     }
+                } else {
+                    self.cells[dst_off..dst_off + span].fill(GridCell::default());
                 }
             }
         }
     }
 
+    /// Returns a contiguous slice of cells for `row`, if in bounds.
+    pub fn row_slice(&self, row: u32) -> Option<&[GridCell]> {
+        if row >= self.height {
+            return None;
+        }
+        let w = self.width as usize;
+        let start = (row as usize).checked_mul(w)?;
+        self.cells.get(start..start + w)
+    }
+
+    /// Returns a mutable contiguous slice of cells for `row`, if in bounds.
+    pub fn row_slice_mut(&mut self, row: u32) -> Option<&mut [GridCell]> {
+        if row >= self.height {
+            return None;
+        }
+        let w = self.width as usize;
+        let start = (row as usize).checked_mul(w)?;
+        self.cells.get_mut(start..start + w)
+    }
+
+    /// Iterates over every row slice from `0..height` with zero allocations.
+    pub fn rows_iter(&self) -> impl Iterator<Item = &[GridCell]> {
+        let w = self.width as usize;
+        let count = if w == 0 { 0 } else { self.height as usize };
+        (0..count).filter_map(move |r| {
+            let start = r * w;
+            self.cells.get(start..start + w)
+        })
+    }
+
     /// Returns the cell at `(row, col)` if in bounds.
     pub fn cell(&self, row: u32, col: u32) -> Option<&GridCell> {
-        self.rows.get(row as usize)?.get(col as usize)
+        if row >= self.height || col >= self.width {
+            return None;
+        }
+        let idx = (row as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(col as usize)?;
+        self.cells.get(idx)
     }
 }
 
@@ -478,8 +518,8 @@ pub struct ImeState {
 pub struct PresentedFrame {
     /// Sequential flush number (`0` before the first flush).
     pub flush_index: usize,
-    /// Deterministic map of live grids by handle.
-    pub grids: BTreeMap<u64, Grid>,
+    /// Deterministic map of copy-on-write live grids by handle (`Arc` avoids cloning unchanged grids).
+    pub grids: BTreeMap<u64, Arc<Grid>>,
     /// Deterministic map of visible window placements by grid handle.
     pub placements: BTreeMap<u64, GridPlacement>,
     /// Active cursor position if reported.
@@ -499,9 +539,12 @@ pub struct PresentedFrame {
     pub tabline: TablineState,
     /// Verified optional metadata keyed by listed buffer handle.
     pub buffer_metadata: BTreeMap<i64, BufferMetadata>,
+    /// Monotonic revision bumped whenever `buffer_metadata` changes.
+    #[serde(default)]
+    pub buffer_metadata_version: u64,
     /// Historical layout/content snapshots for visited tabs, keyed by persistent tab handle.
     #[serde(default)]
-    pub tab_snapshots: BTreeMap<i64, TabSnapshot>,
+    pub tab_snapshots: BTreeMap<i64, Arc<TabSnapshot>>,
     /// External completion popupmenu if visible.
     pub popupmenu: Option<PopupmenuState>,
     /// Observed UI options from `option_set`.
@@ -595,7 +638,7 @@ impl PresentedFrame {
             win: None,
             row: screen_row,
             col: screen_col,
-            cell_text: cell.text.clone(),
+            cell_text: cell.text.to_string(),
             is_wide_continuation,
             flush_index: self.flush_index,
         })
@@ -627,7 +670,7 @@ impl PresentedFrame {
             win: Some(placement.win),
             row: local_row,
             col: local_col,
-            cell_text: cell.text.clone(),
+            cell_text: cell.text.to_string(),
             is_wide_continuation,
             flush_index: self.flush_index,
         })
@@ -922,7 +965,7 @@ struct PendingMetadataRequest {
 
 #[derive(Debug, Clone)]
 struct PendingWorkspace {
-    grids: BTreeMap<u64, Grid>,
+    grids: BTreeMap<u64, Arc<Grid>>,
     placements: BTreeMap<u64, GridPlacement>,
     cursor: Option<CursorPosition>,
     last_editor_cursor: Option<CursorPosition>,
@@ -931,7 +974,8 @@ struct PendingWorkspace {
     modes: Vec<ModeCursorInfo>,
     cursor_style_enabled: bool,
     tabline: TablineState,
-    tab_snapshots: BTreeMap<i64, TabSnapshot>,
+    tab_snapshots: BTreeMap<i64, Arc<TabSnapshot>>,
+    snapshot_dirty: bool,
     popupmenu: Option<PopupmenuState>,
     options: BTreeMap<String, OptionValue>,
     default_colors: Option<(u32, u32, u32)>,
@@ -963,6 +1007,7 @@ impl PendingWorkspace {
             cursor_style_enabled: false,
             tabline: TablineState::default(),
             tab_snapshots: BTreeMap::new(),
+            snapshot_dirty: false,
             popupmenu: None,
             options: BTreeMap::new(),
             default_colors: None,
@@ -1013,8 +1058,8 @@ impl PendingWorkspace {
             total_rows = total_rows.max(placement.screen_row.saturating_add(placement.height));
 
             let mut spans = Vec::new();
-            let max_rows = (placement.height as usize).min(grid.rows.len());
-            for (r_idx, row) in grid.rows.iter().take(max_rows).enumerate() {
+            let max_rows = (placement.height as usize).min(grid.height as usize);
+            for (r_idx, row) in grid.rows_iter().take(max_rows).enumerate() {
                 let row_u32 = u32::try_from(r_idx).unwrap_or(u32::MAX);
                 let mut run_start: Option<(u32, u32)> = None;
                 for (c_idx, cell) in row.iter().enumerate() {
@@ -1084,6 +1129,7 @@ pub struct SessionCore {
     pending: PendingWorkspace,
     presented: PresentedFrame,
     buffer_metadata: BTreeMap<i64, BufferMetadata>,
+    buffer_metadata_version: u64,
     in_flight_metadata: BTreeMap<u64, PendingMetadataRequest>,
     in_flight_clipboard: BTreeSet<u64>,
     last_clipboard_read: Option<Result<String, String>>,
@@ -1117,6 +1163,7 @@ impl SessionCore {
             cursor_shape: CursorShape::Block,
             tabline: TablineState::default(),
             buffer_metadata: BTreeMap::new(),
+            buffer_metadata_version: 0,
             tab_snapshots: BTreeMap::new(),
             popupmenu: None,
             options: BTreeMap::new(),
@@ -1145,6 +1192,7 @@ impl SessionCore {
             pending: PendingWorkspace::new(),
             presented,
             buffer_metadata: BTreeMap::new(),
+            buffer_metadata_version: 0,
             in_flight_metadata: BTreeMap::new(),
             in_flight_clipboard: BTreeSet::new(),
             last_clipboard_read: None,
@@ -1310,18 +1358,21 @@ impl SessionCore {
                 width,
                 height,
             } => {
+                self.pending.snapshot_dirty = true;
                 self.pending
                     .grids
                     .entry(grid)
-                    .and_modify(|g| g.resize(width, height))
-                    .or_insert_with(|| Grid::new(width, height));
+                    .and_modify(|g| Arc::make_mut(g).resize(width, height))
+                    .or_insert_with(|| Arc::new(Grid::new(width, height)));
             }
             RedrawEvent::GridClear { grid } => {
+                self.pending.snapshot_dirty = true;
                 if let Some(g) = self.pending.grids.get_mut(&grid) {
-                    g.clear();
+                    Arc::make_mut(g).clear();
                 }
             }
             RedrawEvent::GridDestroy { grid } => {
+                self.pending.snapshot_dirty = true;
                 self.pending.grids.remove(&grid);
                 self.pending.placements.remove(&grid);
                 self.pending.viewports.remove(&grid);
@@ -1335,34 +1386,38 @@ impl SessionCore {
                 cells,
                 wrap: _,
             } => {
-                let track_change = !self.pending.scrolled_rows.contains(&(grid, row))
-                    && self
-                        .pending
-                        .placements
-                        .get(&grid)
-                        .is_some_and(|p| !p.floating);
-                if let Some(g) = self.pending.grids.get_mut(&grid) {
-                    let row_idx = row as usize;
-                    if row_idx < g.rows.len() {
+                let is_tiled = self
+                    .pending
+                    .placements
+                    .get(&grid)
+                    .is_some_and(|p| !p.floating);
+                if is_tiled {
+                    self.pending.snapshot_dirty = true;
+                }
+                let track_change = is_tiled && !self.pending.scrolled_rows.contains(&(grid, row));
+                if let Some(g_arc) = self.pending.grids.get_mut(&grid) {
+                    let g = Arc::make_mut(g_arc);
+                    if let Some(row_cells) = g.row_slice_mut(row) {
                         let mut col = col_start as usize;
                         let mut current_hl = 0u64;
                         for run in cells {
                             if let Some(hl) = run.hl_id {
                                 current_hl = hl;
                             }
+                            let smol_text = SmolStr::new(&run.text);
                             for _ in 0..run.repeat {
-                                if col >= g.rows[row_idx].len() {
+                                if col >= row_cells.len() {
                                     break;
                                 }
                                 if track_change
-                                    && g.rows[row_idx][col].text != run.text
-                                    && (run.text != " " || g.rows[row_idx][col].text != " ")
+                                    && row_cells[col].text != smol_text
+                                    && (smol_text != " " || row_cells[col].text != " ")
                                     && let Ok(col_u32) = u32::try_from(col)
                                 {
                                     self.pending.changed_cells.push((grid, row, col_u32));
                                 }
-                                g.rows[row_idx][col] = GridCell {
-                                    text: run.text.clone(),
+                                row_cells[col] = GridCell {
+                                    text: smol_text.clone(),
                                     hl_id: current_hl,
                                 };
                                 col += 1;
@@ -1380,6 +1435,7 @@ impl SessionCore {
                 rows,
                 cols: _,
             } => {
+                self.pending.snapshot_dirty = true;
                 if rows > 0 {
                     let exposed_start = bot.saturating_sub(rows.unsigned_abs());
                     for r in exposed_start..bot {
@@ -1392,7 +1448,7 @@ impl SessionCore {
                     }
                 }
                 if let Some(g) = self.pending.grids.get_mut(&grid) {
-                    g.scroll(top, bot, left, right, rows);
+                    Arc::make_mut(g).scroll(top, bot, left, right, rows);
                 }
             }
             RedrawEvent::GridCursorGoto { grid, row, col } => {
@@ -1415,6 +1471,7 @@ impl SessionCore {
                 width,
                 height,
             } => {
+                self.pending.snapshot_dirty = true;
                 self.pending.external_windows.remove(&grid);
                 self.pending.placements.insert(
                     grid,
@@ -1596,11 +1653,18 @@ impl SessionCore {
                 let live_tabs: BTreeSet<i64> = tabs.iter().map(|t| t.tab).collect();
 
                 // Prune cached metadata for removed/unlisted buffers and snapshots for closed tabs.
+                let old_meta_len = self.buffer_metadata.len();
                 self.buffer_metadata
                     .retain(|buf_id, _| listed_ids.contains(buf_id));
+                if self.buffer_metadata.len() != old_meta_len {
+                    self.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
+                }
                 self.pending
                     .tab_snapshots
                     .retain(|tab_id, _| live_tabs.contains(tab_id));
+                if self.pending.tabline.current_tab != current_tab {
+                    self.pending.snapshot_dirty = true;
+                }
 
                 self.pending.tabline = TablineState {
                     epoch: next_epoch,
@@ -1661,12 +1725,14 @@ impl SessionCore {
             }
             RedrawEvent::Flush => {
                 let next_flush = self.presented.flush_index + 1;
-                if self.pending.tabline.current_tab != 0
+                if self.pending.snapshot_dirty
+                    && self.pending.tabline.current_tab != 0
                     && let Some(snap) = self.pending.capture_tab_snapshot(next_flush)
                 {
                     self.pending
                         .tab_snapshots
-                        .insert(self.pending.tabline.current_tab, snap);
+                        .insert(self.pending.tabline.current_tab, Arc::new(snap));
+                    self.pending.snapshot_dirty = false;
                 }
                 let changed_cells = std::mem::take(&mut self.pending.changed_cells);
                 self.pending.scrolled_rows.clear();
@@ -1681,6 +1747,7 @@ impl SessionCore {
                     cursor_shape: self.pending.resolved_cursor_shape(),
                     tabline: self.pending.tabline.clone(),
                     buffer_metadata: self.buffer_metadata.clone(),
+                    buffer_metadata_version: self.buffer_metadata_version,
                     tab_snapshots: self.pending.tab_snapshots.clone(),
                     popupmenu: self.pending.popupmenu.clone(),
                     options: self.pending.options.clone(),
@@ -1923,9 +1990,12 @@ impl SessionCore {
                             .any(|b| b.buffer == buffer);
                         if still_listed && pending.epoch == self.pending.tabline.epoch {
                             self.buffer_metadata.insert(buffer, metadata);
+                            self.buffer_metadata_version =
+                                self.buffer_metadata_version.wrapping_add(1);
                             self.presented
                                 .buffer_metadata
                                 .clone_from(&self.buffer_metadata);
+                            self.presented.buffer_metadata_version = self.buffer_metadata_version;
                         }
                     }
                 }

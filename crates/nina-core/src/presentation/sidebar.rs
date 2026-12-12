@@ -2,6 +2,7 @@
 //! and WCAG contrast enforcement for Nina-owned chrome.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -527,7 +528,7 @@ pub struct TabCardItem {
     /// Whether this card is the active tab.
     pub active: bool,
     /// Historical layout/content snapshot (`None` when tab has never been visited).
-    pub snapshot: Option<TabSnapshot>,
+    pub snapshot: Option<Arc<TabSnapshot>>,
     /// Unscrolled vertical origin in pixels.
     pub y: f32,
     /// Fixed card height in pixels (`TAB_CARD_HEIGHT_PX`).

@@ -6,7 +6,10 @@
 //! and native GPU renderers.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use bumpalo::Bump;
+use bumpalo::collections::Vec as BumpVec;
 use serde::{Deserialize, Serialize};
 
 use crate::presentation::sidebar::{Rgb, SIDEBAR_WIDTH_PX, SidebarLayout, SidebarTarget};
@@ -189,13 +192,55 @@ pub enum FloatRole {
     UnknownFloat,
 }
 
-/// Persistent cross-frame UI presentation state (widest PUM width, role window bindings, scroll).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidebarCacheKey {
+    tabline_epoch: u64,
+    buffer_metadata_version: u64,
+    snapshot_flush_max: usize,
+    default_colors: Option<(u32, u32, u32)>,
+    hl_group_count: usize,
+    hl_attr_count: usize,
+    title: String,
+    viewport_height_bits: u32,
+    scroll_offset_bits: u32,
+}
+
+/// Persistent cross-frame UI presentation state (bump scratch arena, cached sidebar,
+/// widest PUM width, role window bindings, and pixel scroll offsets).
+#[derive(Debug)]
 pub struct PresentationMemory {
+    arena: Bump,
+    cached_sidebar: Option<(SidebarCacheKey, Arc<SidebarLayout>)>,
     pum_widest_px: f32,
     role_handles: BTreeMap<u32, i64>,
     scroll_offsets_px: BTreeMap<u64, f32>,
     last_bell_count: u64,
+}
+
+impl Default for PresentationMemory {
+    fn default() -> Self {
+        Self {
+            arena: Bump::with_capacity(8 * 1024),
+            cached_sidebar: None,
+            pum_widest_px: 0.0,
+            role_handles: BTreeMap::new(),
+            scroll_offsets_px: BTreeMap::new(),
+            last_bell_count: 0,
+        }
+    }
+}
+
+impl Clone for PresentationMemory {
+    fn clone(&self) -> Self {
+        Self {
+            arena: Bump::with_capacity(8 * 1024),
+            cached_sidebar: self.cached_sidebar.clone(),
+            pum_widest_px: self.pum_widest_px,
+            role_handles: self.role_handles.clone(),
+            scroll_offsets_px: self.scroll_offsets_px.clone(),
+            last_bell_count: self.last_bell_count,
+        }
+    }
 }
 
 impl PresentationMemory {
@@ -260,49 +305,58 @@ impl PresentationMemory {
         grid: u64,
         metrics: CellMetrics,
     ) -> f32 {
-        let Some(&pos) = self.scroll_offsets_px.get(&grid) else {
-            return 0.0;
+        scroll_offset_frac_px(&self.scroll_offsets_px, frame, grid, metrics)
+    }
+}
+
+fn scroll_offset_frac_px(
+    scroll_offsets_px: &BTreeMap<u64, f32>,
+    frame: &PresentedFrame,
+    grid: u64,
+    metrics: CellMetrics,
+) -> f32 {
+    let Some(&pos) = scroll_offsets_px.get(&grid) else {
+        return 0.0;
+    };
+    let top_px = frame
+        .viewports
+        .get(&grid)
+        .map_or(0.0, |v| u64_px(v.topline, metrics.line_height));
+    pos - top_px
+}
+
+fn classify_float_with_handles(
+    role_handles: &mut BTreeMap<u32, i64>,
+    frame: &PresentedFrame,
+    placement: &GridPlacement,
+) -> FloatRole {
+    let ui2_active = frame
+        .options
+        .get("ext_messages")
+        .and_then(OptionValue::as_bool)
+        == Some(true);
+
+    if ui2_active && matches!(placement.zindex, 197..=200) {
+        if let Some(&known_win) = role_handles.get(&placement.zindex) {
+            if known_win != placement.win {
+                return FloatRole::UnknownFloat;
+            }
+        } else {
+            role_handles.insert(placement.zindex, placement.win);
+        }
+        return match placement.zindex {
+            200 => FloatRole::Command,
+            199 => FloatRole::Dialog,
+            198 => FloatRole::Message,
+            197 => FloatRole::Pager,
+            _ => FloatRole::UnknownFloat,
         };
-        let top_px = frame
-            .viewports
-            .get(&grid)
-            .map_or(0.0, |v| u64_px(v.topline, metrics.line_height));
-        pos - top_px
     }
 
-    /// Classifies a floating placement's role while refusing to transfer role identity by z-index
-    /// alone when a previously tracked role window is replaced by an unfamiliar handle.
-    fn classify_float(&mut self, frame: &PresentedFrame, placement: &GridPlacement) -> FloatRole {
-        let ui2_active = frame
-            .options
-            .get("ext_messages")
-            .and_then(OptionValue::as_bool)
-            == Some(true);
-
-        if ui2_active && matches!(placement.zindex, 197..=200) {
-            if let Some(&known_win) = self.role_handles.get(&placement.zindex) {
-                if known_win != placement.win {
-                    // Window at this z-index was replaced by a different window handle:
-                    // never transfer ui2 role identity by z-index alone!
-                    return FloatRole::UnknownFloat;
-                }
-            } else {
-                self.role_handles.insert(placement.zindex, placement.win);
-            }
-            return match placement.zindex {
-                200 => FloatRole::Command,
-                199 => FloatRole::Dialog,
-                198 => FloatRole::Message,
-                197 => FloatRole::Pager,
-                _ => FloatRole::UnknownFloat,
-            };
-        }
-
-        if placement.anchor_grid.is_some() {
-            FloatRole::PluginFloat
-        } else {
-            FloatRole::UnknownFloat
-        }
+    if placement.anchor_grid.is_some() {
+        FloatRole::PluginFloat
+    } else {
+        FloatRole::UnknownFloat
     }
 }
 
@@ -460,8 +514,8 @@ pub struct PresentationScene {
     pub default_fg: Rgb,
     /// Default background RGB.
     pub default_bg: Rgb,
-    /// Fixed-width sidebar layout.
-    pub sidebar: SidebarLayout,
+    /// Fixed-width sidebar layout (shared via `Arc` when tabline epoch is unchanged).
+    pub sidebar: Arc<SidebarLayout>,
     /// Tiled editor window surfaces.
     pub windows: Vec<TiledWindowSurface>,
     /// Command area reservation (`cmdheight == 0` vs `N > 0`) and active box.
@@ -487,6 +541,9 @@ impl PresentationScene {
         memory: &mut PresentationMemory,
         params: SceneParams,
     ) -> Self {
+        // Reuse one pre-allocated bump arena per frame for transient layout scratch slices.
+        memory.arena.reset();
+
         let (fg_u32, bg_u32, _) = frame.default_colors.unwrap_or((DEFAULT_FG, DEFAULT_BG, 0));
         let default_ink = Rgb(fg_u32);
         let default_canvas = Rgb(bg_u32);
@@ -497,8 +554,7 @@ impl PresentationScene {
             params.viewport_width_px,
             params.viewport_height_px,
         );
-        let sidebar =
-            SidebarLayout::build(frame, params.viewport_height_px, params.sidebar_scroll_px);
+        let sidebar = resolve_cached_sidebar(frame, memory, params);
         let editor_x = SIDEBAR_WIDTH_PX.min(params.viewport_width_px);
         let editor_width = (params.viewport_width_px - editor_x).max(0.0);
 
@@ -511,29 +567,10 @@ impl PresentationScene {
         memory.last_bell_count = frame.bell_count;
 
         let active_grid = frame.cursor.map(|c| c.grid);
-        let tiled_placements: Vec<&GridPlacement> =
-            frame.placements.values().filter(|p| !p.floating).collect();
-        let multi_window = tiled_placements.len() >= 2;
-
-        let mut windows = Vec::with_capacity(tiled_placements.len());
-        for p in tiled_placements {
-            let focused = active_grid == Some(p.grid);
-            let rect = Rect::new(
-                editor_x + col_px(p.screen_col, params.metrics.cell_width),
-                row_px(p.screen_row, params.metrics.line_height),
-                col_px(p.width, params.metrics.cell_width),
-                row_px(p.height, params.metrics.line_height),
-            );
-            let scroll_frac_px = memory.fractional_scroll_px(frame, p.grid, params.metrics);
-            windows.push(TiledWindowSurface {
-                grid: p.grid,
-                win: p.win,
-                rect,
-                focused,
-                dimmed: feedback.focus_dim && multi_window && !focused,
-                scroll_frac_px,
-            });
-        }
+        let mut windows = Vec::with_capacity(frame.placements.len());
+        let mut floats = Vec::new();
+        let mut active_cmd_rect: Option<Rect> = None;
+        let mut active_cmd_grid: Option<u64> = None;
 
         // Resolve panel colors from Neovim highlight groups.
         let panel_bg =
@@ -542,118 +579,149 @@ impl PresentationScene {
         let float_border =
             group_fg(frame, "FloatBorder").unwrap_or_else(|| default_ink.mix(float_bg, 0.25));
 
-        // Classify and position floats / ui2 windows.
-        let mut float_placements: Vec<&GridPlacement> =
-            frame.placements.values().filter(|p| p.floating).collect();
-        float_placements.sort_by_key(|p| (p.zindex, p.compindex, p.grid));
-
-        // Compute pager rect first so Message stays strictly clear of Pager.
-        let mut pager_rect: Option<Rect> = None;
-        let mut classified: Vec<(&GridPlacement, FloatRole)> =
-            Vec::with_capacity(float_placements.len());
-        for p in &float_placements {
-            let role = memory.classify_float(frame, p);
-            if role == FloatRole::Pager {
-                let pw = (editor_width * 0.55).clamp(0.0, 620.0).min(editor_width);
-                pager_rect = Some(Rect::new(
-                    params.viewport_width_px - pw,
-                    0.0,
-                    pw,
-                    params.viewport_height_px,
-                ));
+        // Scope bump-arena scratch slices so `memory` is free afterward for `layout_popupmenu`.
+        {
+            let mut tiled_placements: BumpVec<'_, &GridPlacement> =
+                BumpVec::with_capacity_in(frame.placements.len(), &memory.arena);
+            let mut float_placements: BumpVec<'_, &GridPlacement> =
+                BumpVec::with_capacity_in(frame.placements.len(), &memory.arena);
+            for p in frame.placements.values() {
+                if p.floating {
+                    float_placements.push(p);
+                } else {
+                    tiled_placements.push(p);
+                }
             }
-            classified.push((*p, role));
-        }
+            let multi_window = tiled_placements.len() >= 2;
 
-        let mut floats = Vec::with_capacity(classified.len());
-        let mut active_cmd_rect: Option<Rect> = None;
-        let mut active_cmd_grid: Option<u64> = None;
+            for p in &tiled_placements {
+                let focused = active_grid == Some(p.grid);
+                let rect = Rect::new(
+                    editor_x + col_px(p.screen_col, params.metrics.cell_width),
+                    row_px(p.screen_row, params.metrics.line_height),
+                    col_px(p.width, params.metrics.cell_width),
+                    row_px(p.height, params.metrics.line_height),
+                );
+                let scroll_frac_px =
+                    scroll_offset_frac_px(&memory.scroll_offsets_px, frame, p.grid, params.metrics);
+                windows.push(TiledWindowSurface {
+                    grid: p.grid,
+                    win: p.win,
+                    rect,
+                    focused,
+                    dimmed: feedback.focus_dim && multi_window && !focused,
+                    scroll_frac_px,
+                });
+            }
 
-        for (p, role) in classified {
-            let grid_data = frame.grids.get(&p.grid);
-            let content_cols = grid_data.map_or(p.width.max(1), grid_content_cols);
-            let grid_rows = grid_data.map_or(p.height.max(1), |g| g.height.max(1));
+            // Classify and position floats / ui2 windows using bump-allocated scratch slices.
+            float_placements.sort_by_key(|p| (p.zindex, p.compindex, p.grid));
+            let mut classified: BumpVec<'_, (&GridPlacement, FloatRole)> =
+                BumpVec::with_capacity_in(float_placements.len(), &memory.arena);
+            let mut pager_rect: Option<Rect> = None;
+            for &p in &float_placements {
+                let role = classify_float_with_handles(&mut memory.role_handles, frame, p);
+                if role == FloatRole::Pager {
+                    let pw = (editor_width * 0.55).clamp(0.0, 620.0).min(editor_width);
+                    pager_rect = Some(Rect::new(
+                        params.viewport_width_px - pw,
+                        0.0,
+                        pw,
+                        params.viewport_height_px,
+                    ));
+                }
+                classified.push((p, role));
+            }
 
-            let (rect, scroll_col_start, dim_workspace, bg, border, anchor_stem) = match role {
-                FloatRole::Pager => {
-                    let r = pager_rect.unwrap_or(editor_rect);
-                    (r, 0, false, panel_bg, None, None)
-                }
-                FloatRole::Message => {
-                    let right_edge = pager_rect.map_or(params.viewport_width_px, |pr| pr.x);
-                    let avail_w =
-                        (right_edge - editor_x - 32.0).max(params.metrics.cell_width * 4.0);
-                    let desired_w = col_px(content_cols + 3, params.metrics.cell_width);
-                    let w = desired_w.min(520.0).min(avail_w);
-                    let h = (row_px(grid_rows, params.metrics.line_height) + 20.0)
-                        .min((params.viewport_height_px - 32.0).max(params.metrics.line_height));
-                    let x = (right_edge - 16.0 - w).max(editor_x + 8.0);
-                    (Rect::new(x, 16.0, w, h), 0, false, panel_bg, None, None)
-                }
-                FloatRole::Dialog => {
-                    let max_w = (editor_width - 20.0).max(params.metrics.cell_width * 4.0);
-                    let max_h = (params.viewport_height_px - 20.0).max(params.metrics.line_height);
-                    let w = (col_px(content_cols + 4, params.metrics.cell_width)).min(max_w);
-                    let h = (row_px(grid_rows, params.metrics.line_height) + 28.0).min(max_h);
-                    let x = editor_x + ((editor_width - w) * 0.5).max(0.0);
-                    let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
-                    (Rect::new(x, y, w, h), 0, true, panel_bg, None, None)
-                }
-                FloatRole::Command => {
-                    let is_cmd_active = frame.mode.starts_with("cmdline")
-                        || grid_data.is_some_and(grid_has_non_blank_text);
-                    if !is_cmd_active && cmdheight == 0 {
-                        continue;
+            floats.reserve(classified.len());
+            for &(p, role) in &classified {
+                let grid_data = frame.grids.get(&p.grid).map(AsRef::as_ref);
+                let content_cols = grid_data.map_or(p.width.max(1), grid_content_cols);
+                let grid_rows = grid_data.map_or(p.height.max(1), |g| g.height.max(1));
+
+                let (rect, scroll_col_start, dim_workspace, bg, border, anchor_stem) = match role {
+                    FloatRole::Pager => {
+                        let r = pager_rect.unwrap_or(editor_rect);
+                        (r, 0, false, panel_bg, None, None)
                     }
-                    let (r, scroll_start) = layout_command_box(
-                        frame,
-                        p.grid,
-                        grid_rows,
-                        cmdheight,
-                        editor_rect,
-                        params.metrics,
-                    );
-                    active_cmd_rect = Some(r);
-                    active_cmd_grid = Some(p.grid);
-                    (r, scroll_start, false, panel_bg, None, None)
-                }
-                FloatRole::PluginFloat | FloatRole::UnknownFloat => {
-                    let w = col_px(p.width, params.metrics.cell_width).min(editor_width);
-                    let h =
-                        row_px(p.height, params.metrics.line_height).min(params.viewport_height_px);
-                    let x = (editor_x + col_px(p.screen_col, params.metrics.cell_width))
-                        .clamp(editor_x, (params.viewport_width_px - w).max(editor_x));
-                    let y = row_px(p.screen_row, params.metrics.line_height)
-                        .clamp(0.0, (params.viewport_height_px - h).max(0.0));
-                    let stem = if role == FloatRole::PluginFloat {
-                        anchor_stem_point(frame, p, editor_x, params.metrics)
-                    } else {
-                        None
-                    };
-                    (
-                        Rect::new(x, y, w, h),
-                        0,
-                        false,
-                        float_bg,
-                        Some(float_border),
-                        stem,
-                    )
-                }
-            };
+                    FloatRole::Message => {
+                        let right_edge = pager_rect.map_or(params.viewport_width_px, |pr| pr.x);
+                        let avail_w =
+                            (right_edge - editor_x - 32.0).max(params.metrics.cell_width * 4.0);
+                        let desired_w = col_px(content_cols + 3, params.metrics.cell_width);
+                        let w = desired_w.min(520.0).min(avail_w);
+                        let h = (row_px(grid_rows, params.metrics.line_height) + 20.0).min(
+                            (params.viewport_height_px - 32.0).max(params.metrics.line_height),
+                        );
+                        let x = (right_edge - 16.0 - w).max(editor_x + 8.0);
+                        (Rect::new(x, 16.0, w, h), 0, false, panel_bg, None, None)
+                    }
+                    FloatRole::Dialog => {
+                        let max_w = (editor_width - 20.0).max(params.metrics.cell_width * 4.0);
+                        let max_h =
+                            (params.viewport_height_px - 20.0).max(params.metrics.line_height);
+                        let w = (col_px(content_cols + 4, params.metrics.cell_width)).min(max_w);
+                        let h = (row_px(grid_rows, params.metrics.line_height) + 28.0).min(max_h);
+                        let x = editor_x + ((editor_width - w) * 0.5).max(0.0);
+                        let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
+                        (Rect::new(x, y, w, h), 0, true, panel_bg, None, None)
+                    }
+                    FloatRole::Command => {
+                        let is_cmd_active = frame.mode.starts_with("cmdline")
+                            || grid_data.is_some_and(grid_has_non_blank_text);
+                        if !is_cmd_active && cmdheight == 0 {
+                            continue;
+                        }
+                        let (r, scroll_start) = layout_command_box(
+                            frame,
+                            p.grid,
+                            grid_rows,
+                            cmdheight,
+                            editor_rect,
+                            params.metrics,
+                        );
+                        active_cmd_rect = Some(r);
+                        active_cmd_grid = Some(p.grid);
+                        (r, scroll_start, false, panel_bg, None, None)
+                    }
+                    FloatRole::PluginFloat | FloatRole::UnknownFloat => {
+                        let w = col_px(p.width, params.metrics.cell_width).min(editor_width);
+                        let h = row_px(p.height, params.metrics.line_height)
+                            .min(params.viewport_height_px);
+                        let x = (editor_x + col_px(p.screen_col, params.metrics.cell_width))
+                            .clamp(editor_x, (params.viewport_width_px - w).max(editor_x));
+                        let y = row_px(p.screen_row, params.metrics.line_height)
+                            .clamp(0.0, (params.viewport_height_px - h).max(0.0));
+                        let stem = if role == FloatRole::PluginFloat {
+                            anchor_stem_point(frame, p, editor_x, params.metrics)
+                        } else {
+                            None
+                        };
+                        (
+                            Rect::new(x, y, w, h),
+                            0,
+                            false,
+                            float_bg,
+                            Some(float_border),
+                            stem,
+                        )
+                    }
+                };
 
-            floats.push(FloatingSurface {
-                grid: p.grid,
-                win: p.win,
-                role,
-                rect,
-                scroll_col_start,
-                dim_workspace,
-                focused: active_grid == Some(p.grid),
-                background: bg,
-                border,
-                anchor_stem,
-                zindex: p.zindex,
-            });
+                floats.push(FloatingSurface {
+                    grid: p.grid,
+                    win: p.win,
+                    role,
+                    rect,
+                    scroll_col_start,
+                    dim_workspace,
+                    focused: active_grid == Some(p.grid),
+                    background: bg,
+                    border,
+                    anchor_stem,
+                    zindex: p.zindex,
+                });
+            }
         }
 
         let command_area = CommandAreaSummary {
@@ -733,7 +801,7 @@ impl PresentationScene {
                         win: Some(float_surf.win),
                         row,
                         col,
-                        cell_text: cell.text.clone(),
+                        cell_text: cell.text.to_string(),
                         is_wide_continuation,
                         flush_index: self.flush_index,
                     }));
@@ -762,7 +830,7 @@ impl PresentationScene {
                         win: Some(win.win),
                         row,
                         col,
-                        cell_text: cell.text.clone(),
+                        cell_text: cell.text.to_string(),
                         is_wide_continuation,
                         flush_index: self.flush_index,
                     }));
@@ -1083,15 +1151,61 @@ fn group_fg(frame: &PresentedFrame, name: &str) -> Option<Rgb> {
         .map(Rgb)
 }
 
+fn resolve_cached_sidebar(
+    frame: &PresentedFrame,
+    memory: &mut PresentationMemory,
+    params: SceneParams,
+) -> Arc<SidebarLayout> {
+    let snapshot_flush_max = frame
+        .tab_snapshots
+        .values()
+        .map(|s| s.captured_at_flush)
+        .max()
+        .unwrap_or(0);
+    let viewport_height_bits = params.viewport_height_px.to_bits();
+    let scroll_offset_bits = params.sidebar_scroll_px.to_bits();
+    if let Some((cached_key, cached_layout)) = &memory.cached_sidebar
+        && cached_key.tabline_epoch == frame.tabline.epoch
+        && cached_key.buffer_metadata_version == frame.buffer_metadata_version
+        && cached_key.snapshot_flush_max == snapshot_flush_max
+        && cached_key.default_colors == frame.default_colors
+        && cached_key.hl_group_count == frame.hl_groups.len()
+        && cached_key.hl_attr_count == frame.hl_attrs.len()
+        && cached_key.viewport_height_bits == viewport_height_bits
+        && cached_key.scroll_offset_bits == scroll_offset_bits
+        && cached_key.title == frame.title
+    {
+        return Arc::clone(cached_layout);
+    }
+    let key = SidebarCacheKey {
+        tabline_epoch: frame.tabline.epoch,
+        buffer_metadata_version: frame.buffer_metadata_version,
+        snapshot_flush_max,
+        default_colors: frame.default_colors,
+        hl_group_count: frame.hl_groups.len(),
+        hl_attr_count: frame.hl_attrs.len(),
+        title: frame.title.clone(),
+        viewport_height_bits,
+        scroll_offset_bits,
+    };
+    let built = Arc::new(SidebarLayout::build(
+        frame,
+        params.viewport_height_px,
+        params.sidebar_scroll_px,
+    ));
+    memory.cached_sidebar = Some((key, Arc::clone(&built)));
+    built
+}
+
 fn grid_has_non_blank_text(grid: &crate::state::Grid) -> bool {
-    grid.rows
+    grid.cells
         .iter()
-        .any(|row| row.iter().any(|c| !c.text.is_empty() && c.text != " "))
+        .any(|c| !c.text.is_empty() && c.text != " ")
 }
 
 fn grid_content_cols(grid: &crate::state::Grid) -> u32 {
     let mut widest = 1usize;
-    for row in &grid.rows {
+    for row in grid.rows_iter() {
         let mut end = row.len();
         while end > 0 && (row[end - 1].text == " " || row[end - 1].text.is_empty()) {
             end -= 1;

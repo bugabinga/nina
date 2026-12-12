@@ -77,11 +77,15 @@ pub enum RpcEvent {
 
 type SyncWaiter = mpsc::Sender<Result<Value, RpcError>>;
 
+/// Optional callback invoked by the RPC reader thread whenever an inbound event is queued.
+pub type RpcWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// Thread-safe asynchronous MsgPack-RPC client.
 pub struct RpcClient {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     next_msgid: AtomicU64,
     sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>>,
+    waker: Arc<Mutex<Option<RpcWaker>>>,
     events_rx: mpsc::Receiver<RpcEvent>,
     _reader_thread: thread::JoinHandle<()>,
 }
@@ -96,16 +100,25 @@ impl RpcClient {
         let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(writer)));
         let sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let waker: Arc<Mutex<Option<RpcWaker>>> = Arc::new(Mutex::new(None));
         let (events_tx, events_rx) = mpsc::channel();
 
         let writer_for_reader = Arc::clone(&writer);
         let waiters_for_reader = Arc::clone(&sync_waiters);
+        let waker_for_reader = Arc::clone(&waker);
         let reader_thread = thread::spawn(move || {
             let mut buf_reader = BufReader::new(reader);
             loop {
                 match decode(&mut buf_reader) {
                     Ok(frame) => {
-                        dispatch_frame(&frame, &writer_for_reader, &waiters_for_reader, &events_tx);
+                        if dispatch_frame(
+                            &frame,
+                            &writer_for_reader,
+                            &waiters_for_reader,
+                            &events_tx,
+                        ) {
+                            notify_waker(&waker_for_reader);
+                        }
                     }
                     Err(err) => {
                         let detail = if err.kind() == io::ErrorKind::UnexpectedEof {
@@ -122,6 +135,7 @@ impl RpcClient {
                             }
                         }
                         let _ = events_tx.send(RpcEvent::TransportClosed { detail });
+                        notify_waker(&waker_for_reader);
                         break;
                     }
                 }
@@ -132,8 +146,16 @@ impl RpcClient {
             writer,
             next_msgid: AtomicU64::new(1),
             sync_waiters,
+            waker,
             events_rx,
             _reader_thread: reader_thread,
+        }
+    }
+
+    /// Registers a callback invoked immediately whenever an inbound [`RpcEvent`] is queued.
+    pub fn set_waker(&self, callback: RpcWaker) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(callback);
         }
     }
 
@@ -250,24 +272,32 @@ impl RpcClient {
     }
 }
 
+fn notify_waker(waker: &Arc<Mutex<Option<RpcWaker>>>) {
+    if let Ok(guard) = waker.lock()
+        && let Some(cb) = guard.as_ref()
+    {
+        cb();
+    }
+}
+
 fn dispatch_frame(
     frame: &Value,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
     sync_waiters: &Arc<Mutex<HashMap<u64, SyncWaiter>>>,
     events_tx: &mpsc::Sender<RpcEvent>,
-) {
+) -> bool {
     let Some(arr) = frame.as_array() else {
-        return;
+        return false;
     };
     let Some(kind) = arr.first().and_then(Value::as_u64) else {
-        return;
+        return false;
     };
 
     match kind {
         // Response: [1, msgid, error, result]
         1 if arr.len() >= 4 => {
             let Some(msgid) = arr[1].as_u64() else {
-                return;
+                return false;
             };
             let outcome = if matches!(arr[2], Value::Nil) {
                 Ok(arr[3].clone())
@@ -282,11 +312,13 @@ fn dispatch_frame(
                 .and_then(|mut map| map.remove(&msgid));
             if let Some(tx) = waiter {
                 let _ = tx.send(outcome);
+                false
             } else {
                 let _ = events_tx.send(RpcEvent::AsyncResponse {
                     msgid,
                     result: outcome,
                 });
+                true
             }
         }
         // Notification: [2, method, params]
@@ -297,8 +329,10 @@ fn dispatch_frame(
                 let events = decode_redraw_batch(params);
                 if !events.is_empty() {
                     let _ = events_tx.send(RpcEvent::Redraw(events));
+                    return true;
                 }
             }
+            false
         }
         // Server-to-client request: [0, msgid, method, params] -> reject cleanly so Nvim never blocks.
         0 if arr.len() >= 4 => {
@@ -316,8 +350,9 @@ fn dispatch_frame(
                     let _ = guard.flush();
                 }
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 

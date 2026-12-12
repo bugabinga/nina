@@ -24,7 +24,7 @@ use nina_core::state::{
 };
 
 use crate::msgpack::Value;
-use crate::rpc::{RpcClient, RpcError, RpcEvent};
+use crate::rpc::{RpcClient, RpcError, RpcEvent, RpcWaker};
 
 /// Read-only Lua probe that inspects `vim._core.ui2` without ever calling `require` or `enable`.
 const READ_ONLY_UI2_PROBE_LUA: &str = "
@@ -123,6 +123,7 @@ pub struct LiveSession {
     pending_rpcs: HashMap<u64, PendingRpc>,
     pending_ui2_recheck: Option<(NvimVersion, Instant)>,
     recorder: Option<Recorder>,
+    waker: Option<RpcWaker>,
     hold_metadata_replies: bool,
     held_metadata_replies: Vec<(u64, Result<BufferMetadata, String>)>,
 }
@@ -134,7 +135,7 @@ impl LiveSession {
     /// development captures.
     pub fn start(config: ResolvedConfig, spawn_env: SpawnEnv, recorder: Option<Recorder>) -> Self {
         let mode = config.launch_mode();
-        let core = SessionCore::new(mode.clone(), config.columns.value, config.lines.value);
+        let core = SessionCore::new(mode, config.columns.value, config.lines.value);
         let mut session = Self {
             config,
             spawn_env,
@@ -143,11 +144,21 @@ impl LiveSession {
             pending_rpcs: HashMap::new(),
             pending_ui2_recheck: None,
             recorder,
+            waker: None,
             hold_metadata_replies: false,
             held_metadata_replies: Vec::new(),
         };
         session.connect_current_mode();
         session
+    }
+
+    /// Registers an event-driven waker invoked by the RPC reader thread whenever Neovim
+    /// sends redraws, async replies, or disconnects (eliminating polling timers).
+    pub fn set_waker(&mut self, waker: RpcWaker) {
+        if let Some(rpc) = self.transport.rpc() {
+            rpc.set_waker(std::sync::Arc::clone(&waker));
+        }
+        self.waker = Some(waker);
     }
 
     /// Borrows the immutable launch configuration snapshot used by this session.
@@ -354,6 +365,9 @@ impl LiveSession {
                             return;
                         };
                         let rpc = RpcClient::start(stdout, stdin);
+                        if let Some(waker) = &self.waker {
+                            rpc.set_waker(std::sync::Arc::clone(waker));
+                        }
                         self.transport = TransportHandle::Owned {
                             executable: selected,
                             child,
@@ -379,6 +393,9 @@ impl LiveSession {
                     // is never disturbed at all.
                     let version_check =
                         rpc.call_sync("nvim_get_api_info", vec![], Duration::from_secs(5));
+                    if let Some(waker) = &self.waker {
+                        rpc.set_waker(std::sync::Arc::clone(waker));
+                    }
                     self.transport = TransportHandle::Attach {
                         endpoint: endpoint.clone(),
                         rpc,

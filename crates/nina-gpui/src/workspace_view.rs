@@ -1,7 +1,9 @@
 //! GPUI 0.3 workspace view connecting [`nina::session::LiveSession`] to
 //! [`nina_core::presentation::scene::PresentationScene`].
 
-use std::time::Duration;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
@@ -21,14 +23,15 @@ use nina_core::protocol::CursorShape;
 use nina_core::state::{PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
 use crate::cell_painter::{
-    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, make_font, measure_cell_metrics, paint_grid,
-    paint_text_line, rect_to_bounds, rgb_to_hsla,
+    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, make_font, measure_cell_metrics,
+    paint_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
 };
 
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
 pub struct NinaWorkspaceView {
     session: LiveSession,
     memory: PresentationMemory,
+    glyph_cache: Rc<RefCell<GlyphCache>>,
     focus_handle: FocusHandle,
     font_family: String,
     font_size_px: f32,
@@ -41,17 +44,21 @@ pub struct NinaWorkspaceView {
 }
 
 impl NinaWorkspaceView {
-    /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session.
-    pub fn new(session: LiveSession, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session with event-driven
+    /// RPC wakeup (zero polling timers).
+    pub fn new(mut session: LiveSession, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let initial_size = (session.config().columns.value, session.config().lines.value);
-        // Poll inbound Neovim RPC redraws at 60 Hz while window is open.
+
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+        session.set_waker(Arc::new(move || {
+            let _ = wake_tx.try_send(());
+        }));
+        let _ = session.poll();
+
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+            while wake_rx.recv().await.is_ok() {
                 let keep_going = this.update(cx, |view, cx| {
                     if view.session.poll() > 0 {
                         cx.notify();
@@ -73,6 +80,7 @@ impl NinaWorkspaceView {
         Self {
             session,
             memory: PresentationMemory::new(),
+            glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
             focus_handle,
             font_family: DEFAULT_FONT_FAMILY.to_string(),
             font_size_px: DEFAULT_FONT_SIZE_PX,
@@ -228,6 +236,7 @@ impl Render for NinaWorkspaceView {
         };
         let font_family = self.font_family.clone();
         let font_size_px = self.font_size_px;
+        let glyph_cache = Rc::clone(&self.glyph_cache);
 
         div()
             .size_full()
@@ -240,9 +249,11 @@ impl Render for NinaWorkspaceView {
                 canvas(
                     |_bounds, _window, _cx| {},
                     move |_bounds, (), window, cx| {
+                        let mut cache = glyph_cache.borrow_mut();
                         paint_scene(
                             window,
                             cx,
+                            &mut cache,
                             &scene,
                             &frame,
                             refusal_banner.as_deref(),
@@ -256,9 +267,14 @@ impl Render for NinaWorkspaceView {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "immediate-mode scene painter passing explicit glyph cache, theme, and frame"
+)]
 fn paint_scene(
     window: &mut Window,
     cx: &mut App,
+    glyph_cache: &mut GlyphCache,
     scene: &PresentationScene,
     frame: &PresentedFrame,
     refusal_banner: Option<&str>,
@@ -275,6 +291,7 @@ fn paint_scene(
     if let Some(grid1) = frame.grids.get(&1) {
         paint_grid(
             window,
+            glyph_cache,
             grid1,
             scene.editor_rect,
             0,
@@ -299,6 +316,7 @@ fn paint_scene(
             let alpha = if win.dimmed { 0.72 } else { 1.0 };
             paint_grid(
                 window,
+                glyph_cache,
                 grid,
                 win.rect,
                 0,
@@ -349,6 +367,7 @@ fn paint_scene(
             };
             paint_grid(
                 window,
+                glyph_cache,
                 grid,
                 inset_rect,
                 fl.scroll_col_start,

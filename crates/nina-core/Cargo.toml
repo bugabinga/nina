@@ -9,11 +9,20 @@ publish = false
 description = "Deterministic, platform-independent session, configuration, and replay core for Nina."
 
 [dependencies]
+bumpalo.workspace = true
 kdl.workspace = true
 miette.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smol_str.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+divan.workspace = true
+
+[[bench]]
+name = "presentation"
+harness = false
 
 [lints]
 workspace = true

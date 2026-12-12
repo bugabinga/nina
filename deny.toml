@@ -32,10 +32,49 @@ allow = [
 confidence-threshold = 0.8
 
 [bans]
-multiple-versions = "warn"
+# Deny new duplicate crate versions; version-pinned skips below warn (`unmatched-skip`)
+# automatically when upstream upgrades eliminate the older copy.
+multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+skip = [
+  { crate = "ashpd@0.13.13", reason = "transitive via gpui_platform_linux 0.3.0" },
+  { crate = "convert_case@0.10.0", reason = "transitive via gpui 0.3.0" },
+  { crate = "font-types@0.11.3", reason = "transitive via cosmic-text / gpui 0.3.0" },
+  { crate = "fontdb@0.23.0", reason = "transitive via cosmic-text / gpui 0.3.0" },
+  { crate = "getrandom@0.3.4", reason = "transitive via gpui 0.3.0" },
+  { crate = "harfrust@0.5.2", reason = "transitive via cosmic-text / gpui 0.3.0" },
+  { crate = "hashbrown@0.14.5", reason = "transitive via gpui 0.3.0" },
+  { crate = "hashbrown@0.16.1", reason = "transitive via gpui 0.3.0" },
+  { crate = "heck@0.4.1", reason = "transitive via gpui 0.3.0" },
+  { crate = "miniz_oxide@0.8.9", reason = "transitive via gpui 0.3.0" },
+  { crate = "objc2@0.5.3", reason = "transitive via gpui_platform_apple 0.3.0" },
+  { crate = "objc2-app-kit@0.2.2", reason = "transitive via gpui_platform_apple 0.3.0" },
+  { crate = "objc2-foundation@0.2.2", reason = "transitive via gpui_platform_apple 0.3.0" },
+  { crate = "pollster@0.2.5", reason = "transitive via gpui 0.3.0" },
+  { crate = "quick-error@1.2.3", reason = "transitive via gpui 0.3.0" },
+  { crate = "r-efi@5.3.0", reason = "transitive via gpui 0.3.0" },
+  { crate = "rand@0.9.5", reason = "transitive via gpui 0.3.0" },
+  { crate = "rand_core@0.9.5", reason = "transitive via gpui 0.3.0" },
+  { crate = "read-fonts@0.37.0", reason = "transitive via cosmic-text / gpui 0.3.0" },
+  { crate = "rustc-hash@1.1.0", reason = "transitive via gpui 0.3.0" },
+  { crate = "serde_spanned@0.6.9", reason = "transitive via cbindgen / gpui_platform_apple 0.3.0" },
+  { crate = "skrifa@0.40.0", reason = "transitive via cosmic-text / gpui 0.3.0" },
+  { crate = "spin@0.9.9", reason = "transitive via gpui 0.3.0" },
+  { crate = "syn@2.0.119", reason = "transitive via miette-derive 7.6.0 / gpui 0.3.0" },
+  { crate = "thiserror@1.0.69", reason = "transitive via postage / gpui 0.3.0" },
+  { crate = "thiserror-impl@1.0.69", reason = "transitive via postage / gpui 0.3.0" },
+  { crate = "toml@0.8.23", reason = "transitive via cbindgen / gpui_platform_apple 0.3.0" },
+  { crate = "toml_datetime@0.6.11", reason = "transitive via cbindgen / gpui_platform_apple 0.3.0" },
+  { crate = "toml_edit@0.22.27", reason = "transitive via cbindgen / gpui_platform_apple 0.3.0" },
+  { crate = "unicode-width@0.1.14", reason = "transitive via miette 7.6.0" },
+  { crate = "windows-link@0.2.1", reason = "transitive via backtrace / gpui 0.3.0" },
+  { crate = "windows-sys@0.61.2", reason = "transitive via gpui 0.3.0" },
+  { crate = "winnow@0.7.15", reason = "transitive via kdl 6.7.1" },
+  { crate = "zbus@5.19.0", reason = "transitive via accesskit_unix / gpui_platform_linux 0.3.0" },
+  { crate = "zbus_macros@5.19.0", reason = "transitive via accesskit_unix / gpui_platform_linux 0.3.0" },
+]
 
 [sources]
 unknown-registry = "deny"

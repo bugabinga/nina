@@ -446,7 +446,7 @@ require('vim._core.ui2').enable({})
     let saw_prompt = session.wait_until(Duration::from_secs(5), |s| {
         let frame = s.presented_frame();
         frame.grids.values().any(|g| {
-            g.rows.iter().any(|row| {
+            g.rows_iter().any(|row| {
                 let line: String = row.iter().map(|c| c.text.as_str()).collect();
                 line.contains("NINA_STARTUP_PROMPT:")
             })
@@ -719,7 +719,7 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
 
     let saw_modal = session.wait_until(Duration::from_secs(5), |s| {
         s.presented_frame().grids.values().any(|g| {
-            g.rows.iter().any(|row| {
+            g.rows_iter().any(|row| {
                 let line: String = row.iter().map(|c| c.text.as_str()).collect();
                 line.contains("MODAL_LIVE:")
             })

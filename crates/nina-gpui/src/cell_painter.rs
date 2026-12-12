@@ -4,14 +4,82 @@
 //! `row_origin_x + col * cell_width`, regardless of fallback font advances
 //! (CJK wide characters, emoji, Nerd Font icons).
 
+use std::collections::HashMap;
+
 use gpui::{
-    App, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point, SharedString,
-    Size, TextRun, Window, fill, point, px, size,
+    App, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point, ShapedLine,
+    SharedString, Size, TextRun, Window, fill, point, px, size,
 };
 use nina_core::presentation::scene::{CellMetrics, Rect};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::protocol::HlAttr;
 use nina_core::state::{Grid, GridCell};
+use smol_str::SmolStr;
+
+const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    family: SmolStr,
+    bold: bool,
+    italic: bool,
+    size_bits: u32,
+    text: SmolStr,
+}
+
+/// Bounded per-cell shaped-glyph cache eliminating redundant `shape_line` calls on steady frames.
+#[derive(Debug, Default)]
+pub struct GlyphCache {
+    entries: HashMap<GlyphKey, ShapedLine>,
+}
+
+impl GlyphCache {
+    /// Creates a new [`GlyphCache`] with upfront reusable capacity.
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(512),
+        }
+    }
+
+    /// Returns a cached [`ShapedLine`] for a single cell, shaping once on miss.
+    pub fn get_or_shape(
+        &mut self,
+        window: &Window,
+        family: &str,
+        bold: bool,
+        italic: bool,
+        font_size_px: f32,
+        text: &SmolStr,
+    ) -> &ShapedLine {
+        let key = GlyphKey {
+            family: SmolStr::new(family),
+            bold,
+            italic,
+            size_bits: font_size_px.to_bits(),
+            text: text.clone(),
+        };
+        if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES && !self.entries.contains_key(&key) {
+            self.entries.clear();
+        }
+        self.entries.entry(key).or_insert_with(|| {
+            let font = make_font(family, bold, italic);
+            let run = TextRun {
+                len: text.len(),
+                font,
+                color: gpui::white(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window.text_system().shape_line(
+                SharedString::from(text.as_str().to_string()),
+                px(font_size_px),
+                &[run],
+                None,
+            )
+        })
+    }
+}
 
 /// Default monospace font family requested from the host font system.
 pub const DEFAULT_FONT_FAMILY: &str = "JetBrains Mono";
@@ -145,7 +213,7 @@ pub fn layout_row_cells(
                 x_px,
                 y_px: row_origin_y,
                 span_width_px,
-                text: cell.text.clone(),
+                text: cell.text.to_string(),
                 is_wide,
                 shaped_advance_px: metrics.cell_width,
                 glyph_count: 0,
@@ -169,7 +237,7 @@ pub fn layout_row_cells(
             strikethrough: None,
         };
         let shaped = window.text_system().shape_line(
-            SharedString::from(cell.text.clone()),
+            SharedString::from(cell.text.as_str().to_string()),
             px(font_size_px),
             &[run],
             None,
@@ -180,7 +248,7 @@ pub fn layout_row_cells(
             x_px,
             y_px: row_origin_y,
             span_width_px,
-            text: cell.text.clone(),
+            text: cell.text.to_string(),
             is_wide,
             shaped_advance_px: f32::from(shaped.width),
             glyph_count,
@@ -197,6 +265,7 @@ pub fn layout_row_cells(
 )]
 pub fn paint_grid_row(
     window: &mut Window,
+    glyph_cache: &mut GlyphCache,
     row: &[GridCell],
     row_origin_x: f32,
     row_origin_y: f32,
@@ -253,26 +322,11 @@ pub fn paint_grid_row(
         }
 
         let family = attr.and_then(|a| a.font.as_deref()).unwrap_or(font_family);
-        let font = make_font(
-            family,
-            attr.is_some_and(|a| a.bold),
-            attr.is_some_and(|a| a.italic),
-        );
+        let bold = attr.is_some_and(|a| a.bold);
+        let italic = attr.is_some_and(|a| a.italic);
         let color = rgb_to_hsla(fg_rgb, alpha);
-        let run = TextRun {
-            len: cell.text.len(),
-            font,
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = window.text_system().shape_line(
-            SharedString::from(cell.text.clone()),
-            px(font_size_px),
-            &[run],
-            None,
-        );
+        let shaped =
+            glyph_cache.get_or_shape(window, family, bold, italic, font_size_px, &cell.text);
 
         let extra_x = if is_wide {
             ((span_w - f32::from(shaped.width)) * 0.5).max(0.0)
@@ -358,6 +412,7 @@ pub fn paint_text_line(
 )]
 pub fn paint_grid(
     window: &mut Window,
+    glyph_cache: &mut GlyphCache,
     grid: &Grid,
     rect: Rect,
     col_start: u32,
@@ -385,7 +440,7 @@ pub fn paint_grid(
         bounds: rect_to_bounds(rect),
     };
     window.with_content_mask(Some(mask), |window| {
-        for (row_idx, row) in grid.rows.iter().enumerate() {
+        for (row_idx, row) in grid.rows_iter().enumerate() {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "row indices fit cleanly in exact f32 integer range"
@@ -396,6 +451,7 @@ pub fn paint_grid(
             }
             paint_grid_row(
                 window,
+                glyph_cache,
                 row,
                 rect.x,
                 row_y,
@@ -570,7 +626,7 @@ mod tests {
             );
 
             let split4 = scene.windows.iter().find(|w| w.grid == 4).unwrap();
-            let row0 = &frame.grids.get(&4).unwrap().rows[0];
+            let row0 = frame.grids.get(&4).unwrap().row_slice(0).unwrap();
             let positioned = layout_row_cells(
                 window,
                 row0,

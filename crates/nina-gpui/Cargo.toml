@@ -9,11 +9,16 @@ publish = false
 description = "GPUI 0.3 desktop renderer prototype for Nina workspace presentation."
 
 [dependencies]
+async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 miette = { workspace = true, features = ["fancy"] }
 nina = { path = "../nina" }
 nina-core = { path = "../nina-core" }
+smol_str.workspace = true
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator.workspace = true
 
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }
