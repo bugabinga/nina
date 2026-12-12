@@ -34,6 +34,7 @@ def main [
             ^taplo fmt --check
         }
         ^taplo lint
+        ^nu --no-config-file ($env.FILE_PWD | path join 'lint' 'nu.nu')
         with-env {RUSTDOCFLAGS: '-D warnings'} {
             ^cargo doc --workspace --no-deps
         }
@@ -102,6 +103,11 @@ def main [
             ^taplo fmt --check ...$info.toml
         }
         ^taplo lint ...$info.toml
+    }
+
+    # 2b. Nushell static check only when `.nu` files are in scope
+    if not ($info.nu | is-empty) {
+        ^nu --no-config-file ($env.FILE_PWD | path join 'lint' 'nu.nu') ...$info.nu
     }
 
     # 3. Clippy only on affected crates (or workspace if root Cargo.toml changed)

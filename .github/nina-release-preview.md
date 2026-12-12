@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `f68d54c3f15982da6f9ed5c46820f09208b6cb94`
+Main: `826c621609ac405c735def17c08f6be5ded2e571`
 
 ## Breaking
 
@@ -16,6 +16,7 @@ None.
 
 - Give Nina a recognizable mark from README to favicon ([#9](https://github.com/bugabinga/nina/pull/9))
 - Connect Nina to Neovim 0\.13 and replay sessions offline ([#10](https://github.com/bugabinga/nina/pull/10))
+- Present the Nvim workspace in a real window with a keyboard\-reachable sidebar ([#13](https://github.com/bugabinga/nina/pull/13))
 
 ## Fix
 

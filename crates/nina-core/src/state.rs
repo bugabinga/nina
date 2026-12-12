@@ -7,13 +7,16 @@
 //! leaves as a [`CoreEffect`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 
 use crate::config::LaunchMode;
+use crate::presentation::sidebar::SidebarTarget;
 use crate::protocol::{
-    BufferEntry, NvimVersion, OptionValue, PopupmenuItem, RedrawEvent, RefusalReason, TabEntry,
-    Ui2ProbeStatus, UiAttachOptions,
+    BufferEntry, CursorShape, HlAttr, ModeCursorInfo, NvimVersion, OptionValue, PopupmenuItem,
+    RedrawEvent, RefusalReason, TabEntry, Ui2ProbeStatus, UiAttachOptions,
 };
 
 /// Cause of an unexpected session disconnect.
@@ -147,10 +150,13 @@ pub enum SessionLifecycleKind {
 }
 
 /// Single cell stored in a Neovim UI grid.
+///
+/// Uses [`SmolStr`] so ASCII, CJK wide glyphs, combining marks, and emoji up to 23 UTF-8 bytes
+/// live inline with zero heap allocation and `O(1)` cloning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GridCell {
     /// UTF-8 cell text (`""` for wide-character continuation cells).
-    pub text: String,
+    pub text: SmolStr,
     /// Highlight attribute ID.
     pub hl_id: u64,
 }
@@ -158,108 +164,151 @@ pub struct GridCell {
 impl Default for GridCell {
     fn default() -> Self {
         Self {
-            text: " ".to_string(),
+            text: SmolStr::new_static(" "),
             hl_id: 0,
         }
     }
 }
 
-/// Two-dimensional cell grid managed by linegrid events.
+/// Cache-friendly flat two-dimensional cell grid managed by linegrid events.
+///
+/// Cells are stored contiguously in row-major order (`cells[row * width + col]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grid {
     /// Width in cells.
     pub width: u32,
     /// Height in cells.
     pub height: u32,
-    /// Row-major cells (`rows[row][col]`).
-    pub rows: Vec<Vec<GridCell>>,
+    /// Flat row-major cells (`len == width * height`).
+    pub cells: Vec<GridCell>,
 }
 
 impl Grid {
-    /// Creates a new grid filled with space cells.
+    /// Creates a new grid filled with space cells in a single contiguous allocation.
     pub fn new(width: u32, height: u32) -> Self {
-        let rows = (0..height)
-            .map(|_| vec![GridCell::default(); width as usize])
-            .collect();
+        let len = (width as usize).saturating_mul(height as usize);
         Self {
             width,
             height,
-            rows,
+            cells: vec![GridCell::default(); len],
         }
     }
 
     /// Resizes the grid, preserving existing cells within the overlapping rectangle.
     pub fn resize(&mut self, width: u32, height: u32) {
-        let mut next = Vec::with_capacity(height as usize);
-        for y in 0..height as usize {
-            let mut row = Vec::with_capacity(width as usize);
-            for x in 0..width as usize {
-                let cell = self
-                    .rows
-                    .get(y)
-                    .and_then(|r| r.get(x))
-                    .cloned()
-                    .unwrap_or_default();
-                row.push(cell);
-            }
-            next.push(row);
+        if self.width == width && self.height == height {
+            return;
+        }
+        let old_w = self.width as usize;
+        let old_h = self.height as usize;
+        let new_w = width as usize;
+        let new_h = height as usize;
+        let mut next = vec![GridCell::default(); new_w.saturating_mul(new_h)];
+        let copy_h = old_h.min(new_h);
+        let copy_w = old_w.min(new_w);
+        for y in 0..copy_h {
+            let src_start = y * old_w;
+            let dst_start = y * new_w;
+            next[dst_start..dst_start + copy_w]
+                .clone_from_slice(&self.cells[src_start..src_start + copy_w]);
         }
         self.width = width;
         self.height = height;
-        self.rows = next;
+        self.cells = next;
     }
 
-    /// Clears every cell to a space with default highlight ID `0`.
+    /// Clears every cell to a space with default highlight ID `0` without reallocating.
     pub fn clear(&mut self) {
-        for row in &mut self.rows {
-            for cell in row {
-                cell.text.clear();
-                cell.text.push(' ');
-                cell.hl_id = 0;
-            }
-        }
+        self.cells.fill(GridCell::default());
     }
 
     /// Scrolls `[top, bot) x [left, right)` vertically by `rows` (positive moves content up).
     pub fn scroll(&mut self, top: u32, bot: u32, left: u32, right: u32, delta_rows: i32) {
+        let w = self.width as usize;
         let top = (top as usize).min(self.height as usize);
         let bot = (bot as usize).min(self.height as usize);
-        let left = (left as usize).min(self.width as usize);
-        let right = (right as usize).min(self.width as usize);
-        if top >= bot || left >= right || delta_rows == 0 {
+        let left = (left as usize).min(w);
+        let right = (right as usize).min(w);
+        if top >= bot || left >= right || delta_rows == 0 || w == 0 {
             return;
         }
+        let span = right - left;
+        let shift = delta_rows.unsigned_abs() as usize;
         if delta_rows > 0 {
-            let shift = delta_rows.unsigned_abs() as usize;
             for dst in top..bot {
                 let src = dst + shift;
-                for col in left..right {
-                    if src < bot {
-                        let moved = self.rows[src][col].clone();
-                        self.rows[dst][col] = moved;
-                    } else {
-                        self.rows[dst][col] = GridCell::default();
+                let dst_off = dst * w + left;
+                if src < bot {
+                    let src_off = src * w + left;
+                    for c in 0..span {
+                        self.cells[dst_off + c] = self.cells[src_off + c].clone();
                     }
+                } else {
+                    self.cells[dst_off..dst_off + span].fill(GridCell::default());
                 }
             }
         } else {
-            let shift = delta_rows.unsigned_abs() as usize;
             for dst in (top..bot).rev() {
-                for col in left..right {
-                    if dst >= top + shift {
-                        let moved = self.rows[dst - shift][col].clone();
-                        self.rows[dst][col] = moved;
-                    } else {
-                        self.rows[dst][col] = GridCell::default();
+                let dst_off = dst * w + left;
+                if dst >= top + shift {
+                    let src_off = (dst - shift) * w + left;
+                    for c in 0..span {
+                        self.cells[dst_off + c] = self.cells[src_off + c].clone();
                     }
+                } else {
+                    self.cells[dst_off..dst_off + span].fill(GridCell::default());
                 }
             }
         }
     }
 
+    /// Returns a contiguous slice of cells for `row`, if in bounds.
+    pub fn row_slice(&self, row: u32) -> Option<&[GridCell]> {
+        if row >= self.height {
+            return None;
+        }
+        let w = self.width as usize;
+        let start = (row as usize).checked_mul(w)?;
+        self.cells.get(start..start + w)
+    }
+
+    /// Returns a mutable contiguous slice of cells for `row`, if in bounds.
+    pub fn row_slice_mut(&mut self, row: u32) -> Option<&mut [GridCell]> {
+        if row >= self.height {
+            return None;
+        }
+        let w = self.width as usize;
+        let start = (row as usize).checked_mul(w)?;
+        self.cells.get_mut(start..start + w)
+    }
+
+    /// Iterates over every row slice from `0..height` with zero allocations.
+    pub fn rows_iter(&self) -> impl Iterator<Item = &[GridCell]> {
+        let w = self.width as usize;
+        let count = if w == 0 { 0 } else { self.height as usize };
+        (0..count).filter_map(move |r| {
+            let start = r * w;
+            self.cells.get(start..start + w)
+        })
+    }
+
+    /// Copies dimensions and cells from `other`, reusing `self.cells` capacity when sufficient.
+    pub fn copy_from(&mut self, other: &Self) {
+        self.width = other.width;
+        self.height = other.height;
+        self.cells.clear();
+        self.cells.extend_from_slice(&other.cells);
+    }
+
     /// Returns the cell at `(row, col)` if in bounds.
     pub fn cell(&self, row: u32, col: u32) -> Option<&GridCell> {
-        self.rows.get(row as usize)?.get(col as usize)
+        if row >= self.height || col >= self.width {
+            return None;
+        }
+        let idx = (row as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(col as usize)?;
+        self.cells.get(idx)
     }
 }
 
@@ -286,6 +335,18 @@ pub struct GridPlacement {
     pub compindex: u32,
     /// Whether this window can receive pointer focus.
     pub focusable: bool,
+    /// Float anchor corner (`"NW"`, `"NE"`, `"SW"`, `"SE"`) when floating.
+    #[serde(default)]
+    pub anchor: Option<String>,
+    /// Float anchor grid handle when floating.
+    #[serde(default)]
+    pub anchor_grid: Option<u64>,
+    /// Float anchor row (integer cell) when floating.
+    #[serde(default)]
+    pub anchor_row: Option<u32>,
+    /// Float anchor column (integer cell) when floating.
+    #[serde(default)]
+    pub anchor_col: Option<u32>,
 }
 
 /// Active cursor coordinates in grid space.
@@ -372,6 +433,100 @@ pub struct EnvironmentState {
     pub lines: u16,
 }
 
+/// Viewport line range reported by `win_viewport`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewportState {
+    /// Neovim window handle.
+    pub win: i64,
+    /// First visible buffer line (0-based).
+    pub topline: u64,
+    /// Line past last visible buffer line.
+    pub botline: u64,
+    /// Current cursor line.
+    pub curline: u64,
+    /// Current cursor column.
+    pub curcol: u64,
+    /// Total buffer line count when supplied.
+    pub line_count: Option<u64>,
+    /// Approximate displayed-line scroll delta when supplied.
+    pub scroll_delta: Option<i64>,
+}
+
+/// Non-viewport cell margins reported by `win_viewport_margins` (e.g., winbar).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewportMargins {
+    /// Top margin rows.
+    pub top: u32,
+    /// Bottom margin rows.
+    pub bottom: u32,
+    /// Left margin columns.
+    pub left: u32,
+    /// Right margin columns.
+    pub right: u32,
+}
+
+/// One frozen non-space text span in a historical tab preview snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSpan {
+    /// Zero-based row within the window.
+    pub row: u32,
+    /// Zero-based starting column.
+    pub col: u32,
+    /// Span length in cells.
+    pub len: u32,
+    /// Resolved 24-bit foreground RGB frozen at capture time (never reinterpreted via later hl IDs).
+    pub fg_rgb: u32,
+}
+
+/// One frozen tiled window inside a historical [`TabSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotWindow {
+    /// Grid handle at capture time.
+    pub grid: u64,
+    /// Zero-based screen row.
+    pub screen_row: u32,
+    /// Zero-based screen column.
+    pub screen_col: u32,
+    /// Width in cells.
+    pub width: u32,
+    /// Height in cells.
+    pub height: u32,
+    /// Frozen text runs with resolved RGB colors.
+    pub spans: Vec<SnapshotSpan>,
+}
+
+/// Historical snapshot of a visited tab's layout and content.
+///
+/// Never-visited tabs have no snapshot (`None`). Frozen RGB colors prevent stale highlight IDs
+/// from being reinterpreted as current palette colors after a colorscheme change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabSnapshot {
+    /// Flush index when this tab was last captured.
+    pub captured_at_flush: usize,
+    /// Total tiled columns across the tab layout.
+    pub total_cols: u32,
+    /// Total tiled rows across the tab layout.
+    pub total_rows: u32,
+    /// Frozen background RGB at capture time.
+    pub bg_rgb: u32,
+    /// Frozen window layouts and text runs.
+    pub windows: Vec<SnapshotWindow>,
+}
+
+/// Active IME composition state anchored at the visible cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImeState {
+    /// Active uncommitted composition string (`None` when idle).
+    pub preedit: Option<String>,
+}
+
+/// Keyboard focus state of Nina's own sidebar chrome (never an editor mapping).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarFocus {
+    /// `Some(target)` while the sidebar holds keyboard focus, pointing at the focused item.
+    pub focused: Option<SidebarTarget>,
+}
+
 /// Atomic presented frame published on `RedrawEvent::Flush` (and disconnect/refusal transitions).
 ///
 /// Unflushed redraw updates remain in pending workspace state and never leak here.
@@ -379,24 +534,75 @@ pub struct EnvironmentState {
 pub struct PresentedFrame {
     /// Sequential flush number (`0` before the first flush).
     pub flush_index: usize,
-    /// Deterministic map of live grids by handle.
-    pub grids: BTreeMap<u64, Grid>,
+    /// Deterministic map of copy-on-write live grids by handle (`Arc` avoids cloning unchanged grids).
+    pub grids: Arc<BTreeMap<u64, Arc<Grid>>>,
     /// Deterministic map of visible window placements by grid handle.
-    pub placements: BTreeMap<u64, GridPlacement>,
+    pub placements: Arc<BTreeMap<u64, GridPlacement>>,
     /// Active cursor position if reported.
     pub cursor: Option<CursorPosition>,
-    /// Active editor mode name.
-    pub mode: String,
-    /// Latest external tabline state.
-    pub tabline: TablineState,
+    /// Most recent cursor position inside a tiled editor window.
+    #[serde(default)]
+    pub last_editor_cursor: Option<CursorPosition>,
+    /// Active editor mode name (inline via [`SmolStr`]).
+    pub mode: SmolStr,
+    /// Active mode table index.
+    #[serde(default)]
+    pub mode_idx: u64,
+    /// Active cursor geometry resolved from `mode_info_set` and `mode_change`.
+    #[serde(default)]
+    pub cursor_shape: CursorShape,
+    /// Latest external tabline state (shared via `Arc` across unchanged flushes).
+    pub tabline: Arc<TablineState>,
     /// Verified optional metadata keyed by listed buffer handle.
-    pub buffer_metadata: BTreeMap<i64, BufferMetadata>,
+    pub buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
+    /// Monotonic revision bumped whenever `buffer_metadata` changes.
+    #[serde(default)]
+    pub buffer_metadata_version: u64,
+    /// Historical layout/content snapshots for visited tabs, keyed by persistent tab handle.
+    #[serde(default)]
+    pub tab_snapshots: Arc<BTreeMap<i64, Arc<TabSnapshot>>>,
     /// External completion popupmenu if visible.
-    pub popupmenu: Option<PopupmenuState>,
+    pub popupmenu: Option<Arc<PopupmenuState>>,
     /// Observed UI options from `option_set`.
-    pub options: BTreeMap<String, OptionValue>,
+    pub options: Arc<BTreeMap<String, OptionValue>>,
     /// Default RGB colors `(fg, bg, sp)` if received.
     pub default_colors: Option<(u32, u32, u32)>,
+    /// Defined highlight attributes keyed by highlight ID.
+    #[serde(default)]
+    pub hl_attrs: Arc<BTreeMap<u64, HlAttr>>,
+    /// Built-in highlight group name to attribute ID map (`TabLine`, `Pmenu`, `NormalFloat`, ...).
+    #[serde(default)]
+    pub hl_groups: Arc<BTreeMap<String, u64>>,
+    /// Per-grid viewport state from `win_viewport`.
+    #[serde(default)]
+    pub viewports: Arc<BTreeMap<u64, ViewportState>>,
+    /// Per-grid viewport margins from `win_viewport_margins`.
+    #[serde(default)]
+    pub viewport_margins: Arc<BTreeMap<u64, ViewportMargins>>,
+    /// Externalized windows (`grid -> win`) from `win_external_pos`.
+    #[serde(default)]
+    pub external_windows: Arc<BTreeMap<u64, i64>>,
+    /// Workspace title from `set_title` (inline via [`SmolStr`]).
+    #[serde(default)]
+    pub title: SmolStr,
+    /// Whether Nvim requested mouse events (`mouse_on`/`mouse_off`).
+    #[serde(default)]
+    pub mouse_enabled: bool,
+    /// Monotonic count of audible bell events received.
+    #[serde(default)]
+    pub bell_count: u64,
+    /// Monotonic count of visual bell events received.
+    #[serde(default)]
+    pub visual_bell_count: u64,
+    /// Cells whose text changed on this flush (excluding `grid_scroll` exposed rows).
+    #[serde(default)]
+    pub changed_cells: Vec<(u64, u32, u32)>,
+    /// Active IME preedit text, if composing.
+    #[serde(default)]
+    pub ime: ImeState,
+    /// Sidebar keyboard-focus state (`focused == None` means all keys go to Nvim).
+    #[serde(default)]
+    pub sidebar_focus: SidebarFocus,
     /// Whether Nvim is currently busy.
     pub busy: bool,
     /// Non-`None` when the retained frame is visibly disconnected and read-only.
@@ -451,7 +657,7 @@ impl PresentedFrame {
             win: None,
             row: screen_row,
             col: screen_col,
-            cell_text: cell.text.clone(),
+            cell_text: cell.text.to_string(),
             is_wide_continuation,
             flush_index: self.flush_index,
         })
@@ -466,24 +672,32 @@ impl PresentedFrame {
         if screen_col < placement.screen_col || screen_row < placement.screen_row {
             return None;
         }
-        let local_col = screen_col - placement.screen_col;
-        let local_row = screen_row - placement.screen_row;
-        if local_col >= placement.width || local_row >= placement.height {
-            return None;
-        }
-        let grid = self.grids.get(&placement.grid)?;
-        let cell = grid.cell(local_row, local_col)?;
+        self.grid_cell_target(
+            placement.grid,
+            screen_row - placement.screen_row,
+            screen_col - placement.screen_col,
+        )
+        .filter(|target| target.row < placement.height && target.col < placement.width)
+    }
+
+    /// Resolves an already chosen grid-local cell into a [`HitTarget`] against this frame.
+    ///
+    /// Used for input the presenter positioned itself (see [`UserAction::PointerCellClick`]);
+    /// `win` is `None` for the default grid `1` and for grids without a placement.
+    pub fn grid_cell_target(&self, grid: u64, row: u32, col: u32) -> Option<HitTarget> {
+        let grid_data = self.grids.get(&grid)?;
+        let cell = grid_data.cell(row, col)?;
         let is_wide_continuation = cell.text.is_empty()
-            && local_col > 0
-            && grid
-                .cell(local_row, local_col - 1)
+            && col > 0
+            && grid_data
+                .cell(row, col - 1)
                 .is_some_and(|prev| !prev.text.is_empty());
         Some(HitTarget {
-            grid: placement.grid,
-            win: Some(placement.win),
-            row: local_row,
-            col: local_col,
-            cell_text: cell.text.clone(),
+            grid,
+            win: self.placements.get(&grid).map(|p| p.win),
+            row,
+            col,
+            cell_text: cell.text.to_string(),
             is_wide_continuation,
             flush_index: self.flush_index,
         })
@@ -531,6 +745,27 @@ pub enum UserAction {
         /// Zero-based screen row.
         screen_row: u32,
     },
+    /// Pointer button event at a grid cell the presenter already resolved against the frame
+    /// the user saw.
+    ///
+    /// ui2 leaves the placement of floating and zero-`cmdheight` command surfaces to the UI, so
+    /// only the presenter knows their pixel geometry. This carries the resolved grid-local cell
+    /// instead of screen coordinates and skips [`PresentedFrame::hit_test`].
+    PointerCellClick {
+        /// Mouse button (`"left"`, `"right"`, `"middle"`, `"wheel"`).
+        button: String,
+        /// Mouse action (`"press"`, `"drag"`, `"release"`, `"up"`, `"down"`, `"left"`, `"right"`).
+        action: String,
+        /// Modifier string (`""`, `"S"`, `"C"`, `"A"`).
+        #[serde(default)]
+        modifier: String,
+        /// Resolved grid handle.
+        grid: u64,
+        /// Zero-based grid-local row.
+        row: u32,
+        /// Zero-based grid-local column.
+        col: u32,
+    },
     /// User resized the host window.
     Resize {
         /// New width in columns.
@@ -538,8 +773,57 @@ pub enum UserAction {
         /// New height in lines.
         lines: u16,
     },
+    /// User selected a tab card by persistent Neovim tabpage handle (never by label).
+    SelectTab {
+        /// Persistent tabpage handle.
+        tab: i64,
+    },
+    /// User selected a buffer row in the sidebar by Neovim buffer handle.
+    SelectBuffer {
+        /// Buffer handle.
+        buffer: i64,
+    },
+    /// User closed an external window frame (closes that Nvim window, not the session).
+    CloseExternalWindow {
+        /// Neovim window handle.
+        win: i64,
+    },
+    /// IME preedit text updated (not yet committed to Nvim).
+    ImePreedit {
+        /// Active composition text (`""` clears preedit).
+        text: String,
+    },
+    /// IME composition committed: forwarded to Nvim exactly once.
+    ImeCommit {
+        /// Committed UTF-8 text.
+        text: String,
+    },
+    /// IME composition cancelled: inserts nothing into Nvim.
+    ImeCancel,
+    /// Native window focus changed; losing focus clears active composition, modifiers, and drag.
+    FocusChanged {
+        /// `true` when focused, `false` on blur.
+        focused: bool,
+    },
     /// User requested reading the host clipboard (effect-based so replay never touches live OS clipboard).
     RequestClipboardRead,
+    /// Keyboard: enter or leave Nina's sidebar focus mode.
+    ///
+    /// While active, `SidebarMove`/`SidebarActivate` navigate the tab and buffer list and
+    /// keystrokes are not forwarded to Nvim. This is Nina-owned chrome, not an editor mapping.
+    SidebarFocusToggle,
+    /// Keyboard: move the sidebar focus by `delta` items (negative = up).
+    SidebarMove {
+        /// Signed item delta.
+        delta: i32,
+    },
+    /// Keyboard: jump the sidebar focus to the first or last item.
+    SidebarJump {
+        /// `true` for the first item, `false` for the last.
+        to_first: bool,
+    },
+    /// Keyboard: activate the focused sidebar item (selects the tab or opens the buffer).
+    SidebarActivate,
     /// User requested closing the Nina window/view.
     RequestClose,
     /// User explicitly requested retrying after an unexpected disconnect.
@@ -570,6 +854,13 @@ pub enum AsyncCompletion {
         request_id: u64,
         /// Resolved metadata or error string (failed reads never corrupt unrelated rows).
         result: Result<BufferMetadata, String>,
+    },
+    /// Non-blocking public API option read (`nvim_get_option_value`) completed.
+    OptionValue {
+        /// Option name (e.g., `"cmdheight"`).
+        name: String,
+        /// Observed option value.
+        value: OptionValue,
     },
     /// Host clipboard read completed (in replay, consumed directly from trace without OS access).
     ClipboardRead {
@@ -688,10 +979,30 @@ pub enum CoreEffect {
         /// Tabline epoch when the request was issued.
         epoch: u64,
     },
+    /// Query a public Nvim option not included in `option_set` (such as `'cmdheight'`).
+    QueryOption {
+        /// Option name passed to `nvim_get_option_value`.
+        name: String,
+    },
     /// Request reading the host clipboard (must never touch live OS clipboard during replay).
     ClipboardRead {
         /// Unique request ID matched by [`AsyncCompletion::ClipboardRead`].
         request_id: u64,
+    },
+    /// Switch active tabpage by persistent handle (`nvim_set_current_tabpage`).
+    SetCurrentTabpage {
+        /// Persistent tabpage handle.
+        tab: i64,
+    },
+    /// Open buffer in current window by handle (`nvim_set_current_buf`).
+    SetCurrentBuf {
+        /// Buffer handle.
+        buffer: i64,
+    },
+    /// Close an external window (`nvim_win_close(win, false)`), not the session.
+    CloseWindow {
+        /// Window handle.
+        win: i64,
     },
     /// Detach the attached UI cleanly (`nvim_ui_detach`), leaving the server untouched.
     DetachUi,
@@ -717,32 +1028,186 @@ struct PendingMetadataRequest {
     epoch: u64,
 }
 
+const MAX_POOLED_GRIDS: usize = 8;
+
 #[derive(Debug, Clone)]
 struct PendingWorkspace {
-    grids: BTreeMap<u64, Grid>,
-    placements: BTreeMap<u64, GridPlacement>,
+    grids: Arc<BTreeMap<u64, Arc<Grid>>>,
+    placements: Arc<BTreeMap<u64, GridPlacement>>,
     cursor: Option<CursorPosition>,
-    mode: String,
-    tabline: TablineState,
-    popupmenu: Option<PopupmenuState>,
-    options: BTreeMap<String, OptionValue>,
+    last_editor_cursor: Option<CursorPosition>,
+    mode: SmolStr,
+    mode_idx: u64,
+    modes: Vec<ModeCursorInfo>,
+    cursor_style_enabled: bool,
+    tabline: Arc<TablineState>,
+    tab_snapshots: Arc<BTreeMap<i64, Arc<TabSnapshot>>>,
+    snapshot_dirty: bool,
+    popupmenu: Option<Arc<PopupmenuState>>,
+    options: Arc<BTreeMap<String, OptionValue>>,
     default_colors: Option<(u32, u32, u32)>,
+    hl_attrs: Arc<BTreeMap<u64, HlAttr>>,
+    hl_groups: Arc<BTreeMap<String, u64>>,
+    viewports: Arc<BTreeMap<u64, ViewportState>>,
+    viewport_margins: Arc<BTreeMap<u64, ViewportMargins>>,
+    external_windows: Arc<BTreeMap<u64, i64>>,
+    title: SmolStr,
+    mouse_enabled: bool,
+    bell_count: u64,
+    visual_bell_count: u64,
+    scrolled_rows: BTreeSet<(u64, u32)>,
+    changed_cells: Vec<(u64, u32, u32)>,
+    ime: ImeState,
+    sidebar_focus: SidebarFocus,
     busy: bool,
 }
 
 impl PendingWorkspace {
     fn new() -> Self {
         Self {
-            grids: BTreeMap::new(),
-            placements: BTreeMap::new(),
+            grids: Arc::new(BTreeMap::new()),
+            placements: Arc::new(BTreeMap::new()),
             cursor: None,
-            mode: "normal".to_string(),
-            tabline: TablineState::default(),
+            last_editor_cursor: None,
+            mode: SmolStr::new_static("normal"),
+            mode_idx: 0,
+            modes: Vec::new(),
+            cursor_style_enabled: false,
+            tabline: Arc::new(TablineState::default()),
+            tab_snapshots: Arc::new(BTreeMap::new()),
+            snapshot_dirty: false,
             popupmenu: None,
-            options: BTreeMap::new(),
+            options: Arc::new(BTreeMap::new()),
             default_colors: None,
+            hl_attrs: Arc::new(BTreeMap::new()),
+            hl_groups: Arc::new(BTreeMap::new()),
+            viewports: Arc::new(BTreeMap::new()),
+            viewport_margins: Arc::new(BTreeMap::new()),
+            external_windows: Arc::new(BTreeMap::new()),
+            title: SmolStr::new_static(""),
+            mouse_enabled: true,
+            bell_count: 0,
+            visual_bell_count: 0,
+            scrolled_rows: BTreeSet::new(),
+            changed_cells: Vec::new(),
+            ime: ImeState::default(),
+            sidebar_focus: SidebarFocus::default(),
             busy: false,
         }
+    }
+
+    /// Obtains mutable access to `grid`, reusing a reclaimed `Grid` buffer from `pool`
+    /// when `grid` is copy-on-write shared with the last published frame.
+    fn grid_mut<'a>(&'a mut self, grid: u64, pool: &mut Vec<Grid>) -> Option<&'a mut Grid> {
+        grid_mut_in(&mut self.grids, grid, pool)
+    }
+}
+
+fn grid_mut_in<'a>(
+    grids: &'a mut Arc<BTreeMap<u64, Arc<Grid>>>,
+    grid: u64,
+    pool: &mut Vec<Grid>,
+) -> Option<&'a mut Grid> {
+    let map = Arc::make_mut(grids);
+    let entry = map.get_mut(&grid)?;
+    if Arc::strong_count(entry) > 1
+        && let Some(mut recycled) = pool.pop()
+    {
+        recycled.copy_from(entry);
+        *entry = Arc::new(recycled);
+    }
+    Some(Arc::make_mut(entry))
+}
+
+impl PendingWorkspace {
+    fn resolved_cursor_shape(&self) -> CursorShape {
+        if self.cursor_style_enabled
+            && let Ok(idx) = usize::try_from(self.mode_idx)
+            && let Some(info) = self.modes.get(idx)
+        {
+            return info.cursor_shape;
+        }
+        if self.mode.starts_with("insert") || self.mode.starts_with("cmdline") {
+            CursorShape::Vertical
+        } else if self.mode.starts_with("replace") || self.mode.starts_with("operator") {
+            CursorShape::Horizontal
+        } else {
+            CursorShape::Block
+        }
+    }
+
+    fn capture_tab_snapshot(&self, flush_index: usize) -> Option<TabSnapshot> {
+        let (default_ink, default_canvas, _) =
+            self.default_colors.unwrap_or((0x00d4_d4d4, 0x0016_181d, 0));
+        let mut windows = Vec::new();
+        let mut total_cols = 0u32;
+        let mut total_rows = 0u32;
+
+        for placement in self.placements.values().filter(|p| !p.floating) {
+            let Some(grid) = self.grids.get(&placement.grid) else {
+                continue;
+            };
+            total_cols = total_cols.max(placement.screen_col.saturating_add(placement.width));
+            total_rows = total_rows.max(placement.screen_row.saturating_add(placement.height));
+
+            let mut spans = Vec::new();
+            let max_rows = (placement.height as usize).min(grid.height as usize);
+            for (r_idx, row) in grid.rows_iter().take(max_rows).enumerate() {
+                let row_u32 = u32::try_from(r_idx).unwrap_or(u32::MAX);
+                let mut run_start: Option<(u32, u32)> = None;
+                for (c_idx, cell) in row.iter().enumerate() {
+                    let is_ink = !cell.text.is_empty() && cell.text != " ";
+                    let fg = self
+                        .hl_attrs
+                        .get(&cell.hl_id)
+                        .and_then(|a| a.foreground)
+                        .unwrap_or(default_ink);
+                    let col_u32 = u32::try_from(c_idx).unwrap_or(u32::MAX);
+                    if is_ink {
+                        if run_start.is_none() {
+                            run_start = Some((col_u32, fg));
+                        }
+                    } else if let Some((start, run_fg)) = run_start.take() {
+                        spans.push(SnapshotSpan {
+                            row: row_u32,
+                            col: start,
+                            len: col_u32.saturating_sub(start),
+                            fg_rgb: run_fg,
+                        });
+                    }
+                }
+                if let Some((start, run_fg)) = run_start.take() {
+                    let end = u32::try_from(row.len()).unwrap_or(u32::MAX);
+                    spans.push(SnapshotSpan {
+                        row: row_u32,
+                        col: start,
+                        len: end.saturating_sub(start),
+                        fg_rgb: run_fg,
+                    });
+                }
+            }
+
+            windows.push(SnapshotWindow {
+                grid: placement.grid,
+                screen_row: placement.screen_row,
+                screen_col: placement.screen_col,
+                width: placement.width,
+                height: placement.height,
+                spans,
+            });
+        }
+
+        if windows.is_empty() {
+            return None;
+        }
+
+        Some(TabSnapshot {
+            captured_at_flush: flush_index,
+            total_cols: total_cols.max(1),
+            total_rows: total_rows.max(1),
+            bg_rgb: default_canvas,
+            windows,
+        })
     }
 }
 
@@ -755,8 +1220,10 @@ pub struct SessionCore {
     virtual_time_ms: u64,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
-    presented: PresentedFrame,
-    buffer_metadata: BTreeMap<i64, BufferMetadata>,
+    presented: Arc<PresentedFrame>,
+    grid_pool: Vec<Grid>,
+    buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
+    buffer_metadata_version: u64,
     in_flight_metadata: BTreeMap<u64, PendingMetadataRequest>,
     in_flight_clipboard: BTreeSet<u64>,
     last_clipboard_read: Option<Result<String, String>>,
@@ -779,30 +1246,51 @@ impl SessionCore {
             columns: initial_columns,
             lines: initial_lines,
         };
-        let presented = PresentedFrame {
+        let pending = PendingWorkspace::new();
+        let buffer_metadata = Arc::new(BTreeMap::new());
+        let presented = Arc::new(PresentedFrame {
             flush_index: 0,
-            grids: BTreeMap::new(),
-            placements: BTreeMap::new(),
+            grids: Arc::clone(&pending.grids),
+            placements: Arc::clone(&pending.placements),
             cursor: None,
-            mode: "normal".to_string(),
-            tabline: TablineState::default(),
-            buffer_metadata: BTreeMap::new(),
+            last_editor_cursor: None,
+            mode: SmolStr::new_static("normal"),
+            mode_idx: 0,
+            cursor_shape: CursorShape::Block,
+            tabline: Arc::clone(&pending.tabline),
+            buffer_metadata: Arc::clone(&buffer_metadata),
+            buffer_metadata_version: 0,
+            tab_snapshots: Arc::clone(&pending.tab_snapshots),
             popupmenu: None,
-            options: BTreeMap::new(),
+            options: Arc::clone(&pending.options),
             default_colors: None,
+            hl_attrs: Arc::clone(&pending.hl_attrs),
+            hl_groups: Arc::clone(&pending.hl_groups),
+            viewports: Arc::clone(&pending.viewports),
+            viewport_margins: Arc::clone(&pending.viewport_margins),
+            external_windows: Arc::clone(&pending.external_windows),
+            title: SmolStr::new_static(""),
+            mouse_enabled: true,
+            bell_count: 0,
+            visual_bell_count: 0,
+            changed_cells: Vec::new(),
+            ime: ImeState::default(),
+            sidebar_focus: SidebarFocus::default(),
             busy: false,
             disconnected: None,
             editable: false,
-        };
+        });
         Self {
             launch_mode,
             lifecycle: SessionLifecycle::Starting,
             environment,
             virtual_time_ms: 0,
             resources: BTreeMap::new(),
-            pending: PendingWorkspace::new(),
+            pending,
             presented,
-            buffer_metadata: BTreeMap::new(),
+            grid_pool: Vec::with_capacity(MAX_POOLED_GRIDS),
+            buffer_metadata,
+            buffer_metadata_version: 0,
             in_flight_metadata: BTreeMap::new(),
             in_flight_clipboard: BTreeSet::new(),
             last_clipboard_read: None,
@@ -816,6 +1304,11 @@ impl SessionCore {
 
     /// Emits the initial attach effect for starting a session.
     pub fn begin_launch(&mut self) -> Vec<CoreEffect> {
+        tracing::info!(
+            columns = self.environment.columns,
+            lines = self.environment.lines,
+            "requesting initial Neovim UI attach"
+        );
         vec![CoreEffect::AttachUi {
             width: self.environment.columns,
             height: self.environment.lines,
@@ -833,9 +1326,34 @@ impl SessionCore {
         &self.lifecycle
     }
 
-    /// Returns the latest published [`PresentedFrame`].
+    /// Returns a reference to the latest published [`PresentedFrame`].
     pub fn presented_frame(&self) -> &PresentedFrame {
         &self.presented
+    }
+
+    /// Returns a zero-copy `Arc` handle to the latest published [`PresentedFrame`].
+    pub fn presented_frame_arc(&self) -> Arc<PresentedFrame> {
+        Arc::clone(&self.presented)
+    }
+
+    /// Every sidebar item in visual order (tabs, then listed buffers), keyed by handle.
+    ///
+    /// Pure protocol data from `tabline_update`; needs no pixel layout, so it is identical in
+    /// live sessions and replay.
+    fn sidebar_items(&self) -> Vec<SidebarTarget> {
+        self.pending
+            .tabline
+            .tabs
+            .iter()
+            .map(|t| SidebarTarget::Tab(t.tab))
+            .chain(
+                self.pending
+                    .tabline
+                    .buffers
+                    .iter()
+                    .map(|b| SidebarTarget::Buffer(b.buffer)),
+            )
+            .collect()
     }
 
     /// Returns the deterministic virtual elapsed time in milliseconds.
@@ -935,7 +1453,7 @@ impl SessionCore {
                     let is_flush = matches!(event, RedrawEvent::Flush);
                     self.apply_redraw_event(event, &mut effects);
                     if is_flush {
-                        flushed.push(self.presented.clone());
+                        flushed.push((*self.presented).clone());
                     }
                 }
             }
@@ -968,20 +1486,40 @@ impl SessionCore {
                 width,
                 height,
             } => {
-                self.pending
-                    .grids
-                    .entry(grid)
-                    .and_modify(|g| g.resize(width, height))
-                    .or_insert_with(|| Grid::new(width, height));
+                self.pending.snapshot_dirty = true;
+                if let Some(g) = self.pending.grid_mut(grid, &mut self.grid_pool) {
+                    g.resize(width, height);
+                } else {
+                    let next = if let Some(mut recycled) = self.grid_pool.pop() {
+                        recycled.width = 0;
+                        recycled.height = 0;
+                        recycled.cells.clear();
+                        recycled.resize(width, height);
+                        recycled
+                    } else {
+                        Grid::new(width, height)
+                    };
+                    Arc::make_mut(&mut self.pending.grids).insert(grid, Arc::new(next));
+                }
             }
             RedrawEvent::GridClear { grid } => {
-                if let Some(g) = self.pending.grids.get_mut(&grid) {
+                self.pending.snapshot_dirty = true;
+                if let Some(g) = self.pending.grid_mut(grid, &mut self.grid_pool) {
                     g.clear();
                 }
             }
             RedrawEvent::GridDestroy { grid } => {
-                self.pending.grids.remove(&grid);
-                self.pending.placements.remove(&grid);
+                self.pending.snapshot_dirty = true;
+                if let Some(removed) = Arc::make_mut(&mut self.pending.grids).remove(&grid)
+                    && self.grid_pool.len() < MAX_POOLED_GRIDS
+                    && let Ok(owned) = Arc::try_unwrap(removed)
+                {
+                    self.grid_pool.push(owned);
+                }
+                Arc::make_mut(&mut self.pending.placements).remove(&grid);
+                Arc::make_mut(&mut self.pending.viewports).remove(&grid);
+                Arc::make_mut(&mut self.pending.viewport_margins).remove(&grid);
+                Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
             }
             RedrawEvent::GridLine {
                 grid,
@@ -990,25 +1528,41 @@ impl SessionCore {
                 cells,
                 wrap: _,
             } => {
-                if let Some(g) = self.pending.grids.get_mut(&grid) {
-                    let row_idx = row as usize;
-                    if row_idx < g.rows.len() {
-                        let mut col = col_start as usize;
-                        let mut current_hl = 0u64;
-                        for run in cells {
-                            if let Some(hl) = run.hl_id {
-                                current_hl = hl;
+                let is_tiled = self
+                    .pending
+                    .placements
+                    .get(&grid)
+                    .is_some_and(|p| !p.floating);
+                if is_tiled {
+                    self.pending.snapshot_dirty = true;
+                }
+                let track_change = is_tiled && !self.pending.scrolled_rows.contains(&(grid, row));
+                if let Some(g) = grid_mut_in(&mut self.pending.grids, grid, &mut self.grid_pool)
+                    && let Some(row_cells) = g.row_slice_mut(row)
+                {
+                    let mut col = col_start as usize;
+                    let mut current_hl = 0u64;
+                    for run in cells {
+                        if let Some(hl) = run.hl_id {
+                            current_hl = hl;
+                        }
+                        let smol_text = SmolStr::new(&run.text);
+                        for _ in 0..run.repeat {
+                            if col >= row_cells.len() {
+                                break;
                             }
-                            for _ in 0..run.repeat {
-                                if col >= g.rows[row_idx].len() {
-                                    break;
-                                }
-                                g.rows[row_idx][col] = GridCell {
-                                    text: run.text.clone(),
-                                    hl_id: current_hl,
-                                };
-                                col += 1;
+                            if track_change
+                                && row_cells[col].text != smol_text
+                                && (smol_text != " " || row_cells[col].text != " ")
+                                && let Ok(col_u32) = u32::try_from(col)
+                            {
+                                self.pending.changed_cells.push((grid, row, col_u32));
                             }
+                            row_cells[col] = GridCell {
+                                text: smol_text.clone(),
+                                hl_id: current_hl,
+                            };
+                            col += 1;
                         }
                     }
                 }
@@ -1022,12 +1576,33 @@ impl SessionCore {
                 rows,
                 cols: _,
             } => {
-                if let Some(g) = self.pending.grids.get_mut(&grid) {
+                self.pending.snapshot_dirty = true;
+                if rows > 0 {
+                    let exposed_start = bot.saturating_sub(rows.unsigned_abs());
+                    for r in exposed_start..bot {
+                        self.pending.scrolled_rows.insert((grid, r));
+                    }
+                } else if rows < 0 {
+                    let exposed_end = top.saturating_add(rows.unsigned_abs()).min(bot);
+                    for r in top..exposed_end {
+                        self.pending.scrolled_rows.insert((grid, r));
+                    }
+                }
+                if let Some(g) = self.pending.grid_mut(grid, &mut self.grid_pool) {
                     g.scroll(top, bot, left, right, rows);
                 }
             }
             RedrawEvent::GridCursorGoto { grid, row, col } => {
-                self.pending.cursor = Some(CursorPosition { grid, row, col });
+                let pos = CursorPosition { grid, row, col };
+                self.pending.cursor = Some(pos);
+                if self
+                    .pending
+                    .placements
+                    .get(&grid)
+                    .is_some_and(|p| !p.floating)
+                {
+                    self.pending.last_editor_cursor = Some(pos);
+                }
             }
             RedrawEvent::WinPos {
                 grid,
@@ -1037,7 +1612,11 @@ impl SessionCore {
                 width,
                 height,
             } => {
-                self.pending.placements.insert(
+                self.pending.snapshot_dirty = true;
+                if self.pending.external_windows.contains_key(&grid) {
+                    Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
+                }
+                Arc::make_mut(&mut self.pending.placements).insert(
                     grid,
                     GridPlacement {
                         grid,
@@ -1050,13 +1629,17 @@ impl SessionCore {
                         zindex: 0,
                         compindex: 0,
                         focusable: true,
+                        anchor: None,
+                        anchor_grid: None,
+                        anchor_row: None,
+                        anchor_col: None,
                     },
                 );
             }
             RedrawEvent::WinFloatPos {
                 grid,
                 win,
-                anchor: _,
+                anchor,
                 anchor_grid,
                 anchor_row,
                 anchor_col,
@@ -1071,6 +1654,8 @@ impl SessionCore {
                     .grids
                     .get(&grid)
                     .map_or((0, 0), |g| (g.width, g.height));
+                let a_row = float_coord_to_u32(anchor_row);
+                let a_col = float_coord_to_u32(anchor_col);
                 let (resolved_row, resolved_col) =
                     if let (Some(r), Some(c)) = (screen_row, screen_col) {
                         (r, c)
@@ -1081,11 +1666,11 @@ impl SessionCore {
                             .get(&anchor_grid)
                             .map_or((0, 0), |p| (p.screen_row, p.screen_col));
                         (
-                            base_row.saturating_add(float_coord_to_u32(anchor_row)),
-                            base_col.saturating_add(float_coord_to_u32(anchor_col)),
+                            base_row.saturating_add(a_row),
+                            base_col.saturating_add(a_col),
                         )
                     };
-                self.pending.placements.insert(
+                Arc::make_mut(&mut self.pending.placements).insert(
                     grid,
                     GridPlacement {
                         grid,
@@ -1098,26 +1683,116 @@ impl SessionCore {
                         zindex,
                         compindex: compindex.unwrap_or(0),
                         focusable,
+                        anchor: Some(anchor),
+                        anchor_grid: Some(anchor_grid),
+                        anchor_row: Some(a_row),
+                        anchor_col: Some(a_col),
+                    },
+                );
+                if zindex == 200 && self.lifecycle.accepts_input() {
+                    effects.push(CoreEffect::QueryOption {
+                        name: "cmdheight".to_string(),
+                    });
+                }
+            }
+            RedrawEvent::WinExternalPos { grid, win } => {
+                Arc::make_mut(&mut self.pending.placements).remove(&grid);
+                Arc::make_mut(&mut self.pending.external_windows).insert(grid, win);
+            }
+            RedrawEvent::WinHide { grid } | RedrawEvent::WinClose { grid } => {
+                if self.pending.placements.contains_key(&grid) {
+                    Arc::make_mut(&mut self.pending.placements).remove(&grid);
+                }
+                if self.pending.external_windows.contains_key(&grid) {
+                    Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
+                }
+            }
+            RedrawEvent::WinViewport {
+                grid,
+                win,
+                topline,
+                botline,
+                curline,
+                curcol,
+                line_count,
+                scroll_delta,
+            } => {
+                Arc::make_mut(&mut self.pending.viewports).insert(
+                    grid,
+                    ViewportState {
+                        win,
+                        topline,
+                        botline,
+                        curline,
+                        curcol,
+                        line_count,
+                        scroll_delta,
                     },
                 );
             }
-            RedrawEvent::WinHide { grid } | RedrawEvent::WinClose { grid } => {
-                self.pending.placements.remove(&grid);
+            RedrawEvent::WinViewportMargins {
+                grid,
+                win: _,
+                top,
+                bottom,
+                left,
+                right,
+            } => {
+                Arc::make_mut(&mut self.pending.viewport_margins).insert(
+                    grid,
+                    ViewportMargins {
+                        top,
+                        bottom,
+                        left,
+                        right,
+                    },
+                );
             }
-            RedrawEvent::WinViewport { .. }
-            | RedrawEvent::WinViewportMargins { .. }
-            | RedrawEvent::HlAttrDefine { .. }
-            | RedrawEvent::HlGroupSet { .. }
-            | RedrawEvent::ModeInfoSet { .. }
-            | RedrawEvent::Unknown { .. } => {}
+            RedrawEvent::HlAttrDefine { id, rgb_attr } => {
+                Arc::make_mut(&mut self.pending.hl_attrs)
+                    .insert(id, HlAttr::from_rgb_map(&rgb_attr));
+            }
+            RedrawEvent::HlGroupSet { name, id } => {
+                Arc::make_mut(&mut self.pending.hl_groups).insert(name, id);
+            }
+            RedrawEvent::ModeInfoSet {
+                cursor_style_enabled,
+                modes,
+            } => {
+                self.pending.cursor_style_enabled = cursor_style_enabled;
+                self.pending.modes = modes;
+            }
+            RedrawEvent::SetTitle { title } => {
+                self.pending.title = SmolStr::new(title);
+            }
+            RedrawEvent::MouseOn => {
+                self.pending.mouse_enabled = true;
+            }
+            RedrawEvent::MouseOff => {
+                self.pending.mouse_enabled = false;
+            }
+            RedrawEvent::Bell => {
+                self.pending.bell_count = self.pending.bell_count.saturating_add(1);
+            }
+            RedrawEvent::VisualBell => {
+                self.pending.visual_bell_count = self.pending.visual_bell_count.saturating_add(1);
+            }
+            RedrawEvent::Unknown { .. } => {}
             RedrawEvent::OptionSet { name, value } => {
-                self.pending.options.insert(name, value);
+                if matches!(
+                    name.as_str(),
+                    "ext_messages" | "guifont" | "linespace" | "showtabline"
+                ) {
+                    tracing::debug!(option = %name, "Neovim UI option updated");
+                }
+                Arc::make_mut(&mut self.pending.options).insert(name, value);
             }
             RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
                 self.pending.default_colors = Some((fg, bg, sp));
             }
-            RedrawEvent::ModeChange { mode, mode_idx: _ } => {
-                self.pending.mode = mode;
+            RedrawEvent::ModeChange { mode, mode_idx } => {
+                self.pending.mode = SmolStr::new(mode);
+                self.pending.mode_idx = mode_idx;
             }
             RedrawEvent::TablineUpdate {
                 current_tab,
@@ -1127,21 +1802,33 @@ impl SessionCore {
             } => {
                 let next_epoch = self.pending.tabline.epoch + 1;
                 let listed_ids: BTreeSet<i64> = buffers.iter().map(|b| b.buffer).collect();
+                let live_tabs: BTreeSet<i64> = tabs.iter().map(|t| t.tab).collect();
 
-                // Prune cached metadata for removed/unlisted buffers so stale replies cannot linger.
-                self.buffer_metadata
-                    .retain(|buf_id, _| listed_ids.contains(buf_id));
-
-                self.pending.tabline = TablineState {
-                    epoch: next_epoch,
-                    current_tab,
-                    tabs,
-                    current_buffer,
-                    buffers: buffers.clone(),
-                };
+                // Prune cached metadata for removed/unlisted buffers and snapshots for closed tabs.
+                if self
+                    .buffer_metadata
+                    .keys()
+                    .any(|id| !listed_ids.contains(id))
+                {
+                    Arc::make_mut(&mut self.buffer_metadata)
+                        .retain(|buf_id, _| listed_ids.contains(buf_id));
+                    self.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
+                }
+                if self
+                    .pending
+                    .tab_snapshots
+                    .keys()
+                    .any(|id| !live_tabs.contains(id))
+                {
+                    Arc::make_mut(&mut self.pending.tab_snapshots)
+                        .retain(|tab_id, _| live_tabs.contains(tab_id));
+                }
+                if self.pending.tabline.current_tab != current_tab {
+                    self.pending.snapshot_dirty = true;
+                }
 
                 // Issue non-blocking metadata reads for every listed buffer.
-                for entry in buffers {
+                for entry in &buffers {
                     let request_id = self.alloc_request_id();
                     let target = MetadataTarget::Buffer {
                         buffer: entry.buffer,
@@ -1159,6 +1846,22 @@ impl SessionCore {
                         epoch: next_epoch,
                     });
                 }
+
+                tracing::debug!(
+                    epoch = next_epoch,
+                    current_tab,
+                    tab_count = tabs.len(),
+                    current_buffer,
+                    buffer_count = buffers.len(),
+                    "tabline updated"
+                );
+                self.pending.tabline = Arc::new(TablineState {
+                    epoch: next_epoch,
+                    current_tab,
+                    tabs,
+                    current_buffer,
+                    buffers,
+                });
             }
             RedrawEvent::PopupmenuShow {
                 items,
@@ -1167,17 +1870,17 @@ impl SessionCore {
                 col,
                 grid,
             } => {
-                self.pending.popupmenu = Some(PopupmenuState {
+                self.pending.popupmenu = Some(Arc::new(PopupmenuState {
                     items,
                     selected,
                     row,
                     col,
                     grid,
-                });
+                }));
             }
             RedrawEvent::PopupmenuSelect { selected } => {
                 if let Some(pum) = &mut self.pending.popupmenu {
-                    pum.selected = selected;
+                    Arc::make_mut(pum).selected = selected;
                 }
             }
             RedrawEvent::PopupmenuHide => {
@@ -1191,21 +1894,71 @@ impl SessionCore {
             }
             RedrawEvent::Flush => {
                 let next_flush = self.presented.flush_index + 1;
-                self.presented = PresentedFrame {
+                if self.pending.snapshot_dirty
+                    && self.pending.tabline.current_tab != 0
+                    && let Some(snap) = self.pending.capture_tab_snapshot(next_flush)
+                {
+                    Arc::make_mut(&mut self.pending.tab_snapshots)
+                        .insert(self.pending.tabline.current_tab, Arc::new(snap));
+                    self.pending.snapshot_dirty = false;
+                }
+                let changed_cells = std::mem::take(&mut self.pending.changed_cells);
+                self.pending.scrolled_rows.clear();
+                let changed_count = changed_cells.len();
+                let next_frame = Arc::new(PresentedFrame {
                     flush_index: next_flush,
-                    grids: self.pending.grids.clone(),
-                    placements: self.pending.placements.clone(),
+                    grids: Arc::clone(&self.pending.grids),
+                    placements: Arc::clone(&self.pending.placements),
                     cursor: self.pending.cursor,
+                    last_editor_cursor: self.pending.last_editor_cursor,
                     mode: self.pending.mode.clone(),
-                    tabline: self.pending.tabline.clone(),
-                    buffer_metadata: self.buffer_metadata.clone(),
+                    mode_idx: self.pending.mode_idx,
+                    cursor_shape: self.pending.resolved_cursor_shape(),
+                    tabline: Arc::clone(&self.pending.tabline),
+                    buffer_metadata: Arc::clone(&self.buffer_metadata),
+                    buffer_metadata_version: self.buffer_metadata_version,
+                    tab_snapshots: Arc::clone(&self.pending.tab_snapshots),
                     popupmenu: self.pending.popupmenu.clone(),
-                    options: self.pending.options.clone(),
+                    options: Arc::clone(&self.pending.options),
                     default_colors: self.pending.default_colors,
+                    hl_attrs: Arc::clone(&self.pending.hl_attrs),
+                    hl_groups: Arc::clone(&self.pending.hl_groups),
+                    viewports: Arc::clone(&self.pending.viewports),
+                    viewport_margins: Arc::clone(&self.pending.viewport_margins),
+                    external_windows: Arc::clone(&self.pending.external_windows),
+                    title: self.pending.title.clone(),
+                    mouse_enabled: self.pending.mouse_enabled,
+                    bell_count: self.pending.bell_count,
+                    visual_bell_count: self.pending.visual_bell_count,
+                    changed_cells,
+                    ime: self.pending.ime.clone(),
+                    sidebar_focus: self.pending.sidebar_focus.clone(),
                     busy: self.pending.busy,
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
-                };
+                });
+                tracing::trace!(
+                    flush = next_flush,
+                    grids = next_frame.grids.len(),
+                    placements = next_frame.placements.len(),
+                    changed_cells = changed_count,
+                    "published frame"
+                );
+                let old_frame = std::mem::replace(&mut self.presented, next_frame);
+                // Reclaim uniquely owned Grid buffers from the previous frame into `grid_pool`
+                // so the next edit reuses existing cell capacity without OS malloc/free.
+                if let Ok(owned_frame) = Arc::try_unwrap(old_frame)
+                    && let Ok(old_grids) = Arc::try_unwrap(owned_frame.grids)
+                {
+                    for (_, grid_arc) in old_grids {
+                        if self.grid_pool.len() >= MAX_POOLED_GRIDS {
+                            break;
+                        }
+                        if let Ok(grid) = Arc::try_unwrap(grid_arc) {
+                            self.grid_pool.push(grid);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1217,7 +1970,12 @@ impl SessionCore {
                     effects.push(CoreEffect::SendInput { keys });
                 } else if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
                     info.dropped_inputs += 1;
-                    self.presented.disconnected = Some(info.clone());
+                    tracing::warn!(
+                        session = %info.session_id,
+                        dropped_inputs = info.dropped_inputs,
+                        "dropped key input while disconnected"
+                    );
+                    Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
                 }
             }
             UserAction::PointerMove {
@@ -1239,6 +1997,14 @@ impl SessionCore {
                 self.last_hit_target.clone_from(&hit);
                 if self.lifecycle.accepts_input() {
                     if let Some(target) = hit {
+                        tracing::debug!(
+                            flush = target.flush_index,
+                            grid = target.grid,
+                            row = target.row,
+                            col = target.col,
+                            wide_continuation = target.is_wide_continuation,
+                            "pointer click resolved"
+                        );
                         effects.push(CoreEffect::SendMouse {
                             button,
                             action,
@@ -1250,7 +2016,50 @@ impl SessionCore {
                     }
                 } else if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
                     info.dropped_inputs += 1;
-                    self.presented.disconnected = Some(info.clone());
+                    Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
+                }
+            }
+            UserAction::PointerCellClick {
+                button,
+                action,
+                modifier,
+                grid,
+                row,
+                col,
+            } => {
+                let Some(target) = self.presented.grid_cell_target(grid, row, col) else {
+                    tracing::warn!(
+                        grid,
+                        row,
+                        col,
+                        "dropped pointer cell click: cell not in frame"
+                    );
+                    return;
+                };
+                self.last_hit_target = Some(target);
+                if self.lifecycle.accepts_input() {
+                    tracing::debug!(
+                        flush = self.presented.flush_index,
+                        grid,
+                        row,
+                        col,
+                        "pointer cell click from presenter layout"
+                    );
+                    effects.push(CoreEffect::SendMouse {
+                        button,
+                        action,
+                        modifier,
+                        grid,
+                        row,
+                        col,
+                    });
+                } else {
+                    let lifecycle = self.lifecycle.kind();
+                    tracing::warn!(grid, row, col, ?lifecycle, "dropped pointer cell click");
+                    if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
+                        info.dropped_inputs += 1;
+                        Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
+                    }
                 }
             }
             UserAction::Resize { columns, lines } => {
@@ -1263,11 +2072,160 @@ impl SessionCore {
                     });
                 }
             }
+            UserAction::SelectTab { tab } => {
+                if self.lifecycle.accepts_input() {
+                    tracing::debug!(tab, "selecting tabpage by handle");
+                    effects.push(CoreEffect::SetCurrentTabpage { tab });
+                } else {
+                    let lifecycle = self.lifecycle.kind();
+                    tracing::warn!(tab, ?lifecycle, "dropped tab selection");
+                }
+            }
+            UserAction::SelectBuffer { buffer } => {
+                if self.lifecycle.accepts_input() {
+                    tracing::debug!(buffer, "selecting buffer by handle");
+                    effects.push(CoreEffect::SetCurrentBuf { buffer });
+                } else {
+                    let lifecycle = self.lifecycle.kind();
+                    tracing::warn!(buffer, ?lifecycle, "dropped buffer selection");
+                }
+            }
+            UserAction::CloseExternalWindow { win } => {
+                if self.lifecycle.accepts_input() {
+                    tracing::debug!(win, "closing external window");
+                    effects.push(CoreEffect::CloseWindow { win });
+                }
+            }
+            UserAction::ImePreedit { text } => {
+                tracing::debug!(chars = text.chars().count(), "IME preedit updated");
+                let next = if text.is_empty() { None } else { Some(text) };
+                self.pending.ime.preedit.clone_from(&next);
+                Arc::make_mut(&mut self.presented).ime.preedit = next;
+            }
+            UserAction::ImeCommit { text } => {
+                tracing::debug!(chars = text.chars().count(), "IME composition committed");
+                self.pending.ime.preedit = None;
+                Arc::make_mut(&mut self.presented).ime.preedit = None;
+                if self.lifecycle.accepts_input() && !text.is_empty() {
+                    // Escape `<` so literal committed text is never misparsed as key notation.
+                    let escaped = text.replace('<', "<lt>");
+                    effects.push(CoreEffect::SendInput { keys: escaped });
+                }
+            }
+            UserAction::ImeCancel => {
+                tracing::debug!("IME composition cancelled");
+                // Cancelling composition clears preedit and inserts nothing into Nvim.
+                self.pending.ime.preedit = None;
+                Arc::make_mut(&mut self.presented).ime.preedit = None;
+            }
+            UserAction::FocusChanged { focused } => {
+                tracing::debug!(focused, "window focus changed");
+                self.environment.focused = focused;
+                if !focused {
+                    // Loss of focus clears active IME composition so nothing leaks across focus.
+                    self.pending.ime.preedit = None;
+                    Arc::make_mut(&mut self.presented).ime.preedit = None;
+                }
+            }
             UserAction::RequestClipboardRead => {
                 if self.lifecycle.accepts_input() {
                     let request_id = self.alloc_request_id();
+                    tracing::debug!(request_id, "requesting clipboard read");
                     self.in_flight_clipboard.insert(request_id);
                     effects.push(CoreEffect::ClipboardRead { request_id });
+                }
+            }
+            UserAction::SidebarFocusToggle => {
+                if !self.lifecycle.accepts_input() {
+                    return;
+                }
+                let next = if self.presented.sidebar_focus.focused.is_some() {
+                    tracing::debug!("sidebar keyboard focus released");
+                    None
+                } else {
+                    let first = self
+                        .pending
+                        .tabline
+                        .tabs
+                        .first()
+                        .map(|t| SidebarTarget::Tab(t.tab))
+                        .or_else(|| {
+                            self.pending
+                                .tabline
+                                .buffers
+                                .first()
+                                .map(|b| SidebarTarget::Buffer(b.buffer))
+                        });
+                    tracing::debug!(focus = ?first, "sidebar keyboard focus entered");
+                    first
+                };
+                self.pending.sidebar_focus.focused = next;
+                Arc::make_mut(&mut self.presented).sidebar_focus =
+                    self.pending.sidebar_focus.clone();
+            }
+            UserAction::SidebarMove { delta } => {
+                if !self.lifecycle.accepts_input() || delta == 0 {
+                    return;
+                }
+                let items = self.sidebar_items();
+                if items.is_empty() {
+                    return;
+                }
+                let current = self.pending.sidebar_focus.focused.unwrap_or(items[0]);
+                let start = items.iter().position(|t| *t == current).unwrap_or(0);
+                // Wrap around so the list is always fully reachable without a mouse. All
+                // arithmetic is in `i128`, so no list length or delta can overflow on any target.
+                let len = i128::try_from(items.len()).unwrap_or(i128::MAX);
+                let start = i128::try_from(start).unwrap_or(0);
+                let moved = (start + i128::from(delta)).rem_euclid(len);
+                let Ok(moved) = usize::try_from(moved) else {
+                    return;
+                };
+                let target = items[moved];
+                tracing::debug!(focus = ?target, "sidebar keyboard focus moved");
+                self.pending.sidebar_focus.focused = Some(target);
+                Arc::make_mut(&mut self.presented).sidebar_focus =
+                    self.pending.sidebar_focus.clone();
+            }
+            UserAction::SidebarJump { to_first } => {
+                if !self.lifecycle.accepts_input() {
+                    return;
+                }
+                let items = self.sidebar_items();
+                let target = if to_first {
+                    items.first().copied()
+                } else {
+                    items.last().copied()
+                };
+                let Some(target) = target else {
+                    return;
+                };
+                tracing::debug!(focus = ?target, "sidebar keyboard focus jumped");
+                self.pending.sidebar_focus.focused = Some(target);
+                Arc::make_mut(&mut self.presented).sidebar_focus =
+                    self.pending.sidebar_focus.clone();
+            }
+            UserAction::SidebarActivate => {
+                if !self.lifecycle.accepts_input() {
+                    return;
+                }
+                let Some(target) = self.pending.sidebar_focus.focused else {
+                    return;
+                };
+                // Activate only if the handle is still listed; a stale focus (closed tab or
+                // buffer) activates nothing instead of selecting a different object.
+                let still_listed = self.sidebar_items().contains(&target);
+                if !still_listed {
+                    tracing::warn!(focus = ?target, "sidebar focus target vanished");
+                    return;
+                }
+                match target {
+                    SidebarTarget::Tab(tab) => {
+                        effects.push(CoreEffect::SetCurrentTabpage { tab });
+                    }
+                    SidebarTarget::Buffer(buffer) => {
+                        effects.push(CoreEffect::SetCurrentBuf { buffer });
+                    }
                 }
             }
             UserAction::RequestClose => {
@@ -1276,11 +2234,13 @@ impl SessionCore {
                 }
                 match &self.launch_mode {
                     LaunchMode::Attach { .. } => {
+                        tracing::info!("detaching attached view from Neovim server");
                         self.lifecycle = SessionLifecycle::Detached;
-                        self.presented.editable = false;
+                        Arc::make_mut(&mut self.presented).editable = false;
                         effects.push(CoreEffect::DetachUi);
                     }
                     LaunchMode::Owned { .. } => {
+                        tracing::info!("requesting quit on owned Neovim session");
                         self.lifecycle = SessionLifecycle::QuitPending;
                         effects.push(CoreEffect::RequestQuit);
                     }
@@ -1289,15 +2249,22 @@ impl SessionCore {
             UserAction::RequestRetry => {
                 if let SessionLifecycle::Disconnected { info } = &self.lifecycle {
                     let offer = info.retry.clone();
+                    tracing::info!(
+                        session = %info.session_id,
+                        dropped_inputs = info.dropped_inputs,
+                        "retrying disconnected session cleanly"
+                    );
                     // Reset pending/presented state cleanly; never replay stale input or claim saved edits.
                     self.pending = PendingWorkspace::new();
-                    self.buffer_metadata.clear();
+                    self.buffer_metadata = Arc::new(BTreeMap::new());
+                    self.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
                     self.in_flight_metadata.clear();
                     self.in_flight_clipboard.clear();
                     self.last_quit_error = None;
                     self.lifecycle = SessionLifecycle::Starting;
-                    self.presented.disconnected = None;
-                    self.presented.editable = false;
+                    let presented = Arc::make_mut(&mut self.presented);
+                    presented.disconnected = None;
+                    presented.editable = false;
                     effects.push(CoreEffect::RetrySession { offer });
                 }
             }
@@ -1318,15 +2285,20 @@ impl SessionCore {
                         LaunchMode::Owned { .. } => SessionLifecycle::StartupPrompting,
                         LaunchMode::Attach { .. } => SessionLifecycle::Starting,
                     };
-                    self.presented.editable = self.lifecycle.accepts_input();
+                    tracing::info!(
+                        lifecycle = ?self.lifecycle.kind(),
+                        "Neovim UI attached; starting eligibility check"
+                    );
+                    Arc::make_mut(&mut self.presented).editable = self.lifecycle.accepts_input();
                     effects.push(CoreEffect::CheckEligibility);
                 }
             }
             AsyncCompletion::StartupFailed { reason } => {
+                tracing::error!(reason = %reason, "session startup failed");
                 self.lifecycle = SessionLifecycle::Refused {
                     reason: reason.clone(),
                 };
-                self.presented.editable = false;
+                Arc::make_mut(&mut self.presented).editable = false;
                 effects.push(CoreEffect::RefuseAndClose {
                     reason,
                     detach_only: matches!(self.launch_mode, LaunchMode::Attach { .. }),
@@ -1344,8 +2316,12 @@ impl SessionCore {
                 }
                 match ui2 {
                     Ui2ProbeStatus::Active => {
+                        tracing::info!(version = %version, "session eligible with ui2 active");
                         self.lifecycle = SessionLifecycle::Active;
-                        self.presented.editable = true;
+                        Arc::make_mut(&mut self.presented).editable = true;
+                        effects.push(CoreEffect::QueryOption {
+                            name: "cmdheight".to_string(),
+                        });
                     }
                     Ui2ProbeStatus::Inactive {
                         module_loaded,
@@ -1370,6 +2346,7 @@ impl SessionCore {
                 };
                 let Ok(metadata) = result else {
                     // Failed read must not corrupt any buffer row.
+                    tracing::warn!(request_id, "ignoring failed optional metadata read");
                     return;
                 };
                 match pending.target {
@@ -1383,16 +2360,40 @@ impl SessionCore {
                             .iter()
                             .any(|b| b.buffer == buffer);
                         if still_listed && pending.epoch == self.pending.tabline.epoch {
-                            self.buffer_metadata.insert(buffer, metadata);
-                            self.presented
-                                .buffer_metadata
-                                .clone_from(&self.buffer_metadata);
+                            tracing::debug!(
+                                request_id,
+                                buffer,
+                                epoch = pending.epoch,
+                                modified = metadata.modified,
+                                "applied optional buffer metadata"
+                            );
+                            Arc::make_mut(&mut self.buffer_metadata).insert(buffer, metadata);
+                            self.buffer_metadata_version =
+                                self.buffer_metadata_version.wrapping_add(1);
+                            let presented = Arc::make_mut(&mut self.presented);
+                            presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
+                            presented.buffer_metadata_version = self.buffer_metadata_version;
+                        } else {
+                            tracing::warn!(
+                                request_id,
+                                buffer,
+                                request_epoch = pending.epoch,
+                                current_epoch = self.pending.tabline.epoch,
+                                still_listed,
+                                "discarded stale optional buffer metadata reply"
+                            );
                         }
                     }
                 }
             }
+            AsyncCompletion::OptionValue { name, value } => {
+                tracing::debug!(option = %name, "applied public API option value");
+                Arc::make_mut(&mut self.pending.options).insert(name, value);
+                Arc::make_mut(&mut self.presented).options = Arc::clone(&self.pending.options);
+            }
             AsyncCompletion::ClipboardRead { request_id, result } => {
                 if self.in_flight_clipboard.remove(&request_id) {
+                    tracing::debug!(request_id, ok = result.is_ok(), "clipboard read completed");
                     self.last_clipboard_read = Some(result);
                 }
             }
@@ -1401,13 +2402,18 @@ impl SessionCore {
                     return;
                 }
                 if ok {
+                    tracing::info!("owned Neovim session exited cleanly");
                     self.last_quit_error = None;
                     self.lifecycle = SessionLifecycle::ExitedCleanly;
-                    self.presented.editable = false;
+                    Arc::make_mut(&mut self.presented).editable = false;
                 } else {
+                    tracing::info!(
+                        refused = error.is_some(),
+                        "owned quit declined by Neovim; continuing active session"
+                    );
                     self.last_quit_error = error;
                     self.lifecycle = SessionLifecycle::Active;
-                    self.presented.editable = true;
+                    Arc::make_mut(&mut self.presented).editable = true;
                 }
             }
             AsyncCompletion::TransportLost { cause } => {
@@ -1444,18 +2450,25 @@ impl SessionCore {
                 // Cancel in-flight async work so late completions cannot leak across disconnects.
                 self.in_flight_metadata.clear();
                 self.in_flight_clipboard.clear();
+                tracing::warn!(
+                    session = %info.session_id,
+                    cause = ?info.cause,
+                    "session disconnected unexpectedly"
+                );
                 self.lifecycle = SessionLifecycle::Disconnected { info: info.clone() };
-                self.presented.disconnected = Some(info);
-                self.presented.editable = false;
+                let presented = Arc::make_mut(&mut self.presented);
+                presented.disconnected = Some(info);
+                presented.editable = false;
             }
         }
     }
 
     fn refuse(&mut self, reason: RefusalReason, effects: &mut Vec<CoreEffect>) {
+        tracing::warn!(reason = %reason, "refusing ineligible session");
         self.lifecycle = SessionLifecycle::Refused {
             reason: reason.clone(),
         };
-        self.presented.editable = false;
+        Arc::make_mut(&mut self.presented).editable = false;
         effects.push(CoreEffect::RefuseAndClose {
             reason,
             detach_only: matches!(self.launch_mode, LaunchMode::Attach { .. }),

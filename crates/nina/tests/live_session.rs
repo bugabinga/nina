@@ -164,6 +164,7 @@ fn start_headless_server(dir: &Path, init_lua: Option<&Path>) -> (ServerGuard, P
 
 #[test]
 fn missing_explicit_executable_reports_exact_path_without_path_fallback() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("missing-exe");
     let missing = "/nonexistent/nina-explicit-nvim-binary";
     let cfg = resolve_launch_config_from_parts(
@@ -209,6 +210,10 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
         } => assert!(!module_loaded, "ui2 should not be loaded"),
         other => panic!("expected Ui2Inactive(loaded=false), got {other:?}"),
     }
+    // The refused session must reject input, and that drop must leave a trace: this is the
+    // "sidebar click does nothing" symptom, so assert it rather than trust it.
+    let dropped = s1.send_user_action(UserAction::SelectTab { tab: 0 });
+    assert!(dropped.is_empty(), "refused session emitted effects");
     drop(s1);
 
     // 2. ui2 module loaded via require(), but enable() never called -> Ui2Inactive { module_loaded: true }
@@ -273,6 +278,7 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
 
 #[test]
 fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edits_across_detach() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("attach");
 
     // 1. Unreachable endpoint reports exact endpoint without starting local Nvim.
@@ -413,6 +419,7 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
 
 #[test]
 fn owned_startup_prompt_is_visible_and_answerable_while_eligibility_is_pending() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("startup-prompt");
     // Prompt during startup (init.lua before VimEnter) before enabling ui2; startup completes only once answered.
     let init = dir.join("prompt-init.lua");
@@ -446,7 +453,7 @@ require('vim._core.ui2').enable({})
     let saw_prompt = session.wait_until(Duration::from_secs(5), |s| {
         let frame = s.presented_frame();
         frame.grids.values().any(|g| {
-            g.rows.iter().any(|row| {
+            g.rows_iter().any(|row| {
                 let line: String = row.iter().map(|c| c.text.as_str()).collect();
                 line.contains("NINA_STARTUP_PROMPT:")
             })
@@ -481,6 +488,7 @@ require('vim._core.ui2').enable({})
 
 #[test]
 fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("edit-replay");
     let target_file = dir.join("edited.txt");
     let init = write_ui2_init(&dir, "vim.o.mouse = 'a'\n");
@@ -617,6 +625,7 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
 
 #[test]
 fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("owned-quit");
     let file = dir.join("notes.txt");
     let init = write_ui2_init(&dir, "");
@@ -688,6 +697,7 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
 
 #[test]
 fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops_stale_input() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("meta-and-disconnect");
     let init = write_ui2_init(&dir, "vim.o.showtabline = 2\n");
     let cfg = resolve_launch_config_from_parts(
@@ -719,7 +729,7 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
 
     let saw_modal = session.wait_until(Duration::from_secs(5), |s| {
         s.presented_frame().grids.values().any(|g| {
-            g.rows.iter().any(|row| {
+            g.rows_iter().any(|row| {
                 let line: String = row.iter().map(|c| c.text.as_str()).collect();
                 line.contains("MODAL_LIVE:")
             })
@@ -910,6 +920,56 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
     let replay_out = String::from_utf8(replayed.stdout).unwrap();
     assert!(replay_out.contains("PASS:"), "{replay_out}");
     assert!(replay_out.contains("rebatch_checked=true"), "{replay_out}");
+
+    // 4. Opt-in JSON file logging writes structured NDJSON without polluting stdout.
+    let log_path = dir.join("nina.log.jsonl");
+    let logged = Command::new(&nina_bin)
+        .args([
+            "--nvim",
+            real_nvim.to_str().unwrap(),
+            "--nvim-arg",
+            "--clean",
+            "--nvim-arg",
+            "-u",
+            "--nvim-arg",
+            init.to_str().unwrap(),
+            "--log",
+            "nina=info,nina_core=info",
+            "--log-format",
+            "json",
+            "--log-file",
+            log_path.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .output()
+        .unwrap();
+    assert!(
+        logged.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&logged.stderr)
+    );
+    let logged_stdout = String::from_utf8(logged.stdout).unwrap();
+    assert!(logged_stdout.starts_with("ELIGIBLE:"), "{logged_stdout}");
+    let log_raw = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<serde_json::Value> = log_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid NDJSON log record"))
+        .collect();
+    assert!(
+        lines.iter().any(|v| {
+            v.get("fields")
+                .and_then(|f| f.get("message"))
+                .and_then(serde_json::Value::as_str)
+                == Some("session eligible with ui2 active")
+        }),
+        "expected structured eligibility log record in {log_raw}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

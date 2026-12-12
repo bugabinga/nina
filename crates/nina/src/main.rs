@@ -1,4 +1,12 @@
-//! Nina CLI entry point with `miette` diagnostics.
+//! Nina CLI entry point with `miette` diagnostics and `jemalloc` global allocator.
+
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static GLOBAL: dhat::Alloc = dhat::Alloc;
+
+#[cfg(all(not(feature = "dhat-heap"), not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -7,6 +15,7 @@ use std::time::Duration;
 
 use miette::{Diagnostic, Report};
 use nina::cli::{Command, parse_args, usage_text};
+use nina::logging::{LoggingError, init_logging};
 use nina::session::{LiveSession, SpawnEnv};
 use nina_core::config::{ConfigError, default_user_config_path, resolve_launch_config};
 use nina_core::protocol::RefusalReason;
@@ -25,6 +34,10 @@ enum AppError {
     #[error(transparent)]
     #[diagnostic(transparent)]
     Config(#[from] ConfigError),
+    /// Invalid log filter directive or unreadable/unwritable opt-in log file.
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Logging(#[from] LoggingError),
     /// Live session was refused before entering active editing.
     #[error("REFUSED: {0}")]
     #[diagnostic(transparent)]
@@ -87,9 +100,11 @@ enum AppError {
 impl AppError {
     fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Config(_) | Self::Io { .. } | Self::ParseTrace { .. } | Self::Json { .. } => {
-                ExitCode::from(2)
-            }
+            Self::Config(_)
+            | Self::Logging(_)
+            | Self::Io { .. }
+            | Self::ParseTrace { .. }
+            | Self::Json { .. } => ExitCode::from(2),
             Self::Refused(_)
             | Self::Disconnected { .. }
             | Self::SessionTimeout { .. }
@@ -99,6 +114,9 @@ impl AppError {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "dhat-heap")]
+    let _dhat = dhat::Profiler::new_heap();
+
     let _ = miette::set_hook(Box::new(|_| {
         Box::new(miette::MietteHandlerOpts::new().wrap_lines(false).build())
     }));
@@ -152,6 +170,14 @@ fn run_live_session(
     resolved: nina_core::config::ResolvedConfig,
     capture_path: Option<&Path>,
 ) -> Result<(), AppError> {
+    let _log_guard = init_logging(&resolved)?;
+    tracing::info!(
+        version = nina_core::VERSION,
+        columns = resolved.columns.value,
+        lines = resolved.lines.value,
+        capture_enabled = capture_path.is_some(),
+        "starting nina CLI session"
+    );
     let recorder = capture_path.map(|_| {
         Recorder::new(
             resolved.launch_mode(),

@@ -1,0 +1,140 @@
+//! Structured logging initialization shared by Nina binary entry points (`nina`, `nina-gpui`).
+//!
+//! Libraries emit `tracing` events without installing a global subscriber. Binaries call
+//! [`init_logging`] once from `main()` using the resolved launch configuration:
+//! - Built on composable `tracing_subscriber::registry()` layers so future in-memory ring
+//!   capture layers (e.g., `:NinaBug`) attach via `.with(...)` without rewriting setup.
+//! - Default output is `stderr` (never `stdout`, keeping `--version`, `--print-config`, and
+//!   `replay` output clean).
+//! - When `config.log_file` is explicitly configured, logs flow through a non-blocking file
+//!   writer (`tracing-appender`) whose [`LogGuard`] flushes cleanly on drop.
+//! - Bridges `log::*` records (including GPUI's internal diagnostics) via `tracing-log`.
+
+use std::fs::OpenOptions;
+use std::path::PathBuf;
+
+use miette::Diagnostic;
+use nina_core::config::{LogFormat, ResolvedConfig};
+use thiserror::Error;
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+/// Guard keeping any non-blocking file logging worker alive until process shutdown.
+///
+/// Hold this value in `main()` for the lifetime of the process so buffered log records flush
+/// before exit.
+#[derive(Debug)]
+pub struct LogGuard {
+    _file_guard: Option<WorkerGuard>,
+}
+
+/// Error returned when Nina's logging subscriber cannot be initialized.
+#[derive(Debug, Error, Diagnostic)]
+pub enum LoggingError {
+    /// Configured `log` filter directive could not be parsed by `EnvFilter`.
+    #[error("invalid log filter `{filter}`: {source}")]
+    #[diagnostic(
+        code(nina::log::invalid_filter),
+        help("use standard tracing directives such as `nina=debug,nina_core=info`")
+    )]
+    InvalidFilter {
+        /// Rejected filter string.
+        filter: String,
+        /// Underlying parse error.
+        #[source]
+        source: tracing_subscriber::filter::ParseError,
+    },
+    /// Failed to create parent directories or open the opt-in log file.
+    #[error("failed to open log file `{}`: {source}", path.display())]
+    #[diagnostic(code(nina::log::open_file))]
+    OpenLogFile {
+        /// Target log file path.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Initializes the global composable `tracing` subscriber once according to `config`.
+///
+/// # Errors
+/// Returns [`LoggingError`] if `config.log` is not a valid `EnvFilter` directive or if an
+/// explicitly configured `log-file` cannot be opened.
+pub fn init_logging(config: &ResolvedConfig) -> Result<LogGuard, LoggingError> {
+    let filter =
+        EnvFilter::try_new(&config.log.value).map_err(|source| LoggingError::InvalidFilter {
+            filter: config.log.value.clone(),
+            source,
+        })?;
+
+    if let Some(path) = &config.log_file.value {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|source| LoggingError::OpenLogFile {
+                path: path.clone(),
+                source,
+            })?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|source| LoggingError::OpenLogFile {
+                path: path.clone(),
+                source,
+            })?;
+        let (non_blocking, guard) = tracing_appender::non_blocking(file);
+        match config.log_format.value {
+            LogFormat::Compact => {
+                let fmt_layer = tracing_subscriber::fmt::layer()
+                    .with_writer(non_blocking)
+                    .with_ansi(false)
+                    .compact();
+                let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+                #[cfg(feature = "profiling-tracy")]
+                let subscriber = subscriber.with(tracing_tracy::TracyLayer::default());
+                let _ = subscriber.try_init();
+            }
+            LogFormat::Json => {
+                let fmt_layer = tracing_subscriber::fmt::layer()
+                    .with_writer(non_blocking)
+                    .with_ansi(false)
+                    .json();
+                let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+                #[cfg(feature = "profiling-tracy")]
+                let subscriber = subscriber.with(tracing_tracy::TracyLayer::default());
+                let _ = subscriber.try_init();
+            }
+        }
+        return Ok(LogGuard {
+            _file_guard: Some(guard),
+        });
+    }
+
+    match config.log_format.value {
+        LogFormat::Compact => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .compact();
+            let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+            #[cfg(feature = "profiling-tracy")]
+            let subscriber = subscriber.with(tracing_tracy::TracyLayer::default());
+            let _ = subscriber.try_init();
+        }
+        LogFormat::Json => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .json();
+            let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+            #[cfg(feature = "profiling-tracy")]
+            let subscriber = subscriber.with(tracing_tracy::TracyLayer::default());
+            let _ = subscriber.try_init();
+        }
+    }
+
+    Ok(LogGuard { _file_guard: None })
+}

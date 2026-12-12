@@ -26,6 +26,28 @@ pub const DEFAULT_COLUMNS: u16 = 80;
 /// Default initial UI height in lines.
 pub const DEFAULT_LINES: u16 = 24;
 
+/// Default `tracing` filter directive (keeps noisy transitive crates silent unless opted in).
+pub const DEFAULT_LOG_FILTER: &str = "nina=warn,nina_core=warn,nina_gpui=warn";
+
+/// Output format for Nina's structured logging subscriber.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogFormat {
+    /// Human-readable single-line compact format (default).
+    #[default]
+    Compact,
+    /// Structured newline-delimited JSON (NDJSON) for agents and log tooling.
+    Json,
+}
+
+impl fmt::Display for LogFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Compact => f.write_str("compact"),
+            Self::Json => f.write_str("json"),
+        }
+    }
+}
+
 /// Origin that supplied a resolved configuration value or caused a validation failure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigSource {
@@ -113,6 +135,12 @@ pub struct ResolvedConfig {
     pub columns: SourcedValue<u16>,
     /// Initial UI line count.
     pub lines: SourcedValue<u16>,
+    /// `tracing` filter directive (`--log`, `NINA_LOG`/`RUST_LOG`, KDL `log`).
+    pub log: SourcedValue<String>,
+    /// Structured log output format (`compact` or `json`).
+    pub log_format: SourcedValue<LogFormat>,
+    /// Optional opt-in log file path (`None` means `stderr` only).
+    pub log_file: SourcedValue<Option<PathBuf>>,
 }
 
 impl ResolvedConfig {
@@ -168,6 +196,25 @@ impl ResolvedConfig {
             "lines = {} [source: {}]",
             self.lines.value, self.lines.source
         );
+        let _ = writeln!(
+            out,
+            "log = {:?} [source: {}]",
+            self.log.value, self.log.source
+        );
+        let _ = writeln!(
+            out,
+            "log-format = {} [source: {}]",
+            self.log_format.value, self.log_format.source
+        );
+        let _ = writeln!(
+            out,
+            "log-file = {} [source: {}]",
+            self.log_file
+                .value
+                .as_ref()
+                .map_or_else(|| "<stderr>".to_string(), |p| p.display().to_string()),
+            self.log_file.source
+        );
         out
     }
 }
@@ -209,6 +256,12 @@ pub struct CliConfigOverrides {
     pub columns: Option<String>,
     /// Initial lines (`--lines <n>`).
     pub lines: Option<String>,
+    /// Log filter directive (`--log <filter>`).
+    pub log: Option<String>,
+    /// Log output format (`--log-format compact|json`).
+    pub log_format: Option<String>,
+    /// Opt-in log file path (`--log-file <path>`).
+    pub log_file: Option<String>,
 }
 
 /// Raw string values extracted from one input layer before validation.
@@ -219,6 +272,9 @@ struct Layer {
     server: Option<String>,
     columns: Option<u16>,
     lines: Option<u16>,
+    log: Option<String>,
+    log_format: Option<LogFormat>,
+    log_file: Option<PathBuf>,
 }
 
 /// Resolves Nina's launch configuration once from CLI overrides, environment variables,
@@ -310,6 +366,26 @@ pub fn resolve_launch_config_from_parts(
         file_source.as_ref(),
         DEFAULT_LINES,
     );
+    let log = pick_value(
+        cli_layer.log,
+        env_layer.log,
+        file_layer.log,
+        file_source.as_ref(),
+        DEFAULT_LOG_FILTER.to_string(),
+    );
+    let log_format = pick_value(
+        cli_layer.log_format,
+        env_layer.log_format,
+        file_layer.log_format,
+        file_source.as_ref(),
+        LogFormat::Compact,
+    );
+    let log_file = pick_optional_generic(
+        cli_layer.log_file,
+        env_layer.log_file,
+        file_layer.log_file,
+        file_source.as_ref(),
+    );
 
     Ok(ResolvedConfig {
         loaded_config_file,
@@ -318,6 +394,9 @@ pub fn resolve_launch_config_from_parts(
         server,
         columns,
         lines,
+        log,
+        log_format,
+        log_file,
     })
 }
 
@@ -407,6 +486,15 @@ fn pick_optional(
     file: Option<String>,
     file_source: Option<&ConfigSource>,
 ) -> SourcedValue<Option<String>> {
+    pick_optional_generic(cli, env, file, file_source)
+}
+
+fn pick_optional_generic<T>(
+    cli: Option<T>,
+    env: Option<T>,
+    file: Option<T>,
+    file_source: Option<&ConfigSource>,
+) -> SourcedValue<Option<T>> {
     if let Some(v) = cli {
         SourcedValue::new(Some(v), ConfigSource::Cli)
     } else if let Some(v) = env {
@@ -474,6 +562,19 @@ fn parse_positive_u16(key: &str, raw: &str, source: &ConfigSource) -> Result<u16
     Ok(parsed)
 }
 
+fn parse_log_format(raw: &str, source: &ConfigSource) -> Result<LogFormat, ConfigError> {
+    match raw.trim() {
+        "compact" => Ok(LogFormat::Compact),
+        "json" => Ok(LogFormat::Json),
+        _ => Err(ConfigError {
+            key: "log-format".to_string(),
+            origin: source.clone(),
+            value: raw.to_string(),
+            reason: "expected `compact` or `json`".to_string(),
+        }),
+    }
+}
+
 fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
     let source = ConfigSource::Cli;
     let nvim = match &cli.nvim {
@@ -492,12 +593,29 @@ fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
         Some(v) => Some(parse_positive_u16("lines", v, &source)?),
         None => None,
     };
+    let log = match &cli.log {
+        Some(v) => Some(parse_non_empty_string("log", v, &source)?),
+        None => None,
+    };
+    let log_format = match &cli.log_format {
+        Some(v) => Some(parse_log_format(v, &source)?),
+        None => None,
+    };
+    let log_file = match &cli.log_file {
+        Some(v) => Some(PathBuf::from(parse_non_empty_string(
+            "log-file", v, &source,
+        )?)),
+        None => None,
+    };
     Ok(Layer {
         nvim,
         nvim_args: cli.nvim_args.clone(),
         server,
         columns,
         lines,
+        log,
+        log_format,
+        log_file,
     })
 }
 
@@ -540,12 +658,29 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
         Some(v) => Some(parse_positive_u16("lines", v, &source)?),
         None => None,
     };
+    let log = match env.get("NINA_LOG").or_else(|| env.get("RUST_LOG")) {
+        Some(v) => Some(parse_non_empty_string("log", v, &source)?),
+        None => None,
+    };
+    let log_format = match env.get("NINA_LOG_FORMAT") {
+        Some(v) => Some(parse_log_format(v, &source)?),
+        None => None,
+    };
+    let log_file = match env.get("NINA_LOG_FILE") {
+        Some(v) => Some(PathBuf::from(parse_non_empty_string(
+            "log-file", v, &source,
+        )?)),
+        None => None,
+    };
     Ok(Layer {
         nvim,
         nvim_args,
         server,
         columns,
         lines,
+        log,
+        log_format,
+        log_file,
     })
 }
 
@@ -593,6 +728,27 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
                     return Err(duplicate_key_error(name, source, &node.to_string()));
                 }
                 layer.nvim_args = Some(parse_kdl_string_list(name, node, source)?);
+            }
+            "log" => {
+                if layer.log.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                let val = expect_single_string_arg(name, node, source)?;
+                layer.log = Some(parse_non_empty_string(name, val, source)?);
+            }
+            "log-format" => {
+                if layer.log_format.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                let val = expect_single_string_arg(name, node, source)?;
+                layer.log_format = Some(parse_log_format(val, source)?);
+            }
+            "log-file" => {
+                if layer.log_file.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                let val = expect_single_string_arg(name, node, source)?;
+                layer.log_file = Some(PathBuf::from(parse_non_empty_string(name, val, source)?));
             }
             other => {
                 return Err(ConfigError {

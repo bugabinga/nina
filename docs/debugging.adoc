@@ -1,0 +1,160 @@
+= Debugging Nina with structured logs
+
+All build, test, lint, and launch commands go through `mise` (`mise tasks`).
+
+== Choose the cheapest tool first
+
+[cols="2,3",options="header"]
+|===
+|Question
+|Tool
+
+|Does it fail a test, lint, or gate?
+|`mise run check` (scoped to touched paths).
+
+|What happened at runtime (lifecycle, clicks, RPC, refusal, disconnect)?
+|`--log` with `nina=debug,nina_core=debug,nina_gpui=debug` (next section). Read logs before anything heavier. `nina_gpui` carries GUI hit-testing; `nina_core` carries the action and its effect.
+
+|Is the bug deterministic given the same inputs?
+|Capture with `--capture`, then `nina replay <capture> --check-rebatch`; promote to an `Expectation` test once understood.
+
+|Is it slow or allocating in the core (`nina-core`)?
+|`mise run bench` (release, latency + exact alloc counts). Compare against the previous run before changing code.
+
+|Is it slow in the live GUI (frame pacing, GPU, layout)?
+|`mise run profile:tracy --bin nina-gpui` (unified Nina + GPUI + wgpu timeline), then `profile:cpu` for a flame graph.
+
+|Is memory growing or RSS too high?
+|`mise run profile:heap --mode dhat` for exact call sites, `--mode jemalloc` for low-overhead sampling on longer runs.
+
+|Suspect a syscall or `io_uring` regression?
+|`mise run profile:syscalls --bin nina -- --version` and compare `io_uring_enter` vs `write`/`read` counts.
+
+|Native crash, hang, deadlock, or GPU/wgpu panic?
+|`mise run debug:gdb --bin nina-gpui` (last resort, only after logs and replay are exhausted).
+|===
+
+== Capture debug logs through mise
+
+CLI session (NDJSON to a temp file, leaving stdout clean):
+
+[source,nu]
+----
+mise run run -- --log nina=debug,nina_core=debug --log-format json --log-file /tmp/nina.jsonl
+----
+
+GPUI desktop window (compact logs on stderr):
+
+[source,nu]
+----
+mise run gui -- --log nina=debug,nina_core=debug,nina_gpui=debug
+----
+
+Scoped Rust test with live debug logs (sets `NINA_LOG` and `RUST_LOG`, streams output):
+
+[source,nu]
+----
+mise run test:rust --log nina=debug,nina_core=debug crates/nina/tests/live_session.rs
+----
+
+`--log` only streams from test binaries that call `nina::test_logging::init_test_logging()` at the start of each test (the live-session and presentation tests do).
+Unit tests inside a library crate and the allocation-budget test deliberately install no subscriber; a library never installs one, and `alloc_budget.rs` must stay allocation-exact.
+To log from a new integration test file, add `let _ = nina::test_logging::init_test_logging();` as the first statement of each test.
+
+== Filter patterns
+
+* Default filter: `nina=warn,nina_core=warn,nina_gpui=warn` (stderr only, no file written).
+* Session lifecycle and clicks: `nina=debug,nina_core=debug,nina_gpui=debug`.
+* Wire RPC batch sizes and flush counts: `nina=trace,nina_core=trace`.
+* Include GPUI/Wayland internals (bridged via `tracing-log`): `nina=debug,gpui=info`.
+* Precedence matches all Nina launch settings: `--log` > `NINA_LOG` / `RUST_LOG` > KDL `log` > default.
+
+== Correlation fields (for diagnosis and future :NinaBug)
+
+Keep structured field names stable across crates so log lines match replay traces:
+`flush`, `grid`, `win`, `row`, `col`, `tab`, `current_tab`, `buffer`, `current_buffer`, `epoch`, `request_id`, `writer`.
+`tab`/`buffer` are the clicked or selected handle; `current_tab`/`current_buffer` are Neovim's reported state after the redraw that confirms the effect.
+Every drop path logs at `warn` with the handle and lifecycle, so "nothing happened" always leaves a trace.
+RPC notifications carry no `msgid`; the batch flush logs `messages` at `trace`.
+
+== Rules for adding new logs
+
+* Use structured `tracing` fields, never `format!()` inside log arguments.
+* Never log buffer contents, keystroke literals, or clipboard text (log counts, lengths, or handles only).
+* Never emit `tracing` events inside per-cell loops (`grid_line`, `paint_grid_row`, `PresentationScene::build_into`); `crates/nina-core/tests/alloc_budget.rs` enforces 0 steady-state scene allocations.
+* Initialize subscribers only in binary `main()` entry points via `nina::logging::init_logging` (composable `Registry` layers); libraries only emit events.
+* Delete disposable `/tmp/*.jsonl` log files after diagnosis.
+
+== Profiling and debugging
+
+Prefer deterministic offline replay (`nina replay`) and `--log` before attaching an interactive debugger.
+Release-optimized profiling builds use `[profile.profiling]` (`debug = "line-tables-only"`, `lto = "thin"`, `strip = false`).
+
+Microbenchmarks with allocation counts (`divan::AllocProfiler`, release):
+
+[source,nu]
+----
+mise run bench
+----
+
+CPU sampling with `perf`:
+
+[source,nu]
+----
+mise run profile:cpu --bin nina-gpui
+----
+
+Unified Tracy timeline (Nina + GPUI + `wgpu` spans, zero cost when feature is off):
+
+[source,nu]
+----
+mise run profile:tracy --bin nina-gpui
+----
+
+Whole-app heap profiling with DHAT (exact allocation tree in `/tmp/nina-heap/dhat-heap.json`) or `jemalloc` statistical sampling:
+
+[source,nu]
+----
+mise run profile:heap --mode dhat --bin nina -- --version
+----
+
+[source,nu]
+----
+mise run profile:heap --mode jemalloc --bin nina-gpui
+----
+
+Syscall summary (`io_uring_enter` vs `write`/`read`):
+
+[source,nu]
+----
+mise run profile:syscalls --bin nina -- --version
+----
+
+Interactive debugger (`rust-gdb`):
+
+[source,nu]
+----
+mise run debug:gdb --bin nina-gpui
+----
+
+== Profiling workflow
+
+. Record a baseline before changing code (`mise run bench`, or `profile:cpu -o /tmp/before.data`).
+. Change one thing; rerun the same command on the same machine; compare numbers, not impressions.
+. State what was measured (hardware, profile, features, workload) and what was not.
+. Delete disposable profiles (`/tmp/nina-perf-*.data`, `/tmp/nina-heap/`) once the decision is made.
+
+== Costs and caching
+
+Each profiling feature (`profiling-tracy`, `jemalloc-prof`, `dhat-heap`) is a separate cache key: the first build of each feature combination is cold and recompiles the crate graph under `[profile.profiling]`.
+Prefer one feature per investigation instead of cycling through all of them.
+Tracy is not in the mise registry; it comes from the system `tracy` package (`tracy-profiler` GUI, `tracy-capture` headless).
+
+== Build cache (mbx) and CI
+
+`mise.toml` pins `rust = { version = "1.100.1", mr_boxington = true }` plus `mr-boxington = "1.30.0"`, so `cargo` runs through mbx under `mise exec`, tasks, and shims with no `mbx setup`.
+Calls that bypass mise (rustup's `cargo` proxy, a toolchain's `cargo` binary) do not use mbx; run Cargo through `mise`.
+`mbx analyze` explains a cold build (changed `--out-dir`, `--cfg`, profile, or features keep separate cache entries).
+CI (`.github/workflows/ci.yml`) has two lanes: `rust` (lint, test, deps with the full toolchain and pinned Neovim 0.13.0) and `nushell` (replay, record, preview, brand with `install_args: nushell` only).
+Do not shuttle mbx bundles through `actions/cache`: one exported dependency closure is multi-GiB (over the 10 GiB cache limit) and re-keys on a different target directory.
+Use mbx's native remote cache (`remote.url` `s3://` or HTTPS with GitHub OIDC, `id-token: write`) once a bucket or cache server exists.

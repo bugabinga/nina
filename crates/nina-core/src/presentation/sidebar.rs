@@ -1,0 +1,1121 @@
+//! Fixed-width sidebar layout, handle-keyed tab/buffer selection, path disambiguation,
+//! and WCAG contrast enforcement for Nina-owned chrome.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
+
+use crate::presentation::scene::Rect;
+use crate::state::{PresentedFrame, TabSnapshot};
+
+/// Fixed sidebar width in logical pixels (outside the editor grid).
+pub const SIDEBAR_WIDTH_PX: f32 = 260.0;
+
+/// Sidebar outer padding in logical pixels.
+pub const SIDEBAR_PADDING_PX: f32 = 12.0;
+
+/// Fixed height of the workspace title header band in logical pixels.
+pub const TITLE_BAND_HEIGHT_PX: f32 = 30.0;
+
+/// Fixed height of one tab card (miniature preview + label) — never shrinks at high tab counts.
+pub const TAB_CARD_MINI_HEIGHT_PX: f32 = 106.0;
+
+/// Fixed label area below each tab miniature.
+pub const TAB_CARD_LABEL_HEIGHT_PX: f32 = 40.0;
+
+/// Total fixed height of one tab card (`MINI + LABEL`).
+pub const TAB_CARD_HEIGHT_PX: f32 = TAB_CARD_MINI_HEIGHT_PX + TAB_CARD_LABEL_HEIGHT_PX;
+
+/// Vertical gap between consecutive tab cards.
+pub const TAB_CARD_GAP_PX: f32 = 16.0;
+
+/// Fixed height of one buffer list row.
+pub const BUFFER_ROW_HEIGHT_PX: f32 = 22.0;
+
+/// Minimum WCAG contrast ratio for the primary basename level (`4.5:1`).
+pub const MIN_CONTRAST_BASE: f64 = 4.5;
+
+/// Minimum WCAG contrast ratio for distinguishing directory segments (`3.0:1`).
+pub const MIN_CONTRAST_DISTINGUISHING: f64 = 3.0;
+
+/// Minimum WCAG contrast ratio for remaining quiet path/index text (`1.8:1`).
+pub const MIN_CONTRAST_REMAINING: f64 = 1.8;
+
+const DEFAULT_FG: u32 = 0x00d4_d4d4;
+const DEFAULT_BG: u32 = 0x0016_181d;
+
+/// 24-bit RGB color (`0xRRGGBB`) with WCAG 2.1 luminance and contrast helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rgb(pub u32);
+
+impl Rgb {
+    /// Extracts red channel (`0..=255`).
+    pub const fn r(self) -> u8 {
+        ((self.0 >> 16) & 0xff) as u8
+    }
+
+    /// Extracts green channel (`0..=255`).
+    pub const fn g(self) -> u8 {
+        ((self.0 >> 8) & 0xff) as u8
+    }
+
+    /// Extracts blue channel (`0..=255`).
+    pub const fn b(self) -> u8 {
+        (self.0 & 0xff) as u8
+    }
+
+    /// Linearly blends `self` toward `bg` using alpha `a` in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn mix(self, bg: Self, a: f64) -> Self {
+        let a = a.clamp(0.0, 1.0);
+        let blend = |fg_c: u8, bg_c: u8| -> u32 {
+            let v = (f64::from(fg_c) * a + f64::from(bg_c) * (1.0 - a))
+                .round()
+                .clamp(0.0, 255.0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "value is clamped to finite range [0.0, 255.0]"
+            )]
+            let byte = v as u32;
+            byte
+        };
+        let r = blend(self.r(), bg.r());
+        let g = blend(self.g(), bg.g());
+        let b = blend(self.b(), bg.b());
+        Self((r << 16) | (g << 8) | b)
+    }
+
+    /// Computes WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+    pub fn relative_luminance(self) -> f64 {
+        let lin = |c: u8| -> f64 {
+            let s = f64::from(c) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(self.r()) + 0.7152 * lin(self.g()) + 0.0722 * lin(self.b())
+    }
+
+    /// Computes WCAG 2.1 contrast ratio (`1.0..=21.0`) between two RGB colors.
+    pub fn contrast_ratio(self, other: Self) -> f64 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+}
+
+/// Emphasis tier for sidebar typography.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EmphasisLevel {
+    /// Primary basename (`>= 4.5:1`).
+    Base,
+    /// Nearest distinguishing directory segment (`>= 3.0:1`).
+    Distinguishing,
+    /// Quiet remaining path segments and index digits (`>= 1.8:1`).
+    Remaining,
+}
+
+impl EmphasisLevel {
+    /// Required WCAG contrast floor for this emphasis level.
+    pub const fn min_contrast(self) -> f64 {
+        match self {
+            Self::Base => MIN_CONTRAST_BASE,
+            Self::Distinguishing => MIN_CONTRAST_DISTINGUISHING,
+            Self::Remaining => MIN_CONTRAST_REMAINING,
+        }
+    }
+
+    /// Reference alpha ladder `[inactive, active]` from the workspace mockup.
+    pub const fn reference_alpha(self, active: bool) -> f64 {
+        match (self, active) {
+            (Self::Base, true) => 1.0,
+            (Self::Base, false) | (Self::Distinguishing, true) => 0.72,
+            (Self::Distinguishing, false) => 0.50,
+            (Self::Remaining, false) => 0.24,
+            (Self::Remaining, true) => 0.40,
+        }
+    }
+}
+
+/// Recorded fallback substitution exposed to the development inspector when theme mixing
+/// cannot satisfy a contrast floor for Nina-owned chrome.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContrastSubstitution {
+    /// Emphasis level that required a contrasting fallback.
+    pub level: EmphasisLevel,
+    /// Whether this entry applies to the selected (`TabLineSel`) or inactive (`TabLine`) row.
+    pub active: bool,
+    /// Unmodified theme foreground color.
+    pub theme_fg: Rgb,
+    /// Background color the text sits on.
+    pub background: Rgb,
+    /// Substituted high-contrast fallback color used for Nina-owned chrome only.
+    pub fallback_fg: Rgb,
+    /// Minimum required contrast ratio.
+    pub required_ratio: f64,
+    /// Maximum contrast achievable using theme foreground alone.
+    pub achievable_theme_ratio: f64,
+    /// Contrast ratio achieved by `fallback_fg`.
+    pub resolved_ratio: f64,
+}
+
+/// Resolved 3-tier typography colors for either an active or inactive sidebar row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowPalette {
+    /// Row background RGB.
+    pub background: Rgb,
+    /// Primary basename color (`>= 4.5:1`).
+    pub base: Rgb,
+    /// Distinguishing directory segment color (`>= 3.0:1`).
+    pub distinguishing: Rgb,
+    /// Remaining quiet path/index color (`>= 1.8:1`).
+    pub remaining: Rgb,
+}
+
+/// Resolved sidebar theme derived from `TabLine`, `TabLineSel`, and `TabLineFill`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SidebarTheme {
+    /// Sidebar fill background (`TabLineFill`).
+    pub fill_bg: Rgb,
+    /// Hairline border separating sidebar from editor area.
+    pub border: Rgb,
+    /// Inactive tab/buffer row palette (`TabLine`).
+    pub inactive: RowPalette,
+    /// Selected tab/buffer row palette (`TabLineSel`).
+    pub active: RowPalette,
+    /// Inspector-visible record of any contrast fallback substitutions made for Nina chrome.
+    pub substitutions: Vec<ContrastSubstitution>,
+}
+
+impl SidebarTheme {
+    /// Resolves sidebar colors from `frame`'s `TabLineFill`, `TabLine`, and `TabLineSel`
+    /// highlight groups while guaranteeing all contrast floors (`4.5:1`, `3.0:1`, `1.8:1`).
+    pub fn resolve(frame: &PresentedFrame) -> Self {
+        let (default_ink, default_canvas, _) =
+            frame.default_colors.unwrap_or((DEFAULT_FG, DEFAULT_BG, 0));
+        let default_ink = Rgb(default_ink);
+        let default_canvas = Rgb(default_canvas);
+
+        let group_attr = |name: &str| {
+            frame
+                .hl_groups
+                .get(name)
+                .and_then(|id| frame.hl_attrs.get(id))
+        };
+
+        let fill_bg = group_attr("TabLineFill")
+            .and_then(|a| a.background)
+            .map_or_else(|| default_ink.mix(default_canvas, 0.03), Rgb);
+        let border = default_ink.mix(fill_bg, 0.08);
+
+        let tab_attr = group_attr("TabLine");
+        let sel_attr = group_attr("TabLineSel");
+
+        let inactive_surface = tab_attr.and_then(|a| a.background).map_or(fill_bg, Rgb);
+        let inactive_text = tab_attr.and_then(|a| a.foreground).map_or(default_ink, Rgb);
+
+        let active_surface = sel_attr
+            .and_then(|a| a.background)
+            .map_or_else(|| default_ink.mix(fill_bg, 0.09), Rgb);
+        let active_text = sel_attr.and_then(|a| a.foreground).map_or(default_ink, Rgb);
+
+        let mut substitutions = Vec::new();
+        let inactive =
+            resolve_row_palette(inactive_text, inactive_surface, false, &mut substitutions);
+        let active = resolve_row_palette(active_text, active_surface, true, &mut substitutions);
+
+        Self {
+            fill_bg,
+            border,
+            inactive,
+            active,
+            substitutions,
+        }
+    }
+}
+
+fn resolve_row_palette(
+    theme_fg: Rgb,
+    bg: Rgb,
+    active: bool,
+    substitutions: &mut Vec<ContrastSubstitution>,
+) -> RowPalette {
+    let base = resolve_emphasis(theme_fg, bg, EmphasisLevel::Base, active, substitutions);
+    let distinguishing = resolve_emphasis(
+        theme_fg,
+        bg,
+        EmphasisLevel::Distinguishing,
+        active,
+        substitutions,
+    );
+    let remaining = resolve_emphasis(
+        theme_fg,
+        bg,
+        EmphasisLevel::Remaining,
+        active,
+        substitutions,
+    );
+    RowPalette {
+        background: bg,
+        base,
+        distinguishing,
+        remaining,
+    }
+}
+
+fn resolve_emphasis(
+    theme_fg: Rgb,
+    bg: Rgb,
+    level: EmphasisLevel,
+    active: bool,
+    substitutions: &mut Vec<ContrastSubstitution>,
+) -> Rgb {
+    let required = level.min_contrast();
+    let mut alpha = level.reference_alpha(active);
+    let mut candidate = theme_fg.mix(bg, alpha);
+
+    while candidate.contrast_ratio(bg) < required && alpha < 1.0 {
+        alpha = (alpha + 0.04).min(1.0);
+        candidate = theme_fg.mix(bg, alpha);
+    }
+
+    if candidate.contrast_ratio(bg) >= required {
+        return candidate;
+    }
+
+    // Theme foreground itself cannot meet the floor against bg -> pick high-contrast fallback
+    // for Nina-owned chrome only, preserving descending emphasis and recording the substitution.
+    let achievable_theme_ratio = theme_fg.contrast_ratio(bg);
+    let white = Rgb(0x00ff_ffff);
+    let black = Rgb(0x0000_0000);
+    let pole = if white.contrast_ratio(bg) >= black.contrast_ratio(bg) {
+        white
+    } else {
+        black
+    };
+
+    let mut fb_alpha = level.reference_alpha(active);
+    let mut fallback = pole.mix(bg, fb_alpha);
+    while fallback.contrast_ratio(bg) < required && fb_alpha < 1.0 {
+        fb_alpha = (fb_alpha + 0.04).min(1.0);
+        fallback = pole.mix(bg, fb_alpha);
+    }
+
+    let resolved_ratio = fallback.contrast_ratio(bg);
+    tracing::warn!(
+        level = ?level,
+        active,
+        required_ratio = required,
+        achievable_theme_ratio,
+        resolved_ratio,
+        "substituted contrasting fallback for Nina sidebar chrome"
+    );
+    substitutions.push(ContrastSubstitution {
+        level,
+        active,
+        theme_fg,
+        background: bg,
+        fallback_fg: fallback,
+        required_ratio: required,
+        achievable_theme_ratio,
+        resolved_ratio,
+    });
+
+    fallback
+}
+
+/// One directory or URI-scheme prefix segment inside a [`DisambiguatedLabel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSegment {
+    /// Display text including trailing `/` (or `:` for URI scheme).
+    pub text: String,
+    /// `true` when this segment distinguishes duplicate basenames.
+    pub distinguishing: bool,
+}
+
+/// Formatted sidebar label separating basename from distinguishing/remaining path context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisambiguatedLabel {
+    /// Original unedited display string reported by Neovim (exposed on hover/focus).
+    pub full_name: String,
+    /// Displayed basename (possibly middle-ellipsized preserving extension).
+    pub basename: String,
+    /// Ordered directory or URI-scheme segments (unmarked leading segments may collapse to `…/`).
+    pub segments: Vec<PathSegment>,
+    /// `true` when `full_name` was parsed as a `scheme://...` URI.
+    pub is_uri: bool,
+    /// `true` when basename or directory segments were truncated to fit the column budget.
+    pub truncated: bool,
+}
+
+/// Separates basename from directory, marks nearest distinguishing segments across duplicate
+/// basenames, handles root-level `./` peers and opaque URIs, collapses only unmarked leading
+/// segments to `…/`, and middle-ellipsizes oversized basenames preserving extensions.
+pub fn disambiguate_label(
+    name: &str,
+    all_names: &[String],
+    max_basename_chars: usize,
+    max_dir_chars: usize,
+) -> DisambiguatedLabel {
+    if let Some((scheme, rest)) = parse_uri(name) {
+        let opaque = rest.trim_end_matches('/');
+        let base_raw = if opaque.is_empty() { rest } else { opaque };
+        let (basename, base_truncated) = middle_ellipsize(base_raw, max_basename_chars);
+        return DisambiguatedLabel {
+            full_name: name.to_string(),
+            basename,
+            segments: vec![PathSegment {
+                text: format!("{scheme}:"),
+                distinguishing: false,
+            }],
+            is_uri: true,
+            truncated: base_truncated,
+        };
+    }
+
+    let trimmed = name.trim_end_matches('/');
+    let mut raw_segs: Vec<&str> = trimmed.split('/').collect();
+    let base_raw = raw_segs.pop().unwrap_or("");
+    let mut segs: Vec<String> = raw_segs.into_iter().map(str::to_string).collect();
+    let mut marked = BTreeSet::new();
+
+    // Root-level file sharing a basename with a peer in another directory -> `./` emphasized.
+    if segs.is_empty()
+        && all_names.iter().any(|other| {
+            other != name
+                && parse_uri(other).is_none()
+                && other.trim_end_matches('/').rsplit('/').next() == Some(base_raw)
+        })
+    {
+        segs.push(".".to_string());
+        marked.insert(0usize);
+    }
+
+    for other in all_names {
+        if other == name || parse_uri(other).is_some() {
+            continue;
+        }
+        let mut other_segs: Vec<&str> = other.trim_end_matches('/').split('/').collect();
+        let other_base = other_segs.pop().unwrap_or("");
+        if other_base != base_raw {
+            continue;
+        }
+        let max_depth = segs.len().max(other_segs.len());
+        for depth in 1..=max_depth {
+            let a = segs.len().checked_sub(depth).and_then(|idx| segs.get(idx));
+            let b = other_segs
+                .len()
+                .checked_sub(depth)
+                .and_then(|idx| other_segs.get(idx));
+            if a.map(String::as_str) != b.copied() {
+                if let Some(idx) = segs.len().checked_sub(depth) {
+                    marked.insert(idx);
+                }
+                break;
+            }
+        }
+    }
+
+    let (basename, base_truncated) = middle_ellipsize(base_raw, max_basename_chars);
+
+    let mut parts: Vec<PathSegment> = segs
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| PathSegment {
+            text: format!("{s}/"),
+            distinguishing: marked.contains(&i),
+        })
+        .collect();
+
+    let mut dir_truncated = false;
+    while dir_char_len(&parts) > max_dir_chars {
+        let Some(pos) = parts
+            .iter()
+            .position(|p| !p.distinguishing && p.text != "…/")
+        else {
+            break;
+        };
+        parts[pos] = PathSegment {
+            text: "…/".to_string(),
+            distinguishing: false,
+        };
+        dir_truncated = true;
+        // Collapse consecutive `…/` markers into a single `…/`.
+        let mut deduped: Vec<PathSegment> = Vec::with_capacity(parts.len());
+        for p in parts {
+            if p.text == "…/" && deduped.last().is_some_and(|prev| prev.text == "…/") {
+                continue;
+            }
+            deduped.push(p);
+        }
+        parts = deduped;
+    }
+
+    if dir_char_len(&parts) > max_dir_chars {
+        dir_truncated = true;
+    }
+
+    DisambiguatedLabel {
+        full_name: name.to_string(),
+        basename,
+        segments: parts,
+        is_uri: false,
+        truncated: base_truncated || dir_truncated,
+    }
+}
+
+fn dir_char_len(parts: &[PathSegment]) -> usize {
+    parts.iter().map(|p| p.text.chars().count()).sum()
+}
+
+fn parse_uri(name: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = name.split_once("://")?;
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-' | '_')) {
+        return None;
+    }
+    Some((scheme, rest))
+}
+
+fn middle_ellipsize(name: &str, max_chars: usize) -> (String, bool) {
+    let total_chars = name.chars().count();
+    if total_chars <= max_chars || max_chars < 4 {
+        return (name.to_string(), total_chars > max_chars);
+    }
+
+    // Preserve a short extension (`.rs`, `.lua`, `.toml`, etc., up to 6 chars including dot).
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 && name[dot..].chars().count() <= 6 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    let ext_chars = ext.chars().count();
+    let stem_chars: Vec<char> = stem.chars().collect();
+    if ext_chars + 3 >= max_chars || stem_chars.len() <= 2 {
+        let keep = max_chars.saturating_sub(1);
+        let head = keep.div_ceil(2);
+        let tail = keep / 2;
+        let all: Vec<char> = name.chars().collect();
+        let left: String = all[..head].iter().collect();
+        let right: String = all[all.len().saturating_sub(tail)..].iter().collect();
+        return (format!("{left}…{right}"), true);
+    }
+
+    let avail = max_chars.saturating_sub(ext_chars + 1);
+    let left_len = avail.div_ceil(2).min(stem_chars.len());
+    let right_len = (avail / 2).min(stem_chars.len().saturating_sub(left_len));
+    let left: String = stem_chars[..left_len].iter().collect();
+    let right: String = stem_chars[stem_chars.len() - right_len..].iter().collect();
+    (format!("{left}…{right}{ext}"), true)
+}
+
+/// Interactive target hit inside the sidebar (always handle-keyed, never label-keyed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SidebarTarget {
+    /// Persistent Neovim tabpage handle.
+    Tab(i64),
+    /// Listed Neovim buffer handle.
+    Buffer(i64),
+}
+
+/// Rendered tab card inside [`SidebarLayout`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabCardItem {
+    /// Persistent Neovim tabpage handle used for selection.
+    pub tab: i64,
+    /// Right-aligned 2-digit 1-based tab position (e.g., `" 1"`, `"14"`).
+    pub index_label: String,
+    /// Disambiguated tab label.
+    pub label: DisambiguatedLabel,
+    /// Whether this card is the active tab.
+    pub active: bool,
+    /// Historical layout/content snapshot (`None` when tab has never been visited).
+    pub snapshot: Option<Arc<TabSnapshot>>,
+    /// Unscrolled vertical origin in pixels.
+    pub y: f32,
+    /// Fixed card height in pixels (`TAB_CARD_HEIGHT_PX`).
+    pub height: f32,
+}
+
+/// Rendered buffer row inside [`SidebarLayout`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BufferRowItem {
+    /// Neovim buffer handle used for selection.
+    pub buffer: i64,
+    /// Right-aligned 4-digit buffer number (e.g., `"   1"`, `"  60"`).
+    pub index_label: String,
+    /// Disambiguated buffer label.
+    pub label: DisambiguatedLabel,
+    /// Whether this buffer is the current buffer.
+    pub active: bool,
+    /// Non-blocking modified flag when known (`None` while metadata is pending or unavailable).
+    pub modified: Option<bool>,
+    /// Unscrolled vertical origin in pixels.
+    pub y: f32,
+    /// Fixed row height in pixels (`BUFFER_ROW_HEIGHT_PX`).
+    pub height: f32,
+}
+
+/// Complete fixed-width scrollable sidebar layout derived from a [`PresentedFrame`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SidebarLayout {
+    /// Fixed sidebar width in logical pixels.
+    pub width_px: f32,
+    /// Visible viewport height in logical pixels.
+    pub viewport_height_px: f32,
+    /// Clamped vertical scroll offset in logical pixels.
+    pub scroll_offset_px: f32,
+    /// Total scrollable content height in logical pixels.
+    pub content_height_px: f32,
+    /// Workspace title displayed in the fixed header band.
+    pub title: SmolStr,
+    /// Resolved WCAG-verified sidebar color theme.
+    pub theme: SidebarTheme,
+    /// Fixed-size tab cards in Neovim's reported order.
+    pub tabs: Vec<TabCardItem>,
+    /// Global listed buffer rows in Neovim's reported order.
+    pub buffers: Vec<BufferRowItem>,
+}
+
+impl SidebarLayout {
+    /// Computes the fixed-width sidebar layout from `frame`.
+    ///
+    /// Card and row heights stay fixed regardless of tab or buffer count; overflow scrolls
+    /// vertically rather than shrinking previews.
+    pub fn build(frame: &PresentedFrame, viewport_height_px: f32, scroll_offset_px: f32) -> Self {
+        let theme = SidebarTheme::resolve(frame);
+        let mut all_names: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for b in &frame.tabline.buffers {
+            if seen.insert(b.name.clone()) {
+                all_names.push(b.name.clone());
+            }
+        }
+        for t in &frame.tabline.tabs {
+            if seen.insert(t.name.clone()) {
+                all_names.push(t.name.clone());
+            }
+        }
+
+        let mut y = SIDEBAR_PADDING_PX + TITLE_BAND_HEIGHT_PX;
+        let mut tabs = Vec::with_capacity(frame.tabline.tabs.len());
+        for (idx, entry) in frame.tabline.tabs.iter().enumerate() {
+            let label = disambiguate_label(&entry.name, &all_names, 24, 26);
+            tabs.push(TabCardItem {
+                tab: entry.tab,
+                index_label: format!("{:>2}", idx + 1),
+                label,
+                active: entry.tab == frame.tabline.current_tab,
+                snapshot: frame.tab_snapshots.get(&entry.tab).cloned(),
+                y,
+                height: TAB_CARD_HEIGHT_PX,
+            });
+            y += TAB_CARD_HEIGHT_PX + TAB_CARD_GAP_PX;
+        }
+
+        y += 24.0; // "buffers" section header
+        let mut buffers = Vec::with_capacity(frame.tabline.buffers.len());
+        for entry in &frame.tabline.buffers {
+            let label = disambiguate_label(&entry.name, &all_names, 16, 18);
+            let modified = frame.buffer_metadata.get(&entry.buffer).map(|m| m.modified);
+            buffers.push(BufferRowItem {
+                buffer: entry.buffer,
+                index_label: format!("{:>4}", entry.buffer),
+                label,
+                active: entry.buffer == frame.tabline.current_buffer,
+                modified,
+                y,
+                height: BUFFER_ROW_HEIGHT_PX,
+            });
+            y += BUFFER_ROW_HEIGHT_PX;
+        }
+
+        let content_height_px = y + SIDEBAR_PADDING_PX;
+        let max_scroll = (content_height_px - viewport_height_px).max(0.0);
+        let clamped_scroll = scroll_offset_px.clamp(0.0, max_scroll);
+
+        Self {
+            width_px: SIDEBAR_WIDTH_PX,
+            viewport_height_px,
+            scroll_offset_px: clamped_scroll,
+            content_height_px,
+            title: frame.title.clone(),
+            theme,
+            tabs,
+            buffers,
+        }
+    }
+
+    /// Returns `true` when sidebar content overflows `viewport_height_px` and scrolls.
+    pub fn overflows(&self) -> bool {
+        self.content_height_px > self.viewport_height_px
+    }
+
+    /// Resolves a logical pixel coordinate `(x, y)` inside the sidebar to its handle-keyed target.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<SidebarTarget> {
+        if !(0.0..self.width_px).contains(&x) || !(0.0..self.viewport_height_px).contains(&y) {
+            return None;
+        }
+        let content_y = y + self.scroll_offset_px;
+        for card in &self.tabs {
+            if content_y >= card.y && content_y < card.y + card.height {
+                return Some(SidebarTarget::Tab(card.tab));
+            }
+        }
+        for row in &self.buffers {
+            if content_y >= row.y && content_y < row.y + row.height {
+                return Some(SidebarTarget::Buffer(row.buffer));
+            }
+        }
+        None
+    }
+
+    /// Every selectable sidebar item in visual order (tabs first, then buffers), for keyboard navigation.
+    pub fn items(&self) -> impl Iterator<Item = (SidebarTarget, f32, f32)> + '_ {
+        self.tabs
+            .iter()
+            .map(|c| (SidebarTarget::Tab(c.tab), c.y, c.height))
+            .chain(
+                self.buffers
+                    .iter()
+                    .map(|r| (SidebarTarget::Buffer(r.buffer), r.y, r.height)),
+            )
+    }
+
+    /// Index of `target` in [`Self::items`], or `None` if it is no longer listed.
+    pub fn index_of(&self, target: &SidebarTarget) -> Option<usize> {
+        self.items().position(|(t, _, _)| &t == target)
+    }
+
+    /// Vertical scroll offset that brings the item at `index` fully into view, keeping it clamped.
+    pub fn scroll_to_reveal(&self, index: usize) -> f32 {
+        let Some((_, y, height)) = self.items().nth(index) else {
+            return self.scroll_offset_px;
+        };
+        let max_scroll = (self.content_height_px - self.viewport_height_px).max(0.0);
+        if y < self.scroll_offset_px {
+            y.clamp(0.0, max_scroll)
+        } else if y + height > self.scroll_offset_px + self.viewport_height_px {
+            (y + height - self.viewport_height_px).clamp(0.0, max_scroll)
+        } else {
+            self.scroll_offset_px
+        }
+    }
+
+    /// Rect of the focused item for drawing a keyboard focus ring, in viewport coordinates.
+    pub fn focus_ring(&self, target: &SidebarTarget) -> Option<Rect> {
+        self.items()
+            .find(|(t, _, _)| t == target)
+            .map(|(_, y, height)| {
+                Rect::new(
+                    0.0,
+                    (y - self.scroll_offset_px).max(0.0),
+                    self.width_px,
+                    height.min(self.viewport_height_px),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::config::LaunchMode;
+    use crate::protocol::{
+        BufferEntry, GridLineCell, OptionValue, RedrawEvent, TabEntry, Ui2ProbeStatus,
+    };
+    use crate::state::{AsyncCompletion, CoreEffect, CoreInput, SessionCore, UserAction};
+
+    #[test]
+    fn path_disambiguation_handles_duplicates_root_peer_uris_unicode_and_truncation() {
+        let all = vec![
+            "init.lua".to_string(),
+            "a/deep/nested/alpha/init.lua".to_string(),
+            "a/deep/nested/beta/init.lua".to_string(),
+            "term://~/proj//1234:/bin/nu".to_string(),
+            "src/日本語/とても長いファイル名テスト.rs".to_string(),
+        ];
+
+        // Root-level peer gets `./` emphasized.
+        let root = disambiguate_label("init.lua", &all, 20, 20);
+        assert_eq!(root.basename, "init.lua");
+        assert_eq!(root.segments.len(), 1);
+        assert_eq!(root.segments[0].text, "./");
+        assert!(root.segments[0].distinguishing);
+
+        // Duplicate nested paths emphasize ONLY the nearest differing segment (`alpha/` vs `beta/`)
+        // and collapse only unmarked leading segments to `…/` under tight width.
+        let alpha = disambiguate_label("a/deep/nested/alpha/init.lua", &all, 20, 10);
+        assert_eq!(alpha.basename, "init.lua");
+        assert!(alpha.truncated);
+        assert_eq!(alpha.segments[0].text, "…/");
+        assert!(!alpha.segments[0].distinguishing);
+        assert_eq!(alpha.segments.last().unwrap().text, "alpha/");
+        assert!(alpha.segments.last().unwrap().distinguishing);
+        assert_eq!(alpha.full_name, "a/deep/nested/alpha/init.lua");
+
+        // URI keeps scheme separate and treats the rest as opaque.
+        let uri = disambiguate_label("term://~/proj//1234:/bin/nu", &all, 40, 20);
+        assert!(uri.is_uri);
+        assert_eq!(uri.segments[0].text, "term:");
+        assert_eq!(uri.basename, "~/proj//1234:/bin/nu");
+
+        // Long Unicode basename middle-ellipsizes while preserving `.rs` extension.
+        let unicode_path = "src/日本語/とても長いファイル名テスト.rs";
+        let uni = disambiguate_label(unicode_path, &all, 10, 20);
+        assert!(uni.truncated);
+        assert!(
+            std::path::Path::new(&uni.basename)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs")),
+            "got {}",
+            uni.basename
+        );
+        assert!(uni.basename.contains('…'), "got {}", uni.basename);
+        assert!(uni.basename.chars().count() <= 10, "got {}", uni.basename);
+    }
+
+    #[test]
+    fn sidebar_theme_enforces_wcag_floors_and_records_fallback_substitutions() {
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        // Deliberately low-contrast TabLine (grey on nearly identical grey) -> must substitute!
+        let mut low_contrast = BTreeMap::new();
+        low_contrast.insert("foreground".into(), OptionValue::Int(0x0044_4444));
+        low_contrast.insert("background".into(), OptionValue::Int(0x0040_4040));
+
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::DefaultColorsSet {
+                    fg: 0x00d4_d4d4,
+                    bg: 0x0016_181d,
+                    sp: 0x00ff_0000,
+                },
+                RedrawEvent::HlAttrDefine {
+                    id: 10,
+                    rgb_attr: low_contrast,
+                },
+                RedrawEvent::HlGroupSet {
+                    name: "TabLine".into(),
+                    id: 10,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+
+        let theme = SidebarTheme::resolve(core.presented_frame());
+        assert!(
+            theme
+                .inactive
+                .base
+                .contrast_ratio(theme.inactive.background)
+                >= MIN_CONTRAST_BASE
+        );
+        assert!(
+            theme
+                .inactive
+                .distinguishing
+                .contrast_ratio(theme.inactive.background)
+                >= MIN_CONTRAST_DISTINGUISHING
+        );
+        assert!(
+            theme
+                .inactive
+                .remaining
+                .contrast_ratio(theme.inactive.background)
+                >= MIN_CONTRAST_REMAINING
+        );
+        assert!(
+            !theme.substitutions.is_empty(),
+            "low-contrast theme must expose substitution for inspector"
+        );
+    }
+
+    #[test]
+    fn fourteen_tabs_and_sixty_buffers_keep_fixed_card_geometry_handles_and_snapshots() {
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: crate::protocol::NvimVersion::new(0, 13, 0, false),
+                ui2: Ui2ProbeStatus::Active,
+            },
+        });
+
+        let tabs: Vec<TabEntry> = (1..=14)
+            .map(|i| TabEntry {
+                tab: i * 10,
+                name: format!("dir{i}/init.lua"),
+            })
+            .collect();
+        let buffers: Vec<BufferEntry> = (1..=60)
+            .map(|i| BufferEntry {
+                buffer: i,
+                name: format!("pkg{i}/mod.rs"),
+            })
+            .collect();
+
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 80,
+                    height: 22,
+                },
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 1000,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 80,
+                    height: 22,
+                },
+                RedrawEvent::GridLine {
+                    grid: 2,
+                    row: 0,
+                    col_start: 0,
+                    cells: vec![GridLineCell {
+                        text: "fn".into(),
+                        hl_id: Some(0),
+                        repeat: 1,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::TablineUpdate {
+                    current_tab: 10,
+                    tabs: tabs.clone(),
+                    current_buffer: 1,
+                    buffers: buffers.clone(),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+
+        let layout = SidebarLayout::build(core.presented_frame(), 600.0, 0.0);
+        assert_eq!(layout.tabs.len(), 14);
+        assert_eq!(layout.buffers.len(), 60);
+        assert!(layout.overflows(), "14 tabs + 60 buffers must scroll");
+
+        // Every tab card keeps fixed height (no shrinking!) and right-aligned 2-digit index.
+        assert!(
+            layout
+                .tabs
+                .iter()
+                .all(|t| (t.height - TAB_CARD_HEIGHT_PX).abs() < f32::EPSILON)
+        );
+        assert_eq!(layout.tabs[0].index_label, " 1");
+        assert_eq!(layout.tabs[13].index_label, "14");
+        assert_eq!(layout.buffers[0].index_label, "   1");
+        assert_eq!(layout.buffers[59].index_label, "  60");
+
+        // Visited tab 10 has a frozen snapshot; never-visited tab 20 stays empty (`None`).
+        assert!(layout.tabs[0].snapshot.is_some());
+        assert!(layout.tabs[1].snapshot.is_none());
+
+        // Hit-testing selects by persistent handle, even after renaming tab 10.
+        let hit_tab = layout.hit_test(40.0, layout.tabs[0].y + 10.0);
+        assert_eq!(hit_tab, Some(SidebarTarget::Tab(10)));
+
+        let mut renamed_tabs = tabs;
+        renamed_tabs[0].name = "renamed/other.lua".to_string();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 10,
+                    tabs: renamed_tabs,
+                    current_buffer: 1,
+                    buffers,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let layout2 = SidebarLayout::build(core.presented_frame(), 600.0, 0.0);
+        assert_eq!(
+            layout2.hit_test(40.0, layout2.tabs[0].y + 10.0),
+            Some(SidebarTarget::Tab(10))
+        );
+
+        let eff = core.step(CoreInput::UserAction {
+            action: UserAction::SelectTab { tab: 20 },
+        });
+        assert_eq!(eff, vec![CoreEffect::SetCurrentTabpage { tab: 20 }]);
+    }
+
+    #[test]
+    fn keyboard_sidebar_navigation_is_handle_keyed_wraps_and_never_leaks_keys_to_nvim() {
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: crate::protocol::NvimVersion::new(0, 13, 0, false),
+                ui2: Ui2ProbeStatus::Active,
+            },
+        });
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 10,
+                    tabs: vec![
+                        TabEntry {
+                            tab: 10,
+                            name: "a".into(),
+                        },
+                        TabEntry {
+                            tab: 20,
+                            name: "b".into(),
+                        },
+                    ],
+                    current_buffer: 1,
+                    buffers: vec![
+                        BufferEntry {
+                            buffer: 1,
+                            name: "x.rs".into(),
+                        },
+                        BufferEntry {
+                            buffer: 2,
+                            name: "y.rs".into(),
+                        },
+                        BufferEntry {
+                            buffer: 3,
+                            name: "z.rs".into(),
+                        },
+                    ],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+
+        // Before focus: no sidebar focus in the published frame.
+        assert!(core.presented_frame().sidebar_focus.focused.is_none());
+
+        // Toggle -> first tab focused. Emits no effect (nothing sent to Nvim).
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::SidebarFocusToggle,
+            }),
+            Vec::new()
+        );
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Tab(10))
+        );
+
+        // Down x4: tab20 -> buf1 -> buf2 -> buf3; Activate on buffer 3 emits SetCurrentBuf by handle.
+        for _ in 0..4 {
+            core.step(CoreInput::UserAction {
+                action: UserAction::SidebarMove { delta: 1 },
+            });
+        }
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Buffer(3))
+        );
+        let eff = core.step(CoreInput::UserAction {
+            action: UserAction::SidebarActivate,
+        });
+        assert_eq!(eff, vec![CoreEffect::SetCurrentBuf { buffer: 3 }]);
+
+        // Down once more wraps around to the first tab (fully reachable without a mouse).
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarMove { delta: 1 },
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Tab(10))
+        );
+
+        // Home/End jump to the first/last item from anywhere.
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarJump { to_first: false },
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Buffer(3))
+        );
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarJump { to_first: true },
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Tab(10))
+        );
+
+        // A focused handle that vanished from the tabline activates nothing (no wrong selection).
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarMove { delta: 1 },
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Tab(20))
+        );
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 10,
+                    tabs: vec![TabEntry {
+                        tab: 10,
+                        name: "a".into(),
+                    }],
+                    current_buffer: 1,
+                    buffers: vec![BufferEntry {
+                        buffer: 1,
+                        name: "x.rs".into(),
+                    }],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::SidebarActivate,
+            }),
+            Vec::new(),
+            "stale focus must not select a different object"
+        );
+
+        // Toggle again -> released, keys flow back to Nvim.
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarFocusToggle,
+        });
+        assert!(core.presented_frame().sidebar_focus.focused.is_none());
+        let eff = core.step(CoreInput::UserAction {
+            action: UserAction::KeyInput { keys: "j".into() },
+        });
+        assert_eq!(eff, vec![CoreEffect::SendInput { keys: "j".into() }]);
+    }
+}

@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MISE_YES: 1
+
+jobs:
+  rust:
+    name: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          cache_key_prefix: mise-rust-mbx-v1
+      # GPUI links against system libraries on Linux; `nina-gpui` is a workspace member,
+      # so lint and test need them too, not only `mise run gui`.
+      - name: Install Linux build dependencies for GPUI
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libssl-dev
+      - name: Install pinned Neovim 0.13.0 for live session tests
+        run: |
+          curl -fsSL https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz -o /tmp/nvim.tar.gz
+          echo "c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0  /tmp/nvim.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/nvim.tar.gz -C /opt
+          sudo ln -sf /opt/nvim-linux-x86_64/bin/nvim /usr/local/bin/nvim
+          nvim --version | head -n 1
+      # dictator ships no linux-arm64 release asset, so mise cannot lock it across platforms
+      # and its cargo backend would compile a linter on every cache miss; fetch the pinned binary.
+      - name: Install pinned dictator 0.28.3 for line-length lint
+        run: |
+          curl -fsSL -o /tmp/dictator.tar.gz https://github.com/seuros/dictator/releases/download/dictator-v0.28.3/dictator-v0.28.3-x86_64-unknown-linux-gnu.tar.gz
+          echo "b7b76853d82328df08742995b1c4a1e9d47e553e3b53cbe5581952b42fdede59  /tmp/dictator.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/dictator.tar.gz -C /usr/local/bin dictator
+          dictator --version
+      - name: Verify Cargo runs through mise's mbx wrapper
+        run: |
+          mise exec -- sh -c 'command -v cargo; command -v mbx'
+          mise exec -- cargo --version
+      - name: Lint (format, clippy, dictator, taplo, rustdoc)
+        run: mise run lint
+      # The nushell lane runs the Nu suites, which need full git history; this lane runs the Rust tests.
+      - name: Test (Rust)
+        run: mise run test:rust
+      - name: Dependency hygiene
+        run: mise run deps
+      - name: mbx cache report
+        if: always()
+        run: mise exec -- mbx stats
+
+  nushell:
+    name: nushell
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          install_args: nushell
+          cache_key_prefix: mise-nushell-v1
+      - name: Install librsvg for brand kit
+        run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+      - run: mise run test:replay
+      - run: mise run test:record
+      - run: mise run test:preview
+      - run: mise run test:brand
+      - run: mise run replay
