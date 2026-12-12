@@ -34,6 +34,14 @@ jobs:
           sudo tar -xzf /tmp/nvim.tar.gz -C /opt
           sudo ln -sf /opt/nvim-linux-x86_64/bin/nvim /usr/local/bin/nvim
           nvim --version | head -n 1
+      # dictator ships no linux-arm64 release asset, so mise cannot lock it across platforms
+      # and its cargo backend would compile a linter on every cache miss; fetch the pinned binary.
+      - name: Install pinned dictator 0.28.3 for line-length lint
+        run: |
+          curl -fsSL -o /tmp/dictator.tar.gz https://github.com/seuros/dictator/releases/download/dictator-v0.28.3/dictator-v0.28.3-x86_64-unknown-linux-gnu.tar.gz
+          echo "b7b76853d82328df08742995b1c4a1e9d47e553e3b53cbe5581952b42fdede59  /tmp/dictator.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/dictator.tar.gz -C /usr/local/bin dictator
+          dictator --version
       - name: Verify Cargo runs through mise's mbx wrapper
         run: |
           mise exec -- sh -c 'command -v cargo; command -v mbx'
