@@ -43,6 +43,34 @@ pub struct EffectiveFont {
     pub italic: bool,
     /// `true` when every value is a Nina built-in default rather than reported by Neovim.
     pub from_defaults: bool,
+    /// Every `'guifont'` family in the user's order. `family` is the first one; a host that can
+    /// probe installed fonts picks the first available candidate with [`pick_available_family`].
+    #[serde(default)]
+    pub candidates: Vec<String>,
+}
+
+/// Picks the first `'guifont'` candidate the host reports as loadable. Returns `None` when
+/// none is, so the caller falls back to its own default instead of handing the grid to an
+/// arbitrary platform fallback.
+///
+/// # Examples
+/// ```
+/// use nina_core::font::pick_available_family;
+///
+/// let installed = ["DejaVu Sans Mono".to_string()];
+/// let picked = pick_available_family(&["Source Code Pro", "DejaVu Sans Mono"], |name| {
+///     installed.iter().any(|f| f == name)
+/// });
+/// assert_eq!(picked, Some("DejaVu Sans Mono"));
+/// ```
+pub fn pick_available_family<'a>(
+    candidates: &[&'a str],
+    is_available: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    candidates
+        .iter()
+        .copied()
+        .find(|family| is_available(family))
 }
 
 /// Parses a `'guifont'` option string into ordered candidates.
@@ -122,11 +150,9 @@ pub fn resolve_effective_font(
     scale_factor_milli: u32,
 ) -> EffectiveFont {
     let scale = scale_factor_milli as f32 / 1000.0;
-    let first = guifont
-        .map(parse_guifont)
-        .unwrap_or_default()
-        .into_iter()
-        .next();
+    let parsed = guifont.map(parse_guifont).unwrap_or_default();
+    let candidates: Vec<String> = parsed.iter().map(|c| c.family.clone()).collect();
+    let first = parsed.into_iter().next();
     let linespace_px = linespace
         .filter(|l| *l >= 0)
         .map_or(0.0, |l| l as f32 * scale);
@@ -141,6 +167,7 @@ pub fn resolve_effective_font(
             bold: candidate.bold,
             italic: candidate.italic,
             from_defaults: false,
+            candidates,
         },
         None => EffectiveFont {
             family: DEFAULT_FONT_FAMILY.to_string(),
@@ -149,6 +176,7 @@ pub fn resolve_effective_font(
             bold: false,
             italic: false,
             from_defaults: true,
+            candidates,
         },
     }
 }
@@ -198,5 +226,24 @@ mod tests {
 
         let neg = resolve_effective_font(None, Some(-2), 1000);
         assert_eq!(neg.linespace_px, 0.0, "negative linespace is clamped to 0");
+
+        // Every candidate survives in order, so a host can skip families that are not installed.
+        let list = resolve_effective_font(Some("Source Code Pro,DejaVu Sans Mono:h9"), None, 1000);
+        assert_eq!(list.family, "Source Code Pro");
+        assert_eq!(list.candidates, ["Source Code Pro", "DejaVu Sans Mono"]);
+        let picked = pick_available_family(
+            &list
+                .candidates
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            |name| name.eq_ignore_ascii_case("dejavu sans mono"),
+        );
+        assert_eq!(picked, Some("DejaVu Sans Mono"));
+        assert_eq!(
+            pick_available_family(&["Source Code Pro"], |_| false),
+            None,
+            "nothing installed means the host must use its own default"
+        );
     }
 }
