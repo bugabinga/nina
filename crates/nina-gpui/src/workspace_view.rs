@@ -686,7 +686,11 @@ impl NinaWorkspaceView {
     /// A change updates the font, size, and linespace exactly once and marks the frame as a
     /// font-driven resize so layout changes without animation. The glyph cache is keyed on
     /// `(family, bold, italic, size)`, so no explicit invalidation is needed.
-    fn apply_nvim_font(&mut self, frame: &PresentedFrame, scale_factor: f32) {
+    ///
+    /// GPUI `Pixels` are logical pixels and apply the display scale themselves, so the font is
+    /// resolved at scale `1000`; pre-scaling here would double it on `HiDPI` displays and change
+    /// the logical size whenever the window moves between displays.
+    fn apply_nvim_font(&mut self, frame: &PresentedFrame) {
         let guifont = frame
             .options
             .get("guifont")
@@ -697,14 +701,8 @@ impl NinaWorkspaceView {
             .get("linespace")
             .and_then(OptionValue::as_int)
             .filter(|v| *v >= 0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "GPUI scale is a small positive f32"
-        )]
-        let scale_milli = (scale_factor.max(0.1) * 1000.0) as u32;
         let effective =
-            nina_core::font::resolve_effective_font(Some(guifont), linespace, scale_milli);
+            nina_core::font::resolve_effective_font(Some(guifont), linespace, LOGICAL_SCALE_MILLI);
         let changed = effective.family != self.font_family.as_ref()
             || (effective.size_px - self.font_size_px).abs() > f32::EPSILON
             || (effective.linespace_px - self.linespace_px).abs() > f32::EPSILON;
@@ -733,7 +731,7 @@ impl Focusable for NinaWorkspaceView {
 impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let frame = self.session.presented_frame_arc();
-        self.apply_nvim_font(&frame, window.scale_factor());
+        self.apply_nvim_font(&frame);
         let metrics = measure_cell_metrics(
             window,
             &self.font_family,
@@ -1520,6 +1518,9 @@ fn format_modifiers(m: gpui::Modifiers) -> String {
     }
     out
 }
+
+/// Font resolution scale for logical pixels: GPUI applies the display scale itself.
+const LOGICAL_SCALE_MILLI: u32 = 1000;
 
 /// Which surface a wheel event belongs to, decided inside the scene borrow and applied after.
 enum ScrollOutcome {

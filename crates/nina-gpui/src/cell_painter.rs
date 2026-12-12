@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    App, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point, ShapedLine,
-    SharedString, Size, TextRun, Window, fill, point, px, size,
+    App, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, PathBuilder, Pixels, Point,
+    ShapedLine, SharedString, Size, TextRun, Window, fill, point, px, size,
 };
 use nina_core::presentation::scene::{CellMetrics, Rect};
 use nina_core::presentation::sidebar::Rgb;
@@ -316,6 +316,16 @@ pub fn paint_grid_row(
                 rgb_to_hsla(bg_rgb, alpha),
             ));
         }
+        paint_cell_decorations(
+            window,
+            attr,
+            cell_x,
+            row_origin_y,
+            span_w,
+            fg_rgb,
+            metrics,
+            alpha,
+        );
 
         if cell.text == " " {
             continue;
@@ -467,6 +477,91 @@ pub fn paint_grid(
             );
         }
     });
+}
+
+/// Thickness of a cell decoration relative to the line height (at least 1 logical pixel).
+fn decoration_thickness(metrics: CellMetrics) -> f32 {
+    (metrics.line_height / 12.0).clamp(1.0, 2.0)
+}
+
+/// Paints a highlight's `underline`, `undercurl` and `strikethrough` decorations for one cell
+/// span, in `special` when the highlight sets it and otherwise in the cell's ink.
+///
+/// Runs before the glyphs, across space cells too, so a spelling error or diagnostic that a
+/// theme expresses only through a decoration is still visible. The undercurl is a real wave
+/// with two arcs per cell, drawn through a stroked path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "immediate-mode cell painter passing explicit geometry and theme without global state"
+)]
+fn paint_cell_decorations(
+    window: &mut Window,
+    attr: Option<&HlAttr>,
+    cell_x: f32,
+    row_origin_y: f32,
+    span_w: f32,
+    ink: Rgb,
+    metrics: CellMetrics,
+    alpha: f32,
+) {
+    let Some(attr) = attr else {
+        return;
+    };
+    if !(attr.underline || attr.undercurl || attr.strikethrough) {
+        return;
+    }
+    let color = rgb_to_hsla(attr.special.map_or(ink, Rgb), alpha);
+    let thickness = decoration_thickness(metrics);
+    if attr.underline {
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(
+                    px(cell_x),
+                    px(row_origin_y + metrics.line_height - thickness),
+                ),
+                size: size(px(span_w + 0.5), px(thickness)),
+            },
+            color,
+        ));
+    }
+    if attr.strikethrough {
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(
+                    px(cell_x),
+                    px(row_origin_y + metrics.line_height * 0.5 - thickness * 0.5),
+                ),
+                size: size(px(span_w + 0.5), px(thickness)),
+            },
+            color,
+        ));
+    }
+    if attr.undercurl {
+        let amplitude = (metrics.line_height / 14.0).max(1.0);
+        let rest_y = row_origin_y + metrics.line_height - thickness - amplitude * 0.5;
+        let step = metrics.cell_width * 0.5;
+        let mut path = PathBuilder::stroke(px(thickness));
+        path.move_to(point(px(cell_x), px(rest_y)));
+        let end = cell_x + span_w;
+        let mut x = cell_x;
+        let mut up = true;
+        while x + step <= end + 0.01 {
+            let control = point(
+                px(x + step * 0.5),
+                px(if up {
+                    rest_y - amplitude
+                } else {
+                    rest_y + amplitude
+                }),
+            );
+            path.curve_to(point(px(x + step), px(rest_y)), control);
+            x += step;
+            up = !up;
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    }
 }
 
 fn resolve_cell_colors(

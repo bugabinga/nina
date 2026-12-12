@@ -109,6 +109,9 @@ pub fn parse_guifont(raw: &str) -> Vec<GuifontCandidate> {
 /// the CSS reference of 96 dpi / 72 pt: `px = pt × 4/3 × scale`. Negative `'linespace'`
 /// is clamped to `0`. An empty or unparseable `'guifont'` yields built-in defaults with
 /// `from_defaults = true`.
+///
+/// The result is in device pixels only when the caller scales; a logical-pixel UI such as GPUI,
+/// whose `Pixels` apply the display scale themselves, passes `1000`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "scale and linespace are small values expressed in f32 layout coordinates"
