@@ -1433,6 +1433,104 @@ mod tests {
     }
 
     #[test]
+    fn chrome_keeps_handle_identity_through_rename_and_rejects_vanished_targets() {
+        use crate::accessibility::{Announcements, Id, tree};
+        use crate::protocol::{BufferEntry, TabEntry};
+        use crate::state::{CoreEffect, UserAction};
+        let mut core = active_core();
+        let mut memory = PresentationMemory::new();
+        let mut announcements = Announcements::default();
+        let mut project = |frame: &PresentedFrame| {
+            tree(
+                frame,
+                &PresentationScene::build(frame, &mut memory, default_params()),
+                None,
+            )
+        };
+        let listed = |name: &str| RedrawEvent::TablineUpdate {
+            current_tab: 42,
+            tabs: vec![TabEntry {
+                tab: 42,
+                name: name.into(),
+            }],
+            current_buffer: 7,
+            buffers: vec![BufferEntry {
+                buffer: 7,
+                name: name.into(),
+            }],
+        };
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                listed("first"),
+                RedrawEvent::GridResize {
+                    grid: 10,
+                    width: 20,
+                    height: 3,
+                },
+                RedrawEvent::WinExternalPos {
+                    grid: 10,
+                    win: 1001,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 10,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarFocusToggle,
+        });
+        let first = project(core.presented_frame());
+        assert_eq!(first.children[0].active, Some(Id::Tab(42)));
+        let win = core.presented_frame().active_external_window().unwrap();
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::CloseExternalWindow { win }
+            }),
+            [CoreEffect::CloseWindow { win: 1001 }]
+        );
+        core.step(CoreInput::RedrawBatch {
+            events: vec![listed("second"), RedrawEvent::Flush],
+        });
+        let renamed = project(core.presented_frame());
+        for (i, key) in [Id::Tab(42), Id::Buffer(7)].into_iter().enumerate() {
+            let before = &first.children[i].children[0];
+            let after = &renamed.children[i].children[0];
+            assert_eq!(before.id, key);
+            assert_eq!(after.id, key);
+            assert_eq!(before.name, "first");
+            assert_eq!(after.name, "second");
+        }
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 0,
+                    tabs: vec![],
+                    current_buffer: 0,
+                    buffers: vec![],
+                },
+                RedrawEvent::WinClose { grid: 10 },
+                RedrawEvent::Flush,
+            ],
+        });
+        let closed = project(core.presented_frame());
+        assert_eq!(closed.children[0].children, Vec::new());
+        assert_eq!(closed.children[1].children, Vec::new());
+        assert_eq!(
+            announcements.update(core.presented_frame(), &closed, false),
+            ["Focused item closed. Nothing activated."]
+        );
+        for action in [
+            UserAction::SidebarActivate,
+            UserAction::CloseExternalWindow { win },
+        ] {
+            assert_eq!(core.step(CoreInput::UserAction { action }), Vec::new());
+        }
+    }
+
+    #[test]
     fn spoken_changes_are_coalesced_across_surfaces_and_silent_while_busy() {
         use crate::accessibility::{Announcements, Id, tree};
         let mut core = active_core();

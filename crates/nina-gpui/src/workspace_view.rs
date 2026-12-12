@@ -424,6 +424,16 @@ impl NinaWorkspaceView {
                 });
                 true
             }
+            // Only Nina chrome owns this chord. Never intercept editor Ctrl+W.
+            "w" if mods.control && !mods.alt && !mods.shift && !mods.platform => {
+                if !event.is_held
+                    && let Some(win) = self.session.presented_frame().active_external_window()
+                {
+                    self.session
+                        .send_user_action(UserAction::CloseExternalWindow { win });
+                }
+                true
+            }
             "enter" => {
                 self.session.send_user_action(UserAction::SidebarActivate);
                 true

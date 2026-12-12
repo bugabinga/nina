@@ -618,6 +618,11 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    /// External window under the editor cursor, if still presented.
+    pub fn active_external_window(&self) -> Option<i64> {
+        self.external_windows.get(&self.cursor?.grid).copied()
+    }
+
     /// Looks up a cell's text in `grid` at `(row, col)`.
     pub fn cell_text(&self, grid: u64, row: u32, col: u32) -> Option<&str> {
         self.grids
@@ -2146,7 +2151,13 @@ impl SessionCore {
                 }
             }
             UserAction::CloseExternalWindow { win } => {
-                if self.lifecycle.accepts_input() {
+                if self.lifecycle.accepts_input()
+                    && self
+                        .presented
+                        .external_windows
+                        .values()
+                        .any(|&handle| handle == win)
+                {
                     tracing::debug!(win, "closing external window");
                     effects.push(CoreEffect::CloseWindow { win });
                 }
