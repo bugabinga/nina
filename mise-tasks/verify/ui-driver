@@ -1,6 +1,8 @@
 #!/usr/bin/env -S uv run --no-project --script
 # MISE description="Exercise the local UI driver against Nina on an isolated Linux accessibility bus"
 # USAGE flag "--screenshots" help="Keep four Weston PNGs in a new private temporary directory"
+# USAGE flag "--inspector" help="Check the separate developer inspector window"
+# USAGE flag "--high-contrast" help="Verify the explicit palette override"
 # /// script
 # requires-python = ">=3.11"
 # dependencies = []
@@ -32,7 +34,7 @@ def stop(process):
             process.wait()
 
 
-def verify(pid, capture):
+def verify(pid, capture, inspector, high_contrast):
     def drive(*args, reject=None):
         run = sp.run(
             ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
@@ -67,6 +69,10 @@ def verify(pid, capture):
             raise RuntimeError(f"expected one selected {role}")
 
     selected("tab", "beta.txt")
+    if inspector:
+        drive("wait", "--role", "window", "--name", "Nina · Frame lab")
+    else:
+        drive("tree", "--name", "Frame lab", reject="no matching node")
     drive("act", "activate", "--role", "tab", reject="ambiguous selector")
     drive(
         "act",
@@ -88,7 +94,10 @@ def verify(pid, capture):
     (cursor,) = [
         n for n in tree if n["role"] == "label" and n["name"] == "Row 1, column 1"
     ]
-    active = any(n["role"] == "window" and "active" in n["states"] for n in tree)
+    active = any(
+        n["role"] == "window" and n["name"] == "Nina" and "active" in n["states"]
+        for n in tree
+    )
     if ("focused" in cursor["states"]) != active:
         raise RuntimeError("cursor focus disagrees with desktop window activation")
     content = drive("text", "--role", "entry", "--name", "alpha.txt")["text"]
@@ -116,6 +125,8 @@ def verify(pid, capture):
             },
         ),
     ]:
+        if high_contrast:
+            expected.update({"fg-color": "0,255,255", "bg-color": "0,32,80"})
         run = drive(
             "styles", "--role", "entry", "--name", "alpha.txt", "--offset", str(offset)
         )
@@ -124,13 +135,36 @@ def verify(pid, capture):
             offset + 1,
         ) or not expected.items() <= run["attributes"].items():
             raise RuntimeError(f"wrong native style at {offset}: {run}")
+    if inspector:
+        palette = (
+            "High contrast · override"
+            if high_contrast
+            else "Editor palette · no override"
+        )
+        drive("wait", "--role", "label", "--name", palette)
+        drive("act", "activate", "--role", "button", "--name", "Next style")
+        drive("wait", "--role", "label", "--name", "Bold · Italic")
+        labels = [n["name"] for n in drive("tree", "--role", "label")]
+        shown = "#00FFFF / #002050" if high_contrast else "#12AB34 / #122334"
+        for prefix in ("Requested   #12AB34 / #122334", f"Displayed   {shown}"):
+            if not any(name.startswith(prefix) for name in labels):
+                raise RuntimeError(f"inspector missing {prefix}")
+        if drive("text", "--role", "entry", "--name", "alpha.txt")["text"] != content:
+            raise RuntimeError("inspection changed the editor rows")
     capture("02-tab-activated")
     drive("act", "activate", "--role", "item", "--name", "beta.txt")
     selected("item", "beta.txt")
     content = drive("text", "--role", "entry", "--name", "beta.txt")["text"]
     if content.splitlines()[0].rstrip() != "Beta":
         raise RuntimeError("buffer switch left stale accessible text")
+    if inspector:
+        drive("wait", "--role", "label", "--name", "Regular")
     capture("03-buffer-activated")
+    if inspector:
+        drive("act", "activate", "--role", "button", "--name", "Close inspector")
+        drive("tree", "--name", "Frame lab", reject="no matching node")
+        if drive("text", "--role", "entry", "--name", "beta.txt")["text"] != content:
+            raise RuntimeError("closing inspector changed the editor rows")
 
     # Both tabs now show the same buffer. A name alone cannot identify either.
     tabs = drive("tree", "--role", "tab", "--name", "beta.txt")
@@ -143,7 +177,7 @@ def verify(pid, capture):
     selected("tab", "beta.txt", target)
     capture("04-same-name-tab")
     print(
-        "AT-SPI: verified target guards, tab and buffer activation, cursor and visible text."
+        "AT-SPI: verified target guards, tab and buffer activation, cursor, visible text and style runs."
     )
 
 
@@ -159,6 +193,8 @@ def main():
     )
     if not registry or not shutil.which("weston"):
         raise SystemExit("Install Weston and AT-SPI2 before running this desktop test.")
+    inspector = os.environ.get("usage_inspector") == "true"
+    high_contrast = os.environ.get("usage_high_contrast") == "true"
     screenshots = os.environ.get("usage_screenshots") == "true"
     if screenshots and not shutil.which("weston-screenshooter"):
         raise SystemExit("--screenshots requires weston-screenshooter")
@@ -236,9 +272,10 @@ def main():
             "headless",
             "--fake-seat",
             *(["--debug"] if screenshots else []),
-            "--shell=kiosk",
-            "--width=1200",
-            "--height=760",
+            # Kiosk hides the workspace under a second window, suppressing paint.
+            "--shell=desktop" if inspector else "--shell=kiosk",
+            "--width=1920" if inspector else "--width=1200",
+            "--height=1080" if inspector else "--height=760",
             "--renderer=gl",
             "-S",
             "probe",
@@ -267,6 +304,10 @@ def main():
   vim.cmd('tabnew beta.txt')
 end})
 """)
+        if inspector:
+            env["NINA_DEV"] = "1"
+        if high_contrast:
+            env["NINA_HIGH_CONTRAST"] = "1"
         app = start(
             ROOT / "target/debug/nina-gpui",
             "--nvim-arg=--clean",
@@ -287,7 +328,7 @@ end})
             (png,) = work.glob("wayland-screenshot*.png")
             png.rename(output / f"{stage}.png")
 
-        verify(app.pid, capture)
+        verify(app.pid, capture, inspector, high_contrast)
 
 
 if __name__ == "__main__":

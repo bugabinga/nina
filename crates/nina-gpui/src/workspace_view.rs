@@ -33,6 +33,7 @@ use crate::cell_painter::{
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
 pub struct NinaWorkspaceView {
     session: LiveSession,
+    inspector: Option<WeakEntity<crate::inspector::Inspector>>,
     announcements: nina_core::accessibility::Announcements,
     memory: PresentationMemory,
     glyph_cache: Rc<RefCell<GlyphCache>>,
@@ -61,6 +62,12 @@ pub struct NinaWorkspaceView {
 }
 
 impl NinaWorkspaceView {
+    /// Opens a detached developer window observing only painted workspace frames.
+    /// Call only for an explicitly opted-in development session.
+    pub fn open_inspector(&mut self, cx: &mut Context<'_, Self>) {
+        self.inspector = Some(crate::inspector::open(cx));
+    }
+
     /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session with event-driven
     /// RPC wakeup (zero polling timers) and a deadline-driven wakeup for deferred `ui2` probes.
     ///
@@ -127,6 +134,7 @@ impl NinaWorkspaceView {
 
         let mut view = Self {
             session,
+            inspector: None,
             announcements: nina_core::accessibility::Announcements::default(),
             memory: PresentationMemory::new(),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
@@ -849,6 +857,7 @@ impl Render for NinaWorkspaceView {
         let font_size_px = self.font_size_px;
         let glyph_cache = Rc::clone(&self.glyph_cache);
         let scene_ref = Rc::clone(&self.scene);
+        let inspector = self.inspector.clone();
         let input_focus = self.focus_handle.clone();
         let input_view = cx.entity().downgrade();
 
@@ -947,6 +956,16 @@ impl Render for NinaWorkspaceView {
                                 &font_family,
                                 font_size_px,
                             );
+                            if let Some(inspector) = &inspector {
+                                crate::inspector::publish(
+                                    inspector,
+                                    &frame,
+                                    scene,
+                                    &font_family,
+                                    font_size_px,
+                                    cx,
+                                );
+                            }
                         }
                     },
                 )

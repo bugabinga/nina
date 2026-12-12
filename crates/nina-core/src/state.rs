@@ -530,11 +530,23 @@ pub struct SidebarFocus {
     pub focused: Option<SidebarTarget>,
 }
 
+/// Original highlight definitions retained when a presentation override replaces them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcePalette {
+    /// Editor defaults (foreground, background, special) when reported.
+    pub defaults: Option<(u32, u32, u32)>,
+    /// Unmodified definitions from this flush, never a later pending palette.
+    pub attrs: Arc<BTreeMap<u64, HlAttr>>,
+}
+
 /// Atomic presented frame published on `RedrawEvent::Flush` (and disconnect/refusal transitions).
 ///
 /// Unflushed redraw updates remain in pending workspace state and never leak here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresentedFrame {
+    /// Original palette when overridden; otherwise the frame colors are already original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_palette: Option<SourcePalette>,
     /// True when Nina substituted the high-contrast palette at publication.
     #[serde(default)]
     pub high_contrast: bool,
@@ -1267,6 +1279,7 @@ impl SessionCore {
         let pending = PendingWorkspace::new();
         let buffer_metadata = Arc::new(BTreeMap::new());
         let presented = Arc::new(PresentedFrame {
+            source_palette: None,
             high_contrast: false,
             flush_index: 0,
             grids: Arc::clone(&pending.grids),
@@ -1965,6 +1978,10 @@ impl SessionCore {
                     )
                 };
                 let next_frame = Arc::new(PresentedFrame {
+                    source_palette: high_contrast.then(|| SourcePalette {
+                        defaults: self.pending.default_colors,
+                        attrs: Arc::clone(&self.pending.hl_attrs),
+                    }),
                     high_contrast,
                     flush_index: next_flush,
                     grids: Arc::clone(&self.pending.grids),

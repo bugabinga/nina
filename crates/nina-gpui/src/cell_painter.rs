@@ -589,7 +589,7 @@ fn paint_cell_decorations(
     }
 }
 
-fn resolve_cell_colors(
+pub(crate) fn resolve_cell_colors(
     attr: Option<&HlAttr>,
     default_ink: Rgb,
     default_canvas: Rgb,

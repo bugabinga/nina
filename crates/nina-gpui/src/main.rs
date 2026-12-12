@@ -104,6 +104,7 @@ fn main() -> ExitCode {
                 session.set_high_contrast(true);
             }
 
+            let dev = env_map.get("NINA_DEV").is_some_and(|s| s == "1");
             gpui_platform::application()
                 .with_quit_mode(QuitMode::LastWindowClosed)
                 .run(move |cx| {
@@ -120,7 +121,12 @@ fn main() -> ExitCode {
                         },
                         move |window, cx| {
                             cx.new(move |cx| {
-                                NinaWorkspaceView::new(session, capture_path, window, cx)
+                                let mut view =
+                                    NinaWorkspaceView::new(session, capture_path, window, cx);
+                                if dev {
+                                    view.open_inspector(cx);
+                                }
+                                view
                             })
                         },
                     );

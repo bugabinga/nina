@@ -7,4 +7,5 @@
 
 mod accessibility;
 pub mod cell_painter;
+mod inspector;
 pub mod workspace_view;
