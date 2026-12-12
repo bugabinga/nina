@@ -2,6 +2,38 @@
 
 All build, test, lint, and launch commands go through `mise` (`mise tasks`).
 
+== Choose the cheapest tool first
+
+[cols="2,3",options="header"]
+|===
+|Question
+|Tool
+
+|Does it fail a test, lint, or gate?
+|`mise run check` (scoped to touched paths).
+
+|What happened at runtime (lifecycle, clicks, RPC, refusal, disconnect)?
+|`--log` with `nina=debug,nina_core=debug` (next section). Read logs before anything heavier.
+
+|Is the bug deterministic given the same inputs?
+|Capture with `--capture`, then `nina replay <capture> --check-rebatch`; promote to an `Expectation` test once understood.
+
+|Is it slow or allocating in the core (`nina-core`)?
+|`mise run bench` (release, latency + exact alloc counts). Compare against the previous run before changing code.
+
+|Is it slow in the live GUI (frame pacing, GPU, layout)?
+|`mise run profile:tracy --bin nina-gpui` (unified Nina + GPUI + wgpu timeline), then `profile:cpu` for a flame graph.
+
+|Is memory growing or RSS too high?
+|`mise run profile:heap --mode dhat` for exact call sites, `--mode jemalloc` for low-overhead sampling on longer runs.
+
+|Suspect a syscall or `io_uring` regression?
+|`mise run profile:syscalls --bin nina -- --version` and compare `io_uring_enter` vs `write`/`read` counts.
+
+|Native crash, hang, deadlock, or GPU/wgpu panic?
+|`mise run debug:gdb --bin nina-gpui` (last resort, only after logs and replay are exhausted).
+|===
+
 == Capture debug logs through mise
 
 CLI session (NDJSON to a temp file, leaving stdout clean):
@@ -97,3 +129,16 @@ Interactive debugger (`rust-gdb`):
 ----
 mise run debug:gdb --bin nina-gpui
 ----
+
+== Profiling workflow
+
+. Record a baseline before changing code (`mise run bench`, or `profile:cpu -o /tmp/before.data`).
+. Change one thing; rerun the same command on the same machine; compare numbers, not impressions.
+. State what was measured (hardware, profile, features, workload) and what was not.
+. Delete disposable profiles (`/tmp/nina-perf-*.data`, `/tmp/nina-heap/`) once the decision is made.
+
+== Costs and caching
+
+Each profiling feature (`profiling-tracy`, `jemalloc-prof`, `dhat-heap`) is a separate cache key: the first build of each feature combination is cold and recompiles the crate graph under `[profile.profiling]`.
+Prefer one feature per investigation instead of cycling through all of them.
+Tracy is not in the mise registry; it comes from the system `tracy` package (`tracy-profiler` GUI, `tracy-capture` headless).
