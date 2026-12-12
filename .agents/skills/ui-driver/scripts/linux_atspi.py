@@ -69,7 +69,7 @@ def call(bus, ref, interface, method, signature=None, *args):
     )
     if reply.header.message_type == MessageType.error:
         raise RuntimeError(f"AT-SPI request failed: {interface}.{method}")
-    return reply.body[0]
+    return reply.body[0] if len(reply.body) == 1 else reply.body
 
 
 class Driver:
@@ -111,6 +111,14 @@ class Driver:
             if not owner or owner in self.owners
         ]
 
+    def styles(self, obj, offset):
+        attributes, start, end = self.call(
+            obj, ATSPI + "Text", "GetAttributeRun", "ib", offset, True
+        )
+        if not start <= offset < end:
+            raise RuntimeError("offset outside returned attribute run")
+        return {"start": start, "end": end, "attributes": attributes}
+
     def describe(self, obj):
         get = partial(self.call, obj, ATSPI + "Accessible")
         role_id = get("GetRole")
@@ -145,4 +153,11 @@ class Driver:
         read = None
         if role != "password" and ATSPI + "Text" in interfaces:
             read = partial(self.call, obj, ATSPI + "Text", "GetText", "ii", 0, -1)
-        return Element(role, name, states, actions, read)
+        return Element(
+            role,
+            name,
+            states,
+            actions,
+            read,
+            partial(self.styles, obj) if read else None,
+        )

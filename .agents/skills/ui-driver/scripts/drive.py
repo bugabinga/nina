@@ -73,6 +73,12 @@ def execute(driver, args):
                         "native action rejected; inspect again before retrying"
                     )
                 return {"dispatched": args.action, "verified": False, "before": result}
+            if args.command == "styles":
+                if node.styles is None:
+                    raise RuntimeError(
+                        "native text attributes unavailable or protected"
+                    )
+                return node.styles(args.offset)
             if args.command == "text":
                 if node.read is None:
                     raise RuntimeError("text unavailable or protected")
@@ -94,6 +100,7 @@ def main():
   --pid 123 act activate --role tab --name Settings
   --pid 123 wait --role tab --name Settings --state selected
   --pid 123 text --role entry --name Search
+  --pid 123 styles --role entry --name Search --offset 0
 
 Tree includes accessible names, which may themselves contain private data.
 Paths are snapshot-local; inspect again after UI changes. Selectors match exactly.
@@ -102,8 +109,13 @@ Linux requires an enabled AT-SPI session. macOS requires Accessibility permissio
 Windows requires a UI Automation provider at compatible privilege level.""",
     )
     parser.add_argument("--pid", required=True, type=int)
-    parser.add_argument("command", choices=["tree", "wait", "act", "text"])
+    parser.add_argument("command", choices=["tree", "wait", "act", "text", "styles"])
     parser.add_argument("action", nargs="?", help="exact advertised action for act")
+    parser.add_argument(
+        "--offset",
+        type=int,
+        help="styles: zero-based Unicode character offset (AT-SPI), not bytes or cells",
+    )
     parser.add_argument("--role")
     parser.add_argument("--name")
     parser.add_argument("--path", help="dot-separated child indices from tree")
@@ -121,7 +133,13 @@ Windows requires a UI Automation provider at compatible privilege level.""",
         parser.error("act requires exactly one action; other commands take none")
     if args.state is not None and args.command != "wait":
         parser.error("--state is for wait only")
-    if args.command in ("act", "text") and not (args.role or args.name):
+    if (args.command == "styles") != (args.offset is not None) or (
+        args.offset is not None and not 0 <= args.offset < 2**31
+    ):
+        parser.error(
+            "styles requires --offset in 0..2147483647; other commands take none"
+        )
+    if args.command in ("act", "text", "styles") and not (args.role or args.name):
         parser.error("require --role or --name, not a path alone")
     try:
         print(json.dumps(execute(adapter(args.pid), args), ensure_ascii=True))

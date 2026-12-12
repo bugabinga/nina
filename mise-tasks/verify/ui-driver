@@ -96,6 +96,34 @@ def verify(pid, capture):
         raise RuntimeError(
             "visible rows or wide character did not survive native text access"
         )
+    for offset, expected in [
+        (
+            1,
+            {
+                "fg-color": "18,171,52",
+                "bg-color": "18,35,52",
+                "weight": "700",
+                "style": "italic",
+            },
+        ),
+        (
+            2,
+            {
+                "fg-color": "171,205,239",
+                "bg-color": "33,50,67",
+                "underline": "single",
+                "strikethrough": "true",
+            },
+        ),
+    ]:
+        run = drive(
+            "styles", "--role", "entry", "--name", "alpha.txt", "--offset", str(offset)
+        )
+        if (run["start"], run["end"]) != (
+            offset,
+            offset + 1,
+        ) or not expected.items() <= run["attributes"].items():
+            raise RuntimeError(f"wrong native style at {offset}: {run}")
     capture("02-tab-activated")
     drive("act", "activate", "--role", "item", "--name", "beta.txt")
     selected("item", "beta.txt")
@@ -231,6 +259,11 @@ def main():
         init.write_text("""vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
   require('vim._core.ui2').enable({})
   vim.cmd('edit alpha.txt')
+  local ns = vim.api.nvim_create_namespace('style-test')
+  vim.api.nvim_set_hl(0, 'FixtureWide', {fg='#12ab34',bg='#122334',bold=true,italic=true})
+  vim.api.nvim_set_hl(0, 'FixtureEnd', {fg='#abcdef',bg='#213243',underline=true,strikethrough=true})
+  vim.api.nvim_buf_set_extmark(0, ns, 0, 1, {end_col=4,hl_group='FixtureWide'})
+  vim.api.nvim_buf_set_extmark(0, ns, 0, 4, {end_col=5,hl_group='FixtureEnd'})
   vim.cmd('tabnew beta.txt')
 end})
 """)

@@ -11,6 +11,7 @@ class Element:
     states: list[str]
     actions: dict[str, Callable[[], bool]]
     read: Callable[[], str] | None = None
+    styles: Callable[[int], dict] | None = None
 
     def describe(self, path):
         return {
