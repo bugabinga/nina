@@ -154,6 +154,7 @@ impl RpcClient {
                                 }));
                             }
                         }
+                        tracing::debug!(detail = %detail, "RPC reader stream closed");
                         let _ = events_tx.send(RpcEvent::TransportClosed { detail });
                         notify_waker(&waker_for_reader);
                         break;
@@ -265,6 +266,11 @@ impl RpcClient {
                 if let Ok(mut map) = self.sync_waiters.lock() {
                     map.remove(&msgid);
                 }
+                tracing::warn!(
+                    method,
+                    timeout_ms = timeout.as_millis(),
+                    "synchronous RPC call timed out"
+                );
                 Err(RpcError::Timeout {
                     method: method.to_string(),
                     timeout,
@@ -389,6 +395,7 @@ fn dispatch_frame(
         // Server-to-client request: [0, msgid, method, params] -> reject cleanly so Nvim never blocks.
         0 if arr.len() >= 4 => {
             if let Some(msgid) = arr[1].as_u64() {
+                tracing::warn!(msgid, "rejected unsupported server-initiated RPC request");
                 let reply = Value::Array(vec![
                     Value::Uint(1),
                     Value::Uint(msgid),

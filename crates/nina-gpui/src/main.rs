@@ -75,6 +75,12 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            tracing::info!(
+                version = nina_core::VERSION,
+                columns = resolved.columns.value,
+                lines = resolved.lines.value,
+                "starting nina-gpui"
+            );
             let session = LiveSession::start(resolved, SpawnEnv::default(), None);
 
             gpui_platform::application()

@@ -50,6 +50,12 @@ impl NinaWorkspaceView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let initial_size = (session.config().columns.value, session.config().lines.value);
+        tracing::info!(
+            columns = initial_size.0,
+            lines = initial_size.1,
+            writer = session.writer_backend_name(),
+            "initialized GPUI workspace view"
+        );
 
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
         session.set_waker(Arc::new(move || {
@@ -67,6 +73,10 @@ impl NinaWorkspaceView {
                         view.session.lifecycle(),
                         SessionLifecycle::ExitedCleanly | SessionLifecycle::Detached
                     ) {
+                        tracing::info!(
+                            lifecycle = ?view.session.lifecycle().kind(),
+                            "closing GPUI app after clean session end"
+                        );
                         cx.quit();
                     }
                 });
@@ -100,6 +110,7 @@ impl NinaWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if let Some(keys) = translate_keystroke(event) {
+            tracing::trace!(key_bytes = keys.len(), "forwarding key input");
             self.session.send_user_action(UserAction::KeyInput { keys });
             self.session.poll();
             cx.notify();
@@ -190,6 +201,7 @@ impl NinaWorkspaceView {
         };
         if let Some(next_scroll) = scroll_update {
             self.sidebar_scroll_px = next_scroll;
+            tracing::trace!(sidebar_scroll_px = next_scroll, "scrolled sidebar");
             cx.notify();
         }
     }

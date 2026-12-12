@@ -164,6 +164,13 @@ fn run_live_session(
     capture_path: Option<&Path>,
 ) -> Result<(), AppError> {
     let _log_guard = init_logging(&resolved)?;
+    tracing::info!(
+        version = nina_core::VERSION,
+        columns = resolved.columns.value,
+        lines = resolved.lines.value,
+        capture_enabled = capture_path.is_some(),
+        "starting nina CLI session"
+    );
     let recorder = capture_path.map(|_| {
         Recorder::new(
             resolved.launch_mode(),

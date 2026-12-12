@@ -1244,6 +1244,11 @@ impl SessionCore {
 
     /// Emits the initial attach effect for starting a session.
     pub fn begin_launch(&mut self) -> Vec<CoreEffect> {
+        tracing::info!(
+            columns = self.environment.columns,
+            lines = self.environment.lines,
+            "requesting initial Neovim UI attach"
+        );
         vec![CoreEffect::AttachUi {
             width: self.environment.columns,
             height: self.environment.lines,
@@ -1694,6 +1699,12 @@ impl SessionCore {
             }
             RedrawEvent::Unknown { .. } => {}
             RedrawEvent::OptionSet { name, value } => {
+                if matches!(
+                    name.as_str(),
+                    "ext_messages" | "guifont" | "linespace" | "showtabline"
+                ) {
+                    tracing::debug!(option = %name, "Neovim UI option updated");
+                }
                 Arc::make_mut(&mut self.pending.options).insert(name, value);
             }
             RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
@@ -1756,6 +1767,14 @@ impl SessionCore {
                     });
                 }
 
+                tracing::debug!(
+                    epoch = next_epoch,
+                    current_tab,
+                    tab_count = tabs.len(),
+                    current_buffer,
+                    buffer_count = buffers.len(),
+                    "tabline updated"
+                );
                 self.pending.tabline = Arc::new(TablineState {
                     epoch: next_epoch,
                     current_tab,
@@ -1805,6 +1824,7 @@ impl SessionCore {
                 }
                 let changed_cells = std::mem::take(&mut self.pending.changed_cells);
                 self.pending.scrolled_rows.clear();
+                let changed_count = changed_cells.len();
                 let next_frame = Arc::new(PresentedFrame {
                     flush_index: next_flush,
                     grids: Arc::clone(&self.pending.grids),
@@ -1836,6 +1856,13 @@ impl SessionCore {
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
                 });
+                tracing::trace!(
+                    flush = next_flush,
+                    grids = next_frame.grids.len(),
+                    placements = next_frame.placements.len(),
+                    changed_cells = changed_count,
+                    "published frame"
+                );
                 let old_frame = std::mem::replace(&mut self.presented, next_frame);
                 // Reclaim uniquely owned Grid buffers from the previous frame into `grid_pool`
                 // so the next edit reuses existing cell capacity without OS malloc/free.
@@ -1923,25 +1950,30 @@ impl SessionCore {
             }
             UserAction::SelectTab { tab } => {
                 if self.lifecycle.accepts_input() {
+                    tracing::debug!(tab, "selecting tabpage by handle");
                     effects.push(CoreEffect::SetCurrentTabpage { tab });
                 }
             }
             UserAction::SelectBuffer { buffer } => {
                 if self.lifecycle.accepts_input() {
+                    tracing::debug!(buffer, "selecting buffer by handle");
                     effects.push(CoreEffect::SetCurrentBuf { buffer });
                 }
             }
             UserAction::CloseExternalWindow { win } => {
                 if self.lifecycle.accepts_input() {
+                    tracing::debug!(win, "closing external window");
                     effects.push(CoreEffect::CloseWindow { win });
                 }
             }
             UserAction::ImePreedit { text } => {
+                tracing::debug!(chars = text.chars().count(), "IME preedit updated");
                 let next = if text.is_empty() { None } else { Some(text) };
                 self.pending.ime.preedit.clone_from(&next);
                 Arc::make_mut(&mut self.presented).ime.preedit = next;
             }
             UserAction::ImeCommit { text } => {
+                tracing::debug!(chars = text.chars().count(), "IME composition committed");
                 self.pending.ime.preedit = None;
                 Arc::make_mut(&mut self.presented).ime.preedit = None;
                 if self.lifecycle.accepts_input() && !text.is_empty() {
@@ -1951,11 +1983,13 @@ impl SessionCore {
                 }
             }
             UserAction::ImeCancel => {
+                tracing::debug!("IME composition cancelled");
                 // Cancelling composition clears preedit and inserts nothing into Nvim.
                 self.pending.ime.preedit = None;
                 Arc::make_mut(&mut self.presented).ime.preedit = None;
             }
             UserAction::FocusChanged { focused } => {
+                tracing::debug!(focused, "window focus changed");
                 self.environment.focused = focused;
                 if !focused {
                     // Loss of focus clears active IME composition so nothing leaks across focus.
@@ -1966,6 +2000,7 @@ impl SessionCore {
             UserAction::RequestClipboardRead => {
                 if self.lifecycle.accepts_input() {
                     let request_id = self.alloc_request_id();
+                    tracing::debug!(request_id, "requesting clipboard read");
                     self.in_flight_clipboard.insert(request_id);
                     effects.push(CoreEffect::ClipboardRead { request_id });
                 }
@@ -1976,11 +2011,13 @@ impl SessionCore {
                 }
                 match &self.launch_mode {
                     LaunchMode::Attach { .. } => {
+                        tracing::info!("detaching attached view from Neovim server");
                         self.lifecycle = SessionLifecycle::Detached;
                         Arc::make_mut(&mut self.presented).editable = false;
                         effects.push(CoreEffect::DetachUi);
                     }
                     LaunchMode::Owned { .. } => {
+                        tracing::info!("requesting quit on owned Neovim session");
                         self.lifecycle = SessionLifecycle::QuitPending;
                         effects.push(CoreEffect::RequestQuit);
                     }
@@ -1989,6 +2026,11 @@ impl SessionCore {
             UserAction::RequestRetry => {
                 if let SessionLifecycle::Disconnected { info } = &self.lifecycle {
                     let offer = info.retry.clone();
+                    tracing::info!(
+                        session = %info.session_id,
+                        dropped_inputs = info.dropped_inputs,
+                        "retrying disconnected session cleanly"
+                    );
                     // Reset pending/presented state cleanly; never replay stale input or claim saved edits.
                     self.pending = PendingWorkspace::new();
                     self.buffer_metadata = Arc::new(BTreeMap::new());
@@ -2020,11 +2062,16 @@ impl SessionCore {
                         LaunchMode::Owned { .. } => SessionLifecycle::StartupPrompting,
                         LaunchMode::Attach { .. } => SessionLifecycle::Starting,
                     };
+                    tracing::info!(
+                        lifecycle = ?self.lifecycle.kind(),
+                        "Neovim UI attached; starting eligibility check"
+                    );
                     Arc::make_mut(&mut self.presented).editable = self.lifecycle.accepts_input();
                     effects.push(CoreEffect::CheckEligibility);
                 }
             }
             AsyncCompletion::StartupFailed { reason } => {
+                tracing::error!(reason = %reason, "session startup failed");
                 self.lifecycle = SessionLifecycle::Refused {
                     reason: reason.clone(),
                 };
@@ -2090,22 +2137,40 @@ impl SessionCore {
                             .iter()
                             .any(|b| b.buffer == buffer);
                         if still_listed && pending.epoch == self.pending.tabline.epoch {
+                            tracing::debug!(
+                                request_id,
+                                buffer,
+                                epoch = pending.epoch,
+                                modified = metadata.modified,
+                                "applied optional buffer metadata"
+                            );
                             Arc::make_mut(&mut self.buffer_metadata).insert(buffer, metadata);
                             self.buffer_metadata_version =
                                 self.buffer_metadata_version.wrapping_add(1);
                             let presented = Arc::make_mut(&mut self.presented);
                             presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
                             presented.buffer_metadata_version = self.buffer_metadata_version;
+                        } else {
+                            tracing::warn!(
+                                request_id,
+                                buffer,
+                                request_epoch = pending.epoch,
+                                current_epoch = self.pending.tabline.epoch,
+                                still_listed,
+                                "discarded stale optional buffer metadata reply"
+                            );
                         }
                     }
                 }
             }
             AsyncCompletion::OptionValue { name, value } => {
+                tracing::debug!(option = %name, "applied public API option value");
                 Arc::make_mut(&mut self.pending.options).insert(name, value);
                 Arc::make_mut(&mut self.presented).options = Arc::clone(&self.pending.options);
             }
             AsyncCompletion::ClipboardRead { request_id, result } => {
                 if self.in_flight_clipboard.remove(&request_id) {
+                    tracing::debug!(request_id, ok = result.is_ok(), "clipboard read completed");
                     self.last_clipboard_read = Some(result);
                 }
             }
@@ -2114,10 +2179,15 @@ impl SessionCore {
                     return;
                 }
                 if ok {
+                    tracing::info!("owned Neovim session exited cleanly");
                     self.last_quit_error = None;
                     self.lifecycle = SessionLifecycle::ExitedCleanly;
                     Arc::make_mut(&mut self.presented).editable = false;
                 } else {
+                    tracing::info!(
+                        refused = error.is_some(),
+                        "owned quit declined by Neovim; continuing active session"
+                    );
                     self.last_quit_error = error;
                     self.lifecycle = SessionLifecycle::Active;
                     Arc::make_mut(&mut self.presented).editable = true;

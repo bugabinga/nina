@@ -306,6 +306,15 @@ fn resolve_emphasis(
         fallback = pole.mix(bg, fb_alpha);
     }
 
+    let resolved_ratio = fallback.contrast_ratio(bg);
+    tracing::warn!(
+        level = ?level,
+        active,
+        required_ratio = required,
+        achievable_theme_ratio,
+        resolved_ratio,
+        "substituted contrasting fallback for Nina sidebar chrome"
+    );
     substitutions.push(ContrastSubstitution {
         level,
         active,
@@ -314,7 +323,7 @@ fn resolve_emphasis(
         fallback_fg: fallback,
         required_ratio: required,
         achievable_theme_ratio,
-        resolved_ratio: fallback.contrast_ratio(bg),
+        resolved_ratio,
     });
 
     fallback

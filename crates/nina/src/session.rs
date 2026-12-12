@@ -723,6 +723,11 @@ impl LiveSession {
                             .and_then(|v| parse_api_info_version(&v));
                         match parsed {
                             Ok(version) => {
+                                tracing::debug!(
+                                    nvim_version = %version,
+                                    supported = version.is_supported(),
+                                    "received Neovim API version"
+                                );
                                 if let Some(rec) = &mut self.recorder {
                                     rec.set_nvim_version(version.clone());
                                 }
@@ -760,12 +765,16 @@ impl LiveSession {
                             self.core.observed_ext_messages(),
                         ) {
                             ParsedUi2Probe::Pending => {
+                                tracing::debug!(
+                                    "ui2 probe deferred while startup or modal prompt is active"
+                                );
                                 // Owned Nvim is still in startup (possibly displaying a prompt);
                                 // recheck shortly without blocking prompt input or redraws.
                                 self.pending_ui2_recheck =
                                     Some((version, Instant::now() + Duration::from_millis(20)));
                             }
                             ParsedUi2Probe::Final(ui2) => {
+                                tracing::debug!(ui2 = ?ui2, "ui2 eligibility probe finished");
                                 self.feed_core_input(CoreInput::AsyncCompletion {
                                     completion: AsyncCompletion::EligibilityChecked {
                                         version,
