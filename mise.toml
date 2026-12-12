@@ -1,5 +1,7 @@
 [tools]
 nushell = "0.117.0"
+rust = { version = "1.100.1", mr_boxington = true }
+mr-boxington = "1.30.0"
 
 [tasks.test]
 description = "Run all project tests"
