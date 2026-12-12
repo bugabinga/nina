@@ -1,7 +1,7 @@
 #!/usr/bin/env -S nu --no-config-file
 #MISE description="Profile whole-app heap allocations with dhat or jemalloc"
 
-use ../../scripts/tasks.nu [repo-root]
+use ../../scripts/tasks.nu [repo-root, strip-separator]
 
 def --wrapped main [
     --mode: string = 'dhat' # Heap profiler: `dhat` or `jemalloc`
@@ -11,6 +11,7 @@ def --wrapped main [
 ] {
     let root = (repo-root $env.FILE_PWD)
     cd $root
+    let bin_args = (strip-separator $bin_args)
 
     let dir = ($out_dir | default '/tmp/nina-heap')
     mkdir $dir

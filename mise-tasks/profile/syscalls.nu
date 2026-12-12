@@ -1,7 +1,7 @@
 #!/usr/bin/env -S nu --no-config-file
 #MISE description="Summarize I/O syscalls (io_uring_enter, read, write, poll) with strace"
 
-use ../../scripts/tasks.nu [repo-root require-tool]
+use ../../scripts/tasks.nu [repo-root, require-tool, strip-separator]
 
 def --wrapped main [
     --bin: string = 'nina'  # Binary to trace: `nina` or `nina-gpui`
@@ -10,6 +10,7 @@ def --wrapped main [
 ] {
     let root = (repo-root $env.FILE_PWD)
     cd $root
+    let bin_args = (strip-separator $bin_args)
     require-tool 'strace'
 
     let profile_dir = if $profile == 'dev' { 'debug' } else { $profile }

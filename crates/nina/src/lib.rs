@@ -9,3 +9,4 @@ pub mod logging;
 pub mod msgpack;
 pub mod rpc;
 pub mod session;
+pub mod test_logging;

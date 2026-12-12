@@ -125,3 +125,9 @@ export def classify-paths [root: path, rel_paths: list<string>] {
         crates: $crates
     }
 }
+
+# Drop a leading `--` separator from forwarded arguments so `mise run <task> -- --flag`
+# and MCP `run_task` (which keeps the literal `--`) behave identically.
+export def strip-separator [args: list<string>] {
+    if ($args | first) == '--' { $args | skip 1 } else { $args }
+}

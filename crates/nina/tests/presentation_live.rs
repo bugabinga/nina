@@ -102,6 +102,7 @@ fn scene_params() -> SceneParams {
 
 #[test]
 fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("live-pres");
     let init = dir.join("init-pres.lua");
     std::fs::write(

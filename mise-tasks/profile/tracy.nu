@@ -1,7 +1,7 @@
 #!/usr/bin/env -S nu --no-config-file
 #MISE description="Build and run nina or nina-gpui with Tracy frame/GPU/tracing profiling"
 
-use ../../scripts/tasks.nu [repo-root require-tool]
+use ../../scripts/tasks.nu [repo-root, require-tool, strip-separator]
 
 def --wrapped main [
     --bin: string = 'nina-gpui' # Binary to profile: `nina` or `nina-gpui`
@@ -10,6 +10,7 @@ def --wrapped main [
 ] {
     let root = (repo-root $env.FILE_PWD)
     cd $root
+    let bin_args = (strip-separator $bin_args)
 
     ^cargo build -p $bin --profile profiling --features profiling-tracy
     let target_bin = ($root | path join 'target' 'profiling' $bin)

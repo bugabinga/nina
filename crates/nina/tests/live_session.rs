@@ -164,6 +164,7 @@ fn start_headless_server(dir: &Path, init_lua: Option<&Path>) -> (ServerGuard, P
 
 #[test]
 fn missing_explicit_executable_reports_exact_path_without_path_fallback() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("missing-exe");
     let missing = "/nonexistent/nina-explicit-nvim-binary";
     let cfg = resolve_launch_config_from_parts(
@@ -273,6 +274,7 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
 
 #[test]
 fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edits_across_detach() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("attach");
 
     // 1. Unreachable endpoint reports exact endpoint without starting local Nvim.
@@ -413,6 +415,7 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
 
 #[test]
 fn owned_startup_prompt_is_visible_and_answerable_while_eligibility_is_pending() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("startup-prompt");
     // Prompt during startup (init.lua before VimEnter) before enabling ui2; startup completes only once answered.
     let init = dir.join("prompt-init.lua");
@@ -481,6 +484,7 @@ require('vim._core.ui2').enable({})
 
 #[test]
 fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("edit-replay");
     let target_file = dir.join("edited.txt");
     let init = write_ui2_init(&dir, "vim.o.mouse = 'a'\n");
@@ -617,6 +621,7 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
 
 #[test]
 fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("owned-quit");
     let file = dir.join("notes.txt");
     let init = write_ui2_init(&dir, "");
@@ -688,6 +693,7 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
 
 #[test]
 fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops_stale_input() {
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("meta-and-disconnect");
     let init = write_ui2_init(&dir, "vim.o.showtabline = 2\n");
     let cfg = resolve_launch_config_from_parts(

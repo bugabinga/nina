@@ -57,6 +57,10 @@ Scoped Rust test with live debug logs (sets `NINA_LOG` and `RUST_LOG`, streams o
 mise run test:rust --log nina=debug,nina_core=debug crates/nina/tests/live_session.rs
 ----
 
+`--log` only streams from test binaries that call `nina::test_logging::init_test_logging()` at the start of each test (the live-session and presentation tests do).
+Unit tests inside a library crate and the allocation-budget test deliberately install no subscriber; a library never installs one, and `alloc_budget.rs` must stay allocation-exact.
+To log from a new integration test file, add `let _ = nina::test_logging::init_test_logging();` as the first statement of each test.
+
 == Filter patterns
 
 * Default filter: `nina=warn,nina_core=warn,nina_gpui=warn` (stderr only, no file written).
