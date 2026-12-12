@@ -15,6 +15,7 @@ use gpui::{
     WeakEntity, Window, canvas, div, fill, point, px, size,
 };
 use nina::session::LiveSession;
+use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
 use nina_core::presentation::scene::{
     BusyIndicator, CellMetrics, EffectsConfig, FloatRole, MotionMode, PresentationMemory,
     PresentationScene, Rect, SceneHit, SceneParams,
@@ -56,6 +57,8 @@ pub struct NinaWorkspaceView {
         reason = "the subscription itself keeps the focus-out listener alive"
     )]
     focus_out_subscription: Subscription,
+    font_candidates: Vec<GuifontCandidate>,
+    resolved_font: EffectiveFont,
 }
 
 impl NinaWorkspaceView {
@@ -142,6 +145,8 @@ impl NinaWorkspaceView {
             capture_path,
             pointer_gesture: None,
             focus_out_subscription,
+            font_candidates: Vec::new(),
+            resolved_font: EffectiveFont::default_with_scale(1.0),
         };
         view.arm_recheck_wakeup(cx);
         view
@@ -335,15 +340,18 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.handle_sidebar_key(event, cx) {
-            return;
-        }
-        if let Some(keys) = translate_keystroke(event) {
+        if !self.handle_sidebar_key(event, cx)
+            && let Some(keys) = translate_keystroke(event)
+        {
             tracing::trace!(key_bytes = keys.len(), "forwarding key input");
             self.session.send_user_action(UserAction::KeyInput { keys });
             self.session.poll();
             cx.notify();
         }
+        // Keys reach Nvim on exactly one path: this listener. GPUI would otherwise also feed
+        // every printable `key_char` to the registered [`InputHandler`] (which exists for IME
+        // composition), and each keystroke would arrive twice.
+        cx.stop_propagation();
     }
 
     /// Returns `true` when the key was consumed by sidebar navigation and must not reach Nvim.
@@ -690,7 +698,7 @@ impl NinaWorkspaceView {
     /// GPUI `Pixels` are logical pixels and apply the display scale themselves, so the font is
     /// resolved at scale `1000`; pre-scaling here would double it on `HiDPI` displays and change
     /// the logical size whenever the window moves between displays.
-    fn apply_nvim_font(&mut self, frame: &PresentedFrame) {
+    fn apply_nvim_font(&mut self, frame: &PresentedFrame, window: &Window) {
         let guifont = frame
             .options
             .get("guifont")
@@ -703,6 +711,37 @@ impl NinaWorkspaceView {
             .filter(|v| *v >= 0);
         let effective =
             nina_core::font::resolve_effective_font(Some(guifont), linespace, LOGICAL_SCALE_MILLI);
+        // `'guifont'` is a fallback list. GPUI's own fallback for a missing family is arbitrary
+        // (a proportional face is possible), so the first installed candidate wins; the list is
+        // only re-resolved when Neovim reports a different one.
+        if effective.candidates != self.font_candidates {
+            self.font_candidates.clone_from(&effective.candidates);
+            let installed = window.text_system().all_font_names();
+            let selected = pick_available_candidate(&effective.candidates, |name| {
+                installed.iter().any(|n| n.eq_ignore_ascii_case(name))
+            });
+            self.resolved_font = if let Some(candidate) = selected {
+                effective.with_candidate(candidate)
+            } else {
+                if !effective.candidates.is_empty() {
+                    let requested: Vec<&str> = effective
+                        .candidates
+                        .iter()
+                        .map(|c| c.family.as_str())
+                        .collect();
+                    tracing::warn!(
+                        requested = ?requested,
+                        family = DEFAULT_FONT_FAMILY,
+                        "no 'guifont' candidate is installed; using Nina's default"
+                    );
+                }
+                EffectiveFont::default_with_scale(1.0)
+            };
+        }
+        // `'linespace'` applies on every frame: it changes on its own, and the installed-family
+        // cache above must never pin a stale value or reset it on the fallback path.
+        self.resolved_font.linespace_px = effective.linespace_px;
+        let effective = &self.resolved_font;
         let changed = effective.family != self.font_family.as_ref()
             || (effective.size_px - self.font_size_px).abs() > f32::EPSILON
             || (effective.linespace_px - self.linespace_px).abs() > f32::EPSILON;
@@ -714,7 +753,7 @@ impl NinaWorkspaceView {
                 from_defaults = effective.from_defaults,
                 "applying Neovim guifont/linespace to workspace"
             );
-            self.font_family = SharedString::new(effective.family);
+            self.font_family = SharedString::new(effective.family.clone());
             self.font_size_px = effective.size_px;
             self.linespace_px = effective.linespace_px;
             self.font_changed_this_frame = true;
@@ -731,7 +770,7 @@ impl Focusable for NinaWorkspaceView {
 impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let frame = self.session.presented_frame_arc();
-        self.apply_nvim_font(&frame);
+        self.apply_nvim_font(&frame, window);
         let metrics = measure_cell_metrics(
             window,
             &self.font_family,
@@ -1812,6 +1851,44 @@ mod tests {
         // The RPC reader thread wakes the view from its own thread, which GPUI's deterministic
         // test scheduler forbids; this test pumps the session explicitly instead.
         view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+
+        // Typed keys reach Nvim exactly once: the key listener forwards them and stops
+        // propagation, so GPUI does not also feed the printable `key_char` to the IME handler.
+        cx.simulate_input("ab");
+        view.update(cx, |view, _| {
+            let typed = view.session.wait_until(Duration::from_secs(5), |session| {
+                row_texts(session.presented_frame(), 0)
+                    .iter()
+                    .any(|t| t.trim() == "ab")
+            });
+            let rows = row_texts(view.session.presented_frame(), 0);
+            assert!(typed, "typed text must reach Nvim exactly once: {rows:?}");
+        });
+        // `'linespace'` changes on its own, without a different `'guifont'`: it must still reach
+        // the cell metrics while the installed-family cache stays untouched.
+        view.update(cx, |view, _| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: "<Esc>:set linespace=3<CR>A".into(),
+            });
+            let applied = view.session.wait_until(Duration::from_secs(5), |session| {
+                session
+                    .presented_frame()
+                    .options
+                    .get("linespace")
+                    .is_some_and(|v| v.as_int() == Some(3))
+            });
+            assert!(applied, "Neovim must report the new 'linespace'");
+        });
+        let frame = cx.update(|_, cx| view.read(cx).session.presented_frame_arc());
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| view.apply_nvim_font(&frame, window));
+        });
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).linespace_px),
+            3.0,
+            "a linespace-only change must update the cell metrics"
+        );
 
         // Marked text becomes the visible preedit; nothing reaches Nvim yet.
         cx.update(|window, cx| {
@@ -1840,7 +1917,7 @@ mod tests {
             let inserted = view.session.wait_until(Duration::from_secs(5), |session| {
                 row_texts(session.presented_frame(), 0)
                     .iter()
-                    .any(|t| t.trim() == "にほん")
+                    .any(|t| t.trim() == "abにほん")
             });
             let frame = view.session.presented_frame();
             assert!(
@@ -1864,7 +1941,7 @@ mod tests {
             view.session.poll();
             let rows = row_texts(view.session.presented_frame(), 0);
             assert!(
-                rows.iter().any(|t| t.trim() == "にほん"),
+                rows.iter().any(|t| t.trim() == "abにほん"),
                 "a cancelled composition must not disturb the buffer: {rows:?}"
             );
             assert!(
