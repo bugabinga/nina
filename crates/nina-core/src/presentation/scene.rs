@@ -29,6 +29,16 @@ pub const BULK_REDRAW_CELL_THRESHOLD: usize = 64;
 /// Queued redraw-batch threshold above which nonessential decorative effects are shed first.
 pub const LOAD_SHED_BACKLOG_THRESHOLD: usize = 4;
 
+/// Horizontal padding between a padded float's outer rect and its first text cell.
+pub const FLOAT_CONTENT_INSET_X_PX: f32 = 12.0;
+
+/// Vertical padding between a padded float's outer rect and its first text line
+/// (dialog, message and pager surfaces).
+pub const FLOAT_CONTENT_INSET_Y_PX: f32 = 10.0;
+
+/// Vertical padding of the command surface when `'cmdheight'` is `0`.
+pub const COMMAND_CONTENT_INSET_Y_PX: f32 = 7.0;
+
 const DEFAULT_FG: u32 = 0x00d4_d4d4;
 const DEFAULT_BG: u32 = 0x0016_181d;
 
@@ -428,6 +438,34 @@ pub struct FloatingSurface {
     pub zindex: u32,
 }
 
+impl FloatingSurface {
+    /// Rectangle of the text cells inside [`Self::rect`].
+    ///
+    /// Dialog, message and pager surfaces and the zero-`'cmdheight'` command surface are drawn
+    /// with padding, so painting, cursor placement and [`PresentationScene::hit_test_px`] must
+    /// all derive their cell geometry from this one rectangle; every other float fills `rect`.
+    /// The content is never smaller than one cell, even if the outer rect is degenerate.
+    pub fn content_rect(&self, cmdheight: u32, metrics: CellMetrics) -> Rect {
+        let (inset_x, inset_y) = match self.role {
+            FloatRole::Dialog | FloatRole::Message | FloatRole::Pager => {
+                (FLOAT_CONTENT_INSET_X_PX, FLOAT_CONTENT_INSET_Y_PX)
+            }
+            FloatRole::Command if cmdheight == 0 => {
+                (FLOAT_CONTENT_INSET_X_PX, COMMAND_CONTENT_INSET_Y_PX)
+            }
+            FloatRole::Command | FloatRole::PluginFloat | FloatRole::UnknownFloat => {
+                return self.rect;
+            }
+        };
+        Rect::new(
+            self.rect.x + inset_x,
+            self.rect.y + inset_y,
+            (self.rect.width - 2.0 * inset_x).max(metrics.cell_width),
+            (self.rect.height - 2.0 * inset_y).max(metrics.line_height),
+        )
+    }
+}
+
 /// Positioned external completion popupmenu (`Pmenu` / `PmenuSel`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PopupmenuSurface {
@@ -802,7 +840,14 @@ impl PresentationScene {
             None
         } else {
             frame.cursor.map(|c| {
-                compute_cursor_rect(c, &out.windows, &out.floats, editor_x, params.metrics)
+                compute_cursor_rect(
+                    c,
+                    &out.windows,
+                    &out.floats,
+                    editor_x,
+                    params.metrics,
+                    command_area.cmdheight,
+                )
             })
         };
 
@@ -833,14 +878,19 @@ impl PresentationScene {
             return None;
         }
 
-        // Front-to-back check over visible floats first.
+        // Front-to-back check over visible floats first. The padding band belongs to the float
+        // (a click there must never fall through to the window behind it) and resolves to the
+        // nearest edge cell; cell geometry starts at the shared content rectangle.
         for float_surf in self.floats.iter().rev() {
             if float_surf.rect.contains(x, y)
                 && let Some(grid) = frame.grids.get(&float_surf.grid)
             {
-                let col = px_to_index(x - float_surf.rect.x, self.metrics.cell_width)
-                    .saturating_add(float_surf.scroll_col_start);
-                let row = px_to_index(y - float_surf.rect.y, self.metrics.line_height);
+                let content = float_surf.content_rect(self.command_area.cmdheight, self.metrics);
+                let col = px_to_index(x - content.x, self.metrics.cell_width)
+                    .saturating_add(float_surf.scroll_col_start)
+                    .min(grid.width.saturating_sub(1));
+                let row = px_to_index(y - content.y, self.metrics.line_height)
+                    .min(grid.height.saturating_sub(1));
                 if let Some(cell) = grid.cell(row, col) {
                     let is_wide_continuation = cell.text.is_empty()
                         && col > 0
@@ -980,7 +1030,7 @@ fn layout_command_box(
     let w = col_px(MAX_FLOATING_CMD_COLS, metrics.cell_width)
         .min(max_w)
         .min(editor_rect.width);
-    let h = (row_px(grid_rows, metrics.line_height) + 14.0)
+    let h = (row_px(grid_rows, metrics.line_height) + 2.0 * COMMAND_CONTENT_INSET_Y_PX)
         .min((editor_rect.height - 16.0).max(metrics.line_height));
 
     let anchor_y = frame
@@ -998,7 +1048,11 @@ fn layout_command_box(
     let y = (anchor_y - 7.0).clamp(8.0, (editor_rect.height - h - 8.0).max(0.0));
     let rect = Rect::new(x, y, w, h);
 
-    let inner_cols = px_to_index((w - 24.0).max(metrics.cell_width), metrics.cell_width).max(1);
+    let inner_cols = px_to_index(
+        (w - 2.0 * FLOAT_CONTENT_INSET_X_PX).max(metrics.cell_width),
+        metrics.cell_width,
+    )
+    .max(1);
     let cursor_col = frame.cursor.filter(|c| c.grid == grid).map_or(0, |c| c.col);
     let scroll_start = cursor_col.saturating_sub(inner_cols.saturating_sub(1));
     (rect, scroll_start)
@@ -1156,12 +1210,14 @@ fn compute_cursor_rect(
     floats: &[FloatingSurface],
     editor_x: f32,
     metrics: CellMetrics,
+    cmdheight: u32,
 ) -> Rect {
     if let Some(f) = floats.iter().find(|f| f.grid == cursor.grid) {
         let rel_col = cursor.col.saturating_sub(f.scroll_col_start);
+        let content = f.content_rect(cmdheight, metrics);
         return Rect::new(
-            f.rect.x + col_px(rel_col, metrics.cell_width),
-            f.rect.y + row_px(cursor.row, metrics.line_height),
+            content.x + col_px(rel_col, metrics.cell_width),
+            content.y + row_px(cursor.row, metrics.line_height),
             metrics.cell_width,
             metrics.line_height,
         );
@@ -1311,7 +1367,7 @@ mod tests {
     use super::*;
     use crate::config::LaunchMode;
     use crate::protocol::{GridLineCell, NvimVersion, PopupmenuItem, RedrawEvent, Ui2ProbeStatus};
-    use crate::state::{AsyncCompletion, CoreInput, SessionCore, UserAction};
+    use crate::state::{AsyncCompletion, CoreEffect, CoreInput, SessionCore, UserAction};
 
     fn active_core() -> SessionCore {
         let mut core = SessionCore::new(
@@ -1468,6 +1524,140 @@ mod tests {
         );
         assert!(pum2.rect.y >= 0.0);
         assert!(pum2.rect.y + pum2.rect.height <= default_params().viewport_height_px);
+    }
+
+    #[test]
+    fn padded_float_content_rect_drives_painting_geometry_cursor_and_hit_test() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "ext_messages".into(),
+                    value: OptionValue::Bool(true),
+                },
+                RedrawEvent::OptionSet {
+                    name: "cmdheight".into(),
+                    value: OptionValue::Int(0),
+                },
+                RedrawEvent::GridResize {
+                    grid: 20,
+                    width: 80,
+                    height: 1,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 20,
+                    win: 2000,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 23.0,
+                    anchor_col: 0.0,
+                    focusable: false,
+                    zindex: 200,
+                    compindex: Some(1),
+                    screen_row: Some(23),
+                    screen_col: Some(0),
+                },
+                RedrawEvent::ModeChange {
+                    mode: "cmdline_normal".into(),
+                    mode_idx: 1,
+                },
+                RedrawEvent::GridLine {
+                    grid: 20,
+                    row: 0,
+                    col_start: 0,
+                    cells: vec![GridLineCell {
+                        text: ":".into(),
+                        hl_id: Some(0),
+                        repeat: 1,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 20,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let mut memory = PresentationMemory::new();
+        let scene = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        let metrics = scene.metrics;
+        let float = scene
+            .floats
+            .iter()
+            .find(|f| f.grid == 20)
+            .expect("zero-cmdheight command surface");
+        let content = float.content_rect(scene.command_area.cmdheight, metrics);
+
+        // Painting geometry: the first text cell sits inside the padded content rectangle.
+        assert!((content.x - (float.rect.x + FLOAT_CONTENT_INSET_X_PX)).abs() < f32::EPSILON);
+        assert!((content.y - (float.rect.y + COMMAND_CONTENT_INSET_Y_PX)).abs() < f32::EPSILON);
+        // Cursor: the cursor for (0, 0) starts exactly at the first text cell.
+        let cursor = scene.cursor_rect.expect("cursor on the command surface");
+        assert!((cursor.x - content.x).abs() < f32::EPSILON);
+        assert!((cursor.y - content.y).abs() < f32::EPSILON);
+        // Hit-testing: a click on the first visible glyph resolves to (0, 0), not one cell off.
+        let x = content.x + col_px(0, metrics.cell_width) + 0.5 * metrics.cell_width;
+        let y = content.y + 0.5 * metrics.line_height;
+        let hit = scene
+            .hit_test_px(core.presented_frame(), x, y)
+            .expect("click inside the command surface");
+        let SceneHit::EditorCell(target) = hit else {
+            panic!("expected an editor cell, got {hit:?}");
+        };
+        assert_eq!((target.grid, target.row, target.col), (20, 0, 0));
+        // The padding band belongs to the float instead of falling through to the window behind.
+        let pad = scene
+            .hit_test_px(core.presented_frame(), float.rect.x + 1.0, y)
+            .expect("padding still belongs to the float");
+        assert!(
+            matches!(&pad, SceneHit::EditorCell(t) if t.grid == 20),
+            "{pad:?}"
+        );
+
+        // Forwarding: the presenter-resolved cell reaches the command grid. The same cell sent
+        // as screen coordinates is re-resolved by the core against its own placements and never
+        // reaches the command surface.
+        let screen = core.step(CoreInput::UserAction {
+            action: UserAction::PointerClick {
+                button: "left".into(),
+                action: "press".into(),
+                modifier: String::new(),
+                screen_col: target.col,
+                screen_row: target.row,
+            },
+        });
+        assert!(
+            !screen
+                .iter()
+                .any(|e| matches!(e, CoreEffect::SendMouse { grid: 20, .. })),
+            "screen-cell re-resolution unexpectedly reached the command surface: {screen:?}"
+        );
+        let resolved = core.step(CoreInput::UserAction {
+            action: UserAction::PointerCellClick {
+                button: "left".into(),
+                action: "press".into(),
+                modifier: String::new(),
+                grid: target.grid,
+                row: target.row,
+                col: target.col,
+            },
+        });
+        assert!(
+            resolved.iter().any(|e| matches!(
+                e,
+                CoreEffect::SendMouse {
+                    grid: 20,
+                    row: 0,
+                    col: 0,
+                    button,
+                    action,
+                    ..
+                } if button == "left" && action == "press"
+            )),
+            "{resolved:?}"
+        );
     }
 
     #[test]
@@ -1641,7 +1831,7 @@ mod tests {
         });
         assert_eq!(
             commit_eff,
-            vec![crate::state::CoreEffect::SendInput {
+            vec![CoreEffect::SendInput {
                 keys: "日本<lt>tag>".into(),
             }]
         );

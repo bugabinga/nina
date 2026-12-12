@@ -672,23 +672,31 @@ impl PresentedFrame {
         if screen_col < placement.screen_col || screen_row < placement.screen_row {
             return None;
         }
-        let local_col = screen_col - placement.screen_col;
-        let local_row = screen_row - placement.screen_row;
-        if local_col >= placement.width || local_row >= placement.height {
-            return None;
-        }
-        let grid = self.grids.get(&placement.grid)?;
-        let cell = grid.cell(local_row, local_col)?;
+        self.grid_cell_target(
+            placement.grid,
+            screen_row - placement.screen_row,
+            screen_col - placement.screen_col,
+        )
+        .filter(|target| target.row < placement.height && target.col < placement.width)
+    }
+
+    /// Resolves an already chosen grid-local cell into a [`HitTarget`] against this frame.
+    ///
+    /// Used for input the presenter positioned itself (see [`UserAction::PointerCellClick`]);
+    /// `win` is `None` for the default grid `1` and for grids without a placement.
+    pub fn grid_cell_target(&self, grid: u64, row: u32, col: u32) -> Option<HitTarget> {
+        let grid_data = self.grids.get(&grid)?;
+        let cell = grid_data.cell(row, col)?;
         let is_wide_continuation = cell.text.is_empty()
-            && local_col > 0
-            && grid
-                .cell(local_row, local_col - 1)
+            && col > 0
+            && grid_data
+                .cell(row, col - 1)
                 .is_some_and(|prev| !prev.text.is_empty());
         Some(HitTarget {
-            grid: placement.grid,
-            win: Some(placement.win),
-            row: local_row,
-            col: local_col,
+            grid,
+            win: self.placements.get(&grid).map(|p| p.win),
+            row,
+            col,
             cell_text: cell.text.to_string(),
             is_wide_continuation,
             flush_index: self.flush_index,
@@ -736,6 +744,27 @@ pub enum UserAction {
         screen_col: u32,
         /// Zero-based screen row.
         screen_row: u32,
+    },
+    /// Pointer button event at a grid cell the presenter already resolved against the frame
+    /// the user saw.
+    ///
+    /// ui2 leaves the placement of floating and zero-`cmdheight` command surfaces to the UI, so
+    /// only the presenter knows their pixel geometry. This carries the resolved grid-local cell
+    /// instead of screen coordinates and skips [`PresentedFrame::hit_test`].
+    PointerCellClick {
+        /// Mouse button (`"left"`, `"right"`, `"middle"`, `"wheel"`).
+        button: String,
+        /// Mouse action (`"press"`, `"drag"`, `"release"`, `"up"`, `"down"`, `"left"`, `"right"`).
+        action: String,
+        /// Modifier string (`""`, `"S"`, `"C"`, `"A"`).
+        #[serde(default)]
+        modifier: String,
+        /// Resolved grid handle.
+        grid: u64,
+        /// Zero-based grid-local row.
+        row: u32,
+        /// Zero-based grid-local column.
+        col: u32,
     },
     /// User resized the host window.
     Resize {
@@ -1988,6 +2017,49 @@ impl SessionCore {
                 } else if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
                     info.dropped_inputs += 1;
                     Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
+                }
+            }
+            UserAction::PointerCellClick {
+                button,
+                action,
+                modifier,
+                grid,
+                row,
+                col,
+            } => {
+                let Some(target) = self.presented.grid_cell_target(grid, row, col) else {
+                    tracing::warn!(
+                        grid,
+                        row,
+                        col,
+                        "dropped pointer cell click: cell not in frame"
+                    );
+                    return;
+                };
+                self.last_hit_target = Some(target);
+                if self.lifecycle.accepts_input() {
+                    tracing::debug!(
+                        flush = self.presented.flush_index,
+                        grid,
+                        row,
+                        col,
+                        "pointer cell click from presenter layout"
+                    );
+                    effects.push(CoreEffect::SendMouse {
+                        button,
+                        action,
+                        modifier,
+                        grid,
+                        row,
+                        col,
+                    });
+                } else {
+                    let lifecycle = self.lifecycle.kind();
+                    tracing::warn!(grid, row, col, ?lifecycle, "dropped pointer cell click");
+                    if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
+                        info.dropped_inputs += 1;
+                        Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
+                    }
                 }
             }
             UserAction::Resize { columns, lines } => {

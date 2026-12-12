@@ -221,6 +221,15 @@ impl LiveSession {
         processed
     }
 
+    /// Instant at which a deferred `ui2` eligibility probe must be re-sent, if any.
+    ///
+    /// A probe can come back `Pending` while Nvim is still starting up; the recheck only runs
+    /// inside [`Self::poll`]. An event-driven host that otherwise wakes only on RPC traffic must
+    /// schedule a wakeup for this deadline, or eligibility stays pending once Nvim goes idle.
+    pub fn next_recheck_deadline(&self) -> Option<Instant> {
+        self.pending_ui2_recheck.as_ref().map(|(_, at)| *at)
+    }
+
     /// Waits up to `timeout` for at least one inbound RPC event and drains any immediately
     /// following events.
     pub fn wait_event(&mut self, timeout: Duration) -> bool {
@@ -337,6 +346,13 @@ impl LiveSession {
 
     /// Consumes the session and returns the finalized [`Capture`] if recording was enabled.
     pub fn finish_capture(mut self) -> Option<Capture> {
+        self.take_capture()
+    }
+
+    /// Finalizes and returns the [`Capture`] if recording was enabled, without consuming the
+    /// session. Hosts that own the session inside a UI entity call this once the session has
+    /// ended; the recorder is taken, so a second call returns `None`.
+    pub fn take_capture(&mut self) -> Option<Capture> {
         self.cleanup_transport();
         self.recorder.take().map(Recorder::finish)
     }
