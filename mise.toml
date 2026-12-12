@@ -4,7 +4,7 @@ rust = { version = "1.100.1", mr_boxington = true, components = [
   "rustfmt",
   "clippy",
 ] }
-mr-boxington = "1.30.0"
+mr-boxington = "2.0.1"
 cargo-nextest = "0.9.152"
 cargo-audit = "0.22.2"
 cargo-deny = "0.20.2"

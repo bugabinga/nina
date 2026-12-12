@@ -27,6 +27,13 @@ jobs:
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
         with:
           cache_key_prefix: mise-rust-mbx-v1
+      # Restores Cargo's pruned target tree and registry from the previous compatible build,
+      # then saves a fresh one after the job: keyed on the dependency digest for the default
+      # branch, scoped to the pull request here, so a push that changes a few crates recompiles
+      # only those. Uses the mbx 2.0.1 that mise just put on PATH.
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+        with:
+          save-on-pull-request: true
       # GPUI links against system libraries on Linux; `nina-gpui` is a workspace member,
       # so lint and test need them too, not only `mise run gui`.
       - name: Install Linux build dependencies for GPUI
