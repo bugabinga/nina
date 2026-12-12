@@ -149,6 +149,15 @@ pub enum Expectation {
         /// Expected flush count.
         expected: usize,
     },
+    /// Assert a node in presentation order, using a fixed headless viewport.
+    AccessibleNode {
+        /// One-based published frame number.
+        flush: usize,
+        /// Child indices starting at the application root (empty for root).
+        path: Vec<usize>,
+        /// Expected role, identity, state and complete subtree.
+        expected: Box<crate::accessibility::Node>,
+    },
     /// Assert cell text at a specific 1-based flush index, grid, row, and column.
     CellEquals {
         /// 1-based flush number.
@@ -338,6 +347,25 @@ pub fn verify_expectations(
                     });
                 }
             }
+            Expectation::AccessibleNode {
+                flush,
+                path,
+                expected,
+            } => {
+                let root = accessible_tree(run, *flush)?;
+                let actual = path
+                    .iter()
+                    .try_fold(&root, |parent, &index| parent.children.get(index));
+                if actual != Some(expected.as_ref()) {
+                    return Err(FirstDivergence {
+                        step_index: None,
+                        flush_index: Some(*flush),
+                        subject: format!("accessibility node {path:?} ({:?})", expected.id),
+                        expected: format!("{expected:?}"),
+                        actual: format!("{actual:?}"),
+                    });
+                }
+            }
             Expectation::CellEquals {
                 flush,
                 grid,
@@ -470,6 +498,38 @@ pub fn verify_expectations(
         }
     }
     Ok(())
+}
+
+/// Rebuilds the semantic tree at a one-based flush with fixed 1200 × 700 logical pixels
+/// and default metrics.
+///
+/// # Errors
+/// Returns a divergence for a missing flush.
+pub fn accessible_tree(
+    run: &ReplayRun,
+    flush: usize,
+) -> Result<crate::accessibility::Node, FirstDivergence> {
+    use crate::presentation::scene::{
+        MotionMode, PresentationMemory, PresentationScene, SceneParams,
+    };
+    let frame = get_flush(run, flush)?;
+    let scene = PresentationScene::build(
+        frame,
+        &mut PresentationMemory::new(),
+        SceneParams {
+            viewport_width_px: 1200.0,
+            viewport_height_px: 700.0,
+            metrics: crate::presentation::scene::CellMetrics::default(),
+            font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
+            sidebar_scroll_px: 0.0,
+            motion_mode: MotionMode::Auto,
+            os_reduce_motion: false,
+            effects: crate::presentation::scene::EffectsConfig::default(),
+            pending_redraw_backlog: 0,
+            font_resizing: false,
+        },
+    );
+    Ok(crate::accessibility::tree(frame, &scene, None))
 }
 
 fn get_flush(run: &ReplayRun, flush: usize) -> Result<&PresentedFrame, FirstDivergence> {
@@ -979,6 +1039,11 @@ mod tests {
 
         let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
 
+        let root = accessible_tree(&run, 1).unwrap();
+        let right = &root.children[3];
+        assert_eq!(right.id, crate::accessibility::Id::Window(1001));
+        assert_eq!(right.role, crate::accessibility::Role::MultilineText);
+        assert_eq!(right.value.lines().next().unwrap().trim_end(), "n界Z");
         // Both repeated 'x' keys and the click on grid 4, row 0, col 3 ('Z') must appear in exact order.
         let key_and_mouse: Vec<&CoreEffect> = run
             .all_effects
@@ -1027,6 +1092,7 @@ mod tests {
 
     #[test]
     fn metadata_never_blocks_modal_prompt_and_late_or_failed_reply_cannot_corrupt_other_rows() {
+        use crate::accessibility::{Id, Node, Role};
         let mut inputs = active_owned_prefix();
         inputs.extend([
             // Tabline lists buffers 1 and 2 -> core emits QueryMetadata (request_id 1 for buf 1, 2 for buf 2).
@@ -1164,6 +1230,26 @@ mod tests {
 
         let run = replay_capture(&capture);
 
+        let check = |name: &str| Expectation::AccessibleNode {
+            flush: 1,
+            path: vec![1, 0],
+            expected: Box::new(Node {
+                id: Id::Buffer(1),
+                role: Role::Option,
+                name: name.into(),
+                selected: Some(true),
+                modified: None,
+                active: None,
+                count: None,
+                value: String::new(),
+                styles: vec![],
+                children: vec![],
+            }),
+        };
+        verify_expectations(&run, &[check("a.rs")]).unwrap();
+        let err = verify_expectations(&run, &[check("wrong")]).unwrap_err();
+        assert_eq!(err.flush_index, Some(1));
+        assert!(err.subject.contains("Buffer(1)"));
         // Prompt rendered at flush 2 and accepted 'y' at step 4 BEFORE any metadata completion arrived!
         verify_expectations(
             &run,

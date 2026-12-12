@@ -11,8 +11,8 @@ use std::time::Instant;
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, InputHandler, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, UTF16Selection,
-    WeakEntity, Window, canvas, div, fill, point, px, size,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, UTF16Selection, WeakEntity, Window, canvas, div, fill, point, px, size,
 };
 use nina::session::LiveSession;
 use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
@@ -802,10 +802,21 @@ impl Render for NinaWorkspaceView {
             });
         }
 
-        let refusal_banner = match self.session.lifecycle() {
+        let banner = match self.session.lifecycle() {
             SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
-            _ => None,
+            _ => frame.disconnected.as_ref().map(|info| {
+                format!(
+                    "DISCONNECTED ({}): read-only retained frame",
+                    info.session_id
+                )
+            }),
         };
+        let tree = self
+            .scene
+            .borrow()
+            .as_ref()
+            .filter(|_| window.is_a11y_active())
+            .map(|scene| nina_core::accessibility::tree(&frame, scene, banner.as_deref()));
         let font_family = self.font_family.clone();
         let font_size_px = self.font_size_px;
         let glyph_cache = Rc::clone(&self.glyph_cache);
@@ -813,7 +824,15 @@ impl Render for NinaWorkspaceView {
         let input_focus = self.focus_handle.clone();
         let input_view = cx.entity().downgrade();
 
-        div()
+        let mut workspace = div().id("workspace").role(gpui::Role::Application);
+        if let Some(tree) = tree {
+            workspace = workspace.aria_label(tree.name).children(
+                tree.children
+                    .into_iter()
+                    .map(|node| crate::accessibility::surface(node, tree.active)),
+            );
+        }
+        workspace
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -846,7 +865,7 @@ impl Render for NinaWorkspaceView {
                                 &mut cache,
                                 scene,
                                 &frame,
-                                refusal_banner.as_deref(),
+                                banner.as_deref(),
                                 &font_family,
                                 font_size_px,
                             );
@@ -1166,15 +1185,7 @@ fn paint_scene(
     );
 
     // 9. Visibly disconnected or refused read-only banner.
-    let status_banner = refusal_banner.map(str::to_string).or_else(|| {
-        frame.disconnected.as_ref().map(|info| {
-            format!(
-                "DISCONNECTED ({}): read-only retained frame",
-                info.session_id
-            )
-        })
-    });
-    if let Some(msg) = status_banner {
+    if let Some(msg) = refusal_banner {
         let s = font_size_px / DEFAULT_FONT_SIZE_PX;
         let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
         window.paint_quad(fill(
@@ -1184,7 +1195,7 @@ fn paint_scene(
         let _ = paint_text_line(
             window,
             cx,
-            &msg,
+            msg,
             banner.x + 12.0 * s,
             banner.y + 4.0 * s,
             20.0 * s,
