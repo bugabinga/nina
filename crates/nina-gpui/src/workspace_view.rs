@@ -205,10 +205,13 @@ impl Render for NinaWorkspaceView {
         };
         let scene = self.build_scene(viewport_bounds, metrics);
 
-        // Synchronize Neovim grid dimensions to the actual GPUI editor viewport.
+        // Synchronize Neovim grid dimensions once the session accepts input so the
+        // initial viewport resize is never dropped during `SessionLifecycle::Starting`.
         let target_cols = pixels_to_grid_u16(scene.editor_rect.width, metrics.cell_width).max(20);
         let target_rows = pixels_to_grid_u16(scene.editor_rect.height, metrics.line_height).max(6);
-        if (target_cols, target_rows) != self.last_grid_size {
+        if self.session.lifecycle().accepts_input()
+            && (target_cols, target_rows) != self.last_grid_size
+        {
             self.last_grid_size = (target_cols, target_rows);
             self.session.send_user_action(UserAction::Resize {
                 columns: target_cols,
@@ -329,10 +332,25 @@ fn paint_scene(
             rgb_to_hsla(fl.background, panel_alpha),
         ));
         if let Some(grid) = frame.grids.get(&fl.grid) {
+            let inset_rect = match fl.role {
+                FloatRole::Dialog | FloatRole::Message | FloatRole::Pager => Rect::new(
+                    fl.rect.x + 12.0,
+                    fl.rect.y + 10.0,
+                    (fl.rect.width - 24.0).max(scene.metrics.cell_width),
+                    (fl.rect.height - 20.0).max(scene.metrics.line_height),
+                ),
+                FloatRole::Command if scene.command_area.cmdheight == 0 => Rect::new(
+                    fl.rect.x + 12.0,
+                    fl.rect.y + 7.0,
+                    (fl.rect.width - 24.0).max(scene.metrics.cell_width),
+                    (fl.rect.height - 14.0).max(scene.metrics.line_height),
+                ),
+                FloatRole::Command | FloatRole::PluginFloat | FloatRole::UnknownFloat => fl.rect,
+            };
             paint_grid(
                 window,
                 grid,
-                fl.rect,
+                inset_rect,
                 fl.scroll_col_start,
                 0.0,
                 scene.metrics,
@@ -557,6 +575,23 @@ fn paint_sidebar(window: &mut Window, cx: &mut App, scene: &PresentationScene, f
                 font_family,
                 true,
             );
+        }
+
+        if let Some(first_buf) = sb.buffers.first() {
+            let header_y = first_buf.y - 20.0 - sb.scroll_offset_px;
+            if header_y + 16.0 >= 0.0 && header_y <= sb.viewport_height_px {
+                let _ = paint_text_line(
+                    window,
+                    cx,
+                    "buffers",
+                    SIDEBAR_PADDING_PX + 2.0,
+                    header_y,
+                    16.0,
+                    make_font(font_family, false, false),
+                    11.0,
+                    rgb_to_hsla(sb.theme.inactive.remaining, 1.0),
+                );
+            }
         }
 
         for row in &sb.buffers {
