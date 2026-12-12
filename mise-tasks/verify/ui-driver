@@ -4,7 +4,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Opt-in desktop integration test; requires Wayland, Weston, AT-SPI2 and gdbus."""
+"""Opt-in desktop integration test; requires Weston with --fake-seat, AT-SPI2 and gdbus."""
 
 import ast
 import json
@@ -79,16 +79,32 @@ def verify(pid):
     drive("act", "activate", "--role", "tab", "--name", "alpha.txt")
     selected("tab", "alpha.txt")
     selected("item", "alpha.txt")
+    drive("act", "activate", "--role", "entry", reject="unsupported action")
+    # A virtual seat does not guarantee keyboard focus.
+    tree = drive("tree")
+    (cursor,) = [
+        n for n in tree if n["role"] == "label" and n["name"] == "Row 1, column 1"
+    ]
+    active = any(n["role"] == "window" and "active" in n["states"] for n in tree)
+    if ("focused" in cursor["states"]) != active:
+        raise RuntimeError("cursor focus disagrees with desktop window activation")
+    content = drive("text", "--role", "entry", "--name", "alpha.txt")["text"]
+    if [row.rstrip() for row in content.splitlines()[:2]] != ["A界Z", "second"]:
+        raise RuntimeError(
+            "visible rows or wide character did not survive native text access"
+        )
     drive("act", "activate", "--role", "item", "--name", "beta.txt")
     selected("item", "beta.txt")
+    content = drive("text", "--role", "entry", "--name", "beta.txt")["text"]
+    if content.splitlines()[0].rstrip() != "Beta":
+        raise RuntimeError("buffer switch left stale accessible text")
     print(
-        "AT-SPI: rejected ambiguous/missing targets; verified tab and buffer changes."
+        "AT-SPI: verified target guards, tab and buffer activation, cursor and visible text."
     )
 
 
 def main():
     os.chdir(ROOT)
-    outer = Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"]
     registry = next(
         (
             p
@@ -166,28 +182,34 @@ def main():
             request("org.a11y.Bus.GetAddress")
         )[0]
         start(registry, stdout=sp.DEVNULL)
-        env["WAYLAND_DISPLAY"] = str(outer)
         start(
             "weston",
             "-B",
-            "wayland",
+            "headless",
+            "--fake-seat",
+            "--shell=kiosk",
+            "--width=1200",
+            "--height=760",
             "--renderer=gl",
             "-S",
             "probe",
             "--no-config",
             stderr=sp.DEVNULL,
         )
-        env["WAYLAND_DISPLAY"] = "probe"
         for _ in range(100):
             if (work / "probe").is_socket():
                 break
             time.sleep(0.05)
         else:
-            raise RuntimeError("nested Weston did not start")
+            raise RuntimeError(
+                "headless Weston did not start; check --fake-seat support"
+            )
+        (work / "beta.txt").write_text("Beta\n", encoding="utf-8")
+        (work / "alpha.txt").write_text("A界Z\nsecond\n", encoding="utf-8")
         init = work / "init.lua"
         init.write_text("""vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
   require('vim._core.ui2').enable({})
-  vim.cmd('file alpha.txt')
+  vim.cmd('edit alpha.txt')
   vim.cmd('tabnew beta.txt')
 end})
 """)

@@ -62,6 +62,48 @@ fn apply_uniform_style(parent: &mut accesskit::Node, styles: &[nina_core::access
     }
 }
 
+// AccessKit exposes native text ranges only when the text input has TextRun
+// children. These are formatting data, filtered out of the platform widget tree.
+fn text_runs(builder: &mut gpui::A11ySubtreeBuilder<'_>, node: &Node) {
+    let mut previous = None;
+    let mut spans = node.styles.iter().peekable();
+    let mut start = 0;
+    while start < node.value.len() {
+        let style = spans.next_if(|s| s.bytes.start == start);
+        let mut end = style.map_or(start, |s| s.bytes.end);
+        if node.value.as_bytes().get(end) == Some(&b'\n') {
+            end += 1;
+        }
+        if end <= start {
+            break;
+        }
+        let text = &node.value[start..end];
+        let id = builder.synthetic_node_id(("text", start));
+        let mut run = accesskit::Node::new(accesskit::Role::TextRun);
+        run.set_value(text);
+        // Read-only ranges use Unicode scalars, never grid columns or a synthetic caret.
+        run.set_character_lengths(
+            text.chars()
+                .map(|c| u8::try_from(c.len_utf8()).unwrap_or_default())
+                .collect::<Vec<_>>(),
+        );
+        if let Some(style) = style {
+            apply_uniform_style(&mut run, std::slice::from_ref(style));
+        }
+        if let Some(prev) = previous {
+            run.set_previous_on_line(prev);
+        }
+        previous = if end < node.value.len() && !text.ends_with('\n') {
+            run.set_next_on_line(builder.synthetic_node_id(("text", end)));
+            Some(id)
+        } else {
+            None
+        };
+        builder.push_child(id, run);
+        start = end;
+    }
+}
+
 pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
     mut node: Node,
     active: Option<Id>,
@@ -71,7 +113,7 @@ pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
         .absolute()
         .id(gpui::SharedString::from(format!("{:?}", node.id)))
         .role(role(node.role))
-        .aria_label(node.name);
+        .aria_label(std::mem::take(&mut node.name));
     // Synthetic leaves cannot register GPUI action handlers. Only sidebar entries
     // are Nina-owned controls; editor cells and completion rows remain read-only.
     if matches!(node.id, Id::Tabs | Id::Buffers) {
@@ -103,6 +145,9 @@ pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
         surface = surface.aria_active_descendant();
     }
     surface.a11y_synthetic_children(move |builder| {
+        if node.role == Role::MultilineText {
+            text_runs(builder, &node);
+        }
         let parent = builder.parent_node();
         if matches!(
             node.role,
@@ -127,7 +172,11 @@ pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
         for child in node.children {
             let id = builder.synthetic_node_id(child.id);
             let mut leaf = accesskit::Node::new(role(child.role));
-            leaf.set_label(child.name);
+            if child.role == Role::Cursor {
+                leaf.set_value(child.name);
+            } else {
+                leaf.set_label(child.name);
+            }
             if let Some(selected) = child.selected {
                 leaf.set_selected(selected);
             }
