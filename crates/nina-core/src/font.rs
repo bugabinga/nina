@@ -43,10 +43,57 @@ pub struct EffectiveFont {
     pub italic: bool,
     /// `true` when every value is a Nina built-in default rather than reported by Neovim.
     pub from_defaults: bool,
-    /// Every `'guifont'` family in the user's order. `family` is the first one; a host that can
-    /// probe installed fonts picks the first available candidate with [`pick_available_family`].
+    /// Window scale this font was resolved for (`1.0` = logical pixels), kept so a fallback
+    /// candidate can be swapped in with the same scale.
+    #[serde(default = "unity_scale")]
+    pub scale: f32,
+    /// Every `'guifont'` candidate in the user's order, each with its own height and style.
+    /// `family`/`size_px` describe the first one; a host that can probe installed fonts picks
+    /// the first available with [`pick_available_candidate`] and applies it with
+    /// [`EffectiveFont::with_candidate`], so a later candidate's `:h` governs the size too.
     #[serde(default)]
-    pub candidates: Vec<String>,
+    pub candidates: Vec<GuifontCandidate>,
+}
+
+fn unity_scale() -> f32 {
+    1.0
+}
+
+impl EffectiveFont {
+    /// Nina's built-in default font at `scale`.
+    pub fn default_with_scale(scale: f32) -> Self {
+        Self {
+            family: DEFAULT_FONT_FAMILY.to_string(),
+            size_px: DEFAULT_FONT_SIZE_PX * scale,
+            linespace_px: 0.0,
+            bold: false,
+            italic: false,
+            from_defaults: true,
+            scale,
+            candidates: Vec::new(),
+        }
+    }
+
+    /// The same settings applied to one of `self.candidates`: its family, its `:h` height (or
+    /// the default size at `self.scale` when it has none), its `:b`/`:i`, and the same
+    /// `'linespace'`. The candidate list is kept, so the result can be re-resolved later.
+    #[must_use]
+    pub fn with_candidate(&self, candidate: &GuifontCandidate) -> Self {
+        Self {
+            family: candidate.family.clone(),
+            size_px: candidate
+                .height_pt
+                .map_or(DEFAULT_FONT_SIZE_PX * self.scale, |pt| {
+                    pt * 4.0 / 3.0 * self.scale
+                }),
+            linespace_px: self.linespace_px,
+            bold: candidate.bold,
+            italic: candidate.italic,
+            from_defaults: false,
+            scale: self.scale,
+            candidates: self.candidates.clone(),
+        }
+    }
 }
 
 /// Picks the first `'guifont'` candidate the host reports as loadable. Returns `None` when
@@ -55,22 +102,25 @@ pub struct EffectiveFont {
 ///
 /// # Examples
 /// ```
-/// use nina_core::font::pick_available_family;
+/// use nina_core::font::{pick_available_candidate, resolve_effective_font};
 ///
+/// let list = resolve_effective_font(Some("Source Code Pro,DejaVu Sans Mono:h9"), None, 1000);
 /// let installed = ["DejaVu Sans Mono".to_string()];
-/// let picked = pick_available_family(&["Source Code Pro", "DejaVu Sans Mono"], |name| {
+/// let picked = pick_available_candidate(&list.candidates, |name| {
 ///     installed.iter().any(|f| f == name)
-/// });
-/// assert_eq!(picked, Some("DejaVu Sans Mono"));
+/// })
+/// .expect("DejaVu is installed");
+/// let effective = list.with_candidate(picked);
+/// assert_eq!(effective.family, "DejaVu Sans Mono");
+/// assert!((effective.size_px - 12.0).abs() < 1e-3, "the selected candidate's height applies");
 /// ```
-pub fn pick_available_family<'a>(
-    candidates: &[&'a str],
+pub fn pick_available_candidate(
+    candidates: &[GuifontCandidate],
     is_available: impl Fn(&str) -> bool,
-) -> Option<&'a str> {
+) -> Option<&GuifontCandidate> {
     candidates
         .iter()
-        .copied()
-        .find(|family| is_available(family))
+        .find(|candidate| is_available(&candidate.family))
 }
 
 /// Parses a `'guifont'` option string into ordered candidates.
@@ -150,35 +200,17 @@ pub fn resolve_effective_font(
     scale_factor_milli: u32,
 ) -> EffectiveFont {
     let scale = scale_factor_milli as f32 / 1000.0;
-    let parsed = guifont.map(parse_guifont).unwrap_or_default();
-    let candidates: Vec<String> = parsed.iter().map(|c| c.family.clone()).collect();
-    let first = parsed.into_iter().next();
     let linespace_px = linespace
         .filter(|l| *l >= 0)
         .map_or(0.0, |l| l as f32 * scale);
 
-    match first {
-        Some(candidate) => EffectiveFont {
-            family: candidate.family,
-            size_px: candidate
-                .height_pt
-                .map_or(DEFAULT_FONT_SIZE_PX * scale, |pt| pt * 4.0 / 3.0 * scale),
-            linespace_px,
-            bold: candidate.bold,
-            italic: candidate.italic,
-            from_defaults: false,
-            candidates,
-        },
-        None => EffectiveFont {
-            family: DEFAULT_FONT_FAMILY.to_string(),
-            size_px: DEFAULT_FONT_SIZE_PX * scale,
-            linespace_px,
-            bold: false,
-            italic: false,
-            from_defaults: true,
-            candidates,
-        },
+    let mut effective = EffectiveFont::default_with_scale(scale);
+    effective.linespace_px = linespace_px;
+    effective.candidates = guifont.map(parse_guifont).unwrap_or_default();
+    if let Some(first) = effective.candidates.first().cloned() {
+        effective = effective.with_candidate(&first);
     }
+    effective
 }
 
 #[cfg(test)]
@@ -227,21 +259,27 @@ mod tests {
         let neg = resolve_effective_font(None, Some(-2), 1000);
         assert_eq!(neg.linespace_px, 0.0, "negative linespace is clamped to 0");
 
-        // Every candidate survives in order, so a host can skip families that are not installed.
+        // Every candidate survives with its own height, so a host can skip families that are
+        // not installed and still honour the selected candidate's size.
         let list = resolve_effective_font(Some("Source Code Pro,DejaVu Sans Mono:h9"), None, 1000);
         assert_eq!(list.family, "Source Code Pro");
-        assert_eq!(list.candidates, ["Source Code Pro", "DejaVu Sans Mono"]);
-        let picked = pick_available_family(
-            &list
-                .candidates
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            |name| name.eq_ignore_ascii_case("dejavu sans mono"),
+        assert_eq!(list.candidates.len(), 2);
+        assert_eq!(list.candidates[1].family, "DejaVu Sans Mono");
+        assert_eq!(list.candidates[1].height_pt, Some(9.0));
+        let picked = pick_available_candidate(&list.candidates, |name| {
+            name.eq_ignore_ascii_case("dejavu sans mono")
+        })
+        .expect("second candidate is installed");
+        let selected = list.with_candidate(picked);
+        assert_eq!(selected.family, "DejaVu Sans Mono");
+        assert!(
+            (selected.size_px - 12.0).abs() < 1e-3,
+            "the selected candidate's height governs the size: {}",
+            selected.size_px
         );
-        assert_eq!(picked, Some("DejaVu Sans Mono"));
+        assert!(!selected.from_defaults);
         assert_eq!(
-            pick_available_family(&["Source Code Pro"], |_| false),
+            pick_available_candidate(&list.candidates, |_| false),
             None,
             "nothing installed means the host must use its own default"
         );

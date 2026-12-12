@@ -15,7 +15,7 @@ use gpui::{
     WeakEntity, Window, canvas, div, fill, point, px, size,
 };
 use nina::session::LiveSession;
-use nina_core::font::pick_available_family;
+use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
 use nina_core::presentation::scene::{
     BusyIndicator, CellMetrics, EffectsConfig, FloatRole, MotionMode, PresentationMemory,
     PresentationScene, Rect, SceneHit, SceneParams,
@@ -57,9 +57,8 @@ pub struct NinaWorkspaceView {
         reason = "the subscription itself keeps the focus-out listener alive"
     )]
     focus_out_subscription: Subscription,
-    font_candidates: Vec<String>,
-    resolved_family: String,
-    resolved_from_defaults: bool,
+    font_candidates: Vec<GuifontCandidate>,
+    resolved_font: EffectiveFont,
 }
 
 impl NinaWorkspaceView {
@@ -147,8 +146,7 @@ impl NinaWorkspaceView {
             pointer_gesture: None,
             focus_out_subscription,
             font_candidates: Vec::new(),
-            resolved_family: DEFAULT_FONT_FAMILY.to_string(),
-            resolved_from_defaults: true,
+            resolved_font: EffectiveFont::default_with_scale(1.0),
         };
         view.arm_recheck_wakeup(cx);
         view
@@ -719,41 +717,40 @@ impl NinaWorkspaceView {
         if effective.candidates != self.font_candidates {
             self.font_candidates.clone_from(&effective.candidates);
             let installed = window.text_system().all_font_names();
-            let family = pick_available_family(
-                &self
-                    .font_candidates
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                |name| installed.iter().any(|n| n.eq_ignore_ascii_case(name)),
-            );
-            if let Some(family) = family {
-                self.resolved_family = family.to_string();
-                self.resolved_from_defaults = effective.from_defaults;
+            let selected = pick_available_candidate(&effective.candidates, |name| {
+                installed.iter().any(|n| n.eq_ignore_ascii_case(name))
+            });
+            self.resolved_font = if let Some(candidate) = selected {
+                effective.with_candidate(candidate)
             } else {
-                if !self.font_candidates.is_empty() {
+                if !effective.candidates.is_empty() {
+                    let requested: Vec<&str> = effective
+                        .candidates
+                        .iter()
+                        .map(|c| c.family.as_str())
+                        .collect();
                     tracing::warn!(
-                        requested = ?self.font_candidates,
+                        requested = ?requested,
                         family = DEFAULT_FONT_FAMILY,
                         "no 'guifont' candidate is installed; using Nina's default"
                     );
                 }
-                self.resolved_family = DEFAULT_FONT_FAMILY.to_string();
-                self.resolved_from_defaults = true;
-            }
+                EffectiveFont::default_with_scale(1.0)
+            };
         }
-        let changed = self.resolved_family != self.font_family.as_ref()
+        let effective = &self.resolved_font;
+        let changed = effective.family != self.font_family.as_ref()
             || (effective.size_px - self.font_size_px).abs() > f32::EPSILON
             || (effective.linespace_px - self.linespace_px).abs() > f32::EPSILON;
         if changed {
             tracing::info!(
-                family = %self.resolved_family,
+                family = %effective.family,
                 size_px = effective.size_px,
                 linespace_px = effective.linespace_px,
-                from_defaults = self.resolved_from_defaults,
+                from_defaults = effective.from_defaults,
                 "applying Neovim guifont/linespace to workspace"
             );
-            self.font_family = SharedString::new(self.resolved_family.clone());
+            self.font_family = SharedString::new(effective.family.clone());
             self.font_size_px = effective.size_px;
             self.linespace_px = effective.linespace_px;
             self.font_changed_this_frame = true;
