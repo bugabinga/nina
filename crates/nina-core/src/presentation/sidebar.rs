@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
+use crate::presentation::scene::Rect;
 use crate::state::{PresentedFrame, TabSnapshot};
 
 /// Fixed sidebar width in logical pixels (outside the editor grid).
@@ -677,6 +678,52 @@ impl SidebarLayout {
         }
         None
     }
+
+    /// Every selectable sidebar item in visual order (tabs first, then buffers), for keyboard navigation.
+    pub fn items(&self) -> impl Iterator<Item = (SidebarTarget, f32, f32)> + '_ {
+        self.tabs
+            .iter()
+            .map(|c| (SidebarTarget::Tab(c.tab), c.y, c.height))
+            .chain(
+                self.buffers
+                    .iter()
+                    .map(|r| (SidebarTarget::Buffer(r.buffer), r.y, r.height)),
+            )
+    }
+
+    /// Index of `target` in [`Self::items`], or `None` if it is no longer listed.
+    pub fn index_of(&self, target: &SidebarTarget) -> Option<usize> {
+        self.items().position(|(t, _, _)| &t == target)
+    }
+
+    /// Vertical scroll offset that brings the item at `index` fully into view, keeping it clamped.
+    pub fn scroll_to_reveal(&self, index: usize) -> f32 {
+        let Some((_, y, height)) = self.items().nth(index) else {
+            return self.scroll_offset_px;
+        };
+        let max_scroll = (self.content_height_px - self.viewport_height_px).max(0.0);
+        if y < self.scroll_offset_px {
+            y.clamp(0.0, max_scroll)
+        } else if y + height > self.scroll_offset_px + self.viewport_height_px {
+            (y + height - self.viewport_height_px).clamp(0.0, max_scroll)
+        } else {
+            self.scroll_offset_px
+        }
+    }
+
+    /// Rect of the focused item for drawing a keyboard focus ring, in viewport coordinates.
+    pub fn focus_ring(&self, target: &SidebarTarget) -> Option<Rect> {
+        self.items()
+            .find(|(t, _, _)| t == target)
+            .map(|(_, y, height)| {
+                Rect::new(
+                    0.0,
+                    (y - self.scroll_offset_px).max(0.0),
+                    self.width_px,
+                    height.min(self.viewport_height_px),
+                )
+            })
+    }
 }
 
 #[cfg(test)]
@@ -918,5 +965,157 @@ mod tests {
             action: UserAction::SelectTab { tab: 20 },
         });
         assert_eq!(eff, vec![CoreEffect::SetCurrentTabpage { tab: 20 }]);
+    }
+
+    #[test]
+    fn keyboard_sidebar_navigation_is_handle_keyed_wraps_and_never_leaks_keys_to_nvim() {
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: crate::protocol::NvimVersion::new(0, 13, 0, false),
+                ui2: Ui2ProbeStatus::Active,
+            },
+        });
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 10,
+                    tabs: vec![
+                        TabEntry {
+                            tab: 10,
+                            name: "a".into(),
+                        },
+                        TabEntry {
+                            tab: 20,
+                            name: "b".into(),
+                        },
+                    ],
+                    current_buffer: 1,
+                    buffers: vec![
+                        BufferEntry {
+                            buffer: 1,
+                            name: "x.rs".into(),
+                        },
+                        BufferEntry {
+                            buffer: 2,
+                            name: "y.rs".into(),
+                        },
+                        BufferEntry {
+                            buffer: 3,
+                            name: "z.rs".into(),
+                        },
+                    ],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+
+        // Before focus: no sidebar focus in the published frame.
+        assert!(core.presented_frame().sidebar_focus.focused.is_none());
+
+        // Toggle -> first tab focused. Emits no effect (nothing sent to Nvim).
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::SidebarFocusToggle,
+            }),
+            Vec::new()
+        );
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Tab(10))
+        );
+
+        // Down x4: tab20 -> buf1 -> buf2 -> buf3; Activate on buffer 3 emits SetCurrentBuf by handle.
+        for _ in 0..4 {
+            core.step(CoreInput::UserAction {
+                action: UserAction::SidebarMove { delta: 1 },
+            });
+        }
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Buffer(3))
+        );
+        let eff = core.step(CoreInput::UserAction {
+            action: UserAction::SidebarActivate,
+        });
+        assert_eq!(eff, vec![CoreEffect::SetCurrentBuf { buffer: 3 }]);
+
+        // Down once more wraps around to the first tab (fully reachable without a mouse).
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarMove { delta: 1 },
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Tab(10))
+        );
+
+        // Home/End jump to the first/last item from anywhere.
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarJump { to_first: false },
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Buffer(3))
+        );
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarJump { to_first: true },
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Tab(10))
+        );
+
+        // A focused handle that vanished from the tabline activates nothing (no wrong selection).
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarMove { delta: 1 },
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Tab(20))
+        );
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 10,
+                    tabs: vec![TabEntry {
+                        tab: 10,
+                        name: "a".into(),
+                    }],
+                    current_buffer: 1,
+                    buffers: vec![BufferEntry {
+                        buffer: 1,
+                        name: "x.rs".into(),
+                    }],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::SidebarActivate,
+            }),
+            Vec::new(),
+            "stale focus must not select a different object"
+        );
+
+        // Toggle again -> released, keys flow back to Nvim.
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarFocusToggle,
+        });
+        assert!(core.presented_frame().sidebar_focus.focused.is_none());
+        let eff = core.step(CoreInput::UserAction {
+            action: UserAction::KeyInput { keys: "j".into() },
+        });
+        assert_eq!(eff, vec![CoreEffect::SendInput { keys: "j".into() }]);
     }
 }

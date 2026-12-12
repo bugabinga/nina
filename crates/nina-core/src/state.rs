@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::config::LaunchMode;
+use crate::presentation::sidebar::SidebarTarget;
 use crate::protocol::{
     BufferEntry, CursorShape, HlAttr, ModeCursorInfo, NvimVersion, OptionValue, PopupmenuItem,
     RedrawEvent, RefusalReason, TabEntry, Ui2ProbeStatus, UiAttachOptions,
@@ -519,6 +520,13 @@ pub struct ImeState {
     pub preedit: Option<String>,
 }
 
+/// Keyboard focus state of Nina's own sidebar chrome (never an editor mapping).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarFocus {
+    /// `Some(target)` while the sidebar holds keyboard focus, pointing at the focused item.
+    pub focused: Option<SidebarTarget>,
+}
+
 /// Atomic presented frame published on `RedrawEvent::Flush` (and disconnect/refusal transitions).
 ///
 /// Unflushed redraw updates remain in pending workspace state and never leak here.
@@ -592,6 +600,9 @@ pub struct PresentedFrame {
     /// Active IME preedit text, if composing.
     #[serde(default)]
     pub ime: ImeState,
+    /// Sidebar keyboard-focus state (`focused == None` means all keys go to Nvim).
+    #[serde(default)]
+    pub sidebar_focus: SidebarFocus,
     /// Whether Nvim is currently busy.
     pub busy: bool,
     /// Non-`None` when the retained frame is visibly disconnected and read-only.
@@ -767,6 +778,23 @@ pub enum UserAction {
     },
     /// User requested reading the host clipboard (effect-based so replay never touches live OS clipboard).
     RequestClipboardRead,
+    /// Keyboard: enter or leave Nina's sidebar focus mode.
+    ///
+    /// While active, `SidebarMove`/`SidebarActivate` navigate the tab and buffer list and
+    /// keystrokes are not forwarded to Nvim. This is Nina-owned chrome, not an editor mapping.
+    SidebarFocusToggle,
+    /// Keyboard: move the sidebar focus by `delta` items (negative = up).
+    SidebarMove {
+        /// Signed item delta.
+        delta: i32,
+    },
+    /// Keyboard: jump the sidebar focus to the first or last item.
+    SidebarJump {
+        /// `true` for the first item, `false` for the last.
+        to_first: bool,
+    },
+    /// Keyboard: activate the focused sidebar item (selects the tab or opens the buffer).
+    SidebarActivate,
     /// User requested closing the Nina window/view.
     RequestClose,
     /// User explicitly requested retrying after an unexpected disconnect.
@@ -1001,6 +1029,7 @@ struct PendingWorkspace {
     scrolled_rows: BTreeSet<(u64, u32)>,
     changed_cells: Vec<(u64, u32, u32)>,
     ime: ImeState,
+    sidebar_focus: SidebarFocus,
     busy: bool,
 }
 
@@ -1033,6 +1062,7 @@ impl PendingWorkspace {
             scrolled_rows: BTreeSet::new(),
             changed_cells: Vec::new(),
             ime: ImeState::default(),
+            sidebar_focus: SidebarFocus::default(),
             busy: false,
         }
     }
@@ -1216,6 +1246,7 @@ impl SessionCore {
             visual_bell_count: 0,
             changed_cells: Vec::new(),
             ime: ImeState::default(),
+            sidebar_focus: SidebarFocus::default(),
             busy: false,
             disconnected: None,
             editable: false,
@@ -1274,6 +1305,26 @@ impl SessionCore {
     /// Returns a zero-copy `Arc` handle to the latest published [`PresentedFrame`].
     pub fn presented_frame_arc(&self) -> Arc<PresentedFrame> {
         Arc::clone(&self.presented)
+    }
+
+    /// Every sidebar item in visual order (tabs, then listed buffers), keyed by handle.
+    ///
+    /// Pure protocol data from `tabline_update`; needs no pixel layout, so it is identical in
+    /// live sessions and replay.
+    fn sidebar_items(&self) -> Vec<SidebarTarget> {
+        self.pending
+            .tabline
+            .tabs
+            .iter()
+            .map(|t| SidebarTarget::Tab(t.tab))
+            .chain(
+                self.pending
+                    .tabline
+                    .buffers
+                    .iter()
+                    .map(|b| SidebarTarget::Buffer(b.buffer)),
+            )
+            .collect()
     }
 
     /// Returns the deterministic virtual elapsed time in milliseconds.
@@ -1852,6 +1903,7 @@ impl SessionCore {
                     visual_bell_count: self.pending.visual_bell_count,
                     changed_cells,
                     ime: self.pending.ime.clone(),
+                    sidebar_focus: self.pending.sidebar_focus.clone(),
                     busy: self.pending.busy,
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
@@ -2003,6 +2055,99 @@ impl SessionCore {
                     tracing::debug!(request_id, "requesting clipboard read");
                     self.in_flight_clipboard.insert(request_id);
                     effects.push(CoreEffect::ClipboardRead { request_id });
+                }
+            }
+            UserAction::SidebarFocusToggle => {
+                if !self.lifecycle.accepts_input() {
+                    return;
+                }
+                let next = if self.presented.sidebar_focus.focused.is_some() {
+                    tracing::debug!("sidebar keyboard focus released");
+                    None
+                } else {
+                    let first = self
+                        .pending
+                        .tabline
+                        .tabs
+                        .first()
+                        .map(|t| SidebarTarget::Tab(t.tab))
+                        .or_else(|| {
+                            self.pending
+                                .tabline
+                                .buffers
+                                .first()
+                                .map(|b| SidebarTarget::Buffer(b.buffer))
+                        });
+                    tracing::debug!(focus = ?first, "sidebar keyboard focus entered");
+                    first
+                };
+                self.pending.sidebar_focus.focused = next;
+                Arc::make_mut(&mut self.presented).sidebar_focus =
+                    self.pending.sidebar_focus.clone();
+            }
+            UserAction::SidebarMove { delta } => {
+                if !self.lifecycle.accepts_input() || delta == 0 {
+                    return;
+                }
+                let items = self.sidebar_items();
+                if items.is_empty() {
+                    return;
+                }
+                let current = self.pending.sidebar_focus.focused.unwrap_or(items[0]);
+                let start = items.iter().position(|t| *t == current).unwrap_or(0);
+                // Wrap around so the list is always fully reachable without a mouse. All
+                // arithmetic is in `i128`, so no list length or delta can overflow on any target.
+                let len = i128::try_from(items.len()).unwrap_or(i128::MAX);
+                let start = i128::try_from(start).unwrap_or(0);
+                let moved = (start + i128::from(delta)).rem_euclid(len);
+                let Ok(moved) = usize::try_from(moved) else {
+                    return;
+                };
+                let target = items[moved];
+                tracing::debug!(focus = ?target, "sidebar keyboard focus moved");
+                self.pending.sidebar_focus.focused = Some(target);
+                Arc::make_mut(&mut self.presented).sidebar_focus =
+                    self.pending.sidebar_focus.clone();
+            }
+            UserAction::SidebarJump { to_first } => {
+                if !self.lifecycle.accepts_input() {
+                    return;
+                }
+                let items = self.sidebar_items();
+                let target = if to_first {
+                    items.first().copied()
+                } else {
+                    items.last().copied()
+                };
+                let Some(target) = target else {
+                    return;
+                };
+                tracing::debug!(focus = ?target, "sidebar keyboard focus jumped");
+                self.pending.sidebar_focus.focused = Some(target);
+                Arc::make_mut(&mut self.presented).sidebar_focus =
+                    self.pending.sidebar_focus.clone();
+            }
+            UserAction::SidebarActivate => {
+                if !self.lifecycle.accepts_input() {
+                    return;
+                }
+                let Some(target) = self.pending.sidebar_focus.focused else {
+                    return;
+                };
+                // Activate only if the handle is still listed; a stale focus (closed tab or
+                // buffer) activates nothing instead of selecting a different object.
+                let still_listed = self.sidebar_items().contains(&target);
+                if !still_listed {
+                    tracing::warn!(focus = ?target, "sidebar focus target vanished");
+                    return;
+                }
+                match target {
+                    SidebarTarget::Tab(tab) => {
+                        effects.push(CoreEffect::SetCurrentTabpage { tab });
+                    }
+                    SidebarTarget::Buffer(buffer) => {
+                        effects.push(CoreEffect::SetCurrentBuf { buffer });
+                    }
                 }
             }
             UserAction::RequestClose => {

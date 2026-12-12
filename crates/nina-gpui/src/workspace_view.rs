@@ -19,7 +19,7 @@ use nina_core::presentation::sidebar::{
     DisambiguatedLabel, RowPalette, SIDEBAR_PADDING_PX, SidebarTarget, TAB_CARD_MINI_HEIGHT_PX,
     TITLE_BAND_HEIGHT_PX,
 };
-use nina_core::protocol::CursorShape;
+use nina_core::protocol::{CursorShape, OptionValue};
 use nina_core::state::{PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
 use crate::cell_painter::{
@@ -40,6 +40,7 @@ pub struct NinaWorkspaceView {
     motion_mode: MotionMode,
     effects: EffectsConfig,
     last_grid_size: (u16, u16),
+    font_changed_this_frame: bool,
     scene: Rc<RefCell<Option<PresentationScene>>>,
 }
 
@@ -99,9 +100,14 @@ impl NinaWorkspaceView {
             motion_mode: MotionMode::Auto,
             effects: EffectsConfig::default(),
             last_grid_size: initial_size,
+            font_changed_this_frame: false,
             scene: Rc::new(RefCell::new(None)),
         }
     }
+
+    /// Key chord that enters/leaves sidebar keyboard focus. Nina-owned chrome, so it is never
+    /// forwarded to Nvim. `<C-S-Tab>` is chosen to avoid every default Nvim mapping.
+    const SIDEBAR_FOCUS_CHORD: (&str, bool, bool, bool) = ("tab", true, true, false);
 
     fn handle_key_down(
         &mut self,
@@ -109,12 +115,106 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.handle_sidebar_key(event, cx) {
+            return;
+        }
         if let Some(keys) = translate_keystroke(event) {
             tracing::trace!(key_bytes = keys.len(), "forwarding key input");
             self.session.send_user_action(UserAction::KeyInput { keys });
             self.session.poll();
             cx.notify();
         }
+    }
+
+    /// Returns `true` when the key was consumed by sidebar navigation and must not reach Nvim.
+    fn handle_sidebar_key(&mut self, event: &KeyDownEvent, cx: &mut Context<'_, Self>) -> bool {
+        let ks = &event.keystroke;
+        let mods = &ks.modifiers;
+        let is_chord = ks.key == Self::SIDEBAR_FOCUS_CHORD.0
+            && mods.control == Self::SIDEBAR_FOCUS_CHORD.1
+            && mods.shift == Self::SIDEBAR_FOCUS_CHORD.2
+            && mods.alt == Self::SIDEBAR_FOCUS_CHORD.3;
+        let sidebar_focused = self
+            .session
+            .presented_frame()
+            .sidebar_focus
+            .focused
+            .is_some();
+
+        if is_chord {
+            self.session
+                .send_user_action(UserAction::SidebarFocusToggle);
+            self.after_sidebar_action(cx);
+            return true;
+        }
+        if !sidebar_focused {
+            return false;
+        }
+        let consumed = match ks.key.as_str() {
+            "escape" => {
+                self.session
+                    .send_user_action(UserAction::SidebarFocusToggle);
+                true
+            }
+            "up" => {
+                self.session
+                    .send_user_action(UserAction::SidebarMove { delta: -1 });
+                true
+            }
+            "down" => {
+                self.session
+                    .send_user_action(UserAction::SidebarMove { delta: 1 });
+                true
+            }
+            "tab" => {
+                self.session.send_user_action(UserAction::SidebarMove {
+                    delta: if mods.shift { -1 } else { 1 },
+                });
+                true
+            }
+            "home" | "end" => {
+                self.session.send_user_action(UserAction::SidebarJump {
+                    to_first: ks.key == "home",
+                });
+                true
+            }
+            "enter" => {
+                self.session.send_user_action(UserAction::SidebarActivate);
+                true
+            }
+            _ => false,
+        };
+        if consumed {
+            self.after_sidebar_action(cx);
+        }
+        consumed
+    }
+
+    fn after_sidebar_action(&mut self, cx: &mut Context<'_, Self>) {
+        self.session.poll();
+        // Reveal the newly focused item and keep the sidebar layout in sync with focus.
+        self.sync_sidebar_scroll_to_focus();
+        cx.notify();
+    }
+
+    /// Scrolls the sidebar so the keyboard-focused item is fully visible.
+    fn sync_sidebar_scroll_to_focus(&mut self) {
+        let frame = self.session.presented_frame_arc();
+        let Some(target) = frame.sidebar_focus.focused else {
+            return;
+        };
+        let (height, scroll) = {
+            let guard = self.scene.borrow();
+            let Some(scene) = guard.as_ref() else {
+                return;
+            };
+            let sidebar = &scene.sidebar;
+            let Some(index) = sidebar.index_of(&target) else {
+                return;
+            };
+            (sidebar.viewport_height_px, sidebar.scroll_to_reveal(index))
+        };
+        self.sidebar_scroll_px = scroll.clamp(0.0, height.max(0.0));
     }
 
     fn handle_mouse_down(
@@ -221,8 +321,10 @@ impl NinaWorkspaceView {
             os_reduce_motion: false,
             effects: self.effects,
             pending_redraw_backlog: 0,
-            font_resizing: false,
+            // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).
+            font_resizing: self.font_changed_this_frame,
         };
+        self.font_changed_this_frame = false;
         let mut guard = self.scene.borrow_mut();
         if let Some(existing) = guard.as_mut() {
             PresentationScene::build_into(frame, &mut self.memory, params, existing);
@@ -232,6 +334,48 @@ impl NinaWorkspaceView {
             let dims = (built.editor_rect.width, built.editor_rect.height);
             *guard = Some(built);
             dims
+        }
+    }
+
+    /// Applies Neovim's `'guifont'` / `'linespace'` (from `option_set`) to the live cell font.
+    ///
+    /// A change updates the font, size, and linespace exactly once and marks the frame as a
+    /// font-driven resize so layout changes without animation. The glyph cache is keyed on
+    /// `(family, bold, italic, size)`, so no explicit invalidation is needed.
+    fn apply_nvim_font(&mut self, frame: &PresentedFrame, scale_factor: f32) {
+        let guifont = frame
+            .options
+            .get("guifont")
+            .and_then(OptionValue::as_str)
+            .map_or("", |s| s);
+        let linespace = frame
+            .options
+            .get("linespace")
+            .and_then(OptionValue::as_int)
+            .filter(|v| *v >= 0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "GPUI scale is a small positive f32"
+        )]
+        let scale_milli = (scale_factor.max(0.1) * 1000.0) as u32;
+        let effective =
+            nina_core::font::resolve_effective_font(Some(guifont), linespace, scale_milli);
+        let changed = effective.family != self.font_family.as_ref()
+            || (effective.size_px - self.font_size_px).abs() > f32::EPSILON
+            || (effective.linespace_px - self.linespace_px).abs() > f32::EPSILON;
+        if changed {
+            tracing::info!(
+                family = %effective.family,
+                size_px = effective.size_px,
+                linespace_px = effective.linespace_px,
+                from_defaults = effective.from_defaults,
+                "applying Neovim guifont/linespace to workspace"
+            );
+            self.font_family = SharedString::new(effective.family);
+            self.font_size_px = effective.size_px;
+            self.linespace_px = effective.linespace_px;
+            self.font_changed_this_frame = true;
         }
     }
 }
@@ -244,6 +388,8 @@ impl Focusable for NinaWorkspaceView {
 
 impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let frame = self.session.presented_frame_arc();
+        self.apply_nvim_font(&frame, window.scale_factor());
         let metrics = measure_cell_metrics(
             window,
             &self.font_family,
@@ -255,7 +401,6 @@ impl Render for NinaWorkspaceView {
             origin: point(px(0.0), px(0.0)),
             size: bounds,
         };
-        let frame = self.session.presented_frame_arc();
         let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
 
         // Synchronize Neovim grid dimensions once the session accepts input so the
@@ -518,8 +663,14 @@ fn paint_scene(
         ));
     }
 
-    // 8. Fixed-width sidebar chrome.
-    paint_sidebar(window, cx, scene, font_family);
+    // 8. Fixed-width sidebar chrome, with a visible keyboard focus ring when focused.
+    paint_sidebar(
+        window,
+        cx,
+        scene,
+        frame.sidebar_focus.focused.as_ref(),
+        font_family,
+    );
 
     // 9. Visibly disconnected or refused read-only banner.
     let status_banner = refusal_banner.map(str::to_string).or_else(|| {
@@ -567,7 +718,13 @@ fn pixels_to_grid_u16(pixels: f32, step: f32) -> u16 {
     out
 }
 
-fn paint_sidebar(window: &mut Window, cx: &mut App, scene: &PresentationScene, font_family: &str) {
+fn paint_sidebar(
+    window: &mut Window,
+    cx: &mut App,
+    scene: &PresentationScene,
+    focus: Option<&SidebarTarget>,
+    font_family: &str,
+) {
     let sb = &scene.sidebar;
     let sb_rect = Rect::new(0.0, 0.0, sb.width_px, sb.viewport_height_px);
     window.paint_quad(fill(
@@ -713,6 +870,29 @@ fn paint_sidebar(window: &mut Window, cx: &mut App, scene: &PresentationScene, f
             );
         }
     });
+
+    // Keyboard focus ring: drawn above the sidebar content so a keyboard-only user can
+    // always see which tab/buffer Enter will activate. Hidden when the sidebar is not focused.
+    if let Some(ring) = focus.and_then(|t| sb.focus_ring(t)) {
+        let (x0, y0) = (ring.x + 2.0, ring.y + 2.0);
+        let (x1, y1) = (ring.x + ring.width - 2.0, ring.y + ring.height - 2.0);
+        let stroke = 2.0;
+        let color = rgb_to_hsla(sb.theme.active.base, 1.0);
+        for (origin, sz) in [
+            (point(px(x0), px(y0)), size(px(x1 - x0), px(stroke))),
+            (
+                point(px(x0), px(y1 - stroke)),
+                size(px(x1 - x0), px(stroke)),
+            ),
+            (point(px(x0), px(y0)), size(px(stroke), px(y1 - y0))),
+            (
+                point(px(x1 - stroke), px(y0)),
+                size(px(stroke), px(y1 - y0)),
+            ),
+        ] {
+            window.paint_quad(fill(Bounds { origin, size: sz }, color));
+        }
+    }
 }
 
 fn paint_tab_snapshot(window: &mut Window, snap: &TabSnapshot, rect: Rect) {

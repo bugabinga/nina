@@ -11,6 +11,7 @@
 //! stays outside this crate so every state transition can be replayed deterministically.
 
 pub mod config;
+pub mod font;
 pub mod presentation;
 pub mod protocol;
 pub mod replay;

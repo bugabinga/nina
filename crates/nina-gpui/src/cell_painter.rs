@@ -81,11 +81,11 @@ impl GlyphCache {
     }
 }
 
-/// Default monospace font family requested from the host font system.
-pub const DEFAULT_FONT_FAMILY: &str = "JetBrains Mono";
+/// Default monospace font family requested from the host font system (single source: `nina_core::font`).
+pub const DEFAULT_FONT_FAMILY: &str = nina_core::font::DEFAULT_FONT_FAMILY;
 
-/// Default base font size in logical pixels.
-pub const DEFAULT_FONT_SIZE_PX: f32 = 15.0;
+/// Default base font size in logical pixels (single source: `nina_core::font`).
+pub const DEFAULT_FONT_SIZE_PX: f32 = nina_core::font::DEFAULT_FONT_SIZE_PX;
 
 /// Converts a 24-bit [`Rgb`] and opacity `[0.0, 1.0]` into a GPUI [`Hsla`] color.
 pub fn rgb_to_hsla(rgb: Rgb, alpha: f32) -> Hsla {

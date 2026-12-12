@@ -20,6 +20,7 @@ use nina_core::presentation::sidebar::{
     MIN_CONTRAST_BASE, MIN_CONTRAST_DISTINGUISHING, MIN_CONTRAST_REMAINING, SidebarTarget,
     TAB_CARD_HEIGHT_PX,
 };
+use nina_core::protocol::OptionValue;
 use nina_core::state::{SessionLifecycle, UserAction};
 
 fn fresh_temp_dir(label: &str) -> PathBuf {
@@ -148,10 +149,7 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
         let f = s.presented_frame();
         f.tabline.tabs.len() >= 14
             && f.tabline.buffers.len() >= 60
-            && matches!(
-                f.options.get("cmdheight"),
-                Some(nina_core::protocol::OptionValue::Int(0))
-            )
+            && matches!(f.options.get("cmdheight"), Some(OptionValue::Int(0)))
     }));
 
     let mut memory = PresentationMemory::new();
@@ -200,10 +198,7 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
         let tiled: Vec<_> = f.placements.values().filter(|p| !p.floating).collect();
         tiled.len() >= 2
             && tiled.iter().all(|p| f.cell_text(p.grid, 0, 6) == Some("Z"))
-            && matches!(
-                f.options.get("cmdheight"),
-                Some(nina_core::protocol::OptionValue::Int(2))
-            )
+            && matches!(f.options.get("cmdheight"), Some(OptionValue::Int(2)))
     }));
 
     let frame2 = session.presented_frame().clone();
@@ -213,6 +208,34 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
         (scene2.command_area.reserved_bottom_px - 2.0 * scene_params().metrics.line_height).abs()
             < f32::EPSILON
     );
+
+    // Neovim reports 'guifont' and 'linespace' through option_set; Nina must resolve them into
+    // the effective cell font (the accessibility zoom path) without any Nina-owned setting.
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":set guifont=Monospace:h20:b linespace=3<CR>".into(),
+    });
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        let f = s.presented_frame();
+        f.options.get("guifont").and_then(OptionValue::as_str) == Some("Monospace:h20:b")
+            && f.options.get("linespace").and_then(OptionValue::as_int) == Some(3)
+    }));
+    let f = session.presented_frame();
+    let font = nina_core::font::resolve_effective_font(
+        f.options.get("guifont").and_then(OptionValue::as_str),
+        f.options.get("linespace").and_then(OptionValue::as_int),
+        1000,
+    );
+    assert_eq!(font.family, "Monospace");
+    assert!(font.bold);
+    assert!(!font.from_defaults);
+    assert!(
+        (font.size_px - 20.0 * 4.0 / 3.0).abs() < 1e-3,
+        "{}",
+        font.size_px
+    );
+    assert_eq!(font.linespace_px, 3.0);
+    // A larger font yields a larger line height, so the grid shrinks in rows: zoom works.
+    assert!(font.size_px > nina_core::font::DEFAULT_FONT_SIZE_PX);
     let pal2 = scene2.sidebar.theme.active;
     assert!(pal2.base.contrast_ratio(pal2.background) >= MIN_CONTRAST_BASE);
 

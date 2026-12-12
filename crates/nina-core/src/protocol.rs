@@ -205,6 +205,22 @@ impl OptionValue {
             _ => None,
         }
     }
+
+    /// Extracts a string value if this variant is [`OptionValue::String`].
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Extracts an integer value if this variant is [`OptionValue::Int`].
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Self::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
 }
 
 /// One cell entry in a `grid_line` event.
