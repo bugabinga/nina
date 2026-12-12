@@ -1,6 +1,10 @@
 //! Translate Nina's frame-local hierarchy to GPUI containers and AccessKit leaves.
-use gpui::{InteractiveElement, IntoElement, StatefulInteractiveElement, Styled, accesskit, div};
+use gpui::{
+    App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    accesskit, div,
+};
 use nina_core::accessibility::{Id, Node, Role};
+use nina_core::presentation::sidebar::SidebarTarget;
 
 fn role(role: Role) -> accesskit::Role {
     match role {
@@ -58,13 +62,44 @@ fn apply_uniform_style(parent: &mut accesskit::Node, styles: &[nina_core::access
     }
 }
 
-pub(crate) fn surface(node: Node, active: Option<Id>) -> impl IntoElement {
+pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
+    mut node: Node,
+    active: Option<Id>,
+    activate: Option<&F>,
+) -> impl IntoElement + use<F> {
     let mut surface = div()
         .absolute()
         .id(gpui::SharedString::from(format!("{:?}", node.id)))
         .role(role(node.role))
         .aria_label(node.name);
-    if active == Some(node.id) {
+    // Synthetic leaves cannot register GPUI action handlers. Only sidebar entries
+    // are Nina-owned controls; editor cells and completion rows remain read-only.
+    if matches!(node.id, Id::Tabs | Id::Buffers) {
+        for child in node.children.drain(..) {
+            let target = match child.id {
+                Id::Tab(tab) => SidebarTarget::Tab(tab),
+                Id::Buffer(buffer) => SidebarTarget::Buffer(buffer),
+                _ => continue,
+            };
+            let mut item = div()
+                .absolute()
+                .id(gpui::SharedString::from(format!("{:?}", child.id)))
+                .role(role(child.role))
+                .aria_label(child.name)
+                .aria_selected(child.selected.unwrap_or(false));
+            if let Some(invoke) = activate.cloned() {
+                item = item
+                    .on_a11y_action(accesskit::Action::Click, move |_, _, cx| invoke(target, cx));
+            }
+            if let Some(modified) = child.modified {
+                item = item.aria_description(if modified { "Modified" } else { "Unmodified" });
+            }
+            if node.active == Some(child.id) {
+                item = item.aria_active_descendant();
+            }
+            surface = surface.child(item);
+        }
+    } else if active == Some(node.id) {
         surface = surface.aria_active_descendant();
     }
     surface.a11y_synthetic_children(move |builder| {
@@ -95,9 +130,6 @@ pub(crate) fn surface(node: Node, active: Option<Id>) -> impl IntoElement {
             leaf.set_label(child.name);
             if let Some(selected) = child.selected {
                 leaf.set_selected(selected);
-            }
-            if let Some(modified) = child.modified {
-                leaf.set_description(if modified { "Modified" } else { "Unmodified" });
             }
             if node.active == Some(child.id) {
                 builder.parent_node().set_active_descendant(id);

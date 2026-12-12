@@ -876,10 +876,38 @@ impl Render for NinaWorkspaceView {
                         .set_live(gpui::accesskit::Live::Polite);
                     builder.parent_node().set_live_atomic();
                 });
+            let view = cx.entity().downgrade();
+            let activate = move |target: SidebarTarget, cx: &mut App| {
+                let _ = view.update(cx, |view, cx| {
+                    let frame = view.session.presented_frame();
+                    if !frame.editable {
+                        return;
+                    }
+                    let action = match target {
+                        SidebarTarget::Tab(tab)
+                            if frame.tabline.tabs.iter().any(|t| t.tab == tab) =>
+                        {
+                            UserAction::SelectTab { tab }
+                        }
+                        SidebarTarget::Buffer(buffer)
+                            if frame.tabline.buffers.iter().any(|b| b.buffer == buffer) =>
+                        {
+                            UserAction::SelectBuffer { buffer }
+                        }
+                        _ => return,
+                    };
+                    view.session.send_user_action(action);
+                    view.after_sidebar_action(cx);
+                });
+            };
             workspace = workspace.child(live).aria_label(tree.name).children(
-                tree.children
-                    .into_iter()
-                    .map(|node| crate::accessibility::surface(node, tree.active)),
+                tree.children.into_iter().map(|node| {
+                    crate::accessibility::surface(
+                        node,
+                        tree.active,
+                        frame.editable.then_some(&activate),
+                    )
+                }),
             );
         }
         workspace

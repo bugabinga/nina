@@ -1,0 +1,206 @@
+#!/usr/bin/env -S uv run --no-project --script
+# MISE description="Exercise the local UI driver against Nina on an isolated Linux accessibility bus"
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Opt-in desktop integration test; requires Wayland, Weston, AT-SPI2 and gdbus."""
+
+import ast
+import json
+import os
+import shutil
+import signal
+import subprocess as sp
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SKILL = ROOT / ".agents/skills/ui-driver/scripts/drive.py"
+
+
+def stop(process):
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(3)
+        except sp.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
+def verify(pid):
+    def drive(*args, reject=None):
+        run = sp.run(
+            ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if reject:
+            if not run.returncode or reject not in run.stderr:
+                raise RuntimeError(f"expected driver rejection: {reject}")
+            return None
+        if run.returncode:
+            raise RuntimeError(run.stderr.strip())
+        return json.loads(run.stdout)
+
+    def selected(role, name):
+        drive(
+            "wait",
+            "--role",
+            role,
+            "--name",
+            name,
+            "--state",
+            "selected",
+            "--timeout",
+            "8",
+        )
+        rows = drive("tree", "--role", role)
+        if [row["name"] for row in rows if "selected" in row["states"]] != [name]:
+            raise RuntimeError(f"expected one selected {role}")
+
+    selected("tab", "beta.txt")
+    drive("act", "activate", "--role", "tab", reject="ambiguous selector")
+    drive(
+        "act",
+        "activate",
+        "--role",
+        "tab",
+        "--name",
+        "missing",
+        reject="no matching node",
+    )
+    selected("tab", "beta.txt")
+    drive("act", "activate", "--role", "tab", "--name", "alpha.txt")
+    selected("tab", "alpha.txt")
+    selected("item", "alpha.txt")
+    drive("act", "activate", "--role", "item", "--name", "beta.txt")
+    selected("item", "beta.txt")
+    print(
+        "AT-SPI: rejected ambiguous/missing targets; verified tab and buffer changes."
+    )
+
+
+def main():
+    os.chdir(ROOT)
+    outer = Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"]
+    registry = next(
+        (
+            p
+            for folder in ["/usr/lib", "/usr/libexec", "/usr/lib/at-spi2-core"]
+            if (p := Path(folder) / "at-spi2-registryd").is_file()
+        ),
+        None,
+    )
+    if not registry or not shutil.which("weston"):
+        raise SystemExit("Install Weston and AT-SPI2 before running this desktop test.")
+    sp.run(["mise", "run", "build", "nina-gpui"], check=True)
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
+        work = Path(temp)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("NINA_", "NVIM", "AT_SPI_", "DBUS_"))
+        }
+        env.update(
+            XDG_RUNTIME_DIR=temp,
+            GSETTINGS_BACKEND="memory",
+            GIO_USE_VFS="local",
+            WAYLAND_DISPLAY="probe",
+            XDG_CONFIG_HOME=temp,
+        )
+        env.pop("DISPLAY", None)
+
+        def start(*command, **kwargs):
+            proc = sp.Popen(
+                command, env=env.copy(), cwd=work, start_new_session=True, **kwargs
+            )
+            cleanup.callback(stop, proc)
+            return proc
+
+        bus = start(
+            "dbus-daemon",
+            "--session",
+            "--nofork",
+            "--print-address=1",
+            stdout=sp.PIPE,
+            stderr=sp.DEVNULL,
+            text=True,
+        )
+        env["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().strip()
+        if not env["DBUS_SESSION_BUS_ADDRESS"]:
+            raise RuntimeError("private session bus failed to start")
+
+        # Never change accessibility settings on the user's own session bus.
+        def request(method, *args):
+            return sp.check_output(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "-d",
+                    "org.a11y.Bus",
+                    "-o",
+                    "/org/a11y/bus",
+                    "-m",
+                    method,
+                    *args,
+                ],
+                env=env,
+                text=True,
+                timeout=5,
+            )
+
+        request(
+            "org.freedesktop.DBus.Properties.Set",
+            "org.a11y.Status",
+            "IsEnabled",
+            "<true>",
+        )
+        env["AT_SPI_BUS_ADDRESS"] = ast.literal_eval(
+            request("org.a11y.Bus.GetAddress")
+        )[0]
+        start(registry, stdout=sp.DEVNULL)
+        env["WAYLAND_DISPLAY"] = str(outer)
+        start(
+            "weston",
+            "-B",
+            "wayland",
+            "--renderer=gl",
+            "-S",
+            "probe",
+            "--no-config",
+            stderr=sp.DEVNULL,
+        )
+        env["WAYLAND_DISPLAY"] = "probe"
+        for _ in range(100):
+            if (work / "probe").is_socket():
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("nested Weston did not start")
+        init = work / "init.lua"
+        init.write_text("""vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
+  require('vim._core.ui2').enable({})
+  vim.cmd('file alpha.txt')
+  vim.cmd('tabnew beta.txt')
+end})
+""")
+        app = start(
+            ROOT / "target/debug/nina-gpui",
+            "--nvim-arg=--clean",
+            "--nvim-arg=-u",
+            f"--nvim-arg={init}",
+        )
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
+        os.environ["AT_SPI_BUS_ADDRESS"] = env["AT_SPI_BUS_ADDRESS"]
+        verify(app.pid)
+
+
+if __name__ == "__main__":
+    main()
