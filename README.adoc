@@ -73,6 +73,8 @@ Inspect the canonical split and wide-character replay fixture:
 mise run replay
 ----
 
+This is a text-only probe of that research fixture with its own small grid model, kept as an expectation independent of the `nina replay` engine; the engine itself is covered by `mise run test:rust`.
+
 To replay a different fixture:
 
 [source,nu]

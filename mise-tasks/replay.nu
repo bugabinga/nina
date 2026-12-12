@@ -1,7 +1,8 @@
 #!/usr/bin/env -S nu --no-config-file
 #MISE description="Check the recorded Neovim split and wide-cell redraws"
 
-# Text-only projection of the canonical research redraw fixture, not Nina replay.
+# Text-only probe of the canonical research redraw fixture with its own grid model: an
+# expectation for the same fixture that is independent of the `nina replay` engine.
 
 def expect-cell [grids: record, frame: int, grid: string, row: int, column: int, expected: string] {
     let actual = ($grids | get -o $grid | default [] | get -o $row | default [] | get -o $column)
@@ -83,10 +84,16 @@ def main [fixture?: path] {
     let failure = (try { check $path; null } catch {|err| $err.msg })
     let status = if $failure == null { 'PASS' } else { 'FAIL' }
     let detail = ($failure | default '8 flush frames; split and wide-cell expectations verified')
-    let report = $"Text-only research replay probe: ($status)\nFixture: ($path)\n($detail)\nLocal reproduction from repository root: ($reproduction)\nNative platform integration: NOT RUN. Nina replay implementation: NOT IMPLEMENTED / NOT TESTED."
+    let report = [
+        $"Research fixture probe: ($status)"
+        $"Fixture: ($path)"
+        $detail
+        $"Local reproduction from repository root: ($reproduction)"
+        'Scope: text-only expectation for the research fixture with its own grid model, independent of `nina replay`; the replay engine is covered by `mise run test:rust`. Native rendering is not exercised here.'
+    ] | str join "\n"
     print $report
     if ($env.GITHUB_STEP_SUMMARY? | is-not-empty) {
-        $"### Text-only research replay probe\n\n```text\n($report)\n```\n" | save --append $env.GITHUB_STEP_SUMMARY
+        $"### Research fixture probe\n\n```text\n($report)\n```\n" | save --append $env.GITHUB_STEP_SUMMARY
     }
     if $failure != null { exit 1 }
 }
