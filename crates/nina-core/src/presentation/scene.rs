@@ -1,0 +1,1479 @@
+//! Full deterministic workspace presentation scene (`NINA-SPEC-RUIBTQWT`).
+//!
+//! Combines the sidebar, tiled editor windows, `cmdheight` / `ui2` role surfaces,
+//! external popupmenu, plugin/LSP floats, motion/feedback policies, redraw load-shedding,
+//! and pixel-to-cell hit testing in one pure structure shared by headless tests, replay,
+//! and native GPU renderers.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::presentation::sidebar::{Rgb, SIDEBAR_WIDTH_PX, SidebarLayout, SidebarTarget};
+use crate::protocol::{CursorShape, OptionValue};
+use crate::state::{CursorPosition, GridPlacement, HitTarget, PresentedFrame};
+
+/// Maximum visible completion rows before scrolling (`NINA-SPEC-RUIBTQWT`).
+pub const MAX_PUM_ROWS: usize = 10;
+
+/// Maximum column width of the floating `cmdheight == 0` command box.
+pub const MAX_FLOATING_CMD_COLS: u32 = 84;
+
+/// Cell-change count above which `change_glow` treats an update as a bulk redraw and suppresses glow.
+pub const BULK_REDRAW_CELL_THRESHOLD: usize = 64;
+
+/// Queued redraw-batch threshold above which nonessential decorative effects are shed first.
+pub const LOAD_SHED_BACKLOG_THRESHOLD: usize = 4;
+
+const DEFAULT_FG: u32 = 0x00d4_d4d4;
+const DEFAULT_BG: u32 = 0x0016_181d;
+
+/// Logical pixel rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rect {
+    /// Left X coordinate in logical pixels.
+    pub x: f32,
+    /// Top Y coordinate in logical pixels.
+    pub y: f32,
+    /// Width in logical pixels.
+    pub width: f32,
+    /// Height in logical pixels.
+    pub height: f32,
+}
+
+impl Rect {
+    /// Creates a new [`Rect`].
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Returns `true` when `(px, py)` lies inside `[x, x + width) × [y, y + height)`.
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
+    }
+}
+
+/// Primary monospace cell geometry in logical pixels.
+///
+/// Protocol cell positions are always `origin + col * cell_width` and `origin + row * line_height`;
+/// fallback font ink never alters these coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CellMetrics {
+    /// Primary cell advance width in logical pixels (`> 0`).
+    pub cell_width: f32,
+    /// Primary cell line height in logical pixels (`> 0`).
+    pub line_height: f32,
+}
+
+impl Default for CellMetrics {
+    fn default() -> Self {
+        Self {
+            cell_width: 9.0,
+            line_height: 22.0,
+        }
+    }
+}
+
+/// User-configured motion policy (`NINA-SPEC-RUIBTQWT`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MotionMode {
+    /// Keep interactive motion; follow OS `reduce-motion` for decorative motion only.
+    #[default]
+    Auto,
+    /// Enable both interactive and decorative motion.
+    Full,
+    /// Keep interactive motion only; disable decorative motion.
+    Reduced,
+    /// Disable both interactive and decorative motion.
+    None,
+}
+
+/// Independently toggleable visual feedback switches (`NINA-SPEC-RUIBTQWT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectsConfig {
+    /// Brief tapered streak on large cursor jumps.
+    pub cursor_trail: bool,
+    /// Dim and desaturate inactive windows when `>= 2` tiled windows are visible.
+    pub focus_dim: bool,
+    /// Soft inner mode tint from `MoreMsg`/`Question` colors.
+    pub mode_tint: bool,
+    /// Elevation shadows distinguishing layered surfaces.
+    pub elevation: bool,
+    /// Fade top/bottom viewport edges only while scrolling.
+    pub scroll_fade: bool,
+    /// Busy shimmer animation (degrades to static bar without decorative motion).
+    pub busy_shimmer: bool,
+    /// Cursor-origin bell ripple animation.
+    pub bell_ripple: bool,
+    /// Brief glow on localized non-insert, non-scroll edits.
+    pub change_glow: bool,
+    /// Brief dim-and-restore on insert-mode typed cells.
+    pub typing_ghost: bool,
+}
+
+impl Default for EffectsConfig {
+    fn default() -> Self {
+        Self {
+            cursor_trail: true,
+            focus_dim: true,
+            mode_tint: true,
+            elevation: true,
+            scroll_fade: true,
+            busy_shimmer: true,
+            bell_ripple: true,
+            change_glow: true,
+            typing_ghost: true,
+        }
+    }
+}
+
+/// Resolved busy indicator state after applying motion policy and load-shedding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BusyIndicator {
+    /// Editor is not busy.
+    Hidden,
+    /// Static progress bar (used when decorative motion is disabled or shed).
+    StaticBar,
+    /// Animated shimmer bar.
+    Shimmer,
+}
+
+/// Effective feedback flags active for one rendered frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveFeedback {
+    /// Whether interactive motion (scroll glide, cursor glide) is active.
+    pub interactive_motion: bool,
+    /// Whether decorative motion is active before load shedding.
+    pub decorative_motion: bool,
+    /// `true` when nonessential decorative effects were shed due to redraw backlog.
+    pub effects_shed: bool,
+    /// Whether cursor trail may render.
+    pub cursor_trail: bool,
+    /// Whether inactive tiled windows should dim (requires `>= 2` tiled windows).
+    pub focus_dim: bool,
+    /// Whether mode tint glow is active.
+    pub mode_tint: bool,
+    /// Whether shadows render.
+    pub elevation: bool,
+    /// Whether scroll edge fades are active.
+    pub scroll_fade: bool,
+    /// Busy indicator mode.
+    pub busy_indicator: BusyIndicator,
+    /// Whether bell ripple may animate.
+    pub bell_ripple: bool,
+    /// Filtered cell coordinates eligible for `change_glow` on this flush.
+    pub change_glow_cells: Vec<(u64, u32, u32)>,
+    /// Whether typing ghost is active on this flush.
+    pub typing_ghost: bool,
+}
+
+/// Classification of a floating window without transferring role identity blindly across replacements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FloatRole {
+    /// Active `ui2` command surface.
+    Command,
+    /// Modal `ui2` dialog over dimmed workspace (cells left verbatim).
+    Dialog,
+    /// Transient `ui2` top-right message card clear of pager.
+    Message,
+    /// Right-docked full-height `ui2` pager (focused or peek).
+    Pager,
+    /// Plugin or LSP anchored float (`NormalFloat`/`FloatBorder`).
+    PluginFloat,
+    /// Unfamiliar or replaced float rendered verbatim as readable cells.
+    UnknownFloat,
+}
+
+/// Persistent cross-frame UI presentation state (widest PUM width, role window bindings, scroll).
+#[derive(Debug, Clone, Default)]
+pub struct PresentationMemory {
+    pum_widest_px: f32,
+    role_handles: BTreeMap<u32, i64>,
+    scroll_offsets_px: BTreeMap<u64, f32>,
+    last_bell_count: u64,
+}
+
+impl PresentationMemory {
+    /// Creates empty [`PresentationMemory`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the fractional pixel scroll offset for tiled window `grid` with EOF/cursor clamping.
+    ///
+    /// Guarantees overscroll is bounded (`<= 4 * line_height`), stops when the last line reaches
+    /// the bottom, and never lets a partial row hide the cursor cell.
+    pub fn set_scroll_offset(
+        &mut self,
+        frame: &PresentedFrame,
+        grid: u64,
+        requested_px: f32,
+        metrics: CellMetrics,
+        spring_released: bool,
+    ) -> f32 {
+        let max_scroll = max_scroll_px(frame, grid, metrics);
+        let max_overscroll = metrics.line_height * 4.0;
+        let mut clamped = if spring_released {
+            requested_px.clamp(0.0, max_scroll)
+        } else {
+            requested_px.clamp(-max_overscroll, max_scroll + max_overscroll)
+        };
+
+        // Ensure a partial row offset never hides the cursor inside this window (including at EOF
+        // with scrolloff).
+        if let Some(cursor) = frame.cursor
+            && cursor.grid == grid
+            && let Some(placement) = frame.placements.get(&grid)
+        {
+            let margin_top = frame.viewport_margins.get(&grid).map_or(0, |m| m.top);
+            let cur_y =
+                f32::from(u16::try_from(cursor.row).unwrap_or(u16::MAX)) * metrics.line_height;
+            let min_visible_y =
+                f32::from(u16::try_from(margin_top).unwrap_or(u16::MAX)) * metrics.line_height;
+            let max_visible_y = f32::from(u16::try_from(placement.height).unwrap_or(u16::MAX))
+                * metrics.line_height
+                - metrics.line_height;
+            let top_px = frame
+                .viewports
+                .get(&grid)
+                .map_or(0.0, |v| u64_px(v.topline, metrics.line_height));
+            let frac = clamped - top_px;
+            let drawn_cur_y = cur_y - frac;
+            if drawn_cur_y < min_visible_y || drawn_cur_y > max_visible_y {
+                clamped = top_px.clamp(0.0, max_scroll);
+            }
+        }
+
+        self.scroll_offsets_px.insert(grid, clamped);
+        clamped
+    }
+
+    /// Returns the active fractional pixel scroll shift (`pos - topline * line_height`) for `grid`.
+    pub fn fractional_scroll_px(
+        &self,
+        frame: &PresentedFrame,
+        grid: u64,
+        metrics: CellMetrics,
+    ) -> f32 {
+        let Some(&pos) = self.scroll_offsets_px.get(&grid) else {
+            return 0.0;
+        };
+        let top_px = frame
+            .viewports
+            .get(&grid)
+            .map_or(0.0, |v| u64_px(v.topline, metrics.line_height));
+        pos - top_px
+    }
+
+    /// Classifies a floating placement's role while refusing to transfer role identity by z-index
+    /// alone when a previously tracked role window is replaced by an unfamiliar handle.
+    fn classify_float(&mut self, frame: &PresentedFrame, placement: &GridPlacement) -> FloatRole {
+        let ui2_active = frame
+            .options
+            .get("ext_messages")
+            .and_then(OptionValue::as_bool)
+            == Some(true);
+
+        if ui2_active && matches!(placement.zindex, 197..=200) {
+            if let Some(&known_win) = self.role_handles.get(&placement.zindex) {
+                if known_win != placement.win {
+                    // Window at this z-index was replaced by a different window handle:
+                    // never transfer ui2 role identity by z-index alone!
+                    return FloatRole::UnknownFloat;
+                }
+            } else {
+                self.role_handles.insert(placement.zindex, placement.win);
+            }
+            return match placement.zindex {
+                200 => FloatRole::Command,
+                199 => FloatRole::Dialog,
+                198 => FloatRole::Message,
+                197 => FloatRole::Pager,
+                _ => FloatRole::UnknownFloat,
+            };
+        }
+
+        if placement.anchor_grid.is_some() {
+            FloatRole::PluginFloat
+        } else {
+            FloatRole::UnknownFloat
+        }
+    }
+}
+
+fn max_scroll_px(frame: &PresentedFrame, grid: u64, metrics: CellMetrics) -> f32 {
+    let Some(vp) = frame.viewports.get(&grid) else {
+        return 0.0;
+    };
+    let Some(placement) = frame.placements.get(&grid) else {
+        return 0.0;
+    };
+    let margin_top = frame.viewport_margins.get(&grid).map_or(0, |m| m.top);
+    let visible_rows = u64::from(placement.height.saturating_sub(margin_top));
+    let total_lines = vp.line_count.unwrap_or(vp.botline);
+    let max_top = total_lines.saturating_sub(visible_rows);
+    u64_px(max_top, metrics.line_height)
+}
+
+fn u64_px(lines: u64, step: f32) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "scroll offset in pixels is represented in f32 layout coordinates"
+    )]
+    let px = (lines as f32) * step;
+    px
+}
+
+/// Positioned tiled editor window in [`PresentationScene`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TiledWindowSurface {
+    /// Grid handle.
+    pub grid: u64,
+    /// Neovim window handle.
+    pub win: i64,
+    /// Bounding rectangle in logical pixels.
+    pub rect: Rect,
+    /// Whether this window currently holds focus/cursor.
+    pub focused: bool,
+    /// Whether focus dimming applies to this inactive window.
+    pub dimmed: bool,
+    /// Fractional vertical scroll shift in pixels (0 when aligned).
+    pub scroll_frac_px: f32,
+}
+
+/// Positioned `ui2` or floating surface in [`PresentationScene`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloatingSurface {
+    /// Grid handle.
+    pub grid: u64,
+    /// Neovim window handle.
+    pub win: i64,
+    /// Classified role.
+    pub role: FloatRole,
+    /// Bounding rectangle in logical pixels (constrained within viewport).
+    pub rect: Rect,
+    /// Horizontal cell scroll offset (for long single-line command entry).
+    pub scroll_col_start: u32,
+    /// Whether the workspace behind this surface should dim (true for Dialog).
+    pub dim_workspace: bool,
+    /// Whether this surface currently holds focus (relevant for Pager accent vs peek dim).
+    pub focused: bool,
+    /// Panel background RGB (`Pmenu` / `NormalFloat`).
+    pub background: Rgb,
+    /// Border RGB (`FloatBorder`), if applicable.
+    pub border: Option<Rgb>,
+    /// Optional anchor stem origin `(x, y)` connecting a plugin/LSP float to its anchor cell.
+    pub anchor_stem: Option<(f32, f32)>,
+    /// Layering z-index.
+    pub zindex: u32,
+}
+
+/// Positioned external completion popupmenu (`Pmenu` / `PmenuSel`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PopupmenuSurface {
+    /// Menu bounding rectangle in logical pixels (kept strictly on-screen).
+    pub rect: Rect,
+    /// Optional fixed-size info panel rectangle (`Some` only when any item has non-empty `info`).
+    pub info_rect: Option<Rect>,
+    /// Whether this menu is joined to the active command area with shared background.
+    pub joined_to_command: bool,
+    /// Whether the menu flipped above its anchor to stay on-screen.
+    pub flipped_above: bool,
+    /// First visible item index (`0..items.len()`).
+    pub scroll_top: usize,
+    /// Number of visible rows (`<= MAX_PUM_ROWS`).
+    pub visible_rows: usize,
+    /// Whether a scrollbar is shown (`items.len() > MAX_PUM_ROWS`).
+    pub has_scrollbar: bool,
+    /// Background RGB (`Pmenu`).
+    pub background: Rgb,
+    /// Selected row background RGB (`PmenuSel`).
+    pub selected_background: Rgb,
+    /// Default item foreground RGB (`Pmenu`).
+    pub foreground: Rgb,
+    /// Selected item foreground RGB (`PmenuSel`).
+    pub selected_foreground: Rgb,
+}
+
+/// Resolved command area reservation and active command geometry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandAreaSummary {
+    /// Effective `'cmdheight'` option (`0` means no reserved bottom bar).
+    pub cmdheight: u32,
+    /// Reserved bottom bar height in logical pixels (`0.0` when `cmdheight == 0`).
+    pub reserved_bottom_px: f32,
+    /// Active command surface rectangle if currently visible.
+    pub active_rect: Option<Rect>,
+    /// Grid handle of active command surface if visible.
+    pub active_grid: Option<u64>,
+}
+
+/// Result of pixel-space hit-testing against a [`PresentationScene`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SceneHit {
+    /// Clicked a sidebar tab card or buffer row (handle-keyed).
+    Sidebar(SidebarTarget),
+    /// Clicked a protocol grid cell in the presented frame.
+    EditorCell(HitTarget),
+}
+
+/// Inputs governing one deterministic [`PresentationScene::build`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SceneParams {
+    /// Viewport width in logical pixels.
+    pub viewport_width_px: f32,
+    /// Viewport height in logical pixels.
+    pub viewport_height_px: f32,
+    /// Primary monospace cell geometry.
+    pub metrics: CellMetrics,
+    /// Sidebar vertical scroll offset in pixels.
+    pub sidebar_scroll_px: f32,
+    /// Configured motion mode.
+    pub motion_mode: MotionMode,
+    /// OS `reduce-motion` preference.
+    pub os_reduce_motion: bool,
+    /// Individual effect toggles.
+    pub effects: EffectsConfig,
+    /// Pending redraw batch backlog (triggers load-shedding when `>= LOAD_SHED_BACKLOG_THRESHOLD`).
+    pub pending_redraw_backlog: usize,
+    /// Whether a font-driven resize is currently in progress (suppresses size animation).
+    pub font_resizing: bool,
+}
+
+/// Complete deterministic scene built from a [`PresentedFrame`] for rendering, replay, and hit-testing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresentationScene {
+    /// Flush index of the source [`PresentedFrame`].
+    pub flush_index: usize,
+    /// Viewport rectangle in logical pixels.
+    pub viewport: Rect,
+    /// Editor canvas rectangle (to the right of the fixed-width sidebar).
+    pub editor_rect: Rect,
+    /// Primary cell metrics used to place every grid cell.
+    pub metrics: CellMetrics,
+    /// Default foreground and background RGB.
+    pub default_fg: Rgb,
+    /// Default background RGB.
+    pub default_bg: Rgb,
+    /// Fixed-width sidebar layout.
+    pub sidebar: SidebarLayout,
+    /// Tiled editor window surfaces.
+    pub windows: Vec<TiledWindowSurface>,
+    /// Command area reservation (`cmdheight == 0` vs `N > 0`) and active box.
+    pub command_area: CommandAreaSummary,
+    /// Ordered floating and `ui2` surfaces (sorted back-to-front by z-index).
+    pub floats: Vec<FloatingSurface>,
+    /// External completion popupmenu layout, if open.
+    pub popupmenu: Option<PopupmenuSurface>,
+    /// Visible cursor rectangle in logical pixels (`None` while busy or cursor absent).
+    pub cursor_rect: Option<Rect>,
+    /// Active cursor geometry.
+    pub cursor_shape: CursorShape,
+    /// Effective feedback/animation flags after motion policy and load-shedding.
+    pub feedback: ActiveFeedback,
+    /// Whether the scene is currently editable (`false` when disconnected or refused).
+    pub editable: bool,
+}
+
+impl PresentationScene {
+    /// Builds a deterministic [`PresentationScene`] from `frame`, persistent `memory`, and `params`.
+    pub fn build(
+        frame: &PresentedFrame,
+        memory: &mut PresentationMemory,
+        params: SceneParams,
+    ) -> Self {
+        let (fg_u32, bg_u32, _) = frame.default_colors.unwrap_or((DEFAULT_FG, DEFAULT_BG, 0));
+        let default_ink = Rgb(fg_u32);
+        let default_canvas = Rgb(bg_u32);
+
+        let viewport = Rect::new(
+            0.0,
+            0.0,
+            params.viewport_width_px,
+            params.viewport_height_px,
+        );
+        let sidebar =
+            SidebarLayout::build(frame, params.viewport_height_px, params.sidebar_scroll_px);
+        let editor_x = SIDEBAR_WIDTH_PX.min(params.viewport_width_px);
+        let editor_width = (params.viewport_width_px - editor_x).max(0.0);
+
+        let cmdheight = extract_cmdheight(frame);
+        let reserved_bottom_px =
+            f32::from(u16::try_from(cmdheight).unwrap_or(u16::MAX)) * params.metrics.line_height;
+        let editor_rect = Rect::new(editor_x, 0.0, editor_width, params.viewport_height_px);
+
+        let feedback = resolve_feedback(frame, memory, params);
+        memory.last_bell_count = frame.bell_count;
+
+        let active_grid = frame.cursor.map(|c| c.grid);
+        let tiled_placements: Vec<&GridPlacement> =
+            frame.placements.values().filter(|p| !p.floating).collect();
+        let multi_window = tiled_placements.len() >= 2;
+
+        let mut windows = Vec::with_capacity(tiled_placements.len());
+        for p in tiled_placements {
+            let focused = active_grid == Some(p.grid);
+            let rect = Rect::new(
+                editor_x + col_px(p.screen_col, params.metrics.cell_width),
+                row_px(p.screen_row, params.metrics.line_height),
+                col_px(p.width, params.metrics.cell_width),
+                row_px(p.height, params.metrics.line_height),
+            );
+            let scroll_frac_px = memory.fractional_scroll_px(frame, p.grid, params.metrics);
+            windows.push(TiledWindowSurface {
+                grid: p.grid,
+                win: p.win,
+                rect,
+                focused,
+                dimmed: feedback.focus_dim && multi_window && !focused,
+                scroll_frac_px,
+            });
+        }
+
+        // Resolve panel colors from Neovim highlight groups.
+        let panel_bg =
+            group_bg(frame, "Pmenu").unwrap_or_else(|| default_ink.mix(default_canvas, 0.08));
+        let float_bg = group_bg(frame, "NormalFloat").unwrap_or(panel_bg);
+        let float_border =
+            group_fg(frame, "FloatBorder").unwrap_or_else(|| default_ink.mix(float_bg, 0.25));
+
+        // Classify and position floats / ui2 windows.
+        let mut float_placements: Vec<&GridPlacement> =
+            frame.placements.values().filter(|p| p.floating).collect();
+        float_placements.sort_by_key(|p| (p.zindex, p.compindex, p.grid));
+
+        // Compute pager rect first so Message stays strictly clear of Pager.
+        let mut pager_rect: Option<Rect> = None;
+        let mut classified: Vec<(&GridPlacement, FloatRole)> =
+            Vec::with_capacity(float_placements.len());
+        for p in &float_placements {
+            let role = memory.classify_float(frame, p);
+            if role == FloatRole::Pager {
+                let pw = (editor_width * 0.55).clamp(0.0, 620.0).min(editor_width);
+                pager_rect = Some(Rect::new(
+                    params.viewport_width_px - pw,
+                    0.0,
+                    pw,
+                    params.viewport_height_px,
+                ));
+            }
+            classified.push((*p, role));
+        }
+
+        let mut floats = Vec::with_capacity(classified.len());
+        let mut active_cmd_rect: Option<Rect> = None;
+        let mut active_cmd_grid: Option<u64> = None;
+
+        for (p, role) in classified {
+            let grid_data = frame.grids.get(&p.grid);
+            let content_cols = grid_data.map_or(p.width.max(1), grid_content_cols);
+            let grid_rows = grid_data.map_or(p.height.max(1), |g| g.height.max(1));
+
+            let (rect, scroll_col_start, dim_workspace, bg, border, anchor_stem) = match role {
+                FloatRole::Pager => {
+                    let r = pager_rect.unwrap_or(editor_rect);
+                    (r, 0, false, panel_bg, None, None)
+                }
+                FloatRole::Message => {
+                    let right_edge = pager_rect.map_or(params.viewport_width_px, |pr| pr.x);
+                    let avail_w =
+                        (right_edge - editor_x - 32.0).max(params.metrics.cell_width * 4.0);
+                    let desired_w = col_px(content_cols + 3, params.metrics.cell_width);
+                    let w = desired_w.min(520.0).min(avail_w);
+                    let h = (row_px(grid_rows, params.metrics.line_height) + 20.0)
+                        .min((params.viewport_height_px - 32.0).max(params.metrics.line_height));
+                    let x = (right_edge - 16.0 - w).max(editor_x + 8.0);
+                    (Rect::new(x, 16.0, w, h), 0, false, panel_bg, None, None)
+                }
+                FloatRole::Dialog => {
+                    let max_w = (editor_width - 20.0).max(params.metrics.cell_width * 4.0);
+                    let max_h = (params.viewport_height_px - 20.0).max(params.metrics.line_height);
+                    let w = (col_px(content_cols + 4, params.metrics.cell_width)).min(max_w);
+                    let h = (row_px(grid_rows, params.metrics.line_height) + 28.0).min(max_h);
+                    let x = editor_x + ((editor_width - w) * 0.5).max(0.0);
+                    let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
+                    (Rect::new(x, y, w, h), 0, true, panel_bg, None, None)
+                }
+                FloatRole::Command => {
+                    let is_cmd_active = frame.mode.starts_with("cmdline")
+                        || grid_data.is_some_and(grid_has_non_blank_text);
+                    if !is_cmd_active && cmdheight == 0 {
+                        continue;
+                    }
+                    let (r, scroll_start) = layout_command_box(
+                        frame,
+                        p.grid,
+                        grid_rows,
+                        cmdheight,
+                        editor_rect,
+                        params.metrics,
+                    );
+                    active_cmd_rect = Some(r);
+                    active_cmd_grid = Some(p.grid);
+                    (r, scroll_start, false, panel_bg, None, None)
+                }
+                FloatRole::PluginFloat | FloatRole::UnknownFloat => {
+                    let w = col_px(p.width, params.metrics.cell_width).min(editor_width);
+                    let h =
+                        row_px(p.height, params.metrics.line_height).min(params.viewport_height_px);
+                    let x = (editor_x + col_px(p.screen_col, params.metrics.cell_width))
+                        .clamp(editor_x, (params.viewport_width_px - w).max(editor_x));
+                    let y = row_px(p.screen_row, params.metrics.line_height)
+                        .clamp(0.0, (params.viewport_height_px - h).max(0.0));
+                    let stem = if role == FloatRole::PluginFloat {
+                        anchor_stem_point(frame, p, editor_x, params.metrics)
+                    } else {
+                        None
+                    };
+                    (
+                        Rect::new(x, y, w, h),
+                        0,
+                        false,
+                        float_bg,
+                        Some(float_border),
+                        stem,
+                    )
+                }
+            };
+
+            floats.push(FloatingSurface {
+                grid: p.grid,
+                win: p.win,
+                role,
+                rect,
+                scroll_col_start,
+                dim_workspace,
+                focused: active_grid == Some(p.grid),
+                background: bg,
+                border,
+                anchor_stem,
+                zindex: p.zindex,
+            });
+        }
+
+        let command_area = CommandAreaSummary {
+            cmdheight,
+            reserved_bottom_px,
+            active_rect: active_cmd_rect,
+            active_grid: active_cmd_grid,
+        };
+
+        let popupmenu = layout_popupmenu(
+            frame,
+            memory,
+            &command_area,
+            editor_rect,
+            params.metrics,
+            default_ink,
+            default_canvas,
+            panel_bg,
+        );
+
+        let cursor_rect = if frame.busy {
+            None
+        } else {
+            frame
+                .cursor
+                .map(|c| compute_cursor_rect(c, &windows, &floats, editor_x, params.metrics))
+        };
+
+        Self {
+            flush_index: frame.flush_index,
+            viewport,
+            editor_rect,
+            metrics: params.metrics,
+            default_fg: default_ink,
+            default_bg: default_canvas,
+            sidebar,
+            windows,
+            command_area,
+            floats,
+            popupmenu,
+            cursor_rect,
+            cursor_shape: frame.cursor_shape,
+            feedback,
+            editable: frame.editable,
+        }
+    }
+
+    /// Hit-tests a logical pixel coordinate `(x, y)` against the presented frame the user saw.
+    ///
+    /// Sidebar clicks return handle-keyed [`SceneHit::Sidebar`]; editor clicks map strictly
+    /// through protocol cell geometry (`col * cell_width`, `row * line_height`), so fallback
+    /// glyph ink never shifts cell hit targets.
+    pub fn hit_test_px(&self, frame: &PresentedFrame, x: f32, y: f32) -> Option<SceneHit> {
+        if let Some(target) = self.sidebar.hit_test(x, y) {
+            return Some(SceneHit::Sidebar(target));
+        }
+        if !self.editor_rect.contains(x, y) {
+            return None;
+        }
+
+        // Front-to-back check over visible floats first.
+        for float_surf in self.floats.iter().rev() {
+            if float_surf.rect.contains(x, y)
+                && let Some(grid) = frame.grids.get(&float_surf.grid)
+            {
+                let col = px_to_index(x - float_surf.rect.x, self.metrics.cell_width)
+                    .saturating_add(float_surf.scroll_col_start);
+                let row = px_to_index(y - float_surf.rect.y, self.metrics.line_height);
+                if let Some(cell) = grid.cell(row, col) {
+                    let is_wide_continuation = cell.text.is_empty()
+                        && col > 0
+                        && grid
+                            .cell(row, col - 1)
+                            .is_some_and(|prev| !prev.text.is_empty());
+                    return Some(SceneHit::EditorCell(HitTarget {
+                        grid: float_surf.grid,
+                        win: Some(float_surf.win),
+                        row,
+                        col,
+                        cell_text: cell.text.clone(),
+                        is_wide_continuation,
+                        flush_index: self.flush_index,
+                    }));
+                }
+            }
+        }
+
+        // Next check tiled editor windows (accounting for active fractional scroll offset).
+        for win in &self.windows {
+            if win.rect.contains(x, y)
+                && let Some(grid) = frame.grids.get(&win.grid)
+            {
+                let col = px_to_index(x - win.rect.x, self.metrics.cell_width);
+                let row = px_to_index(
+                    (y - win.rect.y + win.scroll_frac_px).max(0.0),
+                    self.metrics.line_height,
+                );
+                if let Some(cell) = grid.cell(row, col) {
+                    let is_wide_continuation = cell.text.is_empty()
+                        && col > 0
+                        && grid
+                            .cell(row, col - 1)
+                            .is_some_and(|prev| !prev.text.is_empty());
+                    return Some(SceneHit::EditorCell(HitTarget {
+                        grid: win.grid,
+                        win: Some(win.win),
+                        row,
+                        col,
+                        cell_text: cell.text.clone(),
+                        is_wide_continuation,
+                        flush_index: self.flush_index,
+                    }));
+                }
+            }
+        }
+
+        // Fall back to default grid 1 coordinates.
+        let screen_col = px_to_index(x - self.editor_rect.x, self.metrics.cell_width);
+        let screen_row = px_to_index(y - self.editor_rect.y, self.metrics.line_height);
+        frame
+            .hit_test(screen_col, screen_row)
+            .map(SceneHit::EditorCell)
+    }
+}
+
+fn resolve_feedback(
+    frame: &PresentedFrame,
+    memory: &PresentationMemory,
+    params: SceneParams,
+) -> ActiveFeedback {
+    let interactive_motion = match params.motion_mode {
+        MotionMode::Full | MotionMode::Auto | MotionMode::Reduced => !params.font_resizing,
+        MotionMode::None => false,
+    };
+    let decorative_base = match params.motion_mode {
+        MotionMode::Full => true,
+        MotionMode::Auto => !params.os_reduce_motion,
+        MotionMode::Reduced | MotionMode::None => false,
+    };
+    let effects_shed = params.pending_redraw_backlog >= LOAD_SHED_BACKLOG_THRESHOLD;
+    let decorative = decorative_base && !effects_shed;
+
+    let busy_indicator = if !frame.busy {
+        BusyIndicator::Hidden
+    } else if decorative && params.effects.busy_shimmer {
+        BusyIndicator::Shimmer
+    } else {
+        BusyIndicator::StaticBar
+    };
+
+    let is_insert = frame.mode.starts_with("insert");
+    let change_glow_cells = if decorative
+        && params.effects.change_glow
+        && !is_insert
+        && frame.changed_cells.len() <= BULK_REDRAW_CELL_THRESHOLD
+    {
+        frame.changed_cells.clone()
+    } else {
+        Vec::new()
+    };
+
+    let bell_fired = frame.bell_count > memory.last_bell_count;
+
+    ActiveFeedback {
+        interactive_motion,
+        decorative_motion: decorative_base,
+        effects_shed,
+        cursor_trail: decorative && params.effects.cursor_trail,
+        focus_dim: params.effects.focus_dim,
+        mode_tint: params.effects.mode_tint,
+        elevation: params.effects.elevation,
+        scroll_fade: decorative && params.effects.scroll_fade,
+        busy_indicator,
+        bell_ripple: decorative && params.effects.bell_ripple && bell_fired,
+        change_glow_cells,
+        typing_ghost: decorative && params.effects.typing_ghost && is_insert,
+    }
+}
+
+fn layout_command_box(
+    frame: &PresentedFrame,
+    grid: u64,
+    grid_rows: u32,
+    cmdheight: u32,
+    editor_rect: Rect,
+    metrics: CellMetrics,
+) -> (Rect, u32) {
+    if cmdheight > 0 {
+        let h = (row_px(grid_rows.max(cmdheight), metrics.line_height)).min(editor_rect.height);
+        let y = (editor_rect.height - h).max(0.0);
+        let rect = Rect::new(editor_rect.x, y, editor_rect.width, h);
+        let ncols = px_to_index(rect.width, metrics.cell_width).max(1);
+        let cursor_col = frame.cursor.filter(|c| c.grid == grid).map_or(0, |c| c.col);
+        let scroll_start = cursor_col.saturating_sub(ncols.saturating_sub(1));
+        return (rect, scroll_start);
+    }
+
+    // cmdheight == 0: centered on last editor cursor line, <= 84 columns.
+    let max_w = (editor_rect.width - 48.0).max(metrics.cell_width * 8.0);
+    let w = col_px(MAX_FLOATING_CMD_COLS, metrics.cell_width)
+        .min(max_w)
+        .min(editor_rect.width);
+    let h = (row_px(grid_rows, metrics.line_height) + 14.0)
+        .min((editor_rect.height - 16.0).max(metrics.line_height));
+
+    let anchor_y = frame
+        .last_editor_cursor
+        .and_then(|c| {
+            let p = frame.placements.get(&c.grid)?;
+            Some(row_px(
+                p.screen_row.saturating_add(c.row),
+                metrics.line_height,
+            ))
+        })
+        .unwrap_or(editor_rect.height * 0.5);
+
+    let x = editor_rect.x + ((editor_rect.width - w) * 0.5).max(0.0);
+    let y = (anchor_y - 7.0).clamp(8.0, (editor_rect.height - h - 8.0).max(0.0));
+    let rect = Rect::new(x, y, w, h);
+
+    let inner_cols = px_to_index((w - 24.0).max(metrics.cell_width), metrics.cell_width).max(1);
+    let cursor_col = frame.cursor.filter(|c| c.grid == grid).map_or(0, |c| c.col);
+    let scroll_start = cursor_col.saturating_sub(inner_cols.saturating_sub(1));
+    (rect, scroll_start)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure layout helper taking resolved frame theme and geometry without global state"
+)]
+fn layout_popupmenu(
+    frame: &PresentedFrame,
+    memory: &mut PresentationMemory,
+    command_area: &CommandAreaSummary,
+    editor_rect: Rect,
+    metrics: CellMetrics,
+    default_ink: Rgb,
+    default_canvas: Rgb,
+    panel_bg: Rgb,
+) -> Option<PopupmenuSurface> {
+    let Some(pum) = &frame.popupmenu else {
+        memory.pum_widest_px = 0.0;
+        return None;
+    };
+    if pum.items.is_empty() {
+        memory.pum_widest_px = 0.0;
+        return None;
+    }
+
+    let visible_rows = pum.items.len().min(MAX_PUM_ROWS);
+    let has_scrollbar = pum.items.len() > MAX_PUM_ROWS;
+    let selected = usize::try_from(pum.selected).unwrap_or(0);
+    let scroll_top = if selected >= visible_rows {
+        selected + 1 - visible_rows
+    } else {
+        0
+    };
+
+    let max_item_chars = pum
+        .items
+        .iter()
+        .map(|it| it.word.chars().count() + it.kind.chars().count() + it.menu.chars().count() + 4)
+        .max()
+        .unwrap_or(8);
+    let raw_w = col_px(
+        u32::try_from(max_item_chars).unwrap_or(80),
+        metrics.cell_width,
+    ) + 28.0;
+    memory.pum_widest_px = memory.pum_widest_px.max(raw_w);
+    let pw = memory.pum_widest_px.min(editor_rect.width);
+    let ph = row_px(
+        u32::try_from(visible_rows).unwrap_or(1),
+        metrics.line_height,
+    ) + 8.0;
+
+    let is_cmd_pum = pum.grid == -1
+        || (command_area.active_grid.is_some()
+            && u64::try_from(pum.grid).ok() == command_area.active_grid);
+
+    let (ax, ay, flipped_above, joined_to_command) =
+        if is_cmd_pum && let Some(cmd_rect) = command_area.active_rect {
+            let col_offset = u32::try_from(pum.col).unwrap_or(0);
+            let desired_x = (cmd_rect.x + col_px(col_offset, metrics.cell_width)).clamp(
+                editor_rect.x,
+                (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
+            );
+            let below_y = cmd_rect.y + cmd_rect.height;
+            if below_y + ph <= editor_rect.height {
+                (desired_x, below_y, false, true)
+            } else {
+                let above_y = (cmd_rect.y - ph).max(0.0);
+                (desired_x, above_y, true, true)
+            }
+        } else {
+            let (base_row, base_col) = u64::try_from(pum.grid)
+                .ok()
+                .and_then(|g| frame.placements.get(&g))
+                .map_or((0u32, 0u32), |p| (p.screen_row, p.screen_col));
+            let row = base_row.saturating_add(u32::try_from(pum.row).unwrap_or(0));
+            let col = base_col.saturating_add(u32::try_from(pum.col).unwrap_or(0));
+            let desired_x = (editor_rect.x + col_px(col, metrics.cell_width)).clamp(
+                editor_rect.x,
+                (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
+            );
+            let below_y = row_px(row.saturating_add(1), metrics.line_height);
+            if below_y + ph <= editor_rect.height {
+                (desired_x, below_y, false, false)
+            } else {
+                let above_y = (row_px(row, metrics.line_height) - ph).max(0.0);
+                (desired_x, above_y, true, false)
+            }
+        };
+
+    let rect = Rect::new(ax, ay, pw, ph);
+
+    // Fixed-size info panel attached ONLY when at least one item provides non-empty info.
+    let info_rect = if pum.items.iter().any(|it| !it.info.trim().is_empty()) {
+        let info_w = (col_px(36, metrics.cell_width)).min((editor_rect.width - pw).max(0.0));
+        if info_w >= metrics.cell_width * 8.0 {
+            let ix = if rect.x + rect.width + info_w <= editor_rect.x + editor_rect.width {
+                rect.x + rect.width
+            } else {
+                (rect.x - info_w).max(editor_rect.x)
+            };
+            Some(Rect::new(ix, rect.y, info_w, rect.height))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let bg = if joined_to_command {
+        panel_bg
+    } else {
+        group_bg(frame, "Pmenu").unwrap_or(panel_bg)
+    };
+    let fg = group_fg(frame, "Pmenu").unwrap_or(default_ink);
+    let selected_background =
+        group_bg(frame, "PmenuSel").unwrap_or_else(|| default_ink.mix(default_canvas, 0.18));
+    let selected_foreground = group_fg(frame, "PmenuSel").unwrap_or(default_ink);
+
+    Some(PopupmenuSurface {
+        rect,
+        info_rect,
+        joined_to_command,
+        flipped_above,
+        scroll_top,
+        visible_rows,
+        has_scrollbar,
+        background: bg,
+        selected_background,
+        foreground: fg,
+        selected_foreground,
+    })
+}
+
+fn anchor_stem_point(
+    frame: &PresentedFrame,
+    placement: &GridPlacement,
+    editor_x: f32,
+    metrics: CellMetrics,
+) -> Option<(f32, f32)> {
+    let ag = placement.anchor_grid?;
+    let anchor_p = frame.placements.get(&ag)?;
+    let ar = placement.anchor_row.unwrap_or(0);
+    let ac = placement.anchor_col.unwrap_or(0);
+    let x = editor_x + col_px(anchor_p.screen_col.saturating_add(ac), metrics.cell_width);
+    let y = row_px(anchor_p.screen_row.saturating_add(ar), metrics.line_height);
+    Some((x, y))
+}
+
+fn compute_cursor_rect(
+    cursor: CursorPosition,
+    windows: &[TiledWindowSurface],
+    floats: &[FloatingSurface],
+    editor_x: f32,
+    metrics: CellMetrics,
+) -> Rect {
+    if let Some(f) = floats.iter().find(|f| f.grid == cursor.grid) {
+        let rel_col = cursor.col.saturating_sub(f.scroll_col_start);
+        return Rect::new(
+            f.rect.x + col_px(rel_col, metrics.cell_width),
+            f.rect.y + row_px(cursor.row, metrics.line_height),
+            metrics.cell_width,
+            metrics.line_height,
+        );
+    }
+    if let Some(w) = windows.iter().find(|w| w.grid == cursor.grid) {
+        return Rect::new(
+            w.rect.x + col_px(cursor.col, metrics.cell_width),
+            w.rect.y + row_px(cursor.row, metrics.line_height) - w.scroll_frac_px,
+            metrics.cell_width,
+            metrics.line_height,
+        );
+    }
+    Rect::new(
+        editor_x + col_px(cursor.col, metrics.cell_width),
+        row_px(cursor.row, metrics.line_height),
+        metrics.cell_width,
+        metrics.line_height,
+    )
+}
+
+fn extract_cmdheight(frame: &PresentedFrame) -> u32 {
+    match frame.options.get("cmdheight") {
+        Some(OptionValue::Int(v)) => u32::try_from(*v).unwrap_or(0),
+        _ => 1,
+    }
+}
+
+fn group_bg(frame: &PresentedFrame, name: &str) -> Option<Rgb> {
+    frame
+        .hl_groups
+        .get(name)
+        .and_then(|id| frame.hl_attrs.get(id))
+        .and_then(|a| a.background)
+        .map(Rgb)
+}
+
+fn group_fg(frame: &PresentedFrame, name: &str) -> Option<Rgb> {
+    frame
+        .hl_groups
+        .get(name)
+        .and_then(|id| frame.hl_attrs.get(id))
+        .and_then(|a| a.foreground)
+        .map(Rgb)
+}
+
+fn grid_has_non_blank_text(grid: &crate::state::Grid) -> bool {
+    grid.rows
+        .iter()
+        .any(|row| row.iter().any(|c| !c.text.is_empty() && c.text != " "))
+}
+
+fn grid_content_cols(grid: &crate::state::Grid) -> u32 {
+    let mut widest = 1usize;
+    for row in &grid.rows {
+        let mut end = row.len();
+        while end > 0 && (row[end - 1].text == " " || row[end - 1].text.is_empty()) {
+            end -= 1;
+        }
+        widest = widest.max(end);
+    }
+    u32::try_from(widest).unwrap_or(u32::MAX)
+}
+
+fn col_px(cols: u32, cell_width: f32) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "grid dimensions fit well inside exact f32 integer range"
+    )]
+    let px = (cols as f32) * cell_width;
+    px
+}
+
+fn row_px(rows: u32, line_height: f32) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "grid dimensions fit well inside exact f32 integer range"
+    )]
+    let px = (rows as f32) * line_height;
+    px
+}
+
+fn px_to_index(px: f32, step: f32) -> u32 {
+    if px <= 0.0 || step <= 0.0 {
+        return 0;
+    }
+    let idx = (px / step).floor();
+    if !idx.is_finite() || idx >= 4_294_967_040.0 {
+        return u32::MAX;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to exact non-negative finite f32 range below u32::MAX above"
+    )]
+    let out = idx as u32;
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LaunchMode;
+    use crate::protocol::{GridLineCell, NvimVersion, PopupmenuItem, RedrawEvent, Ui2ProbeStatus};
+    use crate::state::{AsyncCompletion, CoreInput, SessionCore, UserAction};
+
+    fn active_core() -> SessionCore {
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: Ui2ProbeStatus::Active,
+            },
+        });
+        core
+    }
+
+    fn default_params() -> SceneParams {
+        SceneParams {
+            viewport_width_px: 1200.0,
+            viewport_height_px: 700.0,
+            metrics: CellMetrics::default(),
+            sidebar_scroll_px: 0.0,
+            motion_mode: MotionMode::Auto,
+            os_reduce_motion: false,
+            effects: EffectsConfig::default(),
+            pending_redraw_backlog: 0,
+            font_resizing: false,
+        }
+    }
+
+    #[test]
+    fn cmdheight_zero_vs_two_and_command_completion_stay_on_screen() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "ext_messages".into(),
+                    value: OptionValue::Bool(true),
+                },
+                RedrawEvent::OptionSet {
+                    name: "cmdheight".into(),
+                    value: OptionValue::Int(0),
+                },
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 80,
+                    height: 24,
+                },
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 1000,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 80,
+                    height: 24,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 10,
+                    col: 4,
+                },
+                RedrawEvent::GridResize {
+                    grid: 20,
+                    width: 80,
+                    height: 1,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 20,
+                    win: 2000,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 23.0,
+                    anchor_col: 0.0,
+                    focusable: false,
+                    zindex: 200,
+                    compindex: Some(1),
+                    screen_row: Some(23),
+                    screen_col: Some(0),
+                },
+                RedrawEvent::ModeChange {
+                    mode: "cmdline_normal".into(),
+                    mode_idx: 1,
+                },
+                RedrawEvent::GridLine {
+                    grid: 20,
+                    row: 0,
+                    col_start: 0,
+                    cells: vec![GridLineCell {
+                        text: ":".into(),
+                        hl_id: Some(0),
+                        repeat: 1,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::PopupmenuShow {
+                    items: (0..15)
+                        .map(|i| PopupmenuItem {
+                            word: format!("cmd_{i}"),
+                            kind: "c".into(),
+                            menu: String::new(),
+                            info: String::new(),
+                        })
+                        .collect(),
+                    selected: 0,
+                    row: 0,
+                    col: 1,
+                    grid: -1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+
+        let mut memory = PresentationMemory::new();
+        let s0 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        assert_eq!(s0.command_area.cmdheight, 0);
+        assert!(s0.command_area.reserved_bottom_px.abs() < f32::EPSILON);
+        let cmd_rect = s0.command_area.active_rect.unwrap();
+        assert!(
+            cmd_rect.width <= col_px(MAX_FLOATING_CMD_COLS, default_params().metrics.cell_width)
+        );
+        let pum0 = s0.popupmenu.as_ref().unwrap();
+        assert!(pum0.joined_to_command);
+        assert_eq!(pum0.visible_rows, MAX_PUM_ROWS);
+        assert!(pum0.has_scrollbar);
+        assert!(pum0.info_rect.is_none());
+
+        // Switch to cmdheight = 2 -> reserves 2 rows at bottom; completion flips ABOVE to stay on screen!
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "cmdheight".into(),
+                    value: OptionValue::Int(2),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let s2 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        assert_eq!(s2.command_area.cmdheight, 2);
+        assert!(
+            (s2.command_area.reserved_bottom_px - 2.0 * default_params().metrics.line_height).abs()
+                < f32::EPSILON
+        );
+        let pum2 = s2.popupmenu.as_ref().unwrap();
+        assert!(pum2.joined_to_command);
+        assert!(
+            pum2.flipped_above,
+            "bottom command completion must flip above to stay on screen"
+        );
+        assert!(pum2.rect.y >= 0.0);
+        assert!(pum2.rect.y + pum2.rect.height <= default_params().viewport_height_px);
+    }
+
+    #[test]
+    fn replaced_ui2_window_does_not_inherit_role_by_zindex_and_message_clears_pager() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "ext_messages".into(),
+                    value: OptionValue::Bool(true),
+                },
+                RedrawEvent::GridResize {
+                    grid: 21,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 21,
+                    win: 3001,
+                    anchor: "SE".into(),
+                    anchor_grid: 1,
+                    anchor_row: 0.0,
+                    anchor_col: 0.0,
+                    focusable: true,
+                    zindex: 197,
+                    compindex: Some(1),
+                    screen_row: Some(0),
+                    screen_col: Some(40),
+                },
+                RedrawEvent::GridResize {
+                    grid: 22,
+                    width: 30,
+                    height: 2,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 22,
+                    win: 3002,
+                    anchor: "SE".into(),
+                    anchor_grid: 1,
+                    anchor_row: 0.0,
+                    anchor_col: 0.0,
+                    focusable: false,
+                    zindex: 198,
+                    compindex: Some(2),
+                    screen_row: Some(0),
+                    screen_col: Some(50),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+
+        let mut memory = PresentationMemory::new();
+        let s1 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        let pager = s1
+            .floats
+            .iter()
+            .find(|f| f.role == FloatRole::Pager)
+            .unwrap();
+        let msg = s1
+            .floats
+            .iter()
+            .find(|f| f.role == FloatRole::Message)
+            .unwrap();
+        assert!(
+            msg.rect.x + msg.rect.width <= pager.rect.x,
+            "message toast must stay clear of pager"
+        );
+
+        // Replace window at zindex 198 with an unfamiliar handle -> classified as UnknownFloat!
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::WinClose { grid: 22 },
+                RedrawEvent::GridResize {
+                    grid: 29,
+                    width: 25,
+                    height: 3,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 29,
+                    win: 9999,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 5.0,
+                    anchor_col: 5.0,
+                    focusable: true,
+                    zindex: 198,
+                    compindex: Some(3),
+                    screen_row: Some(5),
+                    screen_col: Some(5),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let s2 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        let replaced = s2.floats.iter().find(|f| f.grid == 29).unwrap();
+        assert_eq!(replaced.role, FloatRole::UnknownFloat);
+    }
+
+    #[test]
+    fn reduced_motion_and_redraw_load_shed_decorative_effects_without_losing_input_or_ime() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::BusyStart,
+                RedrawEvent::Bell,
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 1000,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::GridLine {
+                    grid: 2,
+                    row: 0,
+                    col_start: 0,
+                    cells: vec![GridLineCell {
+                        text: "a".into(),
+                        hl_id: Some(0),
+                        repeat: 1,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+
+        let mut memory = PresentationMemory::new();
+        let mut reduced = default_params();
+        reduced.motion_mode = MotionMode::Reduced;
+        let scene = PresentationScene::build(core.presented_frame(), &mut memory, reduced);
+        assert!(scene.feedback.interactive_motion);
+        assert!(!scene.feedback.decorative_motion);
+        assert_eq!(scene.feedback.busy_indicator, BusyIndicator::StaticBar);
+        assert!(!scene.feedback.bell_ripple);
+        assert!(!scene.feedback.typing_ghost);
+
+        // Under redraw load backlog -> sheds nonessential decorative effects first!
+        let mut overloaded = default_params();
+        overloaded.motion_mode = MotionMode::Full;
+        overloaded.pending_redraw_backlog = LOAD_SHED_BACKLOG_THRESHOLD + 2;
+        let shed_scene = PresentationScene::build(core.presented_frame(), &mut memory, overloaded);
+        assert!(shed_scene.feedback.effects_shed);
+        assert_eq!(shed_scene.feedback.busy_indicator, BusyIndicator::StaticBar);
+        assert!(!shed_scene.feedback.cursor_trail);
+        assert_eq!(shed_scene.feedback.change_glow_cells, Vec::new());
+
+        // IME commit inserts once; cancel inserts nothing; focus loss clears preedit.
+        core.step(CoreInput::UserAction {
+            action: UserAction::ImePreedit {
+                text: "nihon".into(),
+            },
+        });
+        assert_eq!(core.presented_frame().ime.preedit.as_deref(), Some("nihon"));
+        let cancel_eff = core.step(CoreInput::UserAction {
+            action: UserAction::ImeCancel,
+        });
+        assert_eq!(cancel_eff, Vec::new());
+        assert!(core.presented_frame().ime.preedit.is_none());
+
+        let commit_eff = core.step(CoreInput::UserAction {
+            action: UserAction::ImeCommit {
+                text: "日本<tag>".into(),
+            },
+        });
+        assert_eq!(
+            commit_eff,
+            vec![crate::state::CoreEffect::SendInput {
+                keys: "日本<lt>tag>".into(),
+            }]
+        );
+    }
+}
