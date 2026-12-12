@@ -14,3 +14,12 @@ Run all build, format, lint, test, benchmark, and launch tasks through `mise` (`
 For live or test diagnosis, use Nina's structured `tracing` logs (`--log`, `--log-format`, `--log-file`, or `mise run test:rust --log <FILTER>`) as described in [debugging and logs](docs/debugging.adoc).
 Never log buffer text, keystrokes, or clipboard contents, and never emit logs inside per-cell loops.
 Diagnose in this order: tests and `mise run check` → `--log` → `nina replay` → `mise run bench` → `profile:*` → `debug:gdb`; never start with a debugger or profiler.
+
+## GUI verification
+
+- Default to isolated headless Weston on Linux (`--fake-seat`, GL renderer).
+- Never disturb the user's desktop without explicit permission.
+- Verify semantics and interaction through native accessibility APIs.
+- Verify visual appearance through screenshots of actual rendered frames.
+- Treat both channels as independent evidence; neither substitutes for the other.
+- Use `mise run verify:ui-driver` for the headless accessibility integration test.
