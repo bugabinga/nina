@@ -13,7 +13,7 @@ All build, test, lint, and launch commands go through `mise` (`mise tasks`).
 |`mise run check` (scoped to touched paths).
 
 |What happened at runtime (lifecycle, clicks, RPC, refusal, disconnect)?
-|`--log` with `nina=debug,nina_core=debug` (next section). Read logs before anything heavier.
+|`--log` with `nina=debug,nina_core=debug,nina_gpui=debug` (next section). Read logs before anything heavier. `nina_gpui` carries GUI hit-testing; `nina_core` carries the action and its effect.
 
 |Is the bug deterministic given the same inputs?
 |Capture with `--capture`, then `nina replay <capture> --check-rebatch`; promote to an `Expectation` test once understood.
@@ -72,7 +72,10 @@ To log from a new integration test file, add `let _ = nina::test_logging::init_t
 == Correlation fields (for diagnosis and future :NinaBug)
 
 Keep structured field names stable across crates so log lines match replay traces:
-`flush`, `grid`, `win`, `row`, `col`, `tab`, `buffer`, `msgid`, `epoch`, `request_id`, `writer`.
+`flush`, `grid`, `win`, `row`, `col`, `tab`, `current_tab`, `buffer`, `current_buffer`, `epoch`, `request_id`, `writer`.
+`tab`/`buffer` are the clicked or selected handle; `current_tab`/`current_buffer` are Neovim's reported state after the redraw that confirms the effect.
+Every drop path logs at `warn` with the handle and lifecycle, so "nothing happened" always leaves a trace.
+RPC notifications carry no `msgid`; the batch flush logs `messages` at `trace`.
 
 == Rules for adding new logs
 

@@ -210,6 +210,10 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
         } => assert!(!module_loaded, "ui2 should not be loaded"),
         other => panic!("expected Ui2Inactive(loaded=false), got {other:?}"),
     }
+    // The refused session must reject input, and that drop must leave a trace: this is the
+    // "sidebar click does nothing" symptom, so assert it rather than trust it.
+    let dropped = s1.send_user_action(UserAction::SelectTab { tab: 0 });
+    assert!(dropped.is_empty(), "refused session emitted effects");
     drop(s1);
 
     // 2. ui2 module loaded via require(), but enable() never called -> Ui2Inactive { module_loaded: true }

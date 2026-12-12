@@ -2004,12 +2004,18 @@ impl SessionCore {
                 if self.lifecycle.accepts_input() {
                     tracing::debug!(tab, "selecting tabpage by handle");
                     effects.push(CoreEffect::SetCurrentTabpage { tab });
+                } else {
+                    let lifecycle = self.lifecycle.kind();
+                    tracing::warn!(tab, ?lifecycle, "dropped tab selection");
                 }
             }
             UserAction::SelectBuffer { buffer } => {
                 if self.lifecycle.accepts_input() {
                     tracing::debug!(buffer, "selecting buffer by handle");
                     effects.push(CoreEffect::SetCurrentBuf { buffer });
+                } else {
+                    let lifecycle = self.lifecycle.kind();
+                    tracing::warn!(buffer, ?lifecycle, "dropped buffer selection");
                 }
             }
             UserAction::CloseExternalWindow { win } => {

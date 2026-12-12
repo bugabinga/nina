@@ -230,11 +230,14 @@ impl NinaWorkspaceView {
         let hit = {
             let guard = self.scene.borrow();
             let Some(scene) = guard.as_ref() else {
+                tracing::warn!("pointer event before the first scene was built; ignored");
                 return;
             };
             scene.hit_test_px(&frame, x, y)
         };
         let Some(hit) = hit else {
+            // A click that resolves to no target is the "does nothing" symptom; leave a trace.
+            tracing::debug!(x, y, "pointer event hit no target");
             return;
         };
 

@@ -30,6 +30,7 @@ pub fn init_test_logging() -> bool {
     };
     let subscriber = tracing_subscriber::registry().with(filter).with(
         tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
             .with_target(false)
             .compact(),
     );
