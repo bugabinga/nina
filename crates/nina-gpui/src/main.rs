@@ -1,6 +1,10 @@
 //! GPUI desktop prototype binary using `jemalloc` on non-MSVC targets.
 
-#[cfg(not(target_env = "msvc"))]
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static GLOBAL: dhat::Alloc = dhat::Alloc;
+
+#[cfg(all(not(feature = "dhat-heap"), not(target_env = "msvc")))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -18,6 +22,9 @@ use nina_core::config::{default_user_config_path, resolve_launch_config};
 use nina_gpui::workspace_view::NinaWorkspaceView;
 
 fn main() -> ExitCode {
+    #[cfg(feature = "dhat-heap")]
+    let _dhat = dhat::Profiler::new_heap();
+
     let command = match parse_args(std::env::args().skip(1)) {
         Ok(cmd) => cmd,
         Err(err) => {

@@ -332,6 +332,9 @@ fn paint_scene(
     font_family: &str,
     font_size_px: f32,
 ) {
+    #[cfg(feature = "profiling-tracy")]
+    profiling::scope!("nina::paint_scene");
+
     // 1. Editor background.
     window.paint_quad(fill(
         rect_to_bounds(scene.viewport),
@@ -545,6 +548,9 @@ fn paint_scene(
             gpui::white(),
         );
     }
+
+    #[cfg(feature = "profiling-tracy")]
+    profiling::finish_frame!();
 }
 
 fn pixels_to_grid_u16(pixels: f32, step: f32) -> u16 {

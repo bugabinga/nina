@@ -45,3 +45,55 @@ Keep structured field names stable across crates so log lines match replay trace
 * Never emit `tracing` events inside per-cell loops (`grid_line`, `paint_grid_row`, `PresentationScene::build_into`); `crates/nina-core/tests/alloc_budget.rs` enforces 0 steady-state scene allocations.
 * Initialize subscribers only in binary `main()` entry points via `nina::logging::init_logging` (composable `Registry` layers); libraries only emit events.
 * Delete disposable `/tmp/*.jsonl` log files after diagnosis.
+
+== Profiling and debugging
+
+Prefer deterministic offline replay (`nina replay`) and `--log` before attaching an interactive debugger.
+Release-optimized profiling builds use `[profile.profiling]` (`debug = "line-tables-only"`, `lto = "thin"`, `strip = false`).
+
+Microbenchmarks with allocation counts (`divan::AllocProfiler`, release):
+
+[source,nu]
+----
+mise run bench
+----
+
+CPU sampling with `perf`:
+
+[source,nu]
+----
+mise run profile:cpu --bin nina-gpui
+----
+
+Unified Tracy timeline (Nina + GPUI + `wgpu` spans, zero cost when feature is off):
+
+[source,nu]
+----
+mise run profile:tracy --bin nina-gpui
+----
+
+Whole-app heap profiling with DHAT (exact allocation tree in `/tmp/nina-heap/dhat-heap.json`) or `jemalloc` statistical sampling:
+
+[source,nu]
+----
+mise run profile:heap --mode dhat --bin nina -- --version
+----
+
+[source,nu]
+----
+mise run profile:heap --mode jemalloc --bin nina-gpui
+----
+
+Syscall summary (`io_uring_enter` vs `write`/`read`):
+
+[source,nu]
+----
+mise run profile:syscalls --bin nina -- --version
+----
+
+Interactive debugger (`rust-gdb`):
+
+[source,nu]
+----
+mise run debug:gdb --bin nina-gpui
+----

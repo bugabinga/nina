@@ -8,13 +8,25 @@ rust-version.workspace = true
 publish = false
 description = "GPUI 0.3 desktop renderer prototype for Nina workspace presentation."
 
+[features]
+default = []
+profiling-tracy = [
+  "nina/profiling-tracy",
+  "dep:profiling",
+  "profiling/profile-with-tracy",
+]
+jemalloc-prof = ["nina/jemalloc-prof", "tikv-jemallocator/profiling"]
+dhat-heap = ["dep:dhat"]
+
 [dependencies]
 async-channel.workspace = true
+dhat = { workspace = true, optional = true }
 gpui.workspace = true
 gpui_platform.workspace = true
 miette = { workspace = true, features = ["fancy"] }
 nina = { path = "../nina" }
 nina-core = { path = "../nina-core" }
+profiling = { workspace = true, optional = true }
 smol_str.workspace = true
 tracing.workspace = true
 

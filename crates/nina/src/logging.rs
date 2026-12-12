@@ -94,20 +94,20 @@ pub fn init_logging(config: &ResolvedConfig) -> Result<LogGuard, LoggingError> {
                     .with_writer(non_blocking)
                     .with_ansi(false)
                     .compact();
-                let _ = tracing_subscriber::registry()
-                    .with(filter)
-                    .with(fmt_layer)
-                    .try_init();
+                let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+                #[cfg(feature = "profiling-tracy")]
+                let subscriber = subscriber.with(tracing_tracy::TracyLayer::default());
+                let _ = subscriber.try_init();
             }
             LogFormat::Json => {
                 let fmt_layer = tracing_subscriber::fmt::layer()
                     .with_writer(non_blocking)
                     .with_ansi(false)
                     .json();
-                let _ = tracing_subscriber::registry()
-                    .with(filter)
-                    .with(fmt_layer)
-                    .try_init();
+                let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+                #[cfg(feature = "profiling-tracy")]
+                let subscriber = subscriber.with(tracing_tracy::TracyLayer::default());
+                let _ = subscriber.try_init();
             }
         }
         return Ok(LogGuard {
@@ -120,19 +120,19 @@ pub fn init_logging(config: &ResolvedConfig) -> Result<LogGuard, LoggingError> {
             let fmt_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .compact();
-            let _ = tracing_subscriber::registry()
-                .with(filter)
-                .with(fmt_layer)
-                .try_init();
+            let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+            #[cfg(feature = "profiling-tracy")]
+            let subscriber = subscriber.with(tracing_tracy::TracyLayer::default());
+            let _ = subscriber.try_init();
         }
         LogFormat::Json => {
             let fmt_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .json();
-            let _ = tracing_subscriber::registry()
-                .with(filter)
-                .with(fmt_layer)
-                .try_init();
+            let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+            #[cfg(feature = "profiling-tracy")]
+            let subscriber = subscriber.with(tracing_tracy::TracyLayer::default());
+            let _ = subscriber.try_init();
         }
     }
 
