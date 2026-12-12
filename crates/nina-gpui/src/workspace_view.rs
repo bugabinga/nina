@@ -781,6 +781,7 @@ impl Render for NinaWorkspaceView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
