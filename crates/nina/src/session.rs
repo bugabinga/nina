@@ -386,6 +386,11 @@ impl LiveSession {
                         if let Some(waker) = &self.waker {
                             rpc.set_waker(Arc::clone(waker));
                         }
+                        tracing::info!(
+                            executable = %selected,
+                            writer = rpc.writer_backend_name(),
+                            "launched owned Neovim process"
+                        );
                         self.transport = TransportHandle::Owned {
                             executable: selected,
                             child,
@@ -414,6 +419,11 @@ impl LiveSession {
                     if let Some(waker) = &self.waker {
                         rpc.set_waker(Arc::clone(waker));
                     }
+                    tracing::info!(
+                        endpoint = %endpoint,
+                        writer = rpc.writer_backend_name(),
+                        "connected to Neovim server"
+                    );
                     self.transport = TransportHandle::Attach {
                         endpoint: endpoint.clone(),
                         rpc,
@@ -494,6 +504,7 @@ impl LiveSession {
                 return;
             }
             if let Some(rpc) = transport.rpc() {
+                tracing::trace!(messages = staged.len(), "flushing outbound RPC batch");
                 let _ = rpc.write_batch(staged);
             }
             staged.clear();

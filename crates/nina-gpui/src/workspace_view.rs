@@ -129,9 +129,11 @@ impl NinaWorkspaceView {
 
         match hit {
             SceneHit::Sidebar(SidebarTarget::Tab(tab)) => {
+                tracing::debug!(tab, "sidebar tab clicked");
                 self.session.send_user_action(UserAction::SelectTab { tab });
             }
             SceneHit::Sidebar(SidebarTarget::Buffer(buffer)) => {
+                tracing::debug!(buffer, "sidebar buffer clicked");
                 self.session
                     .send_user_action(UserAction::SelectBuffer { buffer });
             }
@@ -142,6 +144,14 @@ impl NinaWorkspaceView {
                     MouseButton::Middle => "middle",
                     MouseButton::Navigate(_) => return,
                 };
+                tracing::debug!(
+                    flush = target.flush_index,
+                    grid = target.grid,
+                    row = target.row,
+                    col = target.col,
+                    button,
+                    "gpui editor cell clicked"
+                );
                 self.session.send_user_action(UserAction::PointerClick {
                     button: button.to_string(),
                     action: "press".to_string(),
@@ -243,6 +253,11 @@ impl Render for NinaWorkspaceView {
         if self.session.lifecycle().accepts_input()
             && (target_cols, target_rows) != self.last_grid_size
         {
+            tracing::debug!(
+                columns = target_cols,
+                lines = target_rows,
+                "resizing Neovim UI to GPUI viewport"
+            );
             self.last_grid_size = (target_cols, target_rows);
             self.session.send_user_action(UserAction::Resize {
                 columns: target_cols,

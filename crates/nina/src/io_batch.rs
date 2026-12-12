@@ -107,8 +107,14 @@ impl BatchedWriter {
     #[cfg(target_os = "linux")]
     pub fn from_fd(fd: OwnedFd) -> Self {
         let backend = match IoUringSink::try_new(fd) {
-            Ok(uring) => WriterBackend::IoUring(Box::new(uring)),
-            Err(fd) => WriterBackend::Std(Box::new(std::fs::File::from(fd))),
+            Ok(uring) => {
+                tracing::debug!("initialized Linux io_uring batched writer");
+                WriterBackend::IoUring(Box::new(uring))
+            }
+            Err(fd) => {
+                tracing::warn!("io_uring unavailable; falling back to standard write backend");
+                WriterBackend::Std(Box::new(std::fs::File::from(fd)))
+            }
         };
         Self {
             backend,
@@ -143,6 +149,8 @@ impl BatchedWriter {
         if self.staging.is_empty() {
             return Ok(());
         }
+        let staged_bytes = self.staging.len();
+        let backend_name = self.backend_name();
         let result = match &mut self.backend {
             #[cfg(target_os = "linux")]
             WriterBackend::IoUring(uring) => uring.write_all_uring(&self.staging),
@@ -150,6 +158,12 @@ impl BatchedWriter {
                 .write_all(&self.staging)
                 .and_then(|()| stream.flush()),
         };
+        tracing::trace!(
+            bytes = staged_bytes,
+            backend = backend_name,
+            ok = result.is_ok(),
+            "flushed batched RPC write"
+        );
         self.staging.clear();
         if self.staging.capacity() > MAX_RETAINED_STAGING_CAPACITY {
             self.staging.shrink_to(INITIAL_STAGING_CAPACITY);

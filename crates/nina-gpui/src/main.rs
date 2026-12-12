@@ -12,6 +12,7 @@ use gpui::{
 };
 use miette::Report;
 use nina::cli::{Command, parse_args, usage_text};
+use nina::logging::init_logging;
 use nina::session::{LiveSession, SpawnEnv};
 use nina_core::config::{default_user_config_path, resolve_launch_config};
 use nina_gpui::workspace_view::NinaWorkspaceView;
@@ -67,6 +68,13 @@ fn main() -> ExitCode {
                     }
                 };
 
+            let _log_guard = match init_logging(&resolved) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    eprintln!("{:?}", Report::new(err));
+                    return ExitCode::from(2);
+                }
+            };
             let session = LiveSession::start(resolved, SpawnEnv::default(), None);
 
             gpui_platform::application()
@@ -89,6 +97,7 @@ fn main() -> ExitCode {
                     );
                     cx.spawn(async move |cx| {
                         if let Err(err) = opening.await {
+                            tracing::error!(error = %err, "failed to open Nina GPUI window");
                             eprintln!("failed to open Nina GPUI window: {err:#}");
                             cx.update(|cx| cx.quit());
                         }

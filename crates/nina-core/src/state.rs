@@ -1862,6 +1862,11 @@ impl SessionCore {
                     effects.push(CoreEffect::SendInput { keys });
                 } else if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
                     info.dropped_inputs += 1;
+                    tracing::warn!(
+                        session = %info.session_id,
+                        dropped_inputs = info.dropped_inputs,
+                        "dropped key input while disconnected"
+                    );
                     Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
                 }
             }
@@ -1884,6 +1889,14 @@ impl SessionCore {
                 self.last_hit_target.clone_from(&hit);
                 if self.lifecycle.accepts_input() {
                     if let Some(target) = hit {
+                        tracing::debug!(
+                            flush = target.flush_index,
+                            grid = target.grid,
+                            row = target.row,
+                            col = target.col,
+                            wide_continuation = target.is_wide_continuation,
+                            "pointer click resolved"
+                        );
                         effects.push(CoreEffect::SendMouse {
                             button,
                             action,
@@ -2033,6 +2046,7 @@ impl SessionCore {
                 }
                 match ui2 {
                     Ui2ProbeStatus::Active => {
+                        tracing::info!(version = %version, "session eligible with ui2 active");
                         self.lifecycle = SessionLifecycle::Active;
                         Arc::make_mut(&mut self.presented).editable = true;
                         effects.push(CoreEffect::QueryOption {
@@ -2062,6 +2076,7 @@ impl SessionCore {
                 };
                 let Ok(metadata) = result else {
                     // Failed read must not corrupt any buffer row.
+                    tracing::warn!(request_id, "ignoring failed optional metadata read");
                     return;
                 };
                 match pending.target {
@@ -2142,6 +2157,11 @@ impl SessionCore {
                 // Cancel in-flight async work so late completions cannot leak across disconnects.
                 self.in_flight_metadata.clear();
                 self.in_flight_clipboard.clear();
+                tracing::warn!(
+                    session = %info.session_id,
+                    cause = ?info.cause,
+                    "session disconnected unexpectedly"
+                );
                 self.lifecycle = SessionLifecycle::Disconnected { info: info.clone() };
                 let presented = Arc::make_mut(&mut self.presented);
                 presented.disconnected = Some(info);
@@ -2151,6 +2171,7 @@ impl SessionCore {
     }
 
     fn refuse(&mut self, reason: RefusalReason, effects: &mut Vec<CoreEffect>) {
+        tracing::warn!(reason = %reason, "refusing ineligible session");
         self.lifecycle = SessionLifecycle::Refused {
             reason: reason.clone(),
         };

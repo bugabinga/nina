@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod io_batch;
+pub mod logging;
 pub mod msgpack;
 pub mod rpc;
 pub mod session;

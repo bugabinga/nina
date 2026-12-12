@@ -911,5 +911,55 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
     assert!(replay_out.contains("PASS:"), "{replay_out}");
     assert!(replay_out.contains("rebatch_checked=true"), "{replay_out}");
 
+    // 4. Opt-in JSON file logging writes structured NDJSON without polluting stdout.
+    let log_path = dir.join("nina.log.jsonl");
+    let logged = Command::new(&nina_bin)
+        .args([
+            "--nvim",
+            real_nvim.to_str().unwrap(),
+            "--nvim-arg",
+            "--clean",
+            "--nvim-arg",
+            "-u",
+            "--nvim-arg",
+            init.to_str().unwrap(),
+            "--log",
+            "nina=info,nina_core=info",
+            "--log-format",
+            "json",
+            "--log-file",
+            log_path.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .output()
+        .unwrap();
+    assert!(
+        logged.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&logged.stderr)
+    );
+    let logged_stdout = String::from_utf8(logged.stdout).unwrap();
+    assert!(logged_stdout.starts_with("ELIGIBLE:"), "{logged_stdout}");
+    let log_raw = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<serde_json::Value> = log_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid NDJSON log record"))
+        .collect();
+    assert!(
+        lines.iter().any(|v| {
+            v.get("fields")
+                .and_then(|f| f.get("message"))
+                .and_then(serde_json::Value::as_str)
+                == Some("session eligible with ui2 active")
+        }),
+        "expected structured eligibility log record in {log_raw}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -914,6 +914,13 @@ fn resolve_feedback_into(
         MotionMode::Reduced | MotionMode::None => false,
     };
     let effects_shed = params.pending_redraw_backlog >= LOAD_SHED_BACKLOG_THRESHOLD;
+    if effects_shed {
+        tracing::warn!(
+            backlog = params.pending_redraw_backlog,
+            threshold = LOAD_SHED_BACKLOG_THRESHOLD,
+            "shedding nonessential decorative effects under redraw load"
+        );
+    }
     let decorative = decorative_base && !effects_shed;
 
     let busy_indicator = if !frame.busy {

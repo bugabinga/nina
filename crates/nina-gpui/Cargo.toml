@@ -16,6 +16,7 @@ miette = { workspace = true, features = ["fancy"] }
 nina = { path = "../nina" }
 nina-core = { path = "../nina-core" }
 smol_str.workspace = true
+tracing.workspace = true
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true

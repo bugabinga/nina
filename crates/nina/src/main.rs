@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use miette::{Diagnostic, Report};
 use nina::cli::{Command, parse_args, usage_text};
+use nina::logging::{LoggingError, init_logging};
 use nina::session::{LiveSession, SpawnEnv};
 use nina_core::config::{ConfigError, default_user_config_path, resolve_launch_config};
 use nina_core::protocol::RefusalReason;
@@ -29,6 +30,10 @@ enum AppError {
     #[error(transparent)]
     #[diagnostic(transparent)]
     Config(#[from] ConfigError),
+    /// Invalid log filter directive or unreadable/unwritable opt-in log file.
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Logging(#[from] LoggingError),
     /// Live session was refused before entering active editing.
     #[error("REFUSED: {0}")]
     #[diagnostic(transparent)]
@@ -91,9 +96,11 @@ enum AppError {
 impl AppError {
     fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Config(_) | Self::Io { .. } | Self::ParseTrace { .. } | Self::Json { .. } => {
-                ExitCode::from(2)
-            }
+            Self::Config(_)
+            | Self::Logging(_)
+            | Self::Io { .. }
+            | Self::ParseTrace { .. }
+            | Self::Json { .. } => ExitCode::from(2),
             Self::Refused(_)
             | Self::Disconnected { .. }
             | Self::SessionTimeout { .. }
@@ -156,6 +163,7 @@ fn run_live_session(
     resolved: nina_core::config::ResolvedConfig,
     capture_path: Option<&Path>,
 ) -> Result<(), AppError> {
+    let _log_guard = init_logging(&resolved)?;
     let recorder = capture_path.map(|_| {
         Recorder::new(
             resolved.launch_mode(),
