@@ -1,6 +1,9 @@
 [tools]
 nushell = "0.117.0"
-rust = { version = "1.100.1", mr_boxington = true }
+rust = { version = "1.100.1", mr_boxington = true, components = [
+  "rustfmt",
+  "clippy",
+] }
 mr-boxington = "1.30.0"
 cargo-nextest = "0.9.152"
 cargo-audit = "0.22.2"
