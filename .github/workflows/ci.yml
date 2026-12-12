@@ -27,6 +27,10 @@ jobs:
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
         with:
           cache_key_prefix: mise-rust-mbx-v1
+      # GPUI links against system libraries on Linux; `nina-gpui` is a workspace member,
+      # so lint and test need them too, not only `mise run gui`.
+      - name: Install Linux build dependencies for GPUI
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libssl-dev
       - name: Install pinned Neovim 0.13.0 for live session tests
         run: |
           curl -fsSL https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz -o /tmp/nvim.tar.gz
