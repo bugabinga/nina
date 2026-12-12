@@ -1081,8 +1081,16 @@ fn layout_popupmenu(
         return None;
     }
 
-    let visible_rows = pum.items.len().min(MAX_PUM_ROWS);
-    let has_scrollbar = pum.items.len() > MAX_PUM_ROWS;
+    // Never taller than the viewport: a window shorter than ten rows plus padding still shows
+    // the selected entry, because the row count shrinks and scrolling takes over.
+    let rows_fit = usize::try_from(px_to_index(
+        (editor_rect.height - 8.0).max(metrics.line_height),
+        metrics.line_height,
+    ))
+    .unwrap_or(1)
+    .max(1);
+    let visible_rows = pum.items.len().min(MAX_PUM_ROWS).min(rows_fit);
+    let has_scrollbar = pum.items.len() > visible_rows;
     let selected = usize::try_from(pum.selected).unwrap_or(0);
     let scroll_top = if selected >= visible_rows {
         selected + 1 - visible_rows
@@ -1657,6 +1665,62 @@ mod tests {
                 } if button == "left" && action == "press"
             )),
             "{resolved:?}"
+        );
+    }
+
+    #[test]
+    fn popupmenu_shrinks_to_the_viewport_and_keeps_the_selected_entry_visible() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "cmdheight".into(),
+                    value: OptionValue::Int(2),
+                },
+                RedrawEvent::ModeChange {
+                    mode: "cmdline_normal".into(),
+                    mode_idx: 1,
+                },
+                RedrawEvent::PopupmenuShow {
+                    items: (0..15)
+                        .map(|i| PopupmenuItem {
+                            word: format!("cmd_{i}"),
+                            kind: String::new(),
+                            menu: String::new(),
+                            info: String::new(),
+                        })
+                        .collect(),
+                    selected: 14,
+                    row: 0,
+                    col: 1,
+                    grid: -1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let mut params = default_params();
+        // Four text rows in the whole viewport: far fewer than the ten the menu would like.
+        params.viewport_height_px = params.metrics.line_height * 4.0;
+        let mut memory = PresentationMemory::new();
+        let scene = PresentationScene::build(core.presented_frame(), &mut memory, params);
+        let pum = scene.popupmenu.as_ref().expect("popupmenu");
+        assert!(pum.has_scrollbar);
+        assert!(
+            pum.visible_rows <= 4,
+            "{} rows do not fit a four-row viewport",
+            pum.visible_rows
+        );
+        assert!(pum.rect.y >= 0.0);
+        assert!(
+            pum.rect.y + pum.rect.height <= params.viewport_height_px + f32::EPSILON,
+            "menu exceeds the viewport: {:?}",
+            pum.rect
+        );
+        assert!(
+            pum.scroll_top <= 14 && 14 < pum.scroll_top + pum.visible_rows,
+            "selected entry scrolled out: top={} rows={}",
+            pum.scroll_top,
+            pum.visible_rows
         );
     }
 

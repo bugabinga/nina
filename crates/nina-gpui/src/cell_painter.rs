@@ -370,6 +370,31 @@ pub fn paint_grid_row(
     }
 }
 
+/// Measures a text line's shaped width in logical pixels without painting it.
+pub fn measure_text_width(
+    window: &mut Window,
+    glyph_cache: &mut GlyphCache,
+    font_family: &str,
+    font_size_px: f32,
+    text: &str,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    f32::from(
+        glyph_cache
+            .get_or_shape(
+                window,
+                font_family,
+                false,
+                false,
+                font_size_px,
+                &SmolStr::new(text),
+            )
+            .width,
+    )
+}
+
 /// Paints a single line of plain chrome text (sidebar labels, indices, status banners) via GPUI.
 #[expect(
     clippy::too_many_arguments,

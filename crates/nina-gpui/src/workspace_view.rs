@@ -28,7 +28,7 @@ use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot,
 
 use crate::cell_painter::{
     DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, make_font, measure_cell_metrics,
-    paint_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
+    measure_text_width, paint_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
 };
 
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
@@ -960,17 +960,123 @@ fn paint_scene(
             } else {
                 pum_surf.foreground
             };
-            let _ = paint_text_line(
-                window,
-                cx,
-                &item.word,
-                pum_surf.rect.x + 12.0,
-                row_y,
-                scene.metrics.line_height,
-                item_font.clone(),
-                font_size_px,
-                rgb_to_hsla(fg, 1.0),
-            );
+            // The word on the left; `kind` right-aligned before `menu`, dimmed, so entries that
+            // share a word stay distinguishable. All three clip to the row.
+            let row_bounds = Bounds {
+                origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
+                size: size(
+                    px((pum_surf.rect.width - 8.0).max(0.0)),
+                    px(scene.metrics.line_height),
+                ),
+            };
+            window.with_content_mask(Some(gpui::ContentMask { bounds: row_bounds }), |window| {
+                let _ = paint_text_line(
+                    window,
+                    cx,
+                    &item.word,
+                    pum_surf.rect.x + 12.0,
+                    row_y,
+                    scene.metrics.line_height,
+                    item_font.clone(),
+                    font_size_px,
+                    rgb_to_hsla(fg, 1.0),
+                );
+                let metadata = rgb_to_hsla(fg, 0.65);
+                let right = pum_surf.rect.x + pum_surf.rect.width - 12.0;
+                let menu_w =
+                    measure_text_width(window, glyph_cache, font_family, font_size_px, &item.menu);
+                let kind_w =
+                    measure_text_width(window, glyph_cache, font_family, font_size_px, &item.kind);
+                if !item.kind.is_empty() {
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        &item.kind,
+                        right - menu_w - kind_w - scene.metrics.cell_width,
+                        row_y,
+                        scene.metrics.line_height,
+                        item_font.clone(),
+                        font_size_px,
+                        metadata,
+                    );
+                }
+                if !item.menu.is_empty() {
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        &item.menu,
+                        right - menu_w,
+                        row_y,
+                        scene.metrics.line_height,
+                        item_font.clone(),
+                        font_size_px,
+                        metadata,
+                    );
+                }
+            });
+        }
+        // Scrollbar once entries overflow the visible rows.
+        if pum_surf.has_scrollbar
+            && let (Ok(total), Ok(visible)) = (
+                u16::try_from(pum_data.items.len()),
+                u16::try_from(pum_surf.visible_rows),
+            )
+            && total > visible
+        {
+            let track_x = pum_surf.rect.x + pum_surf.rect.width - 5.0;
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(track_x), px(pum_surf.rect.y + 4.0)),
+                    size: size(px(2.0), px((pum_surf.rect.height - 8.0).max(0.0))),
+                },
+                rgb_to_hsla(pum_surf.foreground, 0.15),
+            ));
+            let track_h = (pum_surf.rect.height - 8.0).max(0.0);
+            let thumb_h = (track_h * f32::from(visible) / f32::from(total)).max(8.0);
+            let max_top = f32::from(total - visible);
+            let top = f32::from(u16::try_from(pum_surf.scroll_top).unwrap_or(0));
+            let thumb_y = pum_surf.rect.y + 4.0 + (track_h - thumb_h) * (top / max_top.max(1.0));
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(track_x), px(thumb_y)),
+                    size: size(px(2.0), px(thumb_h)),
+                },
+                rgb_to_hsla(pum_surf.foreground, 0.5),
+            ));
+        }
+        // Information panel for the selected entry, when the scene reserved one.
+        let selected = usize::try_from(pum_data.selected).ok();
+        if let Some(info_rect) = pum_surf.info_rect
+            && let Some(item) = selected.and_then(|i| pum_data.items.get(i))
+            && !item.info.trim().is_empty()
+        {
+            window.paint_quad(fill(
+                rect_to_bounds(info_rect),
+                rgb_to_hsla(pum_surf.background, 1.0),
+            ));
+            let panel = gpui::ContentMask {
+                bounds: rect_to_bounds(info_rect),
+            };
+            window.with_content_mask(Some(panel), |window| {
+                let mut y = info_rect.y + 4.0;
+                for line in item.info.lines() {
+                    if y + scene.metrics.line_height > info_rect.y + info_rect.height {
+                        break;
+                    }
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        line,
+                        info_rect.x + 8.0,
+                        y,
+                        scene.metrics.line_height,
+                        item_font.clone(),
+                        font_size_px,
+                        rgb_to_hsla(pum_surf.foreground, 1.0),
+                    );
+                    y += scene.metrics.line_height;
+                }
+            });
         }
     }
 
