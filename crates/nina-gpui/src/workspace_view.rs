@@ -1,0 +1,1900 @@
+//! GPUI 0.3 workspace view connecting [`nina::session::LiveSession`] to
+//! [`nina_core::presentation::scene::PresentationScene`].
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::{
+    App, Bounds, Context, FocusHandle, Focusable, InputHandler, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, UTF16Selection,
+    WeakEntity, Window, canvas, div, fill, point, px, size,
+};
+use nina::session::LiveSession;
+use nina_core::presentation::scene::{
+    BusyIndicator, CellMetrics, EffectsConfig, FloatRole, MotionMode, PresentationMemory,
+    PresentationScene, Rect, SceneHit, SceneParams,
+};
+use nina_core::presentation::sidebar::{
+    DisambiguatedLabel, RowPalette, SIDEBAR_PADDING_PX, SidebarTarget, TAB_CARD_MINI_HEIGHT_PX,
+    TITLE_BAND_HEIGHT_PX,
+};
+use nina_core::protocol::{CursorShape, OptionValue};
+use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
+
+use crate::cell_painter::{
+    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, make_font, measure_cell_metrics,
+    measure_text_width, paint_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
+};
+
+/// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
+pub struct NinaWorkspaceView {
+    session: LiveSession,
+    memory: PresentationMemory,
+    glyph_cache: Rc<RefCell<GlyphCache>>,
+    focus_handle: FocusHandle,
+    font_family: SharedString,
+    font_size_px: f32,
+    linespace_px: f32,
+    sidebar_scroll_px: f32,
+    motion_mode: MotionMode,
+    effects: EffectsConfig,
+    last_grid_size: (u16, u16),
+    font_changed_this_frame: bool,
+    scene: Rc<RefCell<Option<PresentationScene>>>,
+    recheck_timer_armed: bool,
+    wheel: WheelAccumulator,
+    capture_path: Option<PathBuf>,
+    pointer_gesture: Option<PointerGesture>,
+    // Held, never read: dropping it would unregister the focus-out listener.
+    #[expect(
+        dead_code,
+        reason = "the subscription itself keeps the focus-out listener alive"
+    )]
+    focus_out_subscription: Subscription,
+}
+
+impl NinaWorkspaceView {
+    /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session with event-driven
+    /// RPC wakeup (zero polling timers) and a deadline-driven wakeup for deferred `ui2` probes.
+    ///
+    /// `capture_path` records an opt-in development capture that is written once the session
+    /// ends. Native window close requests are intercepted and routed through
+    /// [`UserAction::RequestClose`], so an owned Nvim can refuse to quit on unsaved edits.
+    pub fn new(
+        mut session: LiveSession,
+        capture_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        // Closing the window must go through the session: an owned Nvim with unsaved edits gets
+        // its chance to refuse (`E37`) instead of being killed by `Drop` after 200 ms.
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            view.update(cx, NinaWorkspaceView::handle_window_close)
+                .unwrap_or(true)
+        });
+        // A drag in progress ends when the view loses focus, so Nvim never sees a held button.
+        let blurred = cx.entity().downgrade();
+        let focus_out_subscription =
+            window.on_focus_out(&focus_handle, cx, move |_event, _window, cx| {
+                let _ = blurred.update(cx, NinaWorkspaceView::end_pointer_gesture);
+            });
+        let initial_size = (session.config().columns.value, session.config().lines.value);
+        tracing::info!(
+            columns = initial_size.0,
+            lines = initial_size.1,
+            writer = session.writer_backend_name(),
+            "initialized GPUI workspace view"
+        );
+
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+        session.set_waker(Arc::new(move || {
+            let _ = wake_tx.try_send(());
+        }));
+        let _ = session.poll();
+
+        cx.spawn(async move |this, cx| {
+            while wake_rx.recv().await.is_ok() {
+                let keep_going = this.update(cx, |view, cx| {
+                    if view.session.poll() > 0 {
+                        cx.notify();
+                    }
+                    // A deferred `ui2` probe has its own deadline; RPC silence must not park it.
+                    view.arm_recheck_wakeup(cx);
+                    if view.finish_ended_session() {
+                        tracing::info!(
+                            lifecycle = ?view.session.lifecycle().kind(),
+                            "closing GPUI app after clean session end"
+                        );
+                        cx.quit();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut view = Self {
+            session,
+            memory: PresentationMemory::new(),
+            glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
+            focus_handle,
+            font_family: SharedString::new_static(DEFAULT_FONT_FAMILY),
+            font_size_px: DEFAULT_FONT_SIZE_PX,
+            linespace_px: 0.0,
+            sidebar_scroll_px: 0.0,
+            motion_mode: MotionMode::Auto,
+            effects: EffectsConfig::default(),
+            last_grid_size: initial_size,
+            font_changed_this_frame: false,
+            scene: Rc::new(RefCell::new(None)),
+            recheck_timer_armed: false,
+            wheel: WheelAccumulator::default(),
+            capture_path,
+            pointer_gesture: None,
+            focus_out_subscription,
+        };
+        view.arm_recheck_wakeup(cx);
+        view
+    }
+
+    /// Intercepts the native close request so the session decides, not `Drop`.
+    ///
+    /// Returns `false` to keep the window open: while the session accepts input, closing is
+    /// [`UserAction::RequestClose`], which lets an owned Nvim refuse with `E37` on unsaved
+    /// edits, and the waker loop quits the app once the session actually ends. A session that
+    /// no longer accepts input has nothing left to protect, so the window may close.
+    fn handle_window_close(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        if !self.session.lifecycle().accepts_input() {
+            return true;
+        }
+        tracing::info!(
+            lifecycle = ?self.session.lifecycle().kind(),
+            "window close requested; asking the session to quit"
+        );
+        self.session.send_user_action(UserAction::RequestClose);
+        self.session.poll();
+        // Detaching answers synchronously and needs no further RPC traffic, so the waker loop
+        // would never run: finalize here and let the window close.
+        if self.finish_ended_session() {
+            return true;
+        }
+        cx.notify();
+        false
+    }
+
+    /// Finalizes the capture once the session has ended; returns `true` when it has.
+    fn finish_ended_session(&mut self) -> bool {
+        if matches!(
+            self.session.lifecycle(),
+            SessionLifecycle::ExitedCleanly | SessionLifecycle::Detached
+        ) {
+            self.finish_capture();
+            return true;
+        }
+        false
+    }
+
+    /// Current composition length in UTF-16 units, or `None` when nothing is marked.
+    fn marked_text_len(&self) -> Option<usize> {
+        self.session
+            .presented_frame()
+            .ime
+            .preedit
+            .as_ref()
+            .map(|text| text.encode_utf16().count())
+    }
+
+    /// Where the platform should place its candidate window: Nvim's cursor cell.
+    fn ime_cursor_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.scene
+            .borrow()
+            .as_ref()?
+            .cursor_rect
+            .map(rect_to_bounds)
+    }
+
+    /// Updates the visible composition (`""` clears it); the text is not sent to Nvim yet.
+    fn set_ime_preedit(&mut self, text: &str, cx: &mut Context<'_, Self>) {
+        let current = self
+            .session
+            .presented_frame()
+            .ime
+            .preedit
+            .clone()
+            .unwrap_or_default();
+        if current == text {
+            return;
+        }
+        tracing::debug!(chars = text.chars().count(), "IME preedit from platform");
+        self.session.send_user_action(UserAction::ImePreedit {
+            text: text.to_string(),
+        });
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Commits composed text; the core sends it to Nvim exactly once.
+    fn commit_ime_text(&mut self, text: &str, cx: &mut Context<'_, Self>) {
+        tracing::debug!(chars = text.chars().count(), "IME commit from platform");
+        self.session.send_user_action(UserAction::ImeCommit {
+            text: text.to_string(),
+        });
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// A composition that ends while its preedit is still shown was cancelled, not committed.
+    fn cancel_ime_if_composing(&mut self, cx: &mut Context<'_, Self>) {
+        if self.session.presented_frame().ime.preedit.is_none() {
+            return;
+        }
+        self.session.send_user_action(UserAction::ImeCancel);
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Arms a one-shot timer for the next deferred `ui2` eligibility recheck.
+    ///
+    /// The waker only fires on RPC traffic; a probe deferred during startup needs a wakeup even
+    /// when Nvim goes idle, otherwise eligibility stays pending until unrelated input arrives.
+    fn arm_recheck_wakeup(&mut self, cx: &mut Context<'_, Self>) {
+        if self.recheck_timer_armed {
+            return;
+        }
+        let Some(deadline) = self.session.next_recheck_deadline() else {
+            return;
+        };
+        self.recheck_timer_armed = true;
+        let delay = deadline.saturating_duration_since(Instant::now());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                view.recheck_timer_armed = false;
+                if view.session.poll() > 0 {
+                    cx.notify();
+                }
+                view.arm_recheck_wakeup(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Writes the opt-in development capture once the session has ended.
+    fn finish_capture(&mut self) {
+        let Some(path) = self.capture_path.take() else {
+            return;
+        };
+        let written = self.session.take_capture().map(|capture| {
+            serde_json::to_string_pretty(&capture)
+                .map_err(|err| err.to_string())
+                .and_then(|json| std::fs::write(&path, json).map_err(|err| err.to_string()))
+        });
+        match written {
+            Some(Ok(())) => {
+                tracing::info!(path = %path.display(), "wrote session capture");
+            }
+            Some(Err(err)) => tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "failed to write session capture"
+            ),
+            None => tracing::warn!(
+                path = %path.display(),
+                "session ended without a recorder; no capture written"
+            ),
+        }
+    }
+
+    /// Forwards a button event to the grid cell the presenter resolved.
+    ///
+    /// ui2 leaves float and command-surface placement to the UI, so only the scene knows where
+    /// those surfaces are. The resolved grid-local cell goes to the core as-is instead of being
+    /// round-tripped through screen coordinates, where it would resolve to a different window.
+    fn send_pointer_event(
+        &mut self,
+        button: &str,
+        action: &str,
+        modifiers: gpui::Modifiers,
+        target: &HitTarget,
+    ) {
+        tracing::debug!(
+            grid = target.grid,
+            row = target.row,
+            col = target.col,
+            button,
+            action,
+            "gpui editor cell event"
+        );
+        self.session.send_user_action(UserAction::PointerCellClick {
+            button: button.to_string(),
+            action: action.to_string(),
+            modifier: format_modifiers(modifiers),
+            grid: target.grid,
+            row: target.row,
+            col: target.col,
+        });
+    }
+
+    /// Key chord that enters/leaves sidebar keyboard focus. Nina-owned chrome, so it is never
+    /// forwarded to Nvim. `<C-S-Tab>` is chosen to avoid every default Nvim mapping.
+    const SIDEBAR_FOCUS_CHORD: (&str, bool, bool, bool) = ("tab", true, true, false);
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.handle_sidebar_key(event, cx) {
+            return;
+        }
+        if let Some(keys) = translate_keystroke(event) {
+            tracing::trace!(key_bytes = keys.len(), "forwarding key input");
+            self.session.send_user_action(UserAction::KeyInput { keys });
+            self.session.poll();
+            cx.notify();
+        }
+    }
+
+    /// Returns `true` when the key was consumed by sidebar navigation and must not reach Nvim.
+    fn handle_sidebar_key(&mut self, event: &KeyDownEvent, cx: &mut Context<'_, Self>) -> bool {
+        let ks = &event.keystroke;
+        let mods = &ks.modifiers;
+        let is_chord = ks.key == Self::SIDEBAR_FOCUS_CHORD.0
+            && mods.control == Self::SIDEBAR_FOCUS_CHORD.1
+            && mods.shift == Self::SIDEBAR_FOCUS_CHORD.2
+            && mods.alt == Self::SIDEBAR_FOCUS_CHORD.3;
+        let sidebar_focused = self
+            .session
+            .presented_frame()
+            .sidebar_focus
+            .focused
+            .is_some();
+
+        if is_chord {
+            self.session
+                .send_user_action(UserAction::SidebarFocusToggle);
+            self.after_sidebar_action(cx);
+            return true;
+        }
+        if !sidebar_focused {
+            return false;
+        }
+        let consumed = match ks.key.as_str() {
+            "escape" => {
+                self.session
+                    .send_user_action(UserAction::SidebarFocusToggle);
+                true
+            }
+            "up" => {
+                self.session
+                    .send_user_action(UserAction::SidebarMove { delta: -1 });
+                true
+            }
+            "down" => {
+                self.session
+                    .send_user_action(UserAction::SidebarMove { delta: 1 });
+                true
+            }
+            "tab" => {
+                self.session.send_user_action(UserAction::SidebarMove {
+                    delta: if mods.shift { -1 } else { 1 },
+                });
+                true
+            }
+            "home" | "end" => {
+                self.session.send_user_action(UserAction::SidebarJump {
+                    to_first: ks.key == "home",
+                });
+                true
+            }
+            "enter" => {
+                self.session.send_user_action(UserAction::SidebarActivate);
+                true
+            }
+            _ => false,
+        };
+        if consumed {
+            self.after_sidebar_action(cx);
+        }
+        consumed
+    }
+
+    fn after_sidebar_action(&mut self, cx: &mut Context<'_, Self>) {
+        self.session.poll();
+        // Reveal the newly focused item and keep the sidebar layout in sync with focus.
+        self.sync_sidebar_scroll_to_focus();
+        cx.notify();
+    }
+
+    /// Scrolls the sidebar so the keyboard-focused item is fully visible.
+    fn sync_sidebar_scroll_to_focus(&mut self) {
+        let frame = self.session.presented_frame_arc();
+        let Some(target) = frame.sidebar_focus.focused else {
+            return;
+        };
+        let (content_height, viewport_height, scroll) = {
+            let guard = self.scene.borrow();
+            let Some(scene) = guard.as_ref() else {
+                return;
+            };
+            let sidebar = &scene.sidebar;
+            let Some(index) = sidebar.index_of(&target) else {
+                return;
+            };
+            (
+                sidebar.content_height_px,
+                sidebar.viewport_height_px,
+                sidebar.scroll_to_reveal(index),
+            )
+        };
+        // Clamp to the scrollable range, not to the viewport: with more than two viewports of
+        // content, revealing the last items needs an offset larger than one viewport.
+        self.sidebar_scroll_px =
+            scroll.clamp(0.0, max_sidebar_scroll(content_height, viewport_height));
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let x = f32::from(event.position.x);
+        let y = f32::from(event.position.y);
+        let frame = self.session.presented_frame_arc();
+        let hit = {
+            let guard = self.scene.borrow();
+            let Some(scene) = guard.as_ref() else {
+                tracing::warn!("pointer event before the first scene was built; ignored");
+                return;
+            };
+            scene.hit_test_px(&frame, x, y)
+        };
+        let Some(hit) = hit else {
+            // A click that resolves to no target is the "does nothing" symptom; leave a trace.
+            tracing::debug!(x, y, "pointer event hit no target");
+            return;
+        };
+
+        match hit {
+            SceneHit::Sidebar(SidebarTarget::Tab(tab)) => {
+                tracing::debug!(tab, "sidebar tab clicked");
+                self.session.send_user_action(UserAction::SelectTab { tab });
+            }
+            SceneHit::Sidebar(SidebarTarget::Buffer(buffer)) => {
+                tracing::debug!(buffer, "sidebar buffer clicked");
+                self.session
+                    .send_user_action(UserAction::SelectBuffer { buffer });
+            }
+            SceneHit::EditorCell(target) => {
+                let Some(button) = mouse_button_name(event.button) else {
+                    return;
+                };
+                self.send_pointer_event(button, "press", event.modifiers, &target);
+                self.pointer_gesture = Some(PointerGesture {
+                    button,
+                    last: target,
+                });
+            }
+        }
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Resolves the editor cell under a window position in the frame the user saw.
+    fn editor_cell_at(&self, x: f32, y: f32) -> Option<HitTarget> {
+        let frame = self.session.presented_frame_arc();
+        let guard = self.scene.borrow();
+        match guard.as_ref()?.hit_test_px(&frame, x, y) {
+            Some(SceneHit::EditorCell(target)) => Some(target),
+            _ => None,
+        }
+    }
+
+    /// Ends a press gesture: the release goes to the cell under the pointer, or to the cell
+    /// where the gesture last was once the pointer has left the grid, so Nvim always sees the end.
+    fn handle_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(gesture) = self.pointer_gesture.take() else {
+            return;
+        };
+        let target = self
+            .editor_cell_at(f32::from(event.position.x), f32::from(event.position.y))
+            .unwrap_or(gesture.last);
+        self.send_pointer_event(gesture.button, "release", event.modifiers, &target);
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Forwards drags while a button is held, once per cell change, so a pixel of movement
+    /// never becomes an RPC round trip.
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(pressed) = event.pressed_button else {
+            return;
+        };
+        let Some(pressed_name) = mouse_button_name(pressed) else {
+            return;
+        };
+        let target = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
+        let Some(gesture) = self.pointer_gesture.as_mut() else {
+            return;
+        };
+        if gesture.button != pressed_name {
+            return;
+        }
+        let Some(target) = target else {
+            return;
+        };
+        if gesture.last.grid == target.grid
+            && gesture.last.row == target.row
+            && gesture.last.col == target.col
+        {
+            return;
+        }
+        gesture.last = target.clone();
+        let button = gesture.button;
+        self.send_pointer_event(button, "drag", event.modifiers, &target);
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Releases a drag that was in progress when the view lost focus.
+    fn end_pointer_gesture(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(gesture) = self.pointer_gesture.take() else {
+            return;
+        };
+        tracing::debug!(
+            button = gesture.button,
+            "releasing pointer gesture on focus loss"
+        );
+        self.send_pointer_event(
+            gesture.button,
+            "release",
+            gpui::Modifiers::default(),
+            &gesture.last,
+        );
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Handles wheel and trackpad scrolling over the sidebar (Nina-owned offset) or the editor
+    /// (forwarded to Nvim, which owns scroll position; pixel-level presentation is unchanged).
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let frame = self.session.presented_frame_arc();
+        let outcome = {
+            let guard = self.scene.borrow();
+            let Some(scene) = guard.as_ref() else {
+                return;
+            };
+            let x = f32::from(event.position.x);
+            let y = f32::from(event.position.y);
+            if x < scene.sidebar.width_px {
+                let dy = match event.delta {
+                    ScrollDelta::Pixels(p) => -f32::from(p.y),
+                    ScrollDelta::Lines(l) => -l.y * scene.metrics.line_height,
+                };
+                let max_scroll = max_sidebar_scroll(
+                    scene.sidebar.content_height_px,
+                    scene.sidebar.viewport_height_px,
+                );
+                ScrollOutcome::Sidebar((self.sidebar_scroll_px + dy).clamp(0.0, max_scroll))
+            } else {
+                // GPUI reports negative deltas for down and right (X11 `Down => -SCROLL_LINES`,
+                // Wayland `vertical_modifier = -1.0`), so negating yields clicks toward the end.
+                let Some(SceneHit::EditorCell(target)) = scene.hit_test_px(&frame, x, y) else {
+                    tracing::trace!(x, y, "wheel event outside the editor grid; ignored");
+                    return;
+                };
+                let (dx, dy) = match event.delta {
+                    ScrollDelta::Pixels(p) => (
+                        -f32::from(p.x) / scene.metrics.cell_width,
+                        -f32::from(p.y) / scene.metrics.line_height,
+                    ),
+                    ScrollDelta::Lines(l) => (-l.x, -l.y),
+                };
+                ScrollOutcome::Editor {
+                    target,
+                    actions: self.wheel.push(dx, dy),
+                }
+            }
+        };
+        match outcome {
+            ScrollOutcome::Sidebar(next_scroll) => {
+                self.sidebar_scroll_px = next_scroll;
+                tracing::trace!(sidebar_scroll_px = next_scroll, "scrolled sidebar");
+                cx.notify();
+            }
+            ScrollOutcome::Editor { target, actions } => {
+                if actions.is_empty() {
+                    return;
+                }
+                tracing::trace!(
+                    grid = target.grid,
+                    row = target.row,
+                    col = target.col,
+                    clicks = actions.len(),
+                    "forwarding wheel input"
+                );
+                for action in actions {
+                    self.send_pointer_event("wheel", action, event.modifiers, &target);
+                }
+                self.session.poll();
+                cx.notify();
+            }
+        }
+    }
+
+    fn rebuild_scene_in_place(
+        &mut self,
+        frame: &PresentedFrame,
+        bounds: Bounds<Pixels>,
+        metrics: CellMetrics,
+    ) -> (f32, f32) {
+        let params = SceneParams {
+            viewport_width_px: f32::from(bounds.size.width),
+            viewport_height_px: f32::from(bounds.size.height),
+            metrics,
+            sidebar_scroll_px: self.sidebar_scroll_px,
+            motion_mode: self.motion_mode,
+            os_reduce_motion: false,
+            effects: self.effects,
+            pending_redraw_backlog: 0,
+            // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).
+            font_resizing: self.font_changed_this_frame,
+        };
+        self.font_changed_this_frame = false;
+        let mut guard = self.scene.borrow_mut();
+        if let Some(existing) = guard.as_mut() {
+            PresentationScene::build_into(frame, &mut self.memory, params, existing);
+            (existing.editor_rect.width, existing.editor_rect.height)
+        } else {
+            let built = PresentationScene::build(frame, &mut self.memory, params);
+            let dims = (built.editor_rect.width, built.editor_rect.height);
+            *guard = Some(built);
+            dims
+        }
+    }
+
+    /// Applies Neovim's `'guifont'` / `'linespace'` (from `option_set`) to the live cell font.
+    ///
+    /// A change updates the font, size, and linespace exactly once and marks the frame as a
+    /// font-driven resize so layout changes without animation. The glyph cache is keyed on
+    /// `(family, bold, italic, size)`, so no explicit invalidation is needed.
+    ///
+    /// GPUI `Pixels` are logical pixels and apply the display scale themselves, so the font is
+    /// resolved at scale `1000`; pre-scaling here would double it on `HiDPI` displays and change
+    /// the logical size whenever the window moves between displays.
+    fn apply_nvim_font(&mut self, frame: &PresentedFrame) {
+        let guifont = frame
+            .options
+            .get("guifont")
+            .and_then(OptionValue::as_str)
+            .map_or("", |s| s);
+        let linespace = frame
+            .options
+            .get("linespace")
+            .and_then(OptionValue::as_int)
+            .filter(|v| *v >= 0);
+        let effective =
+            nina_core::font::resolve_effective_font(Some(guifont), linespace, LOGICAL_SCALE_MILLI);
+        let changed = effective.family != self.font_family.as_ref()
+            || (effective.size_px - self.font_size_px).abs() > f32::EPSILON
+            || (effective.linespace_px - self.linespace_px).abs() > f32::EPSILON;
+        if changed {
+            tracing::info!(
+                family = %effective.family,
+                size_px = effective.size_px,
+                linespace_px = effective.linespace_px,
+                from_defaults = effective.from_defaults,
+                "applying Neovim guifont/linespace to workspace"
+            );
+            self.font_family = SharedString::new(effective.family);
+            self.font_size_px = effective.size_px;
+            self.linespace_px = effective.linespace_px;
+            self.font_changed_this_frame = true;
+        }
+    }
+}
+
+impl Focusable for NinaWorkspaceView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for NinaWorkspaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let frame = self.session.presented_frame_arc();
+        self.apply_nvim_font(&frame);
+        let metrics = measure_cell_metrics(
+            window,
+            &self.font_family,
+            self.font_size_px,
+            self.linespace_px,
+        );
+        let bounds = window.viewport_size();
+        let viewport_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: bounds,
+        };
+        let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
+
+        // Synchronize Neovim grid dimensions once the session accepts input so the
+        // initial viewport resize is never dropped during `SessionLifecycle::Starting`.
+        let target_cols = pixels_to_grid_u16(editor_w, metrics.cell_width).max(20);
+        let target_rows = pixels_to_grid_u16(editor_h, metrics.line_height).max(6);
+        if self.session.lifecycle().accepts_input()
+            && (target_cols, target_rows) != self.last_grid_size
+        {
+            tracing::debug!(
+                columns = target_cols,
+                lines = target_rows,
+                "resizing Neovim UI to GPUI viewport"
+            );
+            self.last_grid_size = (target_cols, target_rows);
+            self.session.send_user_action(UserAction::Resize {
+                columns: target_cols,
+                lines: target_rows,
+            });
+        }
+
+        let refusal_banner = match self.session.lifecycle() {
+            SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
+            _ => None,
+        };
+        let font_family = self.font_family.clone();
+        let font_size_px = self.font_size_px;
+        let glyph_cache = Rc::clone(&self.glyph_cache);
+        let scene_ref = Rc::clone(&self.scene);
+        let input_focus = self.focus_handle.clone();
+        let input_view = cx.entity().downgrade();
+
+        div()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .child(
+                canvas(
+                    |_bounds, _window, _cx| {},
+                    move |_bounds, (), window, cx| {
+                        // Native text input and IME composition arrive through this handler.
+                        window.handle_input(
+                            &input_focus,
+                            NinaInputHandler {
+                                view: input_view.clone(),
+                            },
+                            cx,
+                        );
+                        let scene_guard = scene_ref.borrow();
+                        if let Some(scene) = scene_guard.as_ref() {
+                            let mut cache = glyph_cache.borrow_mut();
+                            paint_scene(
+                                window,
+                                cx,
+                                &mut cache,
+                                scene,
+                                &frame,
+                                refusal_banner.as_deref(),
+                                &font_family,
+                                font_size_px,
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "immediate-mode scene painter passing explicit glyph cache, theme, and frame"
+)]
+fn paint_scene(
+    window: &mut Window,
+    cx: &mut App,
+    glyph_cache: &mut GlyphCache,
+    scene: &PresentationScene,
+    frame: &PresentedFrame,
+    refusal_banner: Option<&str>,
+    font_family: &str,
+    font_size_px: f32,
+) {
+    #[cfg(feature = "profiling-tracy")]
+    profiling::scope!("nina::paint_scene");
+
+    // 1. Editor background.
+    window.paint_quad(fill(
+        rect_to_bounds(scene.viewport),
+        rgb_to_hsla(scene.default_bg, 1.0),
+    ));
+
+    // 2. Default grid 1 (statuslines & separators as Nvim reported them).
+    if let Some(grid1) = frame.grids.get(&1) {
+        paint_grid(
+            window,
+            glyph_cache,
+            grid1,
+            scene.editor_rect,
+            0,
+            0.0,
+            scene.metrics,
+            font_family,
+            font_size_px,
+            scene.default_fg,
+            scene.default_bg,
+            1.0,
+            &frame.hl_attrs,
+        );
+    }
+
+    // 3. Tiled editor windows.
+    for win in &scene.windows {
+        window.paint_quad(fill(
+            rect_to_bounds(win.rect),
+            rgb_to_hsla(scene.default_bg, 1.0),
+        ));
+        if let Some(grid) = frame.grids.get(&win.grid) {
+            let alpha = if win.dimmed { 0.72 } else { 1.0 };
+            paint_grid(
+                window,
+                glyph_cache,
+                grid,
+                win.rect,
+                0,
+                win.scroll_frac_px,
+                scene.metrics,
+                font_family,
+                font_size_px,
+                scene.default_fg,
+                scene.default_bg,
+                alpha,
+                &frame.hl_attrs,
+            );
+        }
+    }
+
+    // 4. Floating & ui2 surfaces.
+    for fl in &scene.floats {
+        if fl.dim_workspace {
+            window.paint_quad(fill(
+                rect_to_bounds(scene.editor_rect),
+                gpui::hsla(0.0, 0.0, 0.0, 0.25),
+            ));
+        }
+        let panel_alpha = if fl.role == FloatRole::Pager && !fl.focused {
+            0.85
+        } else {
+            1.0
+        };
+        window.paint_quad(fill(
+            rect_to_bounds(fl.rect),
+            rgb_to_hsla(fl.background, panel_alpha),
+        ));
+        if let Some(grid) = frame.grids.get(&fl.grid) {
+            // One shared content rectangle: painting, cursor placement and hit-testing agree.
+            let inset_rect = fl.content_rect(scene.command_area.cmdheight, scene.metrics);
+            paint_grid(
+                window,
+                glyph_cache,
+                grid,
+                inset_rect,
+                fl.scroll_col_start,
+                0.0,
+                scene.metrics,
+                font_family,
+                font_size_px,
+                scene.default_fg,
+                fl.background,
+                panel_alpha,
+                &frame.hl_attrs,
+            );
+        }
+    }
+
+    // 5. External popupmenu (`Pmenu`/`PmenuSel`).
+    if let (Some(pum_surf), Some(pum_data)) = (&scene.popupmenu, &frame.popupmenu) {
+        window.paint_quad(fill(
+            rect_to_bounds(pum_surf.rect),
+            rgb_to_hsla(pum_surf.background, 1.0),
+        ));
+        let item_font = make_font(font_family, false, false);
+        for row_idx in 0..pum_surf.visible_rows {
+            let idx = pum_surf.scroll_top + row_idx;
+            let Some(item) = pum_data.items.get(idx) else {
+                break;
+            };
+            let is_selected = i64::try_from(idx).ok() == Some(pum_data.selected);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "popupmenu row count <= 10 fits cleanly in f32"
+            )]
+            let row_y = pum_surf.rect.y + 4.0 + (row_idx as f32) * scene.metrics.line_height;
+            if is_selected {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
+                        size: size(
+                            px((pum_surf.rect.width - 8.0).max(0.0)),
+                            px(scene.metrics.line_height),
+                        ),
+                    },
+                    rgb_to_hsla(pum_surf.selected_background, 1.0),
+                ));
+            }
+            let fg = if is_selected {
+                pum_surf.selected_foreground
+            } else {
+                pum_surf.foreground
+            };
+            // The word on the left; `kind` right-aligned before `menu`, dimmed, so entries that
+            // share a word stay distinguishable. All three clip to the row.
+            let row_bounds = Bounds {
+                origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
+                size: size(
+                    px((pum_surf.rect.width - 8.0).max(0.0)),
+                    px(scene.metrics.line_height),
+                ),
+            };
+            window.with_content_mask(Some(gpui::ContentMask { bounds: row_bounds }), |window| {
+                let _ = paint_text_line(
+                    window,
+                    cx,
+                    &item.word,
+                    pum_surf.rect.x + 12.0,
+                    row_y,
+                    scene.metrics.line_height,
+                    item_font.clone(),
+                    font_size_px,
+                    rgb_to_hsla(fg, 1.0),
+                );
+                let metadata = rgb_to_hsla(fg, 0.65);
+                let right = pum_surf.rect.x + pum_surf.rect.width - 12.0;
+                let menu_w =
+                    measure_text_width(window, glyph_cache, font_family, font_size_px, &item.menu);
+                let kind_w =
+                    measure_text_width(window, glyph_cache, font_family, font_size_px, &item.kind);
+                if !item.kind.is_empty() {
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        &item.kind,
+                        right - menu_w - kind_w - scene.metrics.cell_width,
+                        row_y,
+                        scene.metrics.line_height,
+                        item_font.clone(),
+                        font_size_px,
+                        metadata,
+                    );
+                }
+                if !item.menu.is_empty() {
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        &item.menu,
+                        right - menu_w,
+                        row_y,
+                        scene.metrics.line_height,
+                        item_font.clone(),
+                        font_size_px,
+                        metadata,
+                    );
+                }
+            });
+        }
+        // Scrollbar once entries overflow the visible rows.
+        if pum_surf.has_scrollbar
+            && let (Ok(total), Ok(visible)) = (
+                u16::try_from(pum_data.items.len()),
+                u16::try_from(pum_surf.visible_rows),
+            )
+            && total > visible
+        {
+            let track_x = pum_surf.rect.x + pum_surf.rect.width - 5.0;
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(track_x), px(pum_surf.rect.y + 4.0)),
+                    size: size(px(2.0), px((pum_surf.rect.height - 8.0).max(0.0))),
+                },
+                rgb_to_hsla(pum_surf.foreground, 0.15),
+            ));
+            let track_h = (pum_surf.rect.height - 8.0).max(0.0);
+            let thumb_h = (track_h * f32::from(visible) / f32::from(total)).max(8.0);
+            let max_top = f32::from(total - visible);
+            let top = f32::from(u16::try_from(pum_surf.scroll_top).unwrap_or(0));
+            let thumb_y = pum_surf.rect.y + 4.0 + (track_h - thumb_h) * (top / max_top.max(1.0));
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(track_x), px(thumb_y)),
+                    size: size(px(2.0), px(thumb_h)),
+                },
+                rgb_to_hsla(pum_surf.foreground, 0.5),
+            ));
+        }
+        // Information panel for the selected entry, when the scene reserved one.
+        let selected = usize::try_from(pum_data.selected).ok();
+        if let Some(info_rect) = pum_surf.info_rect
+            && let Some(item) = selected.and_then(|i| pum_data.items.get(i))
+            && !item.info.trim().is_empty()
+        {
+            window.paint_quad(fill(
+                rect_to_bounds(info_rect),
+                rgb_to_hsla(pum_surf.background, 1.0),
+            ));
+            let panel = gpui::ContentMask {
+                bounds: rect_to_bounds(info_rect),
+            };
+            window.with_content_mask(Some(panel), |window| {
+                let mut y = info_rect.y + 4.0;
+                for line in item.info.lines() {
+                    if y + scene.metrics.line_height > info_rect.y + info_rect.height {
+                        break;
+                    }
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        line,
+                        info_rect.x + 8.0,
+                        y,
+                        scene.metrics.line_height,
+                        item_font.clone(),
+                        font_size_px,
+                        rgb_to_hsla(pum_surf.foreground, 1.0),
+                    );
+                    y += scene.metrics.line_height;
+                }
+            });
+        }
+    }
+
+    // 6. Active cursor (hidden while busy).
+    if let Some(cur) = scene.cursor_rect {
+        let cur_bounds = match scene.cursor_shape {
+            CursorShape::Vertical => Bounds {
+                origin: point(px(cur.x), px(cur.y + 2.0)),
+                size: size(px(2.0), px((cur.height - 4.0).max(2.0))),
+            },
+            CursorShape::Horizontal => Bounds {
+                origin: point(px(cur.x), px(cur.y + cur.height - 2.0)),
+                size: size(px(cur.width), px(2.0)),
+            },
+            CursorShape::Block => rect_to_bounds(cur),
+        };
+        window.paint_quad(fill(cur_bounds, rgb_to_hsla(scene.default_fg, 0.85)));
+    }
+
+    // 7. Busy bar indicator.
+    if scene.feedback.busy_indicator != BusyIndicator::Hidden {
+        let bar_alpha = if scene.feedback.busy_indicator == BusyIndicator::Shimmer {
+            0.75
+        } else {
+            0.45
+        };
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(scene.editor_rect.x), px(0.0)),
+                size: size(px(scene.editor_rect.width), px(2.0)),
+            },
+            rgb_to_hsla(scene.default_fg, bar_alpha),
+        ));
+    }
+
+    // 8. Fixed-width sidebar chrome, with a visible keyboard focus ring when focused.
+    paint_sidebar(
+        window,
+        cx,
+        scene,
+        frame.sidebar_focus.focused.as_ref(),
+        font_family,
+    );
+
+    // 9. Visibly disconnected or refused read-only banner.
+    let status_banner = refusal_banner.map(str::to_string).or_else(|| {
+        frame.disconnected.as_ref().map(|info| {
+            format!(
+                "DISCONNECTED ({}): read-only retained frame",
+                info.session_id
+            )
+        })
+    });
+    if let Some(msg) = status_banner {
+        let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0);
+        window.paint_quad(fill(
+            rect_to_bounds(banner),
+            rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
+        ));
+        let _ = paint_text_line(
+            window,
+            cx,
+            &msg,
+            banner.x + 12.0,
+            banner.y + 4.0,
+            20.0,
+            make_font(font_family, true, false),
+            12.0,
+            gpui::white(),
+        );
+    }
+
+    #[cfg(feature = "profiling-tracy")]
+    profiling::finish_frame!();
+}
+
+fn pixels_to_grid_u16(pixels: f32, step: f32) -> u16 {
+    if pixels <= 0.0 || step <= 0.0 {
+        return 1;
+    }
+    let cells = (pixels / step).floor().clamp(1.0, f32::from(u16::MAX));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to finite range [1.0, u16::MAX] above"
+    )]
+    let out = cells as u16;
+    out
+}
+
+fn paint_sidebar(
+    window: &mut Window,
+    cx: &mut App,
+    scene: &PresentationScene,
+    focus: Option<&SidebarTarget>,
+    font_family: &str,
+) {
+    let sb = &scene.sidebar;
+    let sb_rect = Rect::new(0.0, 0.0, sb.width_px, sb.viewport_height_px);
+    window.paint_quad(fill(
+        rect_to_bounds(sb_rect),
+        rgb_to_hsla(sb.theme.fill_bg, 1.0),
+    ));
+    window.paint_quad(fill(
+        Bounds {
+            origin: point(px(sb.width_px - 1.0), px(0.0)),
+            size: size(px(1.0), px(sb.viewport_height_px)),
+        },
+        rgb_to_hsla(sb.theme.border, 1.0),
+    ));
+
+    let mask = gpui::ContentMask {
+        bounds: rect_to_bounds(sb_rect),
+    };
+    window.with_content_mask(Some(mask), |window| {
+        if !sb.title.is_empty() {
+            let _ = paint_text_line(
+                window,
+                cx,
+                &sb.title,
+                SIDEBAR_PADDING_PX,
+                SIDEBAR_PADDING_PX,
+                TITLE_BAND_HEIGHT_PX,
+                make_font(font_family, true, false),
+                12.0,
+                rgb_to_hsla(sb.theme.inactive.base, 1.0),
+            );
+        }
+
+        let card_w = (sb.width_px - SIDEBAR_PADDING_PX * 2.0).max(0.0);
+        for card in &sb.tabs {
+            let y = card.y - sb.scroll_offset_px;
+            if y + card.height < 0.0 || y > sb.viewport_height_px {
+                continue;
+            }
+            let pal = if card.active {
+                sb.theme.active
+            } else {
+                sb.theme.inactive
+            };
+            if card.active {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(px(SIDEBAR_PADDING_PX - 4.0), px(y - 4.0)),
+                        size: size(px(card_w + 8.0), px(card.height + 8.0)),
+                    },
+                    rgb_to_hsla(pal.background, 1.0),
+                ));
+            }
+            let mini_rect = Rect::new(SIDEBAR_PADDING_PX, y, card_w, TAB_CARD_MINI_HEIGHT_PX);
+            window.paint_quad(fill(
+                rect_to_bounds(mini_rect),
+                rgb_to_hsla(scene.default_bg, 1.0),
+            ));
+            if let Some(snap) = &card.snapshot {
+                paint_tab_snapshot(window, snap, mini_rect);
+            }
+            let label_y = y + TAB_CARD_MINI_HEIGHT_PX + 6.0;
+            let idx_w = paint_text_line(
+                window,
+                cx,
+                &card.index_label,
+                SIDEBAR_PADDING_PX,
+                label_y,
+                16.0,
+                make_font(font_family, false, false),
+                12.0,
+                rgb_to_hsla(pal.remaining, 1.0),
+            );
+            paint_disambiguated_label(
+                window,
+                cx,
+                &card.label,
+                SIDEBAR_PADDING_PX + idx_w + 8.0,
+                label_y,
+                pal,
+                card.active,
+                font_family,
+                true,
+            );
+        }
+
+        if let Some(first_buf) = sb.buffers.first() {
+            let header_y = first_buf.y - 20.0 - sb.scroll_offset_px;
+            if header_y + 16.0 >= 0.0 && header_y <= sb.viewport_height_px {
+                let _ = paint_text_line(
+                    window,
+                    cx,
+                    "buffers",
+                    SIDEBAR_PADDING_PX + 2.0,
+                    header_y,
+                    16.0,
+                    make_font(font_family, false, false),
+                    11.0,
+                    rgb_to_hsla(sb.theme.inactive.remaining, 1.0),
+                );
+            }
+        }
+
+        for row in &sb.buffers {
+            let y = row.y - sb.scroll_offset_px;
+            if y + row.height < 0.0 || y > sb.viewport_height_px {
+                continue;
+            }
+            let pal = if row.active {
+                sb.theme.active
+            } else {
+                sb.theme.inactive
+            };
+            if row.active {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(px(SIDEBAR_PADDING_PX - 4.0), px(y)),
+                        size: size(px(card_w + 8.0), px(row.height)),
+                    },
+                    rgb_to_hsla(pal.background, 1.0),
+                ));
+            }
+            let idx_w = paint_text_line(
+                window,
+                cx,
+                &row.index_label,
+                SIDEBAR_PADDING_PX,
+                y + 2.0,
+                row.height - 4.0,
+                make_font(font_family, false, false),
+                12.0,
+                rgb_to_hsla(pal.remaining, 1.0),
+            );
+            paint_disambiguated_label(
+                window,
+                cx,
+                &row.label,
+                SIDEBAR_PADDING_PX + idx_w + 8.0,
+                y + 2.0,
+                pal,
+                row.active,
+                font_family,
+                false,
+            );
+        }
+    });
+
+    // Keyboard focus ring: drawn above the sidebar content so a keyboard-only user can
+    // always see which tab/buffer Enter will activate. Hidden when the sidebar is not focused.
+    if let Some(ring) = focus.and_then(|t| sb.focus_ring(t)) {
+        let (x0, y0) = (ring.x + 2.0, ring.y + 2.0);
+        let (x1, y1) = (ring.x + ring.width - 2.0, ring.y + ring.height - 2.0);
+        let stroke = 2.0;
+        let color = rgb_to_hsla(sb.theme.active.base, 1.0);
+        for (origin, sz) in [
+            (point(px(x0), px(y0)), size(px(x1 - x0), px(stroke))),
+            (
+                point(px(x0), px(y1 - stroke)),
+                size(px(x1 - x0), px(stroke)),
+            ),
+            (point(px(x0), px(y0)), size(px(stroke), px(y1 - y0))),
+            (
+                point(px(x1 - stroke), px(y0)),
+                size(px(stroke), px(y1 - y0)),
+            ),
+        ] {
+            window.paint_quad(fill(Bounds { origin, size: sz }, color));
+        }
+    }
+}
+
+fn paint_tab_snapshot(window: &mut Window, snap: &TabSnapshot, rect: Rect) {
+    let pad = 6.0;
+    let inner_w = (rect.width - pad * 2.0).max(1.0);
+    let inner_h = (rect.height - pad * 2.0).max(1.0);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "tab snapshot dimensions fit cleanly in exact f32 integer range"
+    )]
+    let cw = inner_w / (snap.total_cols.max(1) as f32);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "tab snapshot dimensions fit cleanly in exact f32 integer range"
+    )]
+    let ch = (inner_h / (snap.total_rows.max(1) as f32)).min(cw * 2.2);
+
+    for win in &snap.windows {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "window grid positions fit cleanly in exact f32 integer range"
+        )]
+        let wx = rect.x + pad + (win.screen_col as f32) * cw;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "window grid positions fit cleanly in exact f32 integer range"
+        )]
+        let wy = rect.y + pad + (win.screen_row as f32) * ch;
+        for span in &win.spans {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "span coordinates fit cleanly in exact f32 integer range"
+            )]
+            let sx = wx + (span.col as f32) * cw;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "span coordinates fit cleanly in exact f32 integer range"
+            )]
+            let sy = wy + (span.row as f32) * ch + ch * 0.25;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "span length fits cleanly in exact f32 integer range"
+            )]
+            let sw = (span.len as f32) * cw;
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(sx), px(sy)),
+                    size: size(px(sw.max(1.0)), px((ch * 0.5).max(1.0))),
+                },
+                rgb_to_hsla(nina_core::presentation::sidebar::Rgb(span.fg_rgb), 0.55),
+            ));
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "immediate-mode sidebar label painter passing resolved palette and coordinates"
+)]
+fn paint_disambiguated_label(
+    window: &mut Window,
+    cx: &mut App,
+    label: &DisambiguatedLabel,
+    x: f32,
+    y: f32,
+    pal: RowPalette,
+    bold: bool,
+    font_family: &str,
+    dir_on_new_line: bool,
+) {
+    let base_w = paint_text_line(
+        window,
+        cx,
+        &label.basename,
+        x,
+        y,
+        16.0,
+        make_font(font_family, bold, false),
+        13.0,
+        rgb_to_hsla(pal.base, 1.0),
+    );
+    let mut dx = if dir_on_new_line { x } else { x + base_w + 6.0 };
+    let dy = if dir_on_new_line { y + 16.0 } else { y };
+    let small_font = make_font(font_family, false, false);
+    for seg in &label.segments {
+        let color = if seg.distinguishing {
+            pal.distinguishing
+        } else {
+            pal.remaining
+        };
+        let sw = paint_text_line(
+            window,
+            cx,
+            &seg.text,
+            dx,
+            dy,
+            14.0,
+            small_font.clone(),
+            11.0,
+            rgb_to_hsla(color, 1.0),
+        );
+        dx += sw;
+    }
+}
+
+fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
+    let ks = &event.keystroke;
+    let special = match ks.key.as_str() {
+        "enter" => Some("CR"),
+        "escape" => Some("Esc"),
+        "backspace" => Some("BS"),
+        "tab" => Some("Tab"),
+        "space" => Some("Space"),
+        "up" => Some("Up"),
+        "down" => Some("Down"),
+        "left" => Some("Left"),
+        "right" => Some("Right"),
+        "pageup" => Some("PageUp"),
+        "pagedown" => Some("PageDown"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "delete" => Some("Del"),
+        "insert" => Some("Insert"),
+        key => function_key(key),
+    };
+
+    if let Some(name) = special {
+        let mods = format_modifiers(ks.modifiers);
+        return if mods.is_empty() {
+            Some(format!("<{name}>"))
+        } else {
+            Some(format!("<{mods}-{name}>"))
+        };
+    }
+
+    if ks.modifiers.control || ks.modifiers.alt {
+        let mods = format_modifiers(ks.modifiers);
+        return Some(format!("<{mods}-{}>", ks.key));
+    }
+
+    if let Some(ch) = &ks.key_char {
+        return Some(ch.replace('<', "<lt>"));
+    }
+
+    if ks.key.chars().count() == 1 {
+        return Some(ks.key.replace('<', "<lt>"));
+    }
+
+    // Only the length is logged: the key name could still be something the user typed.
+    tracing::trace!(
+        key_len = ks.key.len(),
+        "key without Nvim notation; not forwarded"
+    );
+    None
+}
+
+/// Function keys `f1`..`f12` in Nvim's `<F1>`..`<F12>` notation; Nvim defines no others.
+fn function_key(key: &str) -> Option<&'static str> {
+    const NAMES: [&str; 12] = [
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    ];
+    let number = key.strip_prefix('f')?.parse::<usize>().ok()?;
+    NAMES.get(number.checked_sub(1)?).copied()
+}
+
+/// Nvim button name for a GPUI mouse button, or `None` for buttons Nina does not forward.
+fn mouse_button_name(button: MouseButton) -> Option<&'static str> {
+    match button {
+        MouseButton::Left => Some("left"),
+        MouseButton::Right => Some("right"),
+        MouseButton::Middle => Some("middle"),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+/// An in-progress editor press: the button and the last cell Nvim was told about.
+struct PointerGesture {
+    button: &'static str,
+    last: HitTarget,
+}
+
+/// GPUI text-input bridge: the platform's input-method protocol (Wayland `text-input-v3`,
+/// X11 XIM, macOS and Windows input methods) calls this, and every call becomes one of the
+/// core's IME actions. Nvim owns the document, so there is no text or selection to expose.
+struct NinaInputHandler {
+    view: WeakEntity<NinaWorkspaceView>,
+}
+
+impl InputHandler for NinaInputHandler {
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(&mut self, _window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.view
+            .read_with(cx, |view, _| view.marked_text_len())
+            .ok()
+            .flatten()
+            .map(|len| 0..len)
+    }
+
+    fn text_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = self
+            .view
+            .update(cx, |view, cx| view.commit_ime_text(text, cx));
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = self
+            .view
+            .update(cx, |view, cx| view.set_ime_preedit(new_text, cx));
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut App) {
+        let _ = self
+            .view
+            .update(cx, NinaWorkspaceView::cancel_ime_if_composing);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        self.view
+            .read_with(cx, |view, _| view.ime_cursor_bounds())
+            .ok()
+            .flatten()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+fn format_modifiers(m: gpui::Modifiers) -> String {
+    let mut out = String::new();
+    if m.control {
+        out.push('C');
+    }
+    if m.alt {
+        out.push('A');
+    }
+    if m.shift {
+        out.push('S');
+    }
+    out
+}
+
+/// Font resolution scale for logical pixels: GPUI applies the display scale itself.
+const LOGICAL_SCALE_MILLI: u32 = 1000;
+
+/// Which surface a wheel event belongs to, decided inside the scene borrow and applied after.
+enum ScrollOutcome {
+    /// New sidebar scroll offset in pixels.
+    Sidebar(f32),
+    /// Wheel actions to forward to the editor cell under the pointer.
+    Editor {
+        target: HitTarget,
+        actions: Vec<&'static str>,
+    },
+}
+
+/// Largest sidebar scroll offset that still shows content; anything past it is blank space.
+fn max_sidebar_scroll(content_height_px: f32, viewport_height_px: f32) -> f32 {
+    (content_height_px - viewport_height_px).max(0.0)
+}
+
+/// Upper bound of wheel actions emitted per axis for one scroll event, so a stalled event loop
+/// cannot turn into an unbounded burst of `nvim_input_mouse` calls.
+const MAX_WHEEL_ACTIONS_PER_AXIS: usize = 16;
+
+/// Folds continuous scroll deltas, measured in wheel clicks (positive = down or right), into
+/// whole Nvim wheel actions while keeping the fractional remainder, so slow trackpad scrolling
+/// still accumulates to a click instead of being rounded away event by event.
+#[derive(Debug, Default)]
+struct WheelAccumulator {
+    horizontal_rest: f32,
+    vertical_rest: f32,
+}
+
+impl WheelAccumulator {
+    /// Returns the wheel actions (`"up"`, `"down"`, `"left"`, `"right"`) for one delta,
+    /// vertical first. Non-finite input is ignored and leaves the remainders untouched.
+    fn push(&mut self, horizontal_clicks: f32, vertical_clicks: f32) -> Vec<&'static str> {
+        if !horizontal_clicks.is_finite() || !vertical_clicks.is_finite() {
+            return Vec::new();
+        }
+        self.vertical_rest += vertical_clicks;
+        self.horizontal_rest += horizontal_clicks;
+        let mut actions = Vec::new();
+        for (rest, toward_start, toward_end) in [
+            (&mut self.vertical_rest, "up", "down"),
+            (&mut self.horizontal_rest, "left", "right"),
+        ] {
+            let whole = rest.trunc();
+            *rest -= whole;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "absolute value, bounded to at most MAX_WHEEL_ACTIONS_PER_AXIS"
+            )]
+            let count = (whole.abs() as usize).min(MAX_WHEEL_ACTIONS_PER_AXIS);
+            let action = if whole < 0.0 {
+                toward_start
+            } else {
+                toward_end
+            };
+            actions.extend(std::iter::repeat_n(action, count));
+        }
+        actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[test]
+    fn wheel_accumulator_keeps_fractions_and_respects_direction() {
+        let mut wheel = WheelAccumulator::default();
+        // Two half clicks down add up to one wheel-down action, not two rounded-away events.
+        assert_eq!(wheel.push(0.0, 0.5), Vec::<&str>::new());
+        assert_eq!(wheel.push(0.0, 0.5), vec!["down"]);
+        assert_eq!(wheel.push(0.0, -3.0), vec!["up", "up", "up"]);
+        // Horizontal input maps to left/right independently of the vertical remainder.
+        assert_eq!(wheel.push(-2.0, 0.25), vec!["left", "left"]);
+        assert_eq!(wheel.push(f32::NAN, 1.0), Vec::<&str>::new());
+        assert_eq!(wheel.push(0.0, 0.75), vec!["down"]);
+    }
+
+    #[test]
+    fn wheel_accumulator_caps_one_event() {
+        let mut wheel = WheelAccumulator::default();
+        assert_eq!(wheel.push(0.0, 1000.0).len(), MAX_WHEEL_ACTIONS_PER_AXIS);
+        assert_eq!(
+            wheel.push(0.0, 0.0),
+            Vec::<&str>::new(),
+            "the excess of a capped event must not leak into later events"
+        );
+    }
+
+    #[test]
+    fn sidebar_reveal_clamps_to_content_not_viewport() {
+        // Three viewports of content: revealing the last item needs two viewports of offset,
+        // which a clamp against the viewport height would cut off.
+        assert_eq!(max_sidebar_scroll(300.0, 100.0), 200.0);
+        assert_eq!(max_sidebar_scroll(50.0, 100.0), 0.0);
+        assert_eq!(max_sidebar_scroll(f32::NAN, 100.0), 0.0);
+    }
+
+    #[test]
+    fn function_keys_map_to_nvim_notation_and_nothing_else_does() {
+        assert_eq!(function_key("f1"), Some("F1"));
+        assert_eq!(function_key("f12"), Some("F12"));
+        assert_eq!(function_key("f13"), None, "Nvim defines no <F13>");
+        assert_eq!(function_key("f0"), None);
+        assert_eq!(function_key("f"), None);
+        assert_eq!(function_key("tab"), None);
+    }
+
+    fn input_handler(view: &gpui::Entity<NinaWorkspaceView>) -> NinaInputHandler {
+        NinaInputHandler {
+            view: view.downgrade(),
+        }
+    }
+
+    /// Text of one grid row per grid, with wide-glyph continuation cells joined.
+    fn row_texts(frame: &PresentedFrame, row: u32) -> Vec<String> {
+        frame
+            .grids
+            .values()
+            .map(|grid| {
+                (0..grid.width)
+                    .filter_map(|col| grid.cell(row, col).map(|cell| cell.text.to_string()))
+                    .collect::<String>()
+            })
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn ime_handler_routes_composition_to_the_core_and_nvim(cx: &mut TestAppContext) {
+        use nina::session::SpawnEnv;
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nina-gpui-ime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = dir.join("init-ui2.lua");
+        std::fs::write(
+            &init,
+            "vim.api.nvim_create_autocmd('UIEnter', {\n\
+             \x20 once = true,\n\
+             \x20 callback = function()\n\
+             \x20   require('vim._core.ui2').enable({})\n\
+             \x20 end,\n\
+             })\n",
+        )
+        .unwrap();
+        let overrides = CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        };
+        let env_map: BTreeMap<String, String> = std::env::vars().collect();
+        let config = resolve_launch_config_from_parts(&overrides, &env_map, None).unwrap();
+        let spawn_env = SpawnEnv {
+            clear_inherited: false,
+            vars: BTreeMap::from([("HOME".into(), dir.display().to_string())]),
+            remove: vec![
+                "NVIM".into(),
+                "NVIM_LISTEN_ADDRESS".into(),
+                "VIMINIT".into(),
+                "EXINIT".into(),
+            ],
+        };
+        let mut session = LiveSession::start(config, spawn_env, None);
+        let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
+        assert!(
+            matches!(lifecycle, SessionLifecycle::Active),
+            "{lifecycle:?}"
+        );
+        session.send_user_action(UserAction::KeyInput { keys: "i".into() });
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        // The RPC reader thread wakes the view from its own thread, which GPUI's deterministic
+        // test scheduler forbids; this test pumps the session explicitly instead.
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+
+        // Marked text becomes the visible preedit; nothing reaches Nvim yet.
+        cx.update(|window, cx| {
+            input_handler(&view).replace_and_mark_text_in_range(None, "に", None, window, cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).marked_text_len()),
+            Some(1),
+            "one UTF-16 unit of marked text"
+        );
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).session.presented_frame().ime.preedit.clone()),
+            Some("に".into())
+        );
+        assert_eq!(
+            cx.update(|window, cx| input_handler(&view).marked_text_range(window, cx)),
+            Some(0..1)
+        );
+
+        // Committing sends the composed text to Nvim exactly once and clears the preedit.
+        cx.update(|window, cx| {
+            input_handler(&view).replace_text_in_range(None, "にほん", window, cx);
+        });
+        view.update(cx, |view, _| {
+            assert!(view.session.presented_frame().ime.preedit.is_none());
+            let inserted = view.session.wait_until(Duration::from_secs(5), |session| {
+                row_texts(session.presented_frame(), 0)
+                    .iter()
+                    .any(|t| t.trim() == "にほん")
+            });
+            let frame = view.session.presented_frame();
+            assert!(
+                inserted,
+                "committed text must reach Nvim's buffer once; mode={} rows={:?} lifecycle={:?}",
+                frame.mode,
+                row_texts(frame, 0),
+                view.session.lifecycle()
+            );
+        });
+
+        // Unmarking while a preedit is still up cancels: cleared, nothing inserted.
+        cx.update(|window, cx| {
+            input_handler(&view).replace_and_mark_text_in_range(None, "か", None, window, cx);
+        });
+        assert_eq!(cx.update(|_, cx| view.read(cx).marked_text_len()), Some(1));
+        cx.update(|window, cx| input_handler(&view).unmark_text(window, cx));
+        assert_eq!(cx.update(|_, cx| view.read(cx).marked_text_len()), None);
+        std::thread::sleep(Duration::from_millis(200));
+        view.update(cx, |view, _| {
+            view.session.poll();
+            let rows = row_texts(view.session.presented_frame(), 0);
+            assert!(
+                rows.iter().any(|t| t.trim() == "にほん"),
+                "a cancelled composition must not disturb the buffer: {rows:?}"
+            );
+            assert!(
+                !rows.iter().any(|t| t.contains('か')),
+                "a cancelled composition inserts nothing: {rows:?}"
+            );
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: "<Esc>:set nomodified<CR>".into(),
+            });
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                !session
+                    .presented_frame()
+                    .buffer_metadata
+                    .values()
+                    .any(|m| m.modified)
+            }));
+            view.session.send_user_action(UserAction::RequestClose);
+            let exited = view.session.wait_until(Duration::from_secs(5), |session| {
+                matches!(session.lifecycle(), SessionLifecycle::ExitedCleanly)
+            });
+            let frame = view.session.presented_frame();
+            assert!(
+                exited,
+                "owned Nvim must quit on request; mode={} rows={:?} lifecycle={:?}",
+                frame.mode,
+                row_texts(frame, 23),
+                view.session.lifecycle()
+            );
+        });
+        drop(view);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -81,6 +81,18 @@ where
                 let val = next_value(&items, &mut i, "--lines")?;
                 overrides.lines = Some(val);
             }
+            "--log" => {
+                let val = next_value(&items, &mut i, "--log")?;
+                overrides.log = Some(val);
+            }
+            "--log-format" => {
+                let val = next_value(&items, &mut i, "--log-format")?;
+                overrides.log_format = Some(val);
+            }
+            "--log-file" => {
+                let val = next_value(&items, &mut i, "--log-file")?;
+                overrides.log_file = Some(val);
+            }
             "--nvim-arg" => {
                 let val = next_value(&items, &mut i, "--nvim-arg")?;
                 overrides.nvim_args.get_or_insert_with(Vec::new).push(val);
@@ -118,6 +130,21 @@ where
                         }
                         "--lines" => {
                             overrides.lines = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
+                        "--log" => {
+                            overrides.log = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
+                        "--log-format" => {
+                            overrides.log_format = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
+                        "--log-file" => {
+                            overrides.log_file = Some(val.to_string());
                             i += 1;
                             continue;
                         }
@@ -188,6 +215,9 @@ Options:\n\
       --server <ADDR>      Attach to existing Nvim server endpoint (env: NINA_SERVER)\n\
       --columns <N>        Initial UI width in columns (env: NINA_COLUMNS)\n\
       --lines <N>          Initial UI height in lines (env: NINA_LINES)\n\
+      --log <FILTER>       Tracing filter directive (env: NINA_LOG / RUST_LOG)\n\
+      --log-format <FMT>   Log format: compact or json (env: NINA_LOG_FORMAT)\n\
+      --log-file <PATH>    Opt-in non-blocking log file path (env: NINA_LOG_FILE)\n\
       --capture <PATH>     Opt-in development trace output path (off by default)\n"
 }
 

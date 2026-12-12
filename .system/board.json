@@ -1,4 +1,11 @@
 {
 	"schemaVersion": 0,
-	"items": {}
+	"items": {
+		"NINA-SPEC-XA8JNXMP": {
+			"state": "todo",
+			"source": "agent",
+			"updatedAt": "2026-12-12T03:44:41.303Z",
+			"note": "Spec created; GPUI 0.3 a11y_role/write_a11y_info + accesskit_unix verified as exposure path; keyboard sidebar, guifont zoom, focus ring in 1d9dffd"
+		}
+	}
 }

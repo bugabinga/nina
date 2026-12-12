@@ -1,7 +1,7 @@
 #!/usr/bin/env -S nu --no-config-file
 #MISE description="Run the nina CLI binary with forwarded arguments"
 
-use ../scripts/tasks.nu [repo-root]
+use ../scripts/tasks.nu [repo-root, strip-separator]
 
 def --wrapped main [
     --release (-r)         # Run the release build
@@ -9,6 +9,7 @@ def --wrapped main [
 ] {
     let root = (repo-root $env.FILE_PWD)
     cd $root
+    let nina_args = (strip-separator $nina_args)
 
     mut args = ['run' '-p' 'nina']
     if $release {

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nina-core", "crates/nina"]
+members = ["crates/nina-core", "crates/nina", "crates/nina-gpui"]
 
 [workspace.package]
 version = "0.1.0-dev"
@@ -10,21 +10,46 @@ repository = "https://github.com/bugabinga/nina"
 rust-version = "1.95"
 
 [workspace.dependencies]
+async-channel = "2.5.0"
+bumpalo = { version = "3.20.4", features = ["collections"] }
+dhat = "0.3.3"
+divan = "0.1.21"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11", "font-kit"] }
+io-uring = "0.7.17"
 kdl = { version = "6.7.1", default-features = false, features = ["span"] }
 miette = { version = "7.6", default-features = false, features = ["derive"] }
-serde = { version = "1.0", features = ["derive"] }
+profiling = "1.0.18"
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
+smol_str = { version = "0.3.7", features = ["serde"] }
 thiserror = "2.0"
+tikv-jemallocator = "0.8.0"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+tracing-tracy = "0.11.4"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+lto = "thin"
+strip = false
 
 [workspace.lints.rust]
+dead_code = "deny"
+deprecated = "deny"
 missing_docs = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
 unsafe_op_in_unsafe_fn = "deny"
-rust_2018_idioms = { level = "warn", priority = -1 }
-unused_lifetimes = "warn"
-unused_qualifications = "warn"
+unused_imports = "deny"
+unused_lifetimes = "deny"
+unused_mut = "deny"
+unused_qualifications = "deny"
+unused_variables = "deny"
 
 [workspace.lints.clippy]
-pedantic = { level = "warn", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
 # Safety & panic discipline in production code (tests exempt via clippy.toml)
 unwrap_used = "deny"
 expect_used = "deny"

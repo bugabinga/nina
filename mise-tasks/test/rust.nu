@@ -15,6 +15,7 @@ def is-existing-path [root: path, raw: string] {
 def main [
     --crate (-p): string   # Scope to one workspace crate (e.g. nina-core, nina)
     --test-file: string    # Run one integration test target (e.g. live_session)
+    --log: string          # Enable tracing filter (sets NINA_LOG & RUST_LOG, implies --nocapture)
     --doc                  # Run doctests only
     --no-doc               # Skip doctests
     --ignored              # Run only #[ignore] tests (e.g. opt-in bugabinga profile)
@@ -69,13 +70,20 @@ def main [
         } else if $all {
             $nextest = ($nextest | append ['--run-ignored' 'all'])
         }
-        if $nocapture {
+        if $nocapture or ($log != null) {
             $nextest = ($nextest | append '--no-capture')
         }
         if not ($filters | is-empty) {
             $nextest = ($nextest | append $filters)
         }
-        ^cargo ...$nextest
+        let nextest_args = $nextest
+        if $log != null {
+            with-env {NINA_LOG: $log, RUST_LOG: $log} {
+                ^cargo ...$nextest_args
+            }
+        } else {
+            ^cargo ...$nextest_args
+        }
     }
 
     # Nextest does not run rustdoc tests; run them when requested or on unscoped/crate runs.

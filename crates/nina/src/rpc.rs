@@ -5,16 +5,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use nina_core::protocol::{
-    BufferEntry, GridLineCell, OptionValue, PopupmenuItem, RedrawEvent, TabEntry,
+    BufferEntry, CursorShape, GridLineCell, ModeCursorInfo, OptionValue, PopupmenuItem,
+    RedrawEvent, TabEntry,
 };
 use thiserror::Error;
 
+use crate::io_batch::BatchedWriter;
 use crate::msgpack::{Value, decode, encode};
 
 /// Typed error returned by [`RpcClient`] operations.
@@ -76,35 +80,65 @@ pub enum RpcEvent {
 
 type SyncWaiter = mpsc::Sender<Result<Value, RpcError>>;
 
-/// Thread-safe asynchronous MsgPack-RPC client.
+/// Optional callback invoked by the RPC reader thread whenever an inbound event is queued.
+pub type RpcWaker = Arc<dyn Fn() + Send + Sync>;
+
+/// Thread-safe asynchronous MsgPack-RPC client backed by [`BatchedWriter`].
 pub struct RpcClient {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: Arc<Mutex<BatchedWriter>>,
     next_msgid: AtomicU64,
     sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>>,
+    waker: Arc<Mutex<Option<RpcWaker>>>,
     events_rx: mpsc::Receiver<RpcEvent>,
     _reader_thread: thread::JoinHandle<()>,
 }
 
 impl RpcClient {
-    /// Starts an [`RpcClient`] over the given readable and writable byte streams.
+    /// Starts an [`RpcClient`] over a generic readable and writable byte stream.
     pub fn start<R, W>(reader: R, writer: W) -> Self
     where
         R: Read + Send + 'static,
         W: Write + Send + 'static,
     {
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(writer)));
+        Self::start_with_batched(reader, BatchedWriter::from_write(writer))
+    }
+
+    /// Starts an [`RpcClient`] using a Linux `io_uring`-backed [`BatchedWriter`] over `fd`
+    /// (falling back cleanly to standard writes if `io_uring` is unavailable).
+    #[cfg(target_os = "linux")]
+    pub fn start_fd<R>(reader: R, fd: OwnedFd) -> Self
+    where
+        R: Read + Send + 'static,
+    {
+        Self::start_with_batched(reader, BatchedWriter::from_fd(fd))
+    }
+
+    fn start_with_batched<R>(reader: R, batched: BatchedWriter) -> Self
+    where
+        R: Read + Send + 'static,
+    {
+        let writer: Arc<Mutex<BatchedWriter>> = Arc::new(Mutex::new(batched));
         let sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let waker: Arc<Mutex<Option<RpcWaker>>> = Arc::new(Mutex::new(None));
         let (events_tx, events_rx) = mpsc::channel();
 
         let writer_for_reader = Arc::clone(&writer);
         let waiters_for_reader = Arc::clone(&sync_waiters);
+        let waker_for_reader = Arc::clone(&waker);
         let reader_thread = thread::spawn(move || {
-            let mut buf_reader = BufReader::new(reader);
+            let mut buf_reader = BufReader::with_capacity(16 * 1024, reader);
             loop {
                 match decode(&mut buf_reader) {
                     Ok(frame) => {
-                        dispatch_frame(&frame, &writer_for_reader, &waiters_for_reader, &events_tx);
+                        if dispatch_frame(
+                            &frame,
+                            &writer_for_reader,
+                            &waiters_for_reader,
+                            &events_tx,
+                        ) {
+                            notify_waker(&waker_for_reader);
+                        }
                     }
                     Err(err) => {
                         let detail = if err.kind() == io::ErrorKind::UnexpectedEof {
@@ -120,7 +154,9 @@ impl RpcClient {
                                 }));
                             }
                         }
+                        tracing::debug!(detail = %detail, "RPC reader stream closed");
                         let _ = events_tx.send(RpcEvent::TransportClosed { detail });
+                        notify_waker(&waker_for_reader);
                         break;
                     }
                 }
@@ -131,8 +167,23 @@ impl RpcClient {
             writer,
             next_msgid: AtomicU64::new(1),
             sync_waiters,
+            waker,
             events_rx,
             _reader_thread: reader_thread,
+        }
+    }
+
+    /// Returns the active outbound I/O writer backend (`"io_uring"` or `"std-write"`).
+    pub fn writer_backend_name(&self) -> &'static str {
+        self.writer
+            .lock()
+            .map_or("unknown", |guard| guard.backend_name())
+    }
+
+    /// Registers a callback invoked immediately whenever an inbound [`RpcEvent`] is queued.
+    pub fn set_waker(&self, callback: RpcWaker) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(callback);
         }
     }
 
@@ -215,6 +266,11 @@ impl RpcClient {
                 if let Ok(mut map) = self.sync_waiters.lock() {
                     map.remove(&msgid);
                 }
+                tracing::warn!(
+                    method,
+                    timeout_ms = timeout.as_millis(),
+                    "synchronous RPC call timed out"
+                );
                 Err(RpcError::Timeout {
                     method: method.to_string(),
                     timeout,
@@ -237,36 +293,69 @@ impl RpcClient {
         self.events_rx.recv_timeout(timeout).ok()
     }
 
+    /// Encodes and flushes a bounded batch of outbound RPC frames in one single batched write
+    /// using the reusable staging buffer (zero per-message heap `Vec` allocations).
+    ///
+    /// # Errors
+    /// Returns [`RpcError::SendFailed`] if the batched flush fails.
+    pub fn write_batch(&self, messages: &[Value]) -> Result<(), RpcError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| RpcError::LockPoisoned("writer"))?;
+        for msg in messages {
+            guard.stage(|buf| encode(msg, buf));
+        }
+        guard.flush().map_err(|err| RpcError::SendFailed {
+            method: "batch".to_string(),
+            detail: err.to_string(),
+        })
+    }
+
+    /// Allocates a unique RPC message ID for use in batched async requests.
+    pub fn alloc_msgid(&self) -> u64 {
+        self.next_msgid.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn write_value(&self, value: &Value) -> io::Result<()> {
-        let mut bytes = Vec::with_capacity(64);
-        encode(value, &mut bytes);
         let mut guard = self
             .writer
             .lock()
             .map_err(|_| io::Error::other("rpc writer lock poisoned"))?;
-        guard.write_all(&bytes)?;
+        guard.stage(|buf| encode(value, buf));
         guard.flush()
+    }
+}
+
+fn notify_waker(waker: &Arc<Mutex<Option<RpcWaker>>>) {
+    if let Ok(guard) = waker.lock()
+        && let Some(cb) = guard.as_ref()
+    {
+        cb();
     }
 }
 
 fn dispatch_frame(
     frame: &Value,
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: &Arc<Mutex<BatchedWriter>>,
     sync_waiters: &Arc<Mutex<HashMap<u64, SyncWaiter>>>,
     events_tx: &mpsc::Sender<RpcEvent>,
-) {
+) -> bool {
     let Some(arr) = frame.as_array() else {
-        return;
+        return false;
     };
     let Some(kind) = arr.first().and_then(Value::as_u64) else {
-        return;
+        return false;
     };
 
     match kind {
         // Response: [1, msgid, error, result]
         1 if arr.len() >= 4 => {
             let Some(msgid) = arr[1].as_u64() else {
-                return;
+                return false;
             };
             let outcome = if matches!(arr[2], Value::Nil) {
                 Ok(arr[3].clone())
@@ -281,11 +370,13 @@ fn dispatch_frame(
                 .and_then(|mut map| map.remove(&msgid));
             if let Some(tx) = waiter {
                 let _ = tx.send(outcome);
+                false
             } else {
                 let _ = events_tx.send(RpcEvent::AsyncResponse {
                     msgid,
                     result: outcome,
                 });
+                true
             }
         }
         // Notification: [2, method, params]
@@ -296,27 +387,29 @@ fn dispatch_frame(
                 let events = decode_redraw_batch(params);
                 if !events.is_empty() {
                     let _ = events_tx.send(RpcEvent::Redraw(events));
+                    return true;
                 }
             }
+            false
         }
         // Server-to-client request: [0, msgid, method, params] -> reject cleanly so Nvim never blocks.
         0 if arr.len() >= 4 => {
             if let Some(msgid) = arr[1].as_u64() {
+                tracing::warn!(msgid, "rejected unsupported server-initiated RPC request");
                 let reply = Value::Array(vec![
                     Value::Uint(1),
                     Value::Uint(msgid),
                     Value::Str("nina does not accept server-initiated RPC requests".into()),
                     Value::Nil,
                 ]);
-                let mut bytes = Vec::new();
-                encode(&reply, &mut bytes);
                 if let Ok(mut guard) = writer.lock() {
-                    let _ = guard.write_all(&bytes);
+                    guard.stage(|buf| encode(&reply, buf));
                     let _ = guard.flush();
                 }
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -432,6 +525,10 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
             screen_row: args.get(9).and_then(Value::as_u32),
             screen_col: args.get(10).and_then(Value::as_u32),
         }),
+        "win_external_pos" => Some(RedrawEvent::WinExternalPos {
+            grid: args.first()?.as_u64()?,
+            win: args.get(1)?.as_nvim_handle()?,
+        }),
         "win_hide" => Some(RedrawEvent::WinHide {
             grid: args.first()?.as_u64()?,
         }),
@@ -481,13 +578,50 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
             name: args.first()?.as_string_lossy()?,
             id: args.get(1)?.as_u64()?,
         }),
-        "mode_info_set" => Some(RedrawEvent::ModeInfoSet {
-            cursor_style_enabled: args.first().and_then(Value::as_bool).unwrap_or(false),
-        }),
+        "mode_info_set" => {
+            let cursor_style_enabled = args.first().and_then(Value::as_bool).unwrap_or(false);
+            let mut modes = Vec::new();
+            if let Some(raw_modes) = args.get(1).and_then(Value::as_array) {
+                for m in raw_modes {
+                    let name = m
+                        .map_get("name")
+                        .and_then(Value::as_string_lossy)
+                        .unwrap_or_default();
+                    let cursor_shape = match m.map_get("cursor_shape").and_then(Value::as_str) {
+                        Some("vertical") => CursorShape::Vertical,
+                        Some("horizontal") => CursorShape::Horizontal,
+                        _ => CursorShape::Block,
+                    };
+                    let cell_percentage = m
+                        .map_get("cell_percentage")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u8::try_from(v).ok())
+                        .unwrap_or(0);
+                    let attr_id = m.map_get("attr_id").and_then(Value::as_u64).unwrap_or(0);
+                    modes.push(ModeCursorInfo {
+                        name,
+                        cursor_shape,
+                        cell_percentage,
+                        attr_id,
+                    });
+                }
+            }
+            Some(RedrawEvent::ModeInfoSet {
+                cursor_style_enabled,
+                modes,
+            })
+        }
         "mode_change" => Some(RedrawEvent::ModeChange {
             mode: args.first()?.as_string_lossy()?,
             mode_idx: args.get(1).and_then(Value::as_u64).unwrap_or(0),
         }),
+        "set_title" => Some(RedrawEvent::SetTitle {
+            title: args.first()?.as_string_lossy()?,
+        }),
+        "mouse_on" => Some(RedrawEvent::MouseOn),
+        "mouse_off" => Some(RedrawEvent::MouseOff),
+        "bell" => Some(RedrawEvent::Bell),
+        "visual_bell" => Some(RedrawEvent::VisualBell),
         "tabline_update" => {
             let current_tab = args.first()?.as_nvim_handle()?;
             let raw_tabs = args.get(1)?.as_array()?;

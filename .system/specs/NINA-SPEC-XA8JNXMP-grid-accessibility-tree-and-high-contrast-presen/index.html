@@ -1,0 +1,51 @@
+<article id="NINA-SPEC-XA8JNXMP" data-research="NINA-RESEARCH-WKMYO_YU NINA-RESEARCH-JAUAO_7S">
+<h1>Grid accessibility tree and high-contrast presentation</h1>
+<p>Nina exposes the editor grid and its own chrome to assistive technology as a semantic tree derived from the same state that is rendered and replayed.
+Screen-reader access to the editor comes first; low-vision, motion and keyboard needs follow.
+<a href="../NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html">Workspace presentation</a> defines what is drawn; this spec defines what is announced.</p>
+<h2>One state, three consumers</h2>
+<figure><pre>PresentedFrame ─┬─→ GPUI paint (pixels)
+                 ├─→ replay (frames, effects)
+                 └─→ accessibility tree (nodes)   ← same flush, same handles</pre><figcaption>The tree is a projection of the published frame, never a parse of cells and never a second source of truth. A frame that is not presented is not announced.</figcaption></figure>
+<p>Nina emits nodes only at flush boundaries, in frame order, so what a screen reader sees matches what a sighted user saw and what replay reproduces.
+Nodes carry Neovim handles, not labels: a rename changes text, never identity.
+Platform I/O stays behind the renderer adapter; the node model itself is plain data and is verified headlessly.</p>
+<h2>Node model</h2>
+<table><thead><tr><th>Node</th><th>Role</th><th>Exposed</th></tr></thead><tbody>
+<tr><td>Window</td><td>Application</td><td>Name from <code>set_title</code>, or <code>Nina</code>.</td></tr>
+<tr><td>Tab sidebar</td><td>TabList</td><td>One Tab per <code>tabline_update</code> entry, in order; selected state from <code>current_tab</code>; name is the disambiguated label.</td></tr>
+<tr><td>Buffer list</td><td>ListBox</td><td>One option per listed buffer by handle; selected from <code>current_buffer</code>; modified flag when metadata is known, never invented while pending.</td></tr>
+<tr><td>Editor split</td><td>MultiLineText, read-only</td><td>Buffer name when known, row count from <code>win_viewport</code>, and the visible row text joined per row with wide-cell continuations collapsed.</td></tr>
+<tr><td>Cursor</td><td><code>active_descendant</code> of the focused split</td><td>Row and column in cells; never a text caret inside a row, because the grid is not a text run.</td></tr>
+<tr><td>Statusline, separators</td><td>none</td><td>Drawn cells belong to the split they sit in; they are not separate widgets.</td></tr>
+<tr><td>Command, dialog, message, pager</td><td>Dialog / Alert / StatusLog, read-only</td><td>Role from the ui2 role classification; text is the window's own cells. Choices remain cells and are announced as text, never promoted to buttons.</td></tr>
+<tr><td>Completion menu</td><td>ListBox with <code>active_descendant</code></td><td>Word over kind over menu, selected index from <code>popupmenu_select</code>; only visible rows plus a count.</td></tr>
+<tr><td>Disconnected / refused banner</td><td>Alert</td><td>The same message that is drawn, so the reason is heard, not only seen.</td></tr>
+</tbody></table>
+<p>Row text is the UTF-8 of the row's cells with empty continuation cells removed; highlight attributes become text styles (bold, italic, underline, strikethrough, foreground and background as named colors) rather than separate nodes.
+Truncation is announced as a count, not silently dropped.
+Plugin floats with no ui2 role are exposed as a read-only text region, never given a guessed role.</p>
+<h2>Announcements</h2>
+<p>Changes are announced, not every frame.
+A flush that changes only the cursor announces nothing by itself; cursor moves are read on demand by the screen reader through the active descendant.
+The following produce an announcement: lifecycle changes (eligible, refused with reason, disconnected with cause and retry offer), a dialog appearing, a message appearing, a completion menu opening, and a buffer's modified state becoming known.
+Announcements are coalesced per flush so one redraw never yields a burst of utterances.
+Nothing announces while <code>busy</code> is set except its end.</p>
+<h2>Keyboard parity</h2>
+<p>Every Nina-owned control is operable without a pointer: sidebar focus, navigation, activation and release as defined in <a href="../NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html">workspace presentation</a>, plus external-window closure and retry.
+The focus ring is visible whenever focus is in Nina chrome, and the editor keeps its own cursor indication.
+Editor mappings stay with Nvim; Nina adds none.</p>
+<h2>Text size and color</h2>
+<p>Text size follows Neovim's <code>'guifont'</code> and <code>'linespace'</code>, so a user zooms by setting their own option and every Nina grid resizes without animation.
+Cell geometry remains authoritative for hit testing at any size.</p>
+<p>A Nina high-contrast mode, when enabled, replaces the foreground and background of every cell attribute with a small high-contrast palette while preserving bold, italic, underline and strikethrough, and raises the sidebar chrome floors to 7:1, 4.5:1 and 3:1.
+The substitution is listed in the inspector as an override, and is recorded in captures as an environment input so replay reproduces it.
+It is an explicit user choice, off by default, and never applied silently to make a theme pass.</p>
+<h2>Acceptance</h2>
+<ul><li>From a recorded capture, the accessibility tree is produced headlessly and compared node by node against independent expectations at named flushes: roles, names, handles, selected and modified states, row text with collapsed continuations. No desktop or AT-SPI session is required.</li>
+<li>A deliberately wrong expected name or handle reports the first divergent flush and node.</li>
+<li>Renaming a tab or buffer changes announced text and leaves node identity unchanged; closing it removes the node; a vanished focused handle announces nothing was activated.</li>
+<li>With a dialog, a message and a completion menu open in one redraw, exactly one coalesced announcement per surface is produced, and none while busy.</li>
+<li>High-contrast mode, enabled in a capture, reproduces the substituted palette in replay; disabled, it changes nothing. Sidebar floors are met under both.</li>
+<li>Live verification on each target with a real screen reader remains a named platform assumption until it is run; a passing headless tree does not claim it.</li></ul>
+</article>

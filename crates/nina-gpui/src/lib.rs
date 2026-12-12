@@ -1,0 +1,9 @@
+//! GPUI 0.3 desktop renderer prototype consuming [`nina_core::presentation::scene::PresentationScene`]
+//! and driving a live [`nina::session::LiveSession`].
+//!
+//! All cell placement uses protocol coordinates (`col * cell_width`, `row * line_height`) so
+//! fallback glyphs (CJK wide characters, emoji, Nerd Font icons) never shift subsequent cells
+//! or hit-test targets.
+
+pub mod cell_painter;
+pub mod workspace_view;

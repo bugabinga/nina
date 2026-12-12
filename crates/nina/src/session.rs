@@ -7,12 +7,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::TcpStream;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nina_core::config::{LaunchMode, ResolvedConfig};
@@ -24,7 +27,7 @@ use nina_core::state::{
 };
 
 use crate::msgpack::Value;
-use crate::rpc::{RpcClient, RpcError, RpcEvent};
+use crate::rpc::{RpcClient, RpcError, RpcEvent, RpcWaker};
 
 /// Read-only Lua probe that inspects `vim._core.ui2` without ever calling `require` or `enable`.
 const READ_ONLY_UI2_PROBE_LUA: &str = "
@@ -88,6 +91,7 @@ enum PendingRpc {
     ApiInfo,
     Ui2Probe { version: NvimVersion },
     Metadata { core_request_id: u64 },
+    OptionValue { name: String },
     Quit,
 }
 
@@ -122,6 +126,7 @@ pub struct LiveSession {
     pending_rpcs: HashMap<u64, PendingRpc>,
     pending_ui2_recheck: Option<(NvimVersion, Instant)>,
     recorder: Option<Recorder>,
+    waker: Option<RpcWaker>,
     hold_metadata_replies: bool,
     held_metadata_replies: Vec<(u64, Result<BufferMetadata, String>)>,
 }
@@ -133,7 +138,7 @@ impl LiveSession {
     /// development captures.
     pub fn start(config: ResolvedConfig, spawn_env: SpawnEnv, recorder: Option<Recorder>) -> Self {
         let mode = config.launch_mode();
-        let core = SessionCore::new(mode.clone(), config.columns.value, config.lines.value);
+        let core = SessionCore::new(mode, config.columns.value, config.lines.value);
         let mut session = Self {
             config,
             spawn_env,
@@ -142,11 +147,21 @@ impl LiveSession {
             pending_rpcs: HashMap::new(),
             pending_ui2_recheck: None,
             recorder,
+            waker: None,
             hold_metadata_replies: false,
             held_metadata_replies: Vec::new(),
         };
         session.connect_current_mode();
         session
+    }
+
+    /// Registers an event-driven waker invoked by the RPC reader thread whenever Neovim
+    /// sends redraws, async replies, or disconnects (eliminating polling timers).
+    pub fn set_waker(&mut self, waker: RpcWaker) {
+        if let Some(rpc) = self.transport.rpc() {
+            rpc.set_waker(Arc::clone(&waker));
+        }
+        self.waker = Some(waker);
     }
 
     /// Borrows the immutable launch configuration snapshot used by this session.
@@ -167,6 +182,18 @@ impl LiveSession {
     /// Returns the latest published [`PresentedFrame`].
     pub fn presented_frame(&self) -> &PresentedFrame {
         self.core.presented_frame()
+    }
+
+    /// Returns a zero-copy `Arc` handle to the latest published [`PresentedFrame`].
+    pub fn presented_frame_arc(&self) -> Arc<PresentedFrame> {
+        self.core.presented_frame_arc()
+    }
+
+    /// Returns the active outbound transport writer backend (`"io_uring"`, `"std-write"`, or `"none"`).
+    pub fn writer_backend_name(&self) -> &'static str {
+        self.transport
+            .rpc()
+            .map_or("none", RpcClient::writer_backend_name)
     }
 
     /// Sends a user action (`KeyInput`, `PointerClick`, `RequestClose`, `RequestRetry`, etc.)
@@ -192,6 +219,15 @@ impl LiveSession {
         }
         self.maybe_recheck_pending_ui2();
         processed
+    }
+
+    /// Instant at which a deferred `ui2` eligibility probe must be re-sent, if any.
+    ///
+    /// A probe can come back `Pending` while Nvim is still starting up; the recheck only runs
+    /// inside [`Self::poll`]. An event-driven host that otherwise wakes only on RPC traffic must
+    /// schedule a wakeup for this deadline, or eligibility stays pending once Nvim goes idle.
+    pub fn next_recheck_deadline(&self) -> Option<Instant> {
+        self.pending_ui2_recheck.as_ref().map(|(_, at)| *at)
     }
 
     /// Waits up to `timeout` for at least one inbound RPC event and drains any immediately
@@ -310,6 +346,13 @@ impl LiveSession {
 
     /// Consumes the session and returns the finalized [`Capture`] if recording was enabled.
     pub fn finish_capture(mut self) -> Option<Capture> {
+        self.take_capture()
+    }
+
+    /// Finalizes and returns the [`Capture`] if recording was enabled, without consuming the
+    /// session. Hosts that own the session inside a UI entity call this once the session has
+    /// ended; the recorder is taken, so a second call returns `None`.
+    pub fn take_capture(&mut self) -> Option<Capture> {
         self.cleanup_transport();
         self.recorder.take().map(Recorder::finish)
     }
@@ -352,7 +395,18 @@ impl LiveSession {
                             });
                             return;
                         };
+                        #[cfg(target_os = "linux")]
+                        let rpc = RpcClient::start_fd(stdout, OwnedFd::from(stdin));
+                        #[cfg(not(target_os = "linux"))]
                         let rpc = RpcClient::start(stdout, stdin);
+                        if let Some(waker) = &self.waker {
+                            rpc.set_waker(Arc::clone(waker));
+                        }
+                        tracing::info!(
+                            executable = %selected,
+                            writer = rpc.writer_backend_name(),
+                            "launched owned Neovim process"
+                        );
                         self.transport = TransportHandle::Owned {
                             executable: selected,
                             child,
@@ -378,6 +432,14 @@ impl LiveSession {
                     // is never disturbed at all.
                     let version_check =
                         rpc.call_sync("nvim_get_api_info", vec![], Duration::from_secs(5));
+                    if let Some(waker) = &self.waker {
+                        rpc.set_waker(Arc::clone(waker));
+                    }
+                    tracing::info!(
+                        endpoint = %endpoint,
+                        writer = rpc.writer_backend_name(),
+                        "connected to Neovim server"
+                    );
                     self.transport = TransportHandle::Attach {
                         endpoint: endpoint.clone(),
                         rpc,
@@ -449,6 +511,21 @@ impl LiveSession {
     }
 
     fn execute_effects(&mut self, effects: Vec<CoreEffect>) {
+        // Stage outbound RPC frames into a bounded batch and flush them in one batched write
+        // (via Linux `io_uring` or standard write fallback) instead of one syscall per effect.
+        let mut staged: Vec<Value> = Vec::with_capacity(effects.len());
+
+        let flush_staged = |transport: &TransportHandle, staged: &mut Vec<Value>| {
+            if staged.is_empty() {
+                return;
+            }
+            if let Some(rpc) = transport.rpc() {
+                tracing::trace!(messages = staged.len(), "flushing outbound RPC batch");
+                let _ = rpc.write_batch(staged);
+            }
+            staged.clear();
+        };
+
         for effect in effects {
             match effect {
                 CoreEffect::AttachUi {
@@ -457,27 +534,28 @@ impl LiveSession {
                     options,
                 } => {
                     if let Some(rpc) = self.transport.rpc() {
-                        let params = vec![
-                            Value::Uint(u64::from(width)),
-                            Value::Uint(u64::from(height)),
-                            encode_ui_attach_options(&options),
-                        ];
-                        if let Ok(msgid) = rpc.send_request_async("nvim_ui_attach", params) {
-                            self.pending_rpcs.insert(msgid, PendingRpc::UiAttach);
-                        }
+                        let msgid = rpc.alloc_msgid();
+                        self.pending_rpcs.insert(msgid, PendingRpc::UiAttach);
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_ui_attach",
+                            vec![
+                                Value::Uint(u64::from(width)),
+                                Value::Uint(u64::from(height)),
+                                encode_ui_attach_options(&options),
+                            ],
+                        ));
                     }
                 }
                 CoreEffect::CheckEligibility => {
-                    if let Some(rpc) = self.transport.rpc()
-                        && let Ok(msgid) = rpc.send_request_async("nvim_get_api_info", vec![])
-                    {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let msgid = rpc.alloc_msgid();
                         self.pending_rpcs.insert(msgid, PendingRpc::ApiInfo);
+                        staged.push(encode_request(msgid, "nvim_get_api_info", vec![]));
                     }
                 }
                 CoreEffect::SendInput { keys } => {
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc.send_notification("nvim_input", vec![Value::Str(keys)]);
-                    }
+                    staged.push(encode_notification("nvim_input", vec![Value::Str(keys)]));
                 }
                 CoreEffect::SendMouse {
                     button,
@@ -487,30 +565,26 @@ impl LiveSession {
                     row,
                     col,
                 } => {
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc.send_notification(
-                            "nvim_input_mouse",
-                            vec![
-                                Value::Str(button),
-                                Value::Str(action),
-                                Value::Str(modifier),
-                                Value::Uint(grid),
-                                Value::Uint(u64::from(row)),
-                                Value::Uint(u64::from(col)),
-                            ],
-                        );
-                    }
+                    staged.push(encode_notification(
+                        "nvim_input_mouse",
+                        vec![
+                            Value::Str(button),
+                            Value::Str(action),
+                            Value::Str(modifier),
+                            Value::Uint(grid),
+                            Value::Uint(u64::from(row)),
+                            Value::Uint(u64::from(col)),
+                        ],
+                    ));
                 }
                 CoreEffect::ResizeUi { width, height } => {
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc.send_notification(
-                            "nvim_ui_try_resize",
-                            vec![
-                                Value::Uint(u64::from(width)),
-                                Value::Uint(u64::from(height)),
-                            ],
-                        );
-                    }
+                    staged.push(encode_notification(
+                        "nvim_ui_try_resize",
+                        vec![
+                            Value::Uint(u64::from(width)),
+                            Value::Uint(u64::from(height)),
+                        ],
+                    ));
                 }
                 CoreEffect::QueryMetadata {
                     request_id,
@@ -537,47 +611,88 @@ impl LiveSession {
                                 Value::Array(vec![Value::Int(buffer)]),
                             ]),
                         ]);
-                        if let Ok(msgid) = rpc.send_request_async("nvim_call_atomic", vec![calls]) {
-                            self.pending_rpcs.insert(
-                                msgid,
-                                PendingRpc::Metadata {
-                                    core_request_id: request_id,
-                                },
-                            );
-                        }
+                        let msgid = rpc.alloc_msgid();
+                        self.pending_rpcs.insert(
+                            msgid,
+                            PendingRpc::Metadata {
+                                core_request_id: request_id,
+                            },
+                        );
+                        staged.push(encode_request(msgid, "nvim_call_atomic", vec![calls]));
+                    }
+                }
+                CoreEffect::QueryOption { name } => {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let msgid = rpc.alloc_msgid();
+                        let method_params = vec![Value::Str(name.clone()), Value::Map(vec![])];
+                        self.pending_rpcs
+                            .insert(msgid, PendingRpc::OptionValue { name });
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_get_option_value",
+                            method_params,
+                        ));
                     }
                 }
                 CoreEffect::ClipboardRead { .. } => {
                     // Host clipboard integration belongs to the native window layer; no live
                     // clipboard access happens in the headless transport layer.
                 }
+                CoreEffect::SetCurrentTabpage { tab } => {
+                    staged.push(encode_notification(
+                        "nvim_set_current_tabpage",
+                        vec![Value::Int(tab)],
+                    ));
+                }
+                CoreEffect::SetCurrentBuf { buffer } => {
+                    staged.push(encode_notification(
+                        "nvim_set_current_buf",
+                        vec![Value::Int(buffer)],
+                    ));
+                }
+                CoreEffect::CloseWindow { win } => {
+                    staged.push(encode_notification(
+                        "nvim_win_close",
+                        vec![Value::Int(win), Value::Bool(false)],
+                    ));
+                }
                 CoreEffect::DetachUi => {
+                    flush_staged(&self.transport, &mut staged);
                     if let Some(rpc) = self.transport.rpc() {
                         let _ = rpc.call_sync("nvim_ui_detach", vec![], Duration::from_secs(2));
                     }
                     self.cleanup_transport();
                 }
                 CoreEffect::RequestQuit => {
-                    if let Some(rpc) = self.transport.rpc()
-                        && let Ok(msgid) =
-                            rpc.send_request_async("nvim_command", vec![Value::Str("quit".into())])
-                    {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let msgid = rpc.alloc_msgid();
                         self.pending_rpcs.insert(msgid, PendingRpc::Quit);
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_command",
+                            vec![Value::Str("quit".into())],
+                        ));
                     }
                 }
                 CoreEffect::RefuseAndClose { detach_only, .. } => {
+                    flush_staged(&self.transport, &mut staged);
                     if detach_only && let Some(rpc) = self.transport.rpc() {
                         let _ = rpc.call_sync("nvim_ui_detach", vec![], Duration::from_secs(2));
                     }
                     self.cleanup_transport();
                 }
-                CoreEffect::RetrySession { offer } => match offer {
-                    RetryOffer::RetryServer { .. } | RetryOffer::NewOwnedLaunch { .. } => {
-                        self.connect_current_mode();
+                CoreEffect::RetrySession { offer } => {
+                    staged.clear();
+                    match offer {
+                        RetryOffer::RetryServer { .. } | RetryOffer::NewOwnedLaunch { .. } => {
+                            self.connect_current_mode();
+                        }
                     }
-                },
+                }
             }
         }
+
+        flush_staged(&self.transport, &mut staged);
     }
 
     fn handle_rpc_event(&mut self, event: RpcEvent) {
@@ -624,6 +739,11 @@ impl LiveSession {
                             .and_then(|v| parse_api_info_version(&v));
                         match parsed {
                             Ok(version) => {
+                                tracing::debug!(
+                                    nvim_version = %version,
+                                    supported = version.is_supported(),
+                                    "received Neovim API version"
+                                );
                                 if let Some(rec) = &mut self.recorder {
                                     rec.set_nvim_version(version.clone());
                                 }
@@ -661,12 +781,16 @@ impl LiveSession {
                             self.core.observed_ext_messages(),
                         ) {
                             ParsedUi2Probe::Pending => {
+                                tracing::debug!(
+                                    "ui2 probe deferred while startup or modal prompt is active"
+                                );
                                 // Owned Nvim is still in startup (possibly displaying a prompt);
                                 // recheck shortly without blocking prompt input or redraws.
                                 self.pending_ui2_recheck =
                                     Some((version, Instant::now() + Duration::from_millis(20)));
                             }
                             ParsedUi2Probe::Final(ui2) => {
+                                tracing::debug!(ui2 = ?ui2, "ui2 eligibility probe finished");
                                 self.feed_core_input(CoreInput::AsyncCompletion {
                                     completion: AsyncCompletion::EligibilityChecked {
                                         version,
@@ -686,6 +810,28 @@ impl LiveSession {
                                 completion: AsyncCompletion::Metadata {
                                     request_id: core_request_id,
                                     result: parsed,
+                                },
+                            });
+                        }
+                    }
+                    PendingRpc::OptionValue { name } => {
+                        if let Ok(val) = result {
+                            let option_val = match val {
+                                Value::Bool(b) => nina_core::protocol::OptionValue::Bool(b),
+                                Value::Int(i) => nina_core::protocol::OptionValue::Int(i),
+                                Value::Uint(u) => i64::try_from(u).map_or_else(
+                                    |_| nina_core::protocol::OptionValue::Other(u.to_string()),
+                                    nina_core::protocol::OptionValue::Int,
+                                ),
+                                Value::Str(s) => nina_core::protocol::OptionValue::String(s),
+                                other => {
+                                    nina_core::protocol::OptionValue::Other(format!("{other:?}"))
+                                }
+                            };
+                            self.feed_core_input(CoreInput::AsyncCompletion {
+                                completion: AsyncCompletion::OptionValue {
+                                    name,
+                                    value: option_val,
                                 },
                             });
                         }
@@ -818,17 +964,40 @@ fn wait_child_bounded(child: &mut Child, timeout: Duration) -> Option<std::proce
     }
 }
 
+fn encode_request(msgid: u64, method: &str, params: Vec<Value>) -> Value {
+    Value::Array(vec![
+        Value::Uint(0),
+        Value::Uint(msgid),
+        Value::Str(method.to_string()),
+        Value::Array(params),
+    ])
+}
+
+fn encode_notification(method: &str, params: Vec<Value>) -> Value {
+    Value::Array(vec![
+        Value::Uint(2),
+        Value::Str(method.to_string()),
+        Value::Array(params),
+    ])
+}
+
 fn connect_endpoint(endpoint: &str) -> io::Result<RpcClient> {
     #[cfg(unix)]
     {
         if Path::new(endpoint).exists() || endpoint.starts_with('/') || endpoint.starts_with('.') {
             let stream = UnixStream::connect(endpoint)?;
             let reader = stream.try_clone()?;
+            #[cfg(target_os = "linux")]
+            return Ok(RpcClient::start_fd(reader, OwnedFd::from(stream)));
+            #[cfg(not(target_os = "linux"))]
             return Ok(RpcClient::start(reader, stream));
         }
     }
     let stream = TcpStream::connect(endpoint)?;
     let reader = stream.try_clone()?;
+    #[cfg(target_os = "linux")]
+    return Ok(RpcClient::start_fd(reader, OwnedFd::from(stream)));
+    #[cfg(not(target_os = "linux"))]
     Ok(RpcClient::start(reader, stream))
 }
 
