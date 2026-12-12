@@ -1,0 +1,47 @@
+= Debugging Nina with structured logs
+
+All build, test, lint, and launch commands go through `mise` (`mise tasks`).
+
+== Capture debug logs through mise
+
+CLI session (NDJSON to a temp file, leaving stdout clean):
+
+[source,nu]
+----
+mise run run -- --log nina=debug,nina_core=debug --log-format json --log-file /tmp/nina.jsonl
+----
+
+GPUI desktop window (compact logs on stderr):
+
+[source,nu]
+----
+mise run gui -- --log nina=debug,nina_core=debug,nina_gpui=debug
+----
+
+Scoped Rust test with live debug logs (sets `NINA_LOG` and `RUST_LOG`, streams output):
+
+[source,nu]
+----
+mise run test:rust --log nina=debug,nina_core=debug crates/nina/tests/live_session.rs
+----
+
+== Filter patterns
+
+* Default filter: `nina=warn,nina_core=warn,nina_gpui=warn` (stderr only, no file written).
+* Session lifecycle and clicks: `nina=debug,nina_core=debug,nina_gpui=debug`.
+* Wire RPC batch sizes and flush counts: `nina=trace,nina_core=trace`.
+* Include GPUI/Wayland internals (bridged via `tracing-log`): `nina=debug,gpui=info`.
+* Precedence matches all Nina launch settings: `--log` > `NINA_LOG` / `RUST_LOG` > KDL `log` > default.
+
+== Correlation fields (for diagnosis and future :NinaBug)
+
+Keep structured field names stable across crates so log lines match replay traces:
+`flush`, `grid`, `win`, `row`, `col`, `tab`, `buffer`, `msgid`, `epoch`, `request_id`, `writer`.
+
+== Rules for adding new logs
+
+* Use structured `tracing` fields, never `format!()` inside log arguments.
+* Never log buffer contents, keystroke literals, or clipboard text (log counts, lengths, or handles only).
+* Never emit `tracing` events inside per-cell loops (`grid_line`, `paint_grid_row`, `PresentationScene::build_into`); `crates/nina-core/tests/alloc_budget.rs` enforces 0 steady-state scene allocations.
+* Initialize subscribers only in binary `main()` entry points via `nina::logging::init_logging` (composable `Registry` layers); libraries only emit events.
+* Delete disposable `/tmp/*.jsonl` log files after diagnosis.
