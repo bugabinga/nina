@@ -205,6 +205,7 @@ pub enum FloatRole {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarCacheKey {
+    high_contrast: bool,
     tabline_epoch: u64,
     buffer_metadata_version: u64,
     snapshot_flush_max: usize,
@@ -709,7 +710,10 @@ impl PresentationScene {
                     win: p.win,
                     rect,
                     focused,
-                    dimmed: out.feedback.focus_dim && multi_window && !focused,
+                    dimmed: !frame.high_contrast
+                        && out.feedback.focus_dim
+                        && multi_window
+                        && !focused,
                     scroll_frac_px,
                 });
             }
@@ -1186,6 +1190,11 @@ fn layout_popupmenu(
     let selected_background =
         group_bg(frame, "PmenuSel").unwrap_or_else(|| default_ink.mix(default_canvas, 0.18));
     let selected_foreground = group_fg(frame, "PmenuSel").unwrap_or(default_ink);
+    let (bg, fg, selected_background, selected_foreground) = if frame.high_contrast {
+        (default_canvas, default_ink, default_ink, default_canvas)
+    } else {
+        (bg, fg, selected_background, selected_foreground)
+    };
 
     Some(PopupmenuSurface {
         rect,
@@ -1305,6 +1314,7 @@ fn resolve_cached_sidebar(
         return Arc::clone(cached_layout);
     }
     let key = SidebarCacheKey {
+        high_contrast: frame.high_contrast,
         tabline_epoch: frame.tabline.epoch,
         buffer_metadata_version: frame.buffer_metadata_version,
         snapshot_flush_max,

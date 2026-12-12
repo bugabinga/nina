@@ -854,6 +854,88 @@ mod tests {
     }
 
     #[test]
+    fn captured_contrast_overrides_colors_only_until_disabled() {
+        use crate::presentation::sidebar::SidebarTheme;
+        use crate::protocol::OptionValue;
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "contrast",
+            "palette roundtrip",
+        );
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::DefaultColorsSet {
+                    fg: 23,
+                    bg: 24,
+                    sp: 25,
+                },
+                RedrawEvent::HlAttrDefine {
+                    id: 1,
+                    rgb_attr: [
+                        ("foreground".into(), OptionValue::Int(31)),
+                        ("background".into(), OptionValue::Int(32)),
+                        ("bold".into(), OptionValue::Bool(true)),
+                        ("italic".into(), OptionValue::Bool(true)),
+                        ("underline".into(), OptionValue::Bool(true)),
+                        ("strikethrough".into(), OptionValue::Bool(true)),
+                    ]
+                    .into(),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        for enabled in [true, false] {
+            recorder.record(CoreInput::HighContrast { enabled });
+            recorder.record(CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::Flush],
+            });
+        }
+        let bytes = serde_json::to_vec(recorder.capture()).unwrap();
+        let run =
+            verify_determinism_and_rebatch_invariance(&serde_json::from_slice(&bytes).unwrap())
+                .unwrap();
+        let frames = &run.published_frames;
+        assert_eq!(frames[0].default_colors, Some((23, 24, 25)));
+        assert_eq!(frames[0].hl_attrs, frames[2].hl_attrs);
+        assert_eq!(frames[0].default_colors, frames[2].default_colors);
+        assert_eq!(
+            frames[1].default_colors,
+            Some((0x00ff_ffff, 0, 0x00ff_ff00))
+        );
+        let attr = &frames[1].hl_attrs[&1];
+        assert_eq!(
+            (attr.foreground, attr.background),
+            (Some(0x0000_ffff), Some(0x0000_2050))
+        );
+        assert!(attr.bold && attr.italic && attr.underline && attr.strikethrough);
+        for (i, frame) in frames.iter().enumerate() {
+            let theme = SidebarTheme::resolve(frame);
+            assert_eq!(theme.high_contrast, i == 1);
+            let floors = if i == 1 {
+                [7.0, 4.5, 3.0]
+            } else {
+                [4.5, 3.0, 1.8]
+            };
+            for row in [theme.active, theme.inactive] {
+                for (color, floor) in [row.base, row.distinguishing, row.remaining]
+                    .into_iter()
+                    .zip(floors)
+                {
+                    assert!(color.contrast_ratio(row.background) >= floor);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn canonical_research_fixture_replays_deterministically_and_detects_first_divergence() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.system/research")

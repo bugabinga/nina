@@ -99,7 +99,10 @@ fn main() -> ExitCode {
                 capture_enabled = capture_path.is_some(),
                 "starting nina-gpui"
             );
-            let session = LiveSession::start(resolved, SpawnEnv::default(), recorder);
+            let mut session = LiveSession::start(resolved, SpawnEnv::default(), recorder);
+            if env_map.get("NINA_HIGH_CONTRAST").is_some_and(|s| s == "1") {
+                session.set_high_contrast(true);
+            }
 
             gpui_platform::application()
                 .with_quit_mode(QuitMode::LastWindowClosed)

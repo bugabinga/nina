@@ -182,6 +182,9 @@ pub struct RowPalette {
 /// Resolved sidebar theme derived from `TabLine`, `TabLineSel`, and `TabLineFill`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SidebarTheme {
+    /// Inspector-visible palette override, independent of automatic contrast fallbacks.
+    #[serde(default)]
+    pub high_contrast: bool,
     /// Sidebar fill background (`TabLineFill`).
     pub fill_bg: Rgb,
     /// Hairline border separating sidebar from editor area.
@@ -198,6 +201,26 @@ impl SidebarTheme {
     /// Resolves sidebar colors from `frame`'s `TabLineFill`, `TabLine`, and `TabLineSel`
     /// highlight groups while guaranteeing all contrast floors (`4.5:1`, `3.0:1`, `1.8:1`).
     pub fn resolve(frame: &PresentedFrame) -> Self {
+        if frame.high_contrast {
+            let inactive = RowPalette {
+                background: Rgb(0),
+                base: Rgb(0x00ff_ffff),
+                distinguishing: Rgb(0x0000_ffff),
+                remaining: Rgb(0x00b0_b0b0),
+            };
+            let active = RowPalette {
+                background: Rgb(0x0000_2050),
+                ..inactive
+            };
+            return Self {
+                high_contrast: true,
+                fill_bg: Rgb(0),
+                border: Rgb(0x00b0_b0b0),
+                inactive,
+                active,
+                substitutions: Vec::new(),
+            };
+        }
         let (default_ink, default_canvas, _) =
             frame.default_colors.unwrap_or((DEFAULT_FG, DEFAULT_BG, 0));
         let default_ink = Rgb(default_ink);
@@ -232,6 +255,7 @@ impl SidebarTheme {
         let active = resolve_row_palette(active_text, active_surface, true, &mut substitutions);
 
         Self {
+            high_contrast: false,
             fill_bg,
             border,
             inactive,

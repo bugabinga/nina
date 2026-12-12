@@ -995,7 +995,7 @@ fn paint_scene(
                 gpui::hsla(0.0, 0.0, 0.0, 0.25),
             ));
         }
-        let panel_alpha = if fl.role == FloatRole::Pager && !fl.focused {
+        let panel_alpha = if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
             0.85
         } else {
             1.0
