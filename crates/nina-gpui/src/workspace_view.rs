@@ -738,6 +738,9 @@ impl NinaWorkspaceView {
                 EffectiveFont::default_with_scale(1.0)
             };
         }
+        // `'linespace'` applies on every frame: it changes on its own, and the installed-family
+        // cache above must never pin a stale value or reset it on the fallback path.
+        self.resolved_font.linespace_px = effective.linespace_px;
         let effective = &self.resolved_font;
         let changed = effective.family != self.font_family.as_ref()
             || (effective.size_px - self.font_size_px).abs() > f32::EPSILON
@@ -1862,6 +1865,30 @@ mod tests {
             let rows = row_texts(view.session.presented_frame(), 0);
             assert!(typed, "typed text must reach Nvim exactly once: {rows:?}");
         });
+        // `'linespace'` changes on its own, without a different `'guifont'`: it must still reach
+        // the cell metrics while the installed-family cache stays untouched.
+        view.update(cx, |view, _| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: "<Esc>:set linespace=3<CR>A".into(),
+            });
+            let applied = view.session.wait_until(Duration::from_secs(5), |session| {
+                session
+                    .presented_frame()
+                    .options
+                    .get("linespace")
+                    .is_some_and(|v| v.as_int() == Some(3))
+            });
+            assert!(applied, "Neovim must report the new 'linespace'");
+        });
+        let frame = cx.update(|_, cx| view.read(cx).session.presented_frame_arc());
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| view.apply_nvim_font(&frame, window));
+        });
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).linespace_px),
+            3.0,
+            "a linespace-only change must update the cell metrics"
+        );
 
         // Marked text becomes the visible preedit; nothing reaches Nvim yet.
         cx.update(|window, cx| {
