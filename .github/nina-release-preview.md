@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `ea7e5728373570783ab5ddc6c1fb9a6b56df02c3`
+Main: `307c95154a7e7205860b2130ffc71cd1c4cdcc36`
 
 ## Breaking
 
@@ -31,6 +31,7 @@ None.
 - [#7](https://github.com/bugabinga/nina/pull/7)
 - [#8](https://github.com/bugabinga/nina/pull/8)
 - [#11](https://github.com/bugabinga/nina/pull/11)
+- [#20](https://github.com/bugabinga/nina/pull/20)
 
 ## Unclassified first-parent commits
 
