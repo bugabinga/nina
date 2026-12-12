@@ -109,6 +109,7 @@ export def classify-paths [root: path, rel_paths: list<string>] {
     )
     let rust = ($files | where {|f| $f | str ends-with '.rs' })
     let toml = ($files | where {|f| $f | str ends-with '.toml' })
+    let nushell = ($files | where {|f| $f | str ends-with '.nu' })
     let crates = (
         $files
         | each {|f| crate-for-path $f }
@@ -120,6 +121,7 @@ export def classify-paths [root: path, rel_paths: list<string>] {
         files: $files
         rust: $rust
         toml: $toml
+        nu: $nushell
         crates: $crates
     }
 }

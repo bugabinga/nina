@@ -10,15 +10,9 @@ def main [
     let root = (repo-root $env.FILE_PWD)
     cd $root
 
-    mut args = ['doc' '--no-deps']
-    if $crate != null {
-        $args = ($args | append ['-p' $crate])
-    } else {
-        $args = ($args | append '--workspace')
-    }
-    if $open {
-        $args = ($args | append '--open')
-    }
+    let scope = if $crate != null { ['-p' $crate] } else { ['--workspace'] }
+    let open_flag = if $open { ['--open'] } else { [] }
+    let args = (['doc' '--no-deps'] | append $scope | append $open_flag)
 
     with-env {RUSTDOCFLAGS: '-D warnings'} {
         ^cargo ...$args
