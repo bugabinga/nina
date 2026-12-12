@@ -1,0 +1,22 @@
+[package]
+name = "nina-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "GPUI 0.3 desktop renderer prototype for Nina workspace presentation."
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+miette = { workspace = true, features = ["fancy"] }
+nina = { path = "../nina" }
+nina-core = { path = "../nina-core" }
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+
+[lints]
+workspace = true

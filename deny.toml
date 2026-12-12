@@ -8,7 +8,9 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; transitive via gpui 0.3.0 / cosmic-text (no vulnerability)" },
+]
 
 [licenses]
 version = 2
@@ -16,7 +18,10 @@ allow = [
   "MIT",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
   "ISC",
+  "MPL-2.0",
   "Unicode-3.0",
   "Zlib",
 ]

@@ -1,0 +1,714 @@
+//! GPUI 0.3 workspace view connecting [`nina::session::LiveSession`] to
+//! [`nina_core::presentation::scene::PresentationScene`].
+
+use std::time::Duration;
+
+use gpui::{
+    App, Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, Styled,
+    Window, canvas, div, fill, point, px, size,
+};
+use nina::session::LiveSession;
+use nina_core::presentation::scene::{
+    BusyIndicator, CellMetrics, EffectsConfig, FloatRole, MotionMode, PresentationMemory,
+    PresentationScene, Rect, SceneHit, SceneParams,
+};
+use nina_core::presentation::sidebar::{
+    DisambiguatedLabel, RowPalette, SIDEBAR_PADDING_PX, SidebarTarget, TAB_CARD_MINI_HEIGHT_PX,
+    TITLE_BAND_HEIGHT_PX,
+};
+use nina_core::protocol::CursorShape;
+use nina_core::state::{PresentedFrame, TabSnapshot, UserAction};
+
+use crate::cell_painter::{
+    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, make_font, measure_cell_metrics, paint_grid,
+    paint_text_line, rect_to_bounds, rgb_to_hsla,
+};
+
+/// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
+pub struct NinaWorkspaceView {
+    session: LiveSession,
+    memory: PresentationMemory,
+    focus_handle: FocusHandle,
+    font_family: String,
+    font_size_px: f32,
+    linespace_px: f32,
+    sidebar_scroll_px: f32,
+    motion_mode: MotionMode,
+    effects: EffectsConfig,
+    last_scene: Option<PresentationScene>,
+}
+
+impl NinaWorkspaceView {
+    /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session.
+    pub fn new(session: LiveSession, cx: &mut Context<'_, Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        // Poll inbound Neovim RPC redraws at 60 Hz while window is open.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this.update(cx, |view, cx| {
+                    if view.session.poll() > 0 {
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            session,
+            memory: PresentationMemory::new(),
+            focus_handle,
+            font_family: DEFAULT_FONT_FAMILY.to_string(),
+            font_size_px: DEFAULT_FONT_SIZE_PX,
+            linespace_px: 0.0,
+            sidebar_scroll_px: 0.0,
+            motion_mode: MotionMode::Auto,
+            effects: EffectsConfig::default(),
+            last_scene: None,
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(keys) = translate_keystroke(event) {
+            self.session.send_user_action(UserAction::KeyInput { keys });
+            self.session.poll();
+            cx.notify();
+        }
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let Some(scene) = self.last_scene.as_ref() else {
+            return;
+        };
+        let x = f32::from(event.position.x);
+        let y = f32::from(event.position.y);
+        let frame = self.session.presented_frame().clone();
+        let Some(hit) = scene.hit_test_px(&frame, x, y) else {
+            return;
+        };
+
+        match hit {
+            SceneHit::Sidebar(SidebarTarget::Tab(tab)) => {
+                self.session.send_user_action(UserAction::SelectTab { tab });
+            }
+            SceneHit::Sidebar(SidebarTarget::Buffer(buffer)) => {
+                self.session
+                    .send_user_action(UserAction::SelectBuffer { buffer });
+            }
+            SceneHit::EditorCell(target) => {
+                let button = match event.button {
+                    MouseButton::Left => "left",
+                    MouseButton::Right => "right",
+                    MouseButton::Middle => "middle",
+                    MouseButton::Navigate(_) => return,
+                };
+                self.session.send_user_action(UserAction::PointerClick {
+                    button: button.to_string(),
+                    action: "press".to_string(),
+                    modifier: format_modifiers(event.modifiers),
+                    screen_col: target.col,
+                    screen_row: target.row,
+                });
+            }
+        }
+        self.session.poll();
+        cx.notify();
+    }
+
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(scene) = self.last_scene.as_ref() else {
+            return;
+        };
+        let dy = match event.delta {
+            ScrollDelta::Pixels(p) => -f32::from(p.y),
+            ScrollDelta::Lines(l) => -l.y * scene.metrics.line_height,
+        };
+        if f32::from(event.position.x) < scene.sidebar.width_px {
+            let max_scroll =
+                (scene.sidebar.content_height_px - scene.sidebar.viewport_height_px).max(0.0);
+            self.sidebar_scroll_px = (self.sidebar_scroll_px + dy).clamp(0.0, max_scroll);
+            cx.notify();
+        }
+    }
+
+    fn build_scene(&mut self, bounds: Bounds<Pixels>, metrics: CellMetrics) -> PresentationScene {
+        let frame = self.session.presented_frame().clone();
+        PresentationScene::build(
+            &frame,
+            &mut self.memory,
+            SceneParams {
+                viewport_width_px: f32::from(bounds.size.width),
+                viewport_height_px: f32::from(bounds.size.height),
+                metrics,
+                sidebar_scroll_px: self.sidebar_scroll_px,
+                motion_mode: self.motion_mode,
+                os_reduce_motion: false,
+                effects: self.effects,
+                pending_redraw_backlog: 0,
+                font_resizing: false,
+            },
+        )
+    }
+}
+
+impl Focusable for NinaWorkspaceView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for NinaWorkspaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let metrics = measure_cell_metrics(
+            window,
+            &self.font_family,
+            self.font_size_px,
+            self.linespace_px,
+        );
+        let bounds = window.viewport_size();
+        let viewport_bounds = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: bounds,
+        };
+        let scene = self.build_scene(viewport_bounds, metrics);
+        self.last_scene = Some(scene.clone());
+
+        let frame = self.session.presented_frame().clone();
+        let font_family = self.font_family.clone();
+        let font_size_px = self.font_size_px;
+
+        div()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .child(
+                canvas(
+                    |_bounds, _window, _cx| {},
+                    move |_bounds, (), window, cx| {
+                        paint_scene(window, cx, &scene, &frame, &font_family, font_size_px);
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+fn paint_scene(
+    window: &mut Window,
+    cx: &mut App,
+    scene: &PresentationScene,
+    frame: &PresentedFrame,
+    font_family: &str,
+    font_size_px: f32,
+) {
+    // 1. Editor background.
+    window.paint_quad(fill(
+        rect_to_bounds(scene.viewport),
+        rgb_to_hsla(scene.default_bg, 1.0),
+    ));
+
+    // 2. Default grid 1 (statuslines & separators as Nvim reported them).
+    if let Some(grid1) = frame.grids.get(&1) {
+        paint_grid(
+            window,
+            grid1,
+            scene.editor_rect,
+            0,
+            0.0,
+            scene.metrics,
+            font_family,
+            font_size_px,
+            scene.default_fg,
+            scene.default_bg,
+            1.0,
+            &frame.hl_attrs,
+        );
+    }
+
+    // 3. Tiled editor windows.
+    for win in &scene.windows {
+        window.paint_quad(fill(
+            rect_to_bounds(win.rect),
+            rgb_to_hsla(scene.default_bg, 1.0),
+        ));
+        if let Some(grid) = frame.grids.get(&win.grid) {
+            let alpha = if win.dimmed { 0.72 } else { 1.0 };
+            paint_grid(
+                window,
+                grid,
+                win.rect,
+                0,
+                win.scroll_frac_px,
+                scene.metrics,
+                font_family,
+                font_size_px,
+                scene.default_fg,
+                scene.default_bg,
+                alpha,
+                &frame.hl_attrs,
+            );
+        }
+    }
+
+    // 4. Floating & ui2 surfaces.
+    for fl in &scene.floats {
+        if fl.dim_workspace {
+            window.paint_quad(fill(
+                rect_to_bounds(scene.editor_rect),
+                gpui::hsla(0.0, 0.0, 0.0, 0.25),
+            ));
+        }
+        let panel_alpha = if fl.role == FloatRole::Pager && !fl.focused {
+            0.85
+        } else {
+            1.0
+        };
+        window.paint_quad(fill(
+            rect_to_bounds(fl.rect),
+            rgb_to_hsla(fl.background, panel_alpha),
+        ));
+        if let Some(grid) = frame.grids.get(&fl.grid) {
+            paint_grid(
+                window,
+                grid,
+                fl.rect,
+                fl.scroll_col_start,
+                0.0,
+                scene.metrics,
+                font_family,
+                font_size_px,
+                scene.default_fg,
+                fl.background,
+                panel_alpha,
+                &frame.hl_attrs,
+            );
+        }
+    }
+
+    // 5. External popupmenu (`Pmenu`/`PmenuSel`).
+    if let (Some(pum_surf), Some(pum_data)) = (&scene.popupmenu, &frame.popupmenu) {
+        window.paint_quad(fill(
+            rect_to_bounds(pum_surf.rect),
+            rgb_to_hsla(pum_surf.background, 1.0),
+        ));
+        let item_font = make_font(font_family, false, false);
+        for row_idx in 0..pum_surf.visible_rows {
+            let idx = pum_surf.scroll_top + row_idx;
+            let Some(item) = pum_data.items.get(idx) else {
+                break;
+            };
+            let is_selected = i64::try_from(idx).ok() == Some(pum_data.selected);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "popupmenu row count <= 10 fits cleanly in f32"
+            )]
+            let row_y = pum_surf.rect.y + 4.0 + (row_idx as f32) * scene.metrics.line_height;
+            if is_selected {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
+                        size: size(
+                            px((pum_surf.rect.width - 8.0).max(0.0)),
+                            px(scene.metrics.line_height),
+                        ),
+                    },
+                    rgb_to_hsla(pum_surf.selected_background, 1.0),
+                ));
+            }
+            let fg = if is_selected {
+                pum_surf.selected_foreground
+            } else {
+                pum_surf.foreground
+            };
+            let _ = paint_text_line(
+                window,
+                cx,
+                &item.word,
+                pum_surf.rect.x + 12.0,
+                row_y,
+                scene.metrics.line_height,
+                item_font.clone(),
+                font_size_px,
+                rgb_to_hsla(fg, 1.0),
+            );
+        }
+    }
+
+    // 6. Active cursor (hidden while busy).
+    if let Some(cur) = scene.cursor_rect {
+        let cur_bounds = match scene.cursor_shape {
+            CursorShape::Vertical => Bounds {
+                origin: point(px(cur.x), px(cur.y + 2.0)),
+                size: size(px(2.0), px((cur.height - 4.0).max(2.0))),
+            },
+            CursorShape::Horizontal => Bounds {
+                origin: point(px(cur.x), px(cur.y + cur.height - 2.0)),
+                size: size(px(cur.width), px(2.0)),
+            },
+            CursorShape::Block => rect_to_bounds(cur),
+        };
+        window.paint_quad(fill(cur_bounds, rgb_to_hsla(scene.default_fg, 0.85)));
+    }
+
+    // 7. Busy bar indicator.
+    if scene.feedback.busy_indicator != BusyIndicator::Hidden {
+        let bar_alpha = if scene.feedback.busy_indicator == BusyIndicator::Shimmer {
+            0.75
+        } else {
+            0.45
+        };
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(scene.editor_rect.x), px(0.0)),
+                size: size(px(scene.editor_rect.width), px(2.0)),
+            },
+            rgb_to_hsla(scene.default_fg, bar_alpha),
+        ));
+    }
+
+    // 8. Fixed-width sidebar chrome.
+    paint_sidebar(window, cx, scene, font_family);
+
+    // 9. Visibly disconnected read-only banner when session dropped.
+    if let Some(info) = &frame.disconnected {
+        let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0);
+        window.paint_quad(fill(
+            rect_to_bounds(banner),
+            rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
+        ));
+        let msg = format!(
+            "DISCONNECTED ({}): read-only retained frame",
+            info.session_id
+        );
+        let _ = paint_text_line(
+            window,
+            cx,
+            &msg,
+            banner.x + 12.0,
+            banner.y + 4.0,
+            20.0,
+            make_font(font_family, true, false),
+            12.0,
+            gpui::white(),
+        );
+    }
+}
+
+fn paint_sidebar(window: &mut Window, cx: &mut App, scene: &PresentationScene, font_family: &str) {
+    let sb = &scene.sidebar;
+    let sb_rect = Rect::new(0.0, 0.0, sb.width_px, sb.viewport_height_px);
+    window.paint_quad(fill(
+        rect_to_bounds(sb_rect),
+        rgb_to_hsla(sb.theme.fill_bg, 1.0),
+    ));
+    window.paint_quad(fill(
+        Bounds {
+            origin: point(px(sb.width_px - 1.0), px(0.0)),
+            size: size(px(1.0), px(sb.viewport_height_px)),
+        },
+        rgb_to_hsla(sb.theme.border, 1.0),
+    ));
+
+    let mask = gpui::ContentMask {
+        bounds: rect_to_bounds(sb_rect),
+    };
+    window.with_content_mask(Some(mask), |window| {
+        if !sb.title.is_empty() {
+            let _ = paint_text_line(
+                window,
+                cx,
+                &sb.title,
+                SIDEBAR_PADDING_PX,
+                SIDEBAR_PADDING_PX,
+                TITLE_BAND_HEIGHT_PX,
+                make_font(font_family, true, false),
+                12.0,
+                rgb_to_hsla(sb.theme.inactive.base, 1.0),
+            );
+        }
+
+        let card_w = (sb.width_px - SIDEBAR_PADDING_PX * 2.0).max(0.0);
+        for card in &sb.tabs {
+            let y = card.y - sb.scroll_offset_px;
+            if y + card.height < 0.0 || y > sb.viewport_height_px {
+                continue;
+            }
+            let pal = if card.active {
+                sb.theme.active
+            } else {
+                sb.theme.inactive
+            };
+            if card.active {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(px(SIDEBAR_PADDING_PX - 4.0), px(y - 4.0)),
+                        size: size(px(card_w + 8.0), px(card.height + 8.0)),
+                    },
+                    rgb_to_hsla(pal.background, 1.0),
+                ));
+            }
+            let mini_rect = Rect::new(SIDEBAR_PADDING_PX, y, card_w, TAB_CARD_MINI_HEIGHT_PX);
+            window.paint_quad(fill(
+                rect_to_bounds(mini_rect),
+                rgb_to_hsla(scene.default_bg, 1.0),
+            ));
+            if let Some(snap) = &card.snapshot {
+                paint_tab_snapshot(window, snap, mini_rect);
+            }
+            let label_y = y + TAB_CARD_MINI_HEIGHT_PX + 6.0;
+            let idx_w = paint_text_line(
+                window,
+                cx,
+                &card.index_label,
+                SIDEBAR_PADDING_PX,
+                label_y,
+                16.0,
+                make_font(font_family, false, false),
+                12.0,
+                rgb_to_hsla(pal.remaining, 1.0),
+            );
+            paint_disambiguated_label(
+                window,
+                cx,
+                &card.label,
+                SIDEBAR_PADDING_PX + idx_w + 8.0,
+                label_y,
+                pal,
+                card.active,
+                font_family,
+                true,
+            );
+        }
+
+        for row in &sb.buffers {
+            let y = row.y - sb.scroll_offset_px;
+            if y + row.height < 0.0 || y > sb.viewport_height_px {
+                continue;
+            }
+            let pal = if row.active {
+                sb.theme.active
+            } else {
+                sb.theme.inactive
+            };
+            if row.active {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(px(SIDEBAR_PADDING_PX - 4.0), px(y)),
+                        size: size(px(card_w + 8.0), px(row.height)),
+                    },
+                    rgb_to_hsla(pal.background, 1.0),
+                ));
+            }
+            let idx_w = paint_text_line(
+                window,
+                cx,
+                &row.index_label,
+                SIDEBAR_PADDING_PX,
+                y + 2.0,
+                row.height - 4.0,
+                make_font(font_family, false, false),
+                12.0,
+                rgb_to_hsla(pal.remaining, 1.0),
+            );
+            paint_disambiguated_label(
+                window,
+                cx,
+                &row.label,
+                SIDEBAR_PADDING_PX + idx_w + 8.0,
+                y + 2.0,
+                pal,
+                row.active,
+                font_family,
+                false,
+            );
+        }
+    });
+}
+
+fn paint_tab_snapshot(window: &mut Window, snap: &TabSnapshot, rect: Rect) {
+    let pad = 6.0;
+    let inner_w = (rect.width - pad * 2.0).max(1.0);
+    let inner_h = (rect.height - pad * 2.0).max(1.0);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "tab snapshot dimensions fit cleanly in exact f32 integer range"
+    )]
+    let cw = inner_w / (snap.total_cols.max(1) as f32);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "tab snapshot dimensions fit cleanly in exact f32 integer range"
+    )]
+    let ch = (inner_h / (snap.total_rows.max(1) as f32)).min(cw * 2.2);
+
+    for win in &snap.windows {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "window grid positions fit cleanly in exact f32 integer range"
+        )]
+        let wx = rect.x + pad + (win.screen_col as f32) * cw;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "window grid positions fit cleanly in exact f32 integer range"
+        )]
+        let wy = rect.y + pad + (win.screen_row as f32) * ch;
+        for span in &win.spans {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "span coordinates fit cleanly in exact f32 integer range"
+            )]
+            let sx = wx + (span.col as f32) * cw;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "span coordinates fit cleanly in exact f32 integer range"
+            )]
+            let sy = wy + (span.row as f32) * ch + ch * 0.25;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "span length fits cleanly in exact f32 integer range"
+            )]
+            let sw = (span.len as f32) * cw;
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(sx), px(sy)),
+                    size: size(px(sw.max(1.0)), px((ch * 0.5).max(1.0))),
+                },
+                rgb_to_hsla(nina_core::presentation::sidebar::Rgb(span.fg_rgb), 0.55),
+            ));
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "immediate-mode sidebar label painter passing resolved palette and coordinates"
+)]
+fn paint_disambiguated_label(
+    window: &mut Window,
+    cx: &mut App,
+    label: &DisambiguatedLabel,
+    x: f32,
+    y: f32,
+    pal: RowPalette,
+    bold: bool,
+    font_family: &str,
+    dir_on_new_line: bool,
+) {
+    let base_w = paint_text_line(
+        window,
+        cx,
+        &label.basename,
+        x,
+        y,
+        16.0,
+        make_font(font_family, bold, false),
+        13.0,
+        rgb_to_hsla(pal.base, 1.0),
+    );
+    let mut dx = if dir_on_new_line { x } else { x + base_w + 6.0 };
+    let dy = if dir_on_new_line { y + 16.0 } else { y };
+    let small_font = make_font(font_family, false, false);
+    for seg in &label.segments {
+        let color = if seg.distinguishing {
+            pal.distinguishing
+        } else {
+            pal.remaining
+        };
+        let sw = paint_text_line(
+            window,
+            cx,
+            &seg.text,
+            dx,
+            dy,
+            14.0,
+            small_font.clone(),
+            11.0,
+            rgb_to_hsla(color, 1.0),
+        );
+        dx += sw;
+    }
+}
+
+fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
+    let ks = &event.keystroke;
+    let special = match ks.key.as_str() {
+        "enter" => Some("CR"),
+        "escape" => Some("Esc"),
+        "backspace" => Some("BS"),
+        "tab" => Some("Tab"),
+        "space" => Some("Space"),
+        "up" => Some("Up"),
+        "down" => Some("Down"),
+        "left" => Some("Left"),
+        "right" => Some("Right"),
+        "pageup" => Some("PageUp"),
+        "pagedown" => Some("PageDown"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "delete" => Some("Del"),
+        _ => None,
+    };
+
+    if let Some(name) = special {
+        let mods = format_modifiers(ks.modifiers);
+        return if mods.is_empty() {
+            Some(format!("<{name}>"))
+        } else {
+            Some(format!("<{mods}-{name}>"))
+        };
+    }
+
+    if ks.modifiers.control || ks.modifiers.alt {
+        let mods = format_modifiers(ks.modifiers);
+        return Some(format!("<{mods}-{}>", ks.key));
+    }
+
+    if let Some(ch) = &ks.key_char {
+        return Some(ch.replace('<', "<lt>"));
+    }
+
+    if ks.key.chars().count() == 1 {
+        return Some(ks.key.replace('<', "<lt>"));
+    }
+
+    None
+}
+
+fn format_modifiers(m: gpui::Modifiers) -> String {
+    let mut out = String::new();
+    if m.control {
+        out.push('C');
+    }
+    if m.alt {
+        out.push('A');
+    }
+    if m.shift {
+        out.push('S');
+    }
+    out
+}

@@ -88,6 +88,7 @@ enum PendingRpc {
     ApiInfo,
     Ui2Probe { version: NvimVersion },
     Metadata { core_request_id: u64 },
+    OptionValue { name: String },
     Quit,
 }
 
@@ -547,6 +548,17 @@ impl LiveSession {
                         }
                     }
                 }
+                CoreEffect::QueryOption { name } => {
+                    if let Some(rpc) = self.transport.rpc()
+                        && let Ok(msgid) = rpc.send_request_async(
+                            "nvim_get_option_value",
+                            vec![Value::Str(name.clone()), Value::Map(vec![])],
+                        )
+                    {
+                        self.pending_rpcs
+                            .insert(msgid, PendingRpc::OptionValue { name });
+                    }
+                }
                 CoreEffect::ClipboardRead { .. } => {
                     // Host clipboard integration belongs to the native window layer; no live
                     // clipboard access happens in the headless transport layer.
@@ -706,6 +718,28 @@ impl LiveSession {
                                 completion: AsyncCompletion::Metadata {
                                     request_id: core_request_id,
                                     result: parsed,
+                                },
+                            });
+                        }
+                    }
+                    PendingRpc::OptionValue { name } => {
+                        if let Ok(val) = result {
+                            let option_val = match val {
+                                Value::Bool(b) => nina_core::protocol::OptionValue::Bool(b),
+                                Value::Int(i) => nina_core::protocol::OptionValue::Int(i),
+                                Value::Uint(u) => i64::try_from(u).map_or_else(
+                                    |_| nina_core::protocol::OptionValue::Other(u.to_string()),
+                                    nina_core::protocol::OptionValue::Int,
+                                ),
+                                Value::Str(s) => nina_core::protocol::OptionValue::String(s),
+                                other => {
+                                    nina_core::protocol::OptionValue::Other(format!("{other:?}"))
+                                }
+                            };
+                            self.feed_core_input(CoreInput::AsyncCompletion {
+                                completion: AsyncCompletion::OptionValue {
+                                    name,
+                                    value: option_val,
                                 },
                             });
                         }

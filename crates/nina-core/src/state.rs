@@ -747,6 +747,13 @@ pub enum AsyncCompletion {
         /// Resolved metadata or error string (failed reads never corrupt unrelated rows).
         result: Result<BufferMetadata, String>,
     },
+    /// Non-blocking public API option read (`nvim_get_option_value`) completed.
+    OptionValue {
+        /// Option name (e.g., `"cmdheight"`).
+        name: String,
+        /// Observed option value.
+        value: OptionValue,
+    },
     /// Host clipboard read completed (in replay, consumed directly from trace without OS access).
     ClipboardRead {
         /// Request ID originally emitted by [`CoreEffect::ClipboardRead`].
@@ -863,6 +870,11 @@ pub enum CoreEffect {
         target: MetadataTarget,
         /// Tabline epoch when the request was issued.
         epoch: u64,
+    },
+    /// Query a public Nvim option not included in `option_set` (such as `'cmdheight'`).
+    QueryOption {
+        /// Option name passed to `nvim_get_option_value`.
+        name: String,
     },
     /// Request reading the host clipboard (must never touch live OS clipboard during replay).
     ClipboardRead {
@@ -1477,6 +1489,11 @@ impl SessionCore {
                         anchor_col: Some(a_col),
                     },
                 );
+                if zindex == 200 && self.lifecycle.accepts_input() {
+                    effects.push(CoreEffect::QueryOption {
+                        name: "cmdheight".to_string(),
+                    });
+                }
             }
             RedrawEvent::WinExternalPos { grid, win } => {
                 self.pending.placements.remove(&grid);
@@ -1865,6 +1882,9 @@ impl SessionCore {
                     Ui2ProbeStatus::Active => {
                         self.lifecycle = SessionLifecycle::Active;
                         self.presented.editable = true;
+                        effects.push(CoreEffect::QueryOption {
+                            name: "cmdheight".to_string(),
+                        });
                     }
                     Ui2ProbeStatus::Inactive {
                         module_loaded,
@@ -1909,6 +1929,10 @@ impl SessionCore {
                         }
                     }
                 }
+            }
+            AsyncCompletion::OptionValue { name, value } => {
+                self.pending.options.insert(name.clone(), value.clone());
+                self.presented.options.insert(name, value);
             }
             AsyncCompletion::ClipboardRead { request_id, result } => {
                 if self.in_flight_clipboard.remove(&request_id) {
