@@ -13,7 +13,7 @@ use bumpalo::collections::Vec as BumpVec;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::presentation::sidebar::{Rgb, SIDEBAR_WIDTH_PX, SidebarLayout, SidebarTarget};
+use crate::presentation::sidebar::{Rgb, SidebarLayout, SidebarTarget};
 use crate::protocol::{CursorShape, OptionValue};
 use crate::state::{CursorPosition, GridPlacement, HitTarget, PresentedFrame};
 
@@ -214,6 +214,7 @@ struct SidebarCacheKey {
     title: SmolStr,
     viewport_height_bits: u32,
     scroll_offset_bits: u32,
+    font_size_bits: u32,
 }
 
 /// Persistent cross-frame UI presentation state (bump scratch arena, cached sidebar,
@@ -524,6 +525,9 @@ pub struct SceneParams {
     pub viewport_height_px: f32,
     /// Primary monospace cell geometry.
     pub metrics: CellMetrics,
+    /// Editor font size in logical pixels resolved from `'guifont'`. Neovim owns the font, so
+    /// the native chrome scales its text and sidebar geometry from this base.
+    pub font_size_px: f32,
     /// Sidebar vertical scroll offset in pixels.
     pub sidebar_scroll_px: f32,
     /// Configured motion mode.
@@ -650,7 +654,8 @@ impl PresentationScene {
             params.viewport_height_px,
         );
         let sidebar = resolve_cached_sidebar(frame, memory, params);
-        let editor_x = SIDEBAR_WIDTH_PX.min(params.viewport_width_px);
+        // The sidebar widens with the editor font, so the editor starts at its resolved edge.
+        let editor_x = sidebar.width_px.min(params.viewport_width_px);
         let editor_width = (params.viewport_width_px - editor_x).max(0.0);
 
         let cmdheight = extract_cmdheight(frame);
@@ -1284,6 +1289,7 @@ fn resolve_cached_sidebar(
         .unwrap_or(0);
     let viewport_height_bits = params.viewport_height_px.to_bits();
     let scroll_offset_bits = params.sidebar_scroll_px.to_bits();
+    let font_size_bits = params.font_size_px.to_bits();
     if let Some((cached_key, cached_layout)) = &memory.cached_sidebar
         && cached_key.tabline_epoch == frame.tabline.epoch
         && cached_key.buffer_metadata_version == frame.buffer_metadata_version
@@ -1293,6 +1299,7 @@ fn resolve_cached_sidebar(
         && cached_key.hl_attr_count == frame.hl_attrs.len()
         && cached_key.viewport_height_bits == viewport_height_bits
         && cached_key.scroll_offset_bits == scroll_offset_bits
+        && cached_key.font_size_bits == font_size_bits
         && cached_key.title == frame.title
     {
         return Arc::clone(cached_layout);
@@ -1307,11 +1314,13 @@ fn resolve_cached_sidebar(
         title: frame.title.clone(),
         viewport_height_bits,
         scroll_offset_bits,
+        font_size_bits,
     };
     let built = Arc::new(SidebarLayout::build(
         frame,
         params.viewport_height_px,
         params.sidebar_scroll_px,
+        params.font_size_px,
     ));
     memory.cached_sidebar = Some((key, Arc::clone(&built)));
     built
@@ -1403,6 +1412,7 @@ mod tests {
             viewport_width_px: 1200.0,
             viewport_height_px: 700.0,
             metrics: CellMetrics::default(),
+            font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
             sidebar_scroll_px: 0.0,
             motion_mode: MotionMode::Auto,
             os_reduce_motion: false,
@@ -1665,6 +1675,37 @@ mod tests {
                 } if button == "left" && action == "press"
             )),
             "{resolved:?}"
+        );
+    }
+
+    #[test]
+    fn editor_starts_at_the_scaled_sidebar_edge_and_uses_the_remaining_width() {
+        let core = active_core();
+        let mut large = default_params();
+        large.font_size_px = 30.0;
+        let mut memory = PresentationMemory::new();
+        let scene = PresentationScene::build(core.presented_frame(), &mut memory, large);
+        assert!(
+            (scene.sidebar.width_px - 520.0).abs() < f32::EPSILON,
+            "twice the font doubles the sidebar: {}",
+            scene.sidebar.width_px
+        );
+        assert!(
+            (scene.editor_rect.x - scene.sidebar.width_px).abs() < f32::EPSILON,
+            "editor must start at the scaled sidebar edge: x={} sidebar={}",
+            scene.editor_rect.x,
+            scene.sidebar.width_px
+        );
+        assert!(
+            (scene.editor_rect.width - 680.0).abs() < f32::EPSILON,
+            "editor keeps the remaining width: {}",
+            scene.editor_rect.width
+        );
+        assert!(
+            scene
+                .windows
+                .iter()
+                .all(|w| w.rect.x >= scene.editor_rect.x)
         );
     }
 

@@ -20,10 +20,8 @@ use nina_core::presentation::scene::{
     BusyIndicator, CellMetrics, EffectsConfig, FloatRole, MotionMode, PresentationMemory,
     PresentationScene, Rect, SceneHit, SceneParams,
 };
-use nina_core::presentation::sidebar::{
-    DisambiguatedLabel, RowPalette, SIDEBAR_PADDING_PX, SidebarTarget, TAB_CARD_MINI_HEIGHT_PX,
-    TITLE_BAND_HEIGHT_PX,
-};
+use nina_core::presentation::sidebar::{DisambiguatedLabel, RowPalette, SidebarTarget};
+use nina_core::presentation::{ChromeRole, TypeScale};
 use nina_core::protocol::{CursorShape, OptionValue};
 use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
@@ -668,6 +666,7 @@ impl NinaWorkspaceView {
             viewport_width_px: f32::from(bounds.size.width),
             viewport_height_px: f32::from(bounds.size.height),
             metrics,
+            font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
             motion_mode: self.motion_mode,
             os_reduce_motion: false,
@@ -875,6 +874,8 @@ fn paint_scene(
 ) {
     #[cfg(feature = "profiling-tracy")]
     profiling::scope!("nina::paint_scene");
+    // Neovim owns the font: every chrome size below is the editor font scaled per role.
+    let type_scale = TypeScale::default();
 
     // 1. Editor background.
     window.paint_quad(fill(
@@ -972,6 +973,7 @@ fn paint_scene(
             rgb_to_hsla(pum_surf.background, 1.0),
         ));
         let item_font = make_font(font_family, false, false);
+        let pum_text_px = type_scale.size_px(font_size_px, ChromeRole::Popupmenu);
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -1018,15 +1020,15 @@ fn paint_scene(
                     row_y,
                     scene.metrics.line_height,
                     item_font.clone(),
-                    font_size_px,
+                    pum_text_px,
                     rgb_to_hsla(fg, 1.0),
                 );
                 let metadata = rgb_to_hsla(fg, 0.65);
                 let right = pum_surf.rect.x + pum_surf.rect.width - 12.0;
                 let menu_w =
-                    measure_text_width(window, glyph_cache, font_family, font_size_px, &item.menu);
+                    measure_text_width(window, glyph_cache, font_family, pum_text_px, &item.menu);
                 let kind_w =
-                    measure_text_width(window, glyph_cache, font_family, font_size_px, &item.kind);
+                    measure_text_width(window, glyph_cache, font_family, pum_text_px, &item.kind);
                 if !item.kind.is_empty() {
                     let _ = paint_text_line(
                         window,
@@ -1036,7 +1038,7 @@ fn paint_scene(
                         row_y,
                         scene.metrics.line_height,
                         item_font.clone(),
-                        font_size_px,
+                        pum_text_px,
                         metadata,
                     );
                 }
@@ -1049,7 +1051,7 @@ fn paint_scene(
                         row_y,
                         scene.metrics.line_height,
                         item_font.clone(),
-                        font_size_px,
+                        pum_text_px,
                         metadata,
                     );
                 }
@@ -1111,7 +1113,7 @@ fn paint_scene(
                         y,
                         scene.metrics.line_height,
                         item_font.clone(),
-                        font_size_px,
+                        pum_text_px,
                         rgb_to_hsla(pum_surf.foreground, 1.0),
                     );
                     y += scene.metrics.line_height;
@@ -1159,6 +1161,8 @@ fn paint_scene(
         scene,
         frame.sidebar_focus.focused.as_ref(),
         font_family,
+        &type_scale,
+        font_size_px,
     );
 
     // 9. Visibly disconnected or refused read-only banner.
@@ -1171,7 +1175,8 @@ fn paint_scene(
         })
     });
     if let Some(msg) = status_banner {
-        let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0);
+        let s = font_size_px / DEFAULT_FONT_SIZE_PX;
+        let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
         window.paint_quad(fill(
             rect_to_bounds(banner),
             rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
@@ -1180,11 +1185,11 @@ fn paint_scene(
             window,
             cx,
             &msg,
-            banner.x + 12.0,
-            banner.y + 4.0,
-            20.0,
+            banner.x + 12.0 * s,
+            banner.y + 4.0 * s,
+            20.0 * s,
             make_font(font_family, true, false),
-            12.0,
+            type_scale.size_px(font_size_px, ChromeRole::Status),
             gpui::white(),
         );
     }
@@ -1213,8 +1218,15 @@ fn paint_sidebar(
     scene: &PresentationScene,
     focus: Option<&SidebarTarget>,
     font_family: &str,
+    type_scale: &TypeScale,
+    font_size_px: f32,
 ) {
     let sb = &scene.sidebar;
+    // Neovim owns the font: chrome text takes its size from the editor font, scaled per role,
+    // and its geometry from the layout, which scales the reference constants the same way.
+    let s = sb.font_scale;
+    let role_px = |role| type_scale.size_px(font_size_px, role);
+    let line_h = |px: f32| px * 4.0 / 3.0;
     let sb_rect = Rect::new(0.0, 0.0, sb.width_px, sb.viewport_height_px);
     window.paint_quad(fill(
         rect_to_bounds(sb_rect),
@@ -1237,16 +1249,17 @@ fn paint_sidebar(
                 window,
                 cx,
                 &sb.title,
-                SIDEBAR_PADDING_PX,
-                SIDEBAR_PADDING_PX,
-                TITLE_BAND_HEIGHT_PX,
+                sb.padding_px(),
+                sb.padding_px(),
+                sb.title_band_height_px(),
                 make_font(font_family, true, false),
-                12.0,
+                role_px(ChromeRole::Title),
                 rgb_to_hsla(sb.theme.inactive.base, 1.0),
             );
         }
 
-        let card_w = (sb.width_px - SIDEBAR_PADDING_PX * 2.0).max(0.0);
+        let padding = sb.padding_px();
+        let card_w = (sb.width_px - padding * 2.0).max(0.0);
         for card in &sb.tabs {
             let y = card.y - sb.scroll_offset_px;
             if y + card.height < 0.0 || y > sb.viewport_height_px {
@@ -1260,13 +1273,13 @@ fn paint_sidebar(
             if card.active {
                 window.paint_quad(fill(
                     Bounds {
-                        origin: point(px(SIDEBAR_PADDING_PX - 4.0), px(y - 4.0)),
-                        size: size(px(card_w + 8.0), px(card.height + 8.0)),
+                        origin: point(px(padding - 4.0 * s), px(y - 4.0 * s)),
+                        size: size(px(card_w + 8.0 * s), px(card.height + 8.0 * s)),
                     },
                     rgb_to_hsla(pal.background, 1.0),
                 ));
             }
-            let mini_rect = Rect::new(SIDEBAR_PADDING_PX, y, card_w, TAB_CARD_MINI_HEIGHT_PX);
+            let mini_rect = Rect::new(padding, y, card_w, sb.tab_card_mini_height_px());
             window.paint_quad(fill(
                 rect_to_bounds(mini_rect),
                 rgb_to_hsla(scene.default_bg, 1.0),
@@ -1274,43 +1287,48 @@ fn paint_sidebar(
             if let Some(snap) = &card.snapshot {
                 paint_tab_snapshot(window, snap, mini_rect);
             }
-            let label_y = y + TAB_CARD_MINI_HEIGHT_PX + 6.0;
+            let label_y = y + sb.tab_card_mini_height_px() + 6.0 * s;
+            let label_px = role_px(ChromeRole::Label);
             let idx_w = paint_text_line(
                 window,
                 cx,
                 &card.index_label,
-                SIDEBAR_PADDING_PX,
+                padding,
                 label_y,
-                16.0,
+                line_h(label_px),
                 make_font(font_family, false, false),
-                12.0,
+                label_px,
                 rgb_to_hsla(pal.remaining, 1.0),
             );
             paint_disambiguated_label(
                 window,
                 cx,
                 &card.label,
-                SIDEBAR_PADDING_PX + idx_w + 8.0,
+                padding + idx_w + 8.0 * s,
                 label_y,
                 pal,
                 card.active,
                 font_family,
+                type_scale,
+                font_size_px,
+                s,
                 true,
             );
         }
 
         if let Some(first_buf) = sb.buffers.first() {
-            let header_y = first_buf.y - 20.0 - sb.scroll_offset_px;
-            if header_y + 16.0 >= 0.0 && header_y <= sb.viewport_height_px {
+            let header_px = role_px(ChromeRole::Header);
+            let header_y = first_buf.y - 20.0 * s - sb.scroll_offset_px;
+            if header_y + line_h(header_px) >= 0.0 && header_y <= sb.viewport_height_px {
                 let _ = paint_text_line(
                     window,
                     cx,
                     "buffers",
-                    SIDEBAR_PADDING_PX + 2.0,
+                    padding + 2.0 * s,
                     header_y,
-                    16.0,
+                    line_h(header_px),
                     make_font(font_family, false, false),
-                    11.0,
+                    header_px,
                     rgb_to_hsla(sb.theme.inactive.remaining, 1.0),
                 );
             }
@@ -1329,32 +1347,36 @@ fn paint_sidebar(
             if row.active {
                 window.paint_quad(fill(
                     Bounds {
-                        origin: point(px(SIDEBAR_PADDING_PX - 4.0), px(y)),
-                        size: size(px(card_w + 8.0), px(row.height)),
+                        origin: point(px(padding - 4.0 * s), px(y)),
+                        size: size(px(card_w + 8.0 * s), px(row.height)),
                     },
                     rgb_to_hsla(pal.background, 1.0),
                 ));
             }
+            let label_px = role_px(ChromeRole::Label);
             let idx_w = paint_text_line(
                 window,
                 cx,
                 &row.index_label,
-                SIDEBAR_PADDING_PX,
-                y + 2.0,
-                row.height - 4.0,
+                padding,
+                y + 2.0 * s,
+                row.height - 4.0 * s,
                 make_font(font_family, false, false),
-                12.0,
+                label_px,
                 rgb_to_hsla(pal.remaining, 1.0),
             );
             paint_disambiguated_label(
                 window,
                 cx,
                 &row.label,
-                SIDEBAR_PADDING_PX + idx_w + 8.0,
-                y + 2.0,
+                padding + idx_w + 8.0 * s,
+                y + 2.0 * s,
                 pal,
                 row.active,
                 font_family,
+                type_scale,
+                font_size_px,
+                s,
                 false,
             );
         }
@@ -1450,21 +1472,31 @@ fn paint_disambiguated_label(
     pal: RowPalette,
     bold: bool,
     font_family: &str,
+    type_scale: &TypeScale,
+    font_size_px: f32,
+    font_scale: f32,
     dir_on_new_line: bool,
 ) {
+    let label_px = type_scale.size_px(font_size_px, ChromeRole::Label);
+    let label_line_h = label_px * 4.0 / 3.0;
     let base_w = paint_text_line(
         window,
         cx,
         &label.basename,
         x,
         y,
-        16.0,
+        label_line_h,
         make_font(font_family, bold, false),
-        13.0,
+        label_px,
         rgb_to_hsla(pal.base, 1.0),
     );
-    let mut dx = if dir_on_new_line { x } else { x + base_w + 6.0 };
-    let dy = if dir_on_new_line { y + 16.0 } else { y };
+    let mut dx = if dir_on_new_line {
+        x
+    } else {
+        x + base_w + 6.0 * font_scale
+    };
+    let dy = if dir_on_new_line { y + label_line_h } else { y };
+    let header_px = type_scale.size_px(font_size_px, ChromeRole::Header);
     let small_font = make_font(font_family, false, false);
     for seg in &label.segments {
         let color = if seg.distinguishing {
@@ -1478,9 +1510,9 @@ fn paint_disambiguated_label(
             &seg.text,
             dx,
             dy,
-            14.0,
+            header_px * 4.0 / 3.0,
             small_font.clone(),
-            11.0,
+            header_px,
             rgb_to_hsla(color, 1.0),
         );
         dx += sw;
