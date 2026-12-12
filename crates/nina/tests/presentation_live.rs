@@ -91,6 +91,7 @@ fn scene_params() -> SceneParams {
         viewport_width_px: 1280.0,
         viewport_height_px: 720.0,
         metrics: CellMetrics::default(),
+        font_size_px: nina_core::font::DEFAULT_FONT_SIZE_PX,
         sidebar_scroll_px: 0.0,
         motion_mode: MotionMode::Auto,
         os_reduce_motion: false,

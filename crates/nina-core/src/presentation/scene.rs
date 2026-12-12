@@ -214,6 +214,7 @@ struct SidebarCacheKey {
     title: SmolStr,
     viewport_height_bits: u32,
     scroll_offset_bits: u32,
+    font_size_bits: u32,
 }
 
 /// Persistent cross-frame UI presentation state (bump scratch arena, cached sidebar,
@@ -524,6 +525,9 @@ pub struct SceneParams {
     pub viewport_height_px: f32,
     /// Primary monospace cell geometry.
     pub metrics: CellMetrics,
+    /// Editor font size in logical pixels resolved from `'guifont'`. Neovim owns the font, so
+    /// the native chrome scales its text and sidebar geometry from this base.
+    pub font_size_px: f32,
     /// Sidebar vertical scroll offset in pixels.
     pub sidebar_scroll_px: f32,
     /// Configured motion mode.
@@ -1284,6 +1288,7 @@ fn resolve_cached_sidebar(
         .unwrap_or(0);
     let viewport_height_bits = params.viewport_height_px.to_bits();
     let scroll_offset_bits = params.sidebar_scroll_px.to_bits();
+    let font_size_bits = params.font_size_px.to_bits();
     if let Some((cached_key, cached_layout)) = &memory.cached_sidebar
         && cached_key.tabline_epoch == frame.tabline.epoch
         && cached_key.buffer_metadata_version == frame.buffer_metadata_version
@@ -1293,6 +1298,7 @@ fn resolve_cached_sidebar(
         && cached_key.hl_attr_count == frame.hl_attrs.len()
         && cached_key.viewport_height_bits == viewport_height_bits
         && cached_key.scroll_offset_bits == scroll_offset_bits
+        && cached_key.font_size_bits == font_size_bits
         && cached_key.title == frame.title
     {
         return Arc::clone(cached_layout);
@@ -1307,11 +1313,13 @@ fn resolve_cached_sidebar(
         title: frame.title.clone(),
         viewport_height_bits,
         scroll_offset_bits,
+        font_size_bits,
     };
     let built = Arc::new(SidebarLayout::build(
         frame,
         params.viewport_height_px,
         params.sidebar_scroll_px,
+        params.font_size_px,
     ));
     memory.cached_sidebar = Some((key, Arc::clone(&built)));
     built
@@ -1403,6 +1411,7 @@ mod tests {
             viewport_width_px: 1200.0,
             viewport_height_px: 700.0,
             metrics: CellMetrics::default(),
+            font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
             sidebar_scroll_px: 0.0,
             motion_mode: MotionMode::Auto,
             os_reduce_motion: false,

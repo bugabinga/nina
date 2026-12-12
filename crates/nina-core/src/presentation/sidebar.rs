@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
+use crate::font::DEFAULT_FONT_SIZE_PX;
 use crate::presentation::scene::Rect;
 use crate::state::{PresentedFrame, TabSnapshot};
 
@@ -584,14 +585,35 @@ pub struct SidebarLayout {
     pub tabs: Vec<TabCardItem>,
     /// Global listed buffer rows in Neovim's reported order.
     pub buffers: Vec<BufferRowItem>,
+    /// Scale applied to every reference geometry constant: the resolved `'guifont'` size
+    /// divided by the default font size. Neovim owns the font, so a larger editor font
+    /// enlarges the whole sidebar instead of overflowing fixed-height cards.
+    #[serde(default = "unity_scale")]
+    pub font_scale: f32,
+}
+
+fn unity_scale() -> f32 {
+    1.0
 }
 
 impl SidebarLayout {
     /// Computes the fixed-width sidebar layout from `frame`.
     ///
     /// Card and row heights stay fixed regardless of tab or buffer count; overflow scrolls
-    /// vertically rather than shrinking previews.
-    pub fn build(frame: &PresentedFrame, viewport_height_px: f32, scroll_offset_px: f32) -> Self {
+    /// vertically rather than shrinking previews. Every height is a reference value at the
+    /// default editor font size, scaled by `font_size_px / DEFAULT_FONT_SIZE_PX`.
+    pub fn build(
+        frame: &PresentedFrame,
+        viewport_height_px: f32,
+        scroll_offset_px: f32,
+        font_size_px: f32,
+    ) -> Self {
+        let font_scale = (font_size_px.max(1.0) / DEFAULT_FONT_SIZE_PX).max(f32::MIN_POSITIVE);
+        let padding = SIDEBAR_PADDING_PX * font_scale;
+        let title_band = TITLE_BAND_HEIGHT_PX * font_scale;
+        let card_height = TAB_CARD_HEIGHT_PX * font_scale;
+        let card_gap = TAB_CARD_GAP_PX * font_scale;
+        let row_height = BUFFER_ROW_HEIGHT_PX * font_scale;
         let theme = SidebarTheme::resolve(frame);
         let mut all_names: Vec<String> = Vec::new();
         let mut seen = BTreeSet::new();
@@ -606,7 +628,7 @@ impl SidebarLayout {
             }
         }
 
-        let mut y = SIDEBAR_PADDING_PX + TITLE_BAND_HEIGHT_PX;
+        let mut y = padding + title_band;
         let mut tabs = Vec::with_capacity(frame.tabline.tabs.len());
         for (idx, entry) in frame.tabline.tabs.iter().enumerate() {
             let label = disambiguate_label(&entry.name, &all_names, 24, 26);
@@ -617,12 +639,12 @@ impl SidebarLayout {
                 active: entry.tab == frame.tabline.current_tab,
                 snapshot: frame.tab_snapshots.get(&entry.tab).cloned(),
                 y,
-                height: TAB_CARD_HEIGHT_PX,
+                height: card_height,
             });
-            y += TAB_CARD_HEIGHT_PX + TAB_CARD_GAP_PX;
+            y += card_height + card_gap;
         }
 
-        y += 24.0; // "buffers" section header
+        y += 24.0 * font_scale; // "buffers" section header
         let mut buffers = Vec::with_capacity(frame.tabline.buffers.len());
         for entry in &frame.tabline.buffers {
             let label = disambiguate_label(&entry.name, &all_names, 16, 18);
@@ -634,17 +656,17 @@ impl SidebarLayout {
                 active: entry.buffer == frame.tabline.current_buffer,
                 modified,
                 y,
-                height: BUFFER_ROW_HEIGHT_PX,
+                height: row_height,
             });
-            y += BUFFER_ROW_HEIGHT_PX;
+            y += row_height;
         }
 
-        let content_height_px = y + SIDEBAR_PADDING_PX;
+        let content_height_px = y + padding;
         let max_scroll = (content_height_px - viewport_height_px).max(0.0);
         let clamped_scroll = scroll_offset_px.clamp(0.0, max_scroll);
 
         Self {
-            width_px: SIDEBAR_WIDTH_PX,
+            width_px: SIDEBAR_WIDTH_PX * font_scale,
             viewport_height_px,
             scroll_offset_px: clamped_scroll,
             content_height_px,
@@ -652,12 +674,28 @@ impl SidebarLayout {
             theme,
             tabs,
             buffers,
+            font_scale,
         }
     }
 
     /// Returns `true` when sidebar content overflows `viewport_height_px` and scrolls.
     pub fn overflows(&self) -> bool {
         self.content_height_px > self.viewport_height_px
+    }
+
+    /// Inner padding in pixels, scaled with the editor font.
+    pub fn padding_px(&self) -> f32 {
+        SIDEBAR_PADDING_PX * self.font_scale
+    }
+
+    /// Title band height in pixels, scaled with the editor font.
+    pub fn title_band_height_px(&self) -> f32 {
+        TITLE_BAND_HEIGHT_PX * self.font_scale
+    }
+
+    /// Tab card preview height in pixels, scaled with the editor font.
+    pub fn tab_card_mini_height_px(&self) -> f32 {
+        TAB_CARD_MINI_HEIGHT_PX * self.font_scale
     }
 
     /// Resolves a logical pixel coordinate `(x, y)` inside the sidebar to its handle-keyed target.
@@ -917,7 +955,7 @@ mod tests {
             ],
         });
 
-        let layout = SidebarLayout::build(core.presented_frame(), 600.0, 0.0);
+        let layout = SidebarLayout::build(core.presented_frame(), 600.0, 0.0, DEFAULT_FONT_SIZE_PX);
         assert_eq!(layout.tabs.len(), 14);
         assert_eq!(layout.buffers.len(), 60);
         assert!(layout.overflows(), "14 tabs + 60 buffers must scroll");
@@ -955,7 +993,8 @@ mod tests {
                 RedrawEvent::Flush,
             ],
         });
-        let layout2 = SidebarLayout::build(core.presented_frame(), 600.0, 0.0);
+        let layout2 =
+            SidebarLayout::build(core.presented_frame(), 600.0, 0.0, DEFAULT_FONT_SIZE_PX);
         assert_eq!(
             layout2.hit_test(40.0, layout2.tabs[0].y + 10.0),
             Some(SidebarTarget::Tab(10))
