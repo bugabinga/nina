@@ -513,22 +513,24 @@ pub fn accessible_tree(
         MotionMode, PresentationMemory, PresentationScene, SceneParams,
     };
     let frame = get_flush(run, flush)?;
-    let scene = PresentationScene::build(
-        frame,
-        &mut PresentationMemory::new(),
-        SceneParams {
-            viewport_width_px: 1200.0,
-            viewport_height_px: 700.0,
-            metrics: crate::presentation::scene::CellMetrics::default(),
-            font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
-            sidebar_scroll_px: 0.0,
-            motion_mode: MotionMode::Auto,
-            os_reduce_motion: false,
-            effects: crate::presentation::scene::EffectsConfig::default(),
-            pending_redraw_backlog: 0,
-            font_resizing: false,
-        },
-    );
+    let params = SceneParams {
+        viewport_width_px: 1200.0,
+        viewport_height_px: 700.0,
+        metrics: crate::presentation::scene::CellMetrics::default(),
+        font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
+        sidebar_scroll_px: 0.0,
+        motion_mode: MotionMode::Auto,
+        os_reduce_motion: false,
+        effects: crate::presentation::scene::EffectsConfig::default(),
+        pending_redraw_backlog: 0,
+        font_resizing: false,
+    };
+    // Float classification pins the first observed handle for each ui2 role.
+    let mut memory = PresentationMemory::new();
+    let mut scene = PresentationScene::build(&run.published_frames[0], &mut memory, params);
+    for previous in &run.published_frames[1..flush] {
+        PresentationScene::build_into(previous, &mut memory, params, &mut scene);
+    }
     Ok(crate::accessibility::tree(frame, &scene, None))
 }
 

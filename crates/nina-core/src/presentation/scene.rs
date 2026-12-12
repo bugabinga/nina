@@ -1423,6 +1423,68 @@ mod tests {
     }
 
     #[test]
+    fn spoken_changes_are_coalesced_across_surfaces_and_silent_while_busy() {
+        use crate::accessibility::{Announcements, Id, tree};
+        let mut core = active_core();
+        let mut events = vec![RedrawEvent::OptionSet {
+            name: "ext_messages".into(),
+            value: OptionValue::Bool(true),
+        }];
+        for (grid, win, zindex) in [(12, 112, 199), (13, 113, 198)] {
+            events.extend([
+                RedrawEvent::GridResize {
+                    grid,
+                    width: 12,
+                    height: 1,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid,
+                    win,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 0.0,
+                    anchor_col: 0.0,
+                    focusable: false,
+                    zindex,
+                    compindex: Some(1),
+                    screen_row: Some(0),
+                    screen_col: Some(0),
+                },
+            ]);
+        }
+        events.extend([
+            RedrawEvent::PopupmenuShow {
+                items: vec![PopupmenuItem {
+                    word: "open".into(),
+                    kind: "f".into(),
+                    menu: String::new(),
+                    info: String::new(),
+                }],
+                selected: 0,
+                row: 0,
+                col: 0,
+                grid: 1,
+            },
+            RedrawEvent::Flush,
+        ]);
+        core.step(CoreInput::RedrawBatch { events });
+        let mut frame = core.presented_frame().clone();
+        let scene =
+            PresentationScene::build(&frame, &mut PresentationMemory::new(), default_params());
+        let root = tree(&frame, &scene, None);
+        let mut changes = Announcements::default();
+        let speech = changes.update(&frame, &root, false);
+        assert_eq!(speech, ["Message", "Dialog", "Completion, 1 items"]);
+        assert_eq!(root.children.last().unwrap().active, Some(Id::Item(0)));
+        assert_eq!(changes.update(&frame, &root, false), Vec::<String>::new());
+        frame.busy = true;
+        let mut muted = Announcements::default();
+        assert_eq!(muted.update(&frame, &root, true), Vec::<String>::new());
+        frame.busy = false;
+        assert_eq!(muted.update(&frame, &root, true), ["Ready"]);
+    }
+
+    #[test]
     fn cmdheight_zero_vs_two_and_command_completion_stay_on_screen() {
         let mut core = active_core();
         core.step(CoreInput::RedrawBatch {

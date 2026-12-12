@@ -33,6 +33,7 @@ use crate::cell_painter::{
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
 pub struct NinaWorkspaceView {
     session: LiveSession,
+    announcements: nina_core::accessibility::Announcements,
     memory: PresentationMemory,
     glyph_cache: Rc<RefCell<GlyphCache>>,
     focus_handle: FocusHandle,
@@ -126,6 +127,7 @@ impl NinaWorkspaceView {
 
         let mut view = Self {
             session,
+            announcements: nina_core::accessibility::Announcements::default(),
             memory: PresentationMemory::new(),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
             focus_handle,
@@ -338,7 +340,25 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if !self.handle_sidebar_key(event, cx)
+        let ks = &event.keystroke;
+        if matches!(
+            self.session.lifecycle(),
+            SessionLifecycle::Disconnected { .. }
+        ) && ks.key == "r"
+            && ks.modifiers.control
+            && ks.modifiers.shift
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && !event.is_held
+        {
+            self.last_grid_size = (
+                self.session.config().columns.value,
+                self.session.config().lines.value,
+            );
+            self.session.send_user_action(UserAction::RequestRetry);
+            self.session.poll();
+            cx.notify();
+        } else if !self.handle_sidebar_key(event, cx)
             && let Some(keys) = translate_keystroke(event)
         {
             tracing::trace!(key_bytes = keys.len(), "forwarding key input");
@@ -804,12 +824,10 @@ impl Render for NinaWorkspaceView {
 
         let banner = match self.session.lifecycle() {
             SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
-            _ => frame.disconnected.as_ref().map(|info| {
-                format!(
-                    "DISCONNECTED ({}): read-only retained frame",
-                    info.session_id
-                )
-            }),
+            _ => frame
+                .disconnected
+                .as_ref()
+                .map(nina_core::accessibility::disconnect_banner),
         };
         let tree = self
             .scene
@@ -826,7 +844,29 @@ impl Render for NinaWorkspaceView {
 
         let mut workspace = div().id("workspace").role(gpui::Role::Application);
         if let Some(tree) = tree {
-            workspace = workspace.aria_label(tree.name).children(
+            let speech = self
+                .announcements
+                .update(
+                    &frame,
+                    &tree,
+                    matches!(
+                        self.session.lifecycle(),
+                        SessionLifecycle::Active | SessionLifecycle::QuitPending
+                    ),
+                )
+                .join(". ");
+            let live = div()
+                .absolute()
+                .id("announcements")
+                .role(gpui::Role::Status)
+                .aria_label(speech)
+                .a11y_synthetic_children(|builder| {
+                    builder
+                        .parent_node()
+                        .set_live(gpui::accesskit::Live::Polite);
+                    builder.parent_node().set_live_atomic();
+                });
+            workspace = workspace.child(live).aria_label(tree.name).children(
                 tree.children
                     .into_iter()
                     .map(|node| crate::accessibility::surface(node, tree.active)),

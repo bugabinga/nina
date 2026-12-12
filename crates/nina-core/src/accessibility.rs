@@ -154,6 +154,109 @@ fn label(l: &DisambiguatedLabel) -> String {
     name
 }
 
+/// Derives the visible and spoken recovery offer without exposing launch arguments.
+pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> String {
+    use crate::state::DisconnectCause;
+    let cause = match &info.cause {
+        DisconnectCause::ChildExited {
+            exit_code, signal, ..
+        } => format!(
+            "child exited (code {exit_code:?}, signal {signal:?}); Ctrl+Shift+R: new session"
+        ),
+        DisconnectCause::ServerStateUnknown { detail, .. } => {
+            format!("server state unknown: {detail}; Ctrl+Shift+R: reconnect")
+        }
+    };
+    format!("DISCONNECTED ({}): read-only; {cause}", info.session_id)
+}
+
+/// Tracks changes across presented frames, never pending redraw events.
+#[derive(Default)]
+pub struct Announcements {
+    surfaces: Vec<(Id, Role)>,
+    known: Vec<Id>,
+    busy: bool,
+    eligible: bool,
+    banner: Option<String>,
+    flush: Option<usize>,
+    vanished: Option<SidebarTarget>,
+}
+
+impl Announcements {
+    /// Returns at most one utterance per newly visible surface or newly known buffer.
+    /// Busy frames advance the baseline silently; cursor motion alone is always silent.
+    pub fn update(&mut self, frame: &PresentedFrame, root: &Node, eligible: bool) -> Vec<String> {
+        let mut messages = Vec::new();
+        let banner = root
+            .children
+            .iter()
+            .find(|n| n.id == Id::Banner)
+            .map(|n| n.name.clone());
+        if banner != self.banner
+            && let Some(message) = &banner
+        {
+            messages.push(message.clone());
+        }
+        self.banner = banner;
+        if eligible && !self.eligible {
+            messages.push("Editor ready".into());
+        }
+        self.eligible = eligible;
+        if self.flush != Some(frame.flush_index) {
+            self.flush = Some(frame.flush_index);
+            let vanished = frame
+                .sidebar_focus
+                .focused
+                .filter(|_| !matches!(root.active, Some(Id::Tabs | Id::Buffers)));
+            if vanished.is_some() && self.vanished != vanished {
+                messages.push("Focused item closed. Nothing activated.".into());
+            }
+            self.vanished = vanished;
+            let mut surfaces = Vec::new();
+            let mut known = Vec::new();
+            for node in &root.children {
+                if node.id == Id::Buffers {
+                    for buffer in &node.children {
+                        if let Some(modified) = buffer.modified {
+                            if !self.known.contains(&buffer.id) {
+                                messages.push(format!(
+                                    "{}: {}",
+                                    buffer.name,
+                                    if modified { "modified" } else { "unmodified" }
+                                ));
+                            }
+                            known.push(buffer.id);
+                        }
+                    }
+                }
+                if node.id == Id::Completion
+                    || matches!(node.id, Id::Window(_))
+                        && matches!(node.role, Role::Dialog | Role::Alert)
+                {
+                    let key = (node.id, node.role);
+                    if !self.surfaces.contains(&key) {
+                        messages.push(
+                            format!("{} {}", node.name, node.value.trim())
+                                .trim_end()
+                                .to_owned(),
+                        );
+                    }
+                    surfaces.push(key);
+                }
+            }
+            self.surfaces = surfaces;
+            self.known = known;
+        }
+        if frame.busy {
+            messages.clear();
+        } else if self.busy {
+            messages.push("Ready".into());
+        }
+        self.busy = frame.busy;
+        messages
+    }
+}
+
 /// Projects the exact frame used to build `scene`. Pass the painted session banner, if any.
 ///
 /// # Panics
@@ -238,7 +341,8 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
         }
         root.children.push(list);
     }
-    if let Some(msg) = banner {
+    let disconnected = frame.disconnected.as_ref().map(disconnect_banner);
+    if let Some(msg) = banner.or(disconnected.as_deref()) {
         root.children.push(Node::new(Id::Banner, Role::Alert, msg));
     }
     root.active = root
