@@ -356,15 +356,7 @@ pub fn verify_expectations(
                 let actual = path
                     .iter()
                     .try_fold(&root, |parent, &index| parent.children.get(index));
-                if actual != Some(expected.as_ref()) {
-                    return Err(FirstDivergence {
-                        step_index: None,
-                        flush_index: Some(*flush),
-                        subject: format!("accessibility node {path:?} ({:?})", expected.id),
-                        expected: format!("{expected:?}"),
-                        actual: format!("{actual:?}"),
-                    });
-                }
+                compare_node(*flush, &mut path.clone(), Some(expected), actual)?;
             }
             Expectation::CellEquals {
                 flush,
@@ -496,6 +488,76 @@ pub fn verify_expectations(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn compare_node(
+    flush: usize,
+    path: &mut Vec<usize>,
+    expected: Option<&crate::accessibility::Node>,
+    actual: Option<&crate::accessibility::Node>,
+) -> Result<(), FirstDivergence> {
+    let id = expected.or(actual).map(|node| node.id);
+    let mismatch = |field: &str, expected: String, actual: String| FirstDivergence {
+        step_index: None,
+        flush_index: Some(flush),
+        subject: format!("accessibility node {path:?} {id:?}: {field}"),
+        expected,
+        actual,
+    };
+    let (Some(left), Some(right)) = (expected, actual) else {
+        return Err(mismatch(
+            "presence",
+            expected.is_some().to_string(),
+            actual.is_some().to_string(),
+        ));
+    };
+    macro_rules! fields {
+        ($($field:ident),+) => {$(
+            if left.$field != right.$field {
+                return Err(mismatch(
+                    stringify!($field),
+                    format!("{:?}", left.$field),
+                    format!("{:?}", right.$field),
+                ));
+            }
+        )+};
+    }
+    fields!(
+        id,
+        role,
+        name,
+        selected,
+        modified,
+        count,
+        active,
+        omitted_cells
+    );
+    if left.value != right.value {
+        let offset = left
+            .value
+            .bytes()
+            .zip(right.value.bytes())
+            .position(|(a, b)| a != b)
+            .unwrap_or(left.value.len().min(right.value.len()));
+        return Err(mismatch(
+            &format!("text at byte {offset}"),
+            "matching text".into(),
+            "different text".into(),
+        ));
+    }
+    if left.styles != right.styles {
+        return Err(mismatch(
+            "styles",
+            "matching ranges".into(),
+            "different ranges".into(),
+        ));
+    }
+    for i in 0..left.children.len().max(right.children.len()) {
+        path.push(i);
+        compare_node(flush, path, left.children.get(i), right.children.get(i))?;
+        path.pop();
     }
     Ok(())
 }
@@ -1335,6 +1397,16 @@ mod tests {
         let err = verify_expectations(&run, &[check("wrong")]).unwrap_err();
         assert_eq!(err.flush_index, Some(1));
         assert!(err.subject.contains("Buffer(1)"));
+        let mut subtree = accessible_tree(&run, 1).unwrap();
+        subtree.children[1].children[1].id = Id::Buffer(999);
+        let wrong = Expectation::AccessibleNode {
+            flush: 1,
+            path: vec![],
+            expected: Box::new(subtree),
+        };
+        let err = verify_expectations(&run, &[wrong]).unwrap_err();
+        assert!(err.subject.contains("[1, 1]"));
+        assert_eq!(err.actual, "Buffer(2)");
         // Prompt rendered at flush 2 and accepted 'y' at step 4 BEFORE any metadata completion arrived!
         verify_expectations(
             &run,
