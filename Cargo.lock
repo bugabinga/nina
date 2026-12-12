@@ -3455,6 +3455,7 @@ dependencies = [
  "nina",
  "nina-core",
  "profiling",
+ "serde_json",
  "smol_str",
  "tikv-jemallocator",
  "tracing",

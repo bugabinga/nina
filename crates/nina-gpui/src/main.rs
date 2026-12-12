@@ -19,6 +19,7 @@ use nina::cli::{Command, parse_args, usage_text};
 use nina::logging::init_logging;
 use nina::session::{LiveSession, SpawnEnv};
 use nina_core::config::{default_user_config_path, resolve_launch_config};
+use nina_core::replay::Recorder;
 use nina_gpui::workspace_view::NinaWorkspaceView;
 
 fn main() -> ExitCode {
@@ -62,7 +63,7 @@ fn main() -> ExitCode {
         }
         Command::RunSession {
             overrides,
-            capture_path: _,
+            capture_path,
         } => {
             let env_map: BTreeMap<String, String> = std::env::vars().collect();
             let default_path = default_user_config_path(&env_map);
@@ -82,13 +83,23 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let recorder = capture_path.as_ref().map(|_| {
+                Recorder::new(
+                    resolved.launch_mode(),
+                    resolved.columns.value,
+                    resolved.lines.value,
+                    "live-gpui",
+                    "nina-gpui --capture",
+                )
+            });
             tracing::info!(
                 version = nina_core::VERSION,
                 columns = resolved.columns.value,
                 lines = resolved.lines.value,
+                capture_enabled = capture_path.is_some(),
                 "starting nina-gpui"
             );
-            let session = LiveSession::start(resolved, SpawnEnv::default(), None);
+            let session = LiveSession::start(resolved, SpawnEnv::default(), recorder);
 
             gpui_platform::application()
                 .with_quit_mode(QuitMode::LastWindowClosed)
@@ -105,7 +116,9 @@ fn main() -> ExitCode {
                             ..Default::default()
                         },
                         move |window, cx| {
-                            cx.new(move |cx| NinaWorkspaceView::new(session, window, cx))
+                            cx.new(move |cx| {
+                                NinaWorkspaceView::new(session, capture_path, window, cx)
+                            })
                         },
                     );
                     cx.spawn(async move |cx| {

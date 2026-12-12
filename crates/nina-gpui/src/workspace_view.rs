@@ -2,8 +2,10 @@
 //! [`nina_core::presentation::scene::PresentationScene`].
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
@@ -20,7 +22,7 @@ use nina_core::presentation::sidebar::{
     TITLE_BAND_HEIGHT_PX,
 };
 use nina_core::protocol::{CursorShape, OptionValue};
-use nina_core::state::{PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
+use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
 use crate::cell_painter::{
     DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, make_font, measure_cell_metrics,
@@ -42,14 +44,33 @@ pub struct NinaWorkspaceView {
     last_grid_size: (u16, u16),
     font_changed_this_frame: bool,
     scene: Rc<RefCell<Option<PresentationScene>>>,
+    recheck_timer_armed: bool,
+    wheel: WheelAccumulator,
+    capture_path: Option<PathBuf>,
 }
 
 impl NinaWorkspaceView {
     /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session with event-driven
-    /// RPC wakeup (zero polling timers).
-    pub fn new(mut session: LiveSession, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    /// RPC wakeup (zero polling timers) and a deadline-driven wakeup for deferred `ui2` probes.
+    ///
+    /// `capture_path` records an opt-in development capture that is written once the session
+    /// ends. Native window close requests are intercepted and routed through
+    /// [`UserAction::RequestClose`], so an owned Nvim can refuse to quit on unsaved edits.
+    pub fn new(
+        mut session: LiveSession,
+        capture_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        // Closing the window must go through the session: an owned Nvim with unsaved edits gets
+        // its chance to refuse (`E37`) instead of being killed by `Drop` after 200 ms.
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            view.update(cx, NinaWorkspaceView::handle_window_close)
+                .unwrap_or(true)
+        });
         let initial_size = (session.config().columns.value, session.config().lines.value);
         tracing::info!(
             columns = initial_size.0,
@@ -70,6 +91,8 @@ impl NinaWorkspaceView {
                     if view.session.poll() > 0 {
                         cx.notify();
                     }
+                    // A deferred `ui2` probe has its own deadline; RPC silence must not park it.
+                    view.arm_recheck_wakeup(cx);
                     if matches!(
                         view.session.lifecycle(),
                         SessionLifecycle::ExitedCleanly | SessionLifecycle::Detached
@@ -78,6 +101,7 @@ impl NinaWorkspaceView {
                             lifecycle = ?view.session.lifecycle().kind(),
                             "closing GPUI app after clean session end"
                         );
+                        view.finish_capture();
                         cx.quit();
                     }
                 });
@@ -88,7 +112,7 @@ impl NinaWorkspaceView {
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             session,
             memory: PresentationMemory::new(),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
@@ -102,7 +126,114 @@ impl NinaWorkspaceView {
             last_grid_size: initial_size,
             font_changed_this_frame: false,
             scene: Rc::new(RefCell::new(None)),
+            recheck_timer_armed: false,
+            wheel: WheelAccumulator::default(),
+            capture_path,
+        };
+        view.arm_recheck_wakeup(cx);
+        view
+    }
+
+    /// Intercepts the native close request so the session decides, not `Drop`.
+    ///
+    /// Returns `false` to keep the window open: while the session accepts input, closing is
+    /// [`UserAction::RequestClose`], which lets an owned Nvim refuse with `E37` on unsaved
+    /// edits, and the waker loop quits the app once the session actually ends. A session that
+    /// no longer accepts input has nothing left to protect, so the window may close.
+    fn handle_window_close(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        if !self.session.lifecycle().accepts_input() {
+            return true;
         }
+        tracing::info!(
+            lifecycle = ?self.session.lifecycle().kind(),
+            "window close requested; asking the session to quit"
+        );
+        self.session.send_user_action(UserAction::RequestClose);
+        self.session.poll();
+        cx.notify();
+        false
+    }
+
+    /// Arms a one-shot timer for the next deferred `ui2` eligibility recheck.
+    ///
+    /// The waker only fires on RPC traffic; a probe deferred during startup needs a wakeup even
+    /// when Nvim goes idle, otherwise eligibility stays pending until unrelated input arrives.
+    fn arm_recheck_wakeup(&mut self, cx: &mut Context<'_, Self>) {
+        if self.recheck_timer_armed {
+            return;
+        }
+        let Some(deadline) = self.session.next_recheck_deadline() else {
+            return;
+        };
+        self.recheck_timer_armed = true;
+        let delay = deadline.saturating_duration_since(Instant::now());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                view.recheck_timer_armed = false;
+                if view.session.poll() > 0 {
+                    cx.notify();
+                }
+                view.arm_recheck_wakeup(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Writes the opt-in development capture once the session has ended.
+    fn finish_capture(&mut self) {
+        let Some(path) = self.capture_path.take() else {
+            return;
+        };
+        let written = self.session.take_capture().map(|capture| {
+            serde_json::to_string_pretty(&capture)
+                .map_err(|err| err.to_string())
+                .and_then(|json| std::fs::write(&path, json).map_err(|err| err.to_string()))
+        });
+        match written {
+            Some(Ok(())) => {
+                tracing::info!(path = %path.display(), "wrote session capture");
+            }
+            Some(Err(err)) => tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "failed to write session capture"
+            ),
+            None => tracing::warn!(
+                path = %path.display(),
+                "session ended without a recorder; no capture written"
+            ),
+        }
+    }
+
+    /// Forwards a button event to the grid cell the presenter resolved.
+    ///
+    /// ui2 leaves float and command-surface placement to the UI, so only the scene knows where
+    /// those surfaces are. The resolved grid-local cell goes to the core as-is instead of being
+    /// round-tripped through screen coordinates, where it would resolve to a different window.
+    fn send_pointer_event(
+        &mut self,
+        button: &str,
+        action: &str,
+        modifiers: gpui::Modifiers,
+        target: &HitTarget,
+    ) {
+        tracing::debug!(
+            grid = target.grid,
+            row = target.row,
+            col = target.col,
+            button,
+            action,
+            "gpui editor cell event"
+        );
+        self.session.send_user_action(UserAction::PointerCellClick {
+            button: button.to_string(),
+            action: action.to_string(),
+            modifier: format_modifiers(modifiers),
+            grid: target.grid,
+            row: target.row,
+            col: target.col,
+        });
     }
 
     /// Key chord that enters/leaves sidebar keyboard focus. Nina-owned chrome, so it is never
@@ -203,7 +334,7 @@ impl NinaWorkspaceView {
         let Some(target) = frame.sidebar_focus.focused else {
             return;
         };
-        let (height, scroll) = {
+        let (content_height, viewport_height, scroll) = {
             let guard = self.scene.borrow();
             let Some(scene) = guard.as_ref() else {
                 return;
@@ -212,9 +343,16 @@ impl NinaWorkspaceView {
             let Some(index) = sidebar.index_of(&target) else {
                 return;
             };
-            (sidebar.viewport_height_px, sidebar.scroll_to_reveal(index))
+            (
+                sidebar.content_height_px,
+                sidebar.viewport_height_px,
+                sidebar.scroll_to_reveal(index),
+            )
         };
-        self.sidebar_scroll_px = scroll.clamp(0.0, height.max(0.0));
+        // Clamp to the scrollable range, not to the viewport: with more than two viewports of
+        // content, revealing the last items needs an offset larger than one viewport.
+        self.sidebar_scroll_px =
+            scroll.clamp(0.0, max_sidebar_scroll(content_height, viewport_height));
     }
 
     fn handle_mouse_down(
@@ -258,54 +396,82 @@ impl NinaWorkspaceView {
                     MouseButton::Middle => "middle",
                     MouseButton::Navigate(_) => return,
                 };
-                tracing::debug!(
-                    flush = target.flush_index,
-                    grid = target.grid,
-                    row = target.row,
-                    col = target.col,
-                    button,
-                    "gpui editor cell clicked"
-                );
-                self.session.send_user_action(UserAction::PointerClick {
-                    button: button.to_string(),
-                    action: "press".to_string(),
-                    modifier: format_modifiers(event.modifiers),
-                    screen_col: target.col,
-                    screen_row: target.row,
-                });
+                self.send_pointer_event(button, "press", event.modifiers, &target);
             }
         }
         self.session.poll();
         cx.notify();
     }
 
+    /// Handles wheel and trackpad scrolling over the sidebar (Nina-owned offset) or the editor
+    /// (forwarded to Nvim, which owns scroll position; pixel-level presentation is unchanged).
     fn handle_scroll_wheel(
         &mut self,
         event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let scroll_update = {
+        let frame = self.session.presented_frame_arc();
+        let outcome = {
             let guard = self.scene.borrow();
             let Some(scene) = guard.as_ref() else {
                 return;
             };
-            let dy = match event.delta {
-                ScrollDelta::Pixels(p) => -f32::from(p.y),
-                ScrollDelta::Lines(l) => -l.y * scene.metrics.line_height,
-            };
-            if f32::from(event.position.x) < scene.sidebar.width_px {
-                let max_scroll =
-                    (scene.sidebar.content_height_px - scene.sidebar.viewport_height_px).max(0.0);
-                Some((self.sidebar_scroll_px + dy).clamp(0.0, max_scroll))
+            let x = f32::from(event.position.x);
+            let y = f32::from(event.position.y);
+            if x < scene.sidebar.width_px {
+                let dy = match event.delta {
+                    ScrollDelta::Pixels(p) => -f32::from(p.y),
+                    ScrollDelta::Lines(l) => -l.y * scene.metrics.line_height,
+                };
+                let max_scroll = max_sidebar_scroll(
+                    scene.sidebar.content_height_px,
+                    scene.sidebar.viewport_height_px,
+                );
+                ScrollOutcome::Sidebar((self.sidebar_scroll_px + dy).clamp(0.0, max_scroll))
             } else {
-                None
+                // GPUI reports negative deltas for down and right (X11 `Down => -SCROLL_LINES`,
+                // Wayland `vertical_modifier = -1.0`), so negating yields clicks toward the end.
+                let Some(SceneHit::EditorCell(target)) = scene.hit_test_px(&frame, x, y) else {
+                    tracing::trace!(x, y, "wheel event outside the editor grid; ignored");
+                    return;
+                };
+                let (dx, dy) = match event.delta {
+                    ScrollDelta::Pixels(p) => (
+                        -f32::from(p.x) / scene.metrics.cell_width,
+                        -f32::from(p.y) / scene.metrics.line_height,
+                    ),
+                    ScrollDelta::Lines(l) => (-l.x, -l.y),
+                };
+                ScrollOutcome::Editor {
+                    target,
+                    actions: self.wheel.push(dx, dy),
+                }
             }
         };
-        if let Some(next_scroll) = scroll_update {
-            self.sidebar_scroll_px = next_scroll;
-            tracing::trace!(sidebar_scroll_px = next_scroll, "scrolled sidebar");
-            cx.notify();
+        match outcome {
+            ScrollOutcome::Sidebar(next_scroll) => {
+                self.sidebar_scroll_px = next_scroll;
+                tracing::trace!(sidebar_scroll_px = next_scroll, "scrolled sidebar");
+                cx.notify();
+            }
+            ScrollOutcome::Editor { target, actions } => {
+                if actions.is_empty() {
+                    return;
+                }
+                tracing::trace!(
+                    grid = target.grid,
+                    row = target.row,
+                    col = target.col,
+                    clicks = actions.len(),
+                    "forwarding wheel input"
+                );
+                for action in actions {
+                    self.send_pointer_event("wheel", action, event.modifiers, &target);
+                }
+                self.session.poll();
+                cx.notify();
+            }
         }
     }
 
@@ -552,21 +718,8 @@ fn paint_scene(
             rgb_to_hsla(fl.background, panel_alpha),
         ));
         if let Some(grid) = frame.grids.get(&fl.grid) {
-            let inset_rect = match fl.role {
-                FloatRole::Dialog | FloatRole::Message | FloatRole::Pager => Rect::new(
-                    fl.rect.x + 12.0,
-                    fl.rect.y + 10.0,
-                    (fl.rect.width - 24.0).max(scene.metrics.cell_width),
-                    (fl.rect.height - 20.0).max(scene.metrics.line_height),
-                ),
-                FloatRole::Command if scene.command_area.cmdheight == 0 => Rect::new(
-                    fl.rect.x + 12.0,
-                    fl.rect.y + 7.0,
-                    (fl.rect.width - 24.0).max(scene.metrics.cell_width),
-                    (fl.rect.height - 14.0).max(scene.metrics.line_height),
-                ),
-                FloatRole::Command | FloatRole::PluginFloat | FloatRole::UnknownFloat => fl.rect,
-            };
+            // One shared content rectangle: painting, cursor placement and hit-testing agree.
+            let inset_rect = fl.content_rect(scene.command_area.cmdheight, scene.metrics);
             paint_grid(
                 window,
                 glyph_cache,
@@ -1058,4 +1211,104 @@ fn format_modifiers(m: gpui::Modifiers) -> String {
         out.push('S');
     }
     out
+}
+
+/// Which surface a wheel event belongs to, decided inside the scene borrow and applied after.
+enum ScrollOutcome {
+    /// New sidebar scroll offset in pixels.
+    Sidebar(f32),
+    /// Wheel actions to forward to the editor cell under the pointer.
+    Editor {
+        target: HitTarget,
+        actions: Vec<&'static str>,
+    },
+}
+
+/// Largest sidebar scroll offset that still shows content; anything past it is blank space.
+fn max_sidebar_scroll(content_height_px: f32, viewport_height_px: f32) -> f32 {
+    (content_height_px - viewport_height_px).max(0.0)
+}
+
+/// Upper bound of wheel actions emitted per axis for one scroll event, so a stalled event loop
+/// cannot turn into an unbounded burst of `nvim_input_mouse` calls.
+const MAX_WHEEL_ACTIONS_PER_AXIS: usize = 16;
+
+/// Folds continuous scroll deltas, measured in wheel clicks (positive = down or right), into
+/// whole Nvim wheel actions while keeping the fractional remainder, so slow trackpad scrolling
+/// still accumulates to a click instead of being rounded away event by event.
+#[derive(Debug, Default)]
+struct WheelAccumulator {
+    horizontal_rest: f32,
+    vertical_rest: f32,
+}
+
+impl WheelAccumulator {
+    /// Returns the wheel actions (`"up"`, `"down"`, `"left"`, `"right"`) for one delta,
+    /// vertical first. Non-finite input is ignored and leaves the remainders untouched.
+    fn push(&mut self, horizontal_clicks: f32, vertical_clicks: f32) -> Vec<&'static str> {
+        if !horizontal_clicks.is_finite() || !vertical_clicks.is_finite() {
+            return Vec::new();
+        }
+        self.vertical_rest += vertical_clicks;
+        self.horizontal_rest += horizontal_clicks;
+        let mut actions = Vec::new();
+        for (rest, toward_start, toward_end) in [
+            (&mut self.vertical_rest, "up", "down"),
+            (&mut self.horizontal_rest, "left", "right"),
+        ] {
+            let whole = rest.trunc();
+            *rest -= whole;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "absolute value, bounded to at most MAX_WHEEL_ACTIONS_PER_AXIS"
+            )]
+            let count = (whole.abs() as usize).min(MAX_WHEEL_ACTIONS_PER_AXIS);
+            let action = if whole < 0.0 {
+                toward_start
+            } else {
+                toward_end
+            };
+            actions.extend(std::iter::repeat_n(action, count));
+        }
+        actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_accumulator_keeps_fractions_and_respects_direction() {
+        let mut wheel = WheelAccumulator::default();
+        // Two half clicks down add up to one wheel-down action, not two rounded-away events.
+        assert_eq!(wheel.push(0.0, 0.5), Vec::<&str>::new());
+        assert_eq!(wheel.push(0.0, 0.5), vec!["down"]);
+        assert_eq!(wheel.push(0.0, -3.0), vec!["up", "up", "up"]);
+        // Horizontal input maps to left/right independently of the vertical remainder.
+        assert_eq!(wheel.push(-2.0, 0.25), vec!["left", "left"]);
+        assert_eq!(wheel.push(f32::NAN, 1.0), Vec::<&str>::new());
+        assert_eq!(wheel.push(0.0, 0.75), vec!["down"]);
+    }
+
+    #[test]
+    fn wheel_accumulator_caps_one_event() {
+        let mut wheel = WheelAccumulator::default();
+        assert_eq!(wheel.push(0.0, 1000.0).len(), MAX_WHEEL_ACTIONS_PER_AXIS);
+        assert_eq!(
+            wheel.push(0.0, 0.0),
+            Vec::<&str>::new(),
+            "the excess of a capped event must not leak into later events"
+        );
+    }
+
+    #[test]
+    fn sidebar_reveal_clamps_to_content_not_viewport() {
+        // Three viewports of content: revealing the last item needs two viewports of offset,
+        // which a clamp against the viewport height would cut off.
+        assert_eq!(max_sidebar_scroll(300.0, 100.0), 200.0);
+        assert_eq!(max_sidebar_scroll(50.0, 100.0), 0.0);
+        assert_eq!(max_sidebar_scroll(f32::NAN, 100.0), 0.0);
+    }
 }
