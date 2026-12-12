@@ -1,6 +1,7 @@
 //! Platform-independent accessibility projection of published workspace scenes.
 
-use crate::presentation::scene::{FloatRole, PresentationScene};
+use crate::presentation::scene::{FloatRole, PresentationScene, Rect};
+use crate::presentation::sidebar::Rgb;
 use crate::presentation::sidebar::{DisambiguatedLabel, SidebarTarget};
 use crate::state::PresentedFrame;
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,8 @@ pub struct Style {
     pub bytes: std::ops::Range<usize>,
     /// Highlight ID resolved against the same published frame.
     pub highlight: u64,
+    /// Resolved text attributes with reverse already applied.
+    pub attributes: crate::protocol::HlAttr,
 }
 
 /// One accessible object. Unknown metadata stays absent.
@@ -77,6 +80,9 @@ pub struct Node {
     pub value: String,
     /// Highlight ranges in value order.
     pub styles: Vec<Style>,
+    /// Count of grid cells clipped by presentation geometry.
+    #[serde(default)]
+    pub omitted_cells: u64,
     /// Selection state for selectable entries.
     pub selected: Option<bool>,
     /// Verified buffer modification state.
@@ -97,6 +103,7 @@ impl Node {
             name: name.into(),
             value: String::new(),
             styles: Vec::new(),
+            omitted_cells: 0,
             selected: None,
             modified: None,
             count: None,
@@ -105,16 +112,34 @@ impl Node {
         }
     }
 
-    fn grid(&mut self, frame: &PresentedFrame, grid: u64, win: i64) {
+    fn grid(
+        &mut self,
+        frame: &PresentedFrame,
+        scene: &PresentationScene,
+        grid: u64,
+        win: i64,
+        clip: GridClip,
+    ) {
         let Some(cells) = frame.grids.get(&grid) else {
             return;
         };
         self.count = frame.viewports.get(&grid).and_then(|v| v.line_count);
-        for row in 0..cells.height {
+        let cols = visible_cells(clip.rect.width, scene.metrics.cell_width)
+            .min(cells.width.saturating_sub(clip.start));
+        let rows = visible_cells(clip.rect.height, scene.metrics.line_height).min(cells.height);
+        self.omitted_cells =
+            u64::from(cells.width) * u64::from(cells.height) - u64::from(cols) * u64::from(rows);
+        for row in 0..rows {
             if row != 0 {
                 self.value.push('\n');
             }
-            for cell in cells.row_slice(row).unwrap_or_default() {
+            for cell in cells
+                .row_slice(row)
+                .unwrap_or_default()
+                .iter()
+                .skip(clip.start as usize)
+                .take(cols as usize)
+            {
                 if cell.text.is_empty() {
                     continue;
                 }
@@ -126,7 +151,16 @@ impl Node {
                 {
                     last.bytes.end = self.value.len();
                 } else {
+                    let mut attributes =
+                        frame.hl_attrs.get(&cell.hl_id).cloned().unwrap_or_default();
+                    attributes.foreground.get_or_insert(scene.default_fg.0);
+                    attributes.background.get_or_insert(clip.background.0);
+                    if attributes.reverse {
+                        std::mem::swap(&mut attributes.foreground, &mut attributes.background);
+                        attributes.reverse = false;
+                    }
                     self.styles.push(Style {
+                        attributes,
                         bytes: start..self.value.len(),
                         highlight: cell.hl_id,
                     });
@@ -146,6 +180,22 @@ impl Node {
             ));
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct GridClip {
+    rect: Rect,
+    start: u32,
+    background: Rgb,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "nonnegative layout extents rounded up to include partially painted cells"
+)]
+fn visible_cells(extent: f32, step: f32) -> u32 {
+    (extent / step).ceil() as u32
 }
 
 fn label(l: &DisambiguatedLabel) -> String {
@@ -299,7 +349,17 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             .and_then(|_| scene.sidebar.buffers.iter().find(|b| b.active))
             .map_or("", |b| b.label.full_name.as_str());
         let mut split = Node::new(Id::Window(w.win), Role::MultilineText, name);
-        split.grid(frame, w.grid, w.win);
+        split.grid(
+            frame,
+            scene,
+            w.grid,
+            w.win,
+            GridClip {
+                rect: w.rect,
+                start: 0,
+                background: scene.default_bg,
+            },
+        );
         root.children.push(split);
     }
     for f in &scene.floats {
@@ -311,7 +371,17 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             FloatRole::PluginFloat | FloatRole::UnknownFloat => (Role::MultilineText, ""),
         };
         let mut node = Node::new(Id::Window(f.win), role, name);
-        node.grid(frame, f.grid, f.win);
+        node.grid(
+            frame,
+            scene,
+            f.grid,
+            f.win,
+            GridClip {
+                rect: f.content_rect(scene.command_area.cmdheight, scene.metrics),
+                start: f.scroll_col_start,
+                background: f.background,
+            },
+        );
         root.children.push(node);
     }
     if let (Some(menu), Some(layout)) = (&frame.popupmenu, &scene.popupmenu) {

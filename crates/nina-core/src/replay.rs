@@ -1327,6 +1327,7 @@ mod tests {
                 count: None,
                 value: String::new(),
                 styles: vec![],
+                omitted_cells: 0,
                 children: vec![],
             }),
         };

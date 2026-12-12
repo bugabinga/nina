@@ -17,6 +17,47 @@ fn role(role: Role) -> accesskit::Role {
     }
 }
 
+fn color(rgb: u32) -> accesskit::Color {
+    let [_, red, green, blue] = rgb.to_be_bytes();
+    accesskit::Color {
+        red,
+        green,
+        blue,
+        alpha: 255,
+    }
+}
+
+// AccessKit stores styling per node. Never misrepresent a mixed grid as uniformly styled.
+fn apply_uniform_style(parent: &mut accesskit::Node, styles: &[nina_core::accessibility::Style]) {
+    let Some(first) = styles.first() else { return };
+    let attrs = &first.attributes;
+    if styles.iter().any(|s| s.attributes != *attrs) {
+        return;
+    }
+    if let Some(fg) = attrs.foreground {
+        parent.set_foreground_color(color(fg));
+    }
+    if let Some(bg) = attrs.background {
+        parent.set_background_color(color(bg));
+    }
+    if attrs.italic {
+        parent.set_italic();
+    }
+    if attrs.bold {
+        parent.set_font_weight(700.0);
+    }
+    let decoration = accesskit::TextDecoration {
+        style: accesskit::TextDecorationStyle::Solid,
+        color: color(attrs.special.or(attrs.foreground).unwrap_or_default()),
+    };
+    if attrs.underline || attrs.undercurl {
+        parent.set_underline(decoration);
+    }
+    if attrs.strikethrough {
+        parent.set_strikethrough(decoration);
+    }
+}
+
 pub(crate) fn surface(node: Node, active: Option<Id>) -> impl IntoElement {
     let mut surface = div()
         .absolute()
@@ -33,6 +74,10 @@ pub(crate) fn surface(node: Node, active: Option<Id>) -> impl IntoElement {
             Role::MultilineText | Role::Dialog | Role::Log | Role::Alert
         ) {
             parent.set_read_only();
+            apply_uniform_style(parent, &node.styles);
+            if node.omitted_cells > 0 {
+                parent.set_description(format!("{} cells omitted", node.omitted_cells));
+            }
             if !node.value.is_empty() {
                 parent.set_value(node.value);
             }
