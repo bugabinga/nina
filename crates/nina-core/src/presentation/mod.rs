@@ -7,3 +7,6 @@
 
 pub mod scene;
 pub mod sidebar;
+pub mod typography;
+
+pub use typography::{ChromeRole, TypeScale};

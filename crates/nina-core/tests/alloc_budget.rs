@@ -123,6 +123,7 @@ fn steady_state_scene_and_single_line_flush_stay_within_mechanical_sympathy_budg
         viewport_width_px: 1920.0,
         viewport_height_px: 1080.0,
         metrics: CellMetrics::default(),
+        font_size_px: nina_core::font::DEFAULT_FONT_SIZE_PX,
         sidebar_scroll_px: 0.0,
         motion_mode: MotionMode::Auto,
         os_reduce_motion: false,
