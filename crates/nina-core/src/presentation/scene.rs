@@ -13,7 +13,7 @@ use bumpalo::collections::Vec as BumpVec;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::presentation::sidebar::{Rgb, SIDEBAR_WIDTH_PX, SidebarLayout, SidebarTarget};
+use crate::presentation::sidebar::{Rgb, SidebarLayout, SidebarTarget};
 use crate::protocol::{CursorShape, OptionValue};
 use crate::state::{CursorPosition, GridPlacement, HitTarget, PresentedFrame};
 
@@ -654,7 +654,8 @@ impl PresentationScene {
             params.viewport_height_px,
         );
         let sidebar = resolve_cached_sidebar(frame, memory, params);
-        let editor_x = SIDEBAR_WIDTH_PX.min(params.viewport_width_px);
+        // The sidebar widens with the editor font, so the editor starts at its resolved edge.
+        let editor_x = sidebar.width_px.min(params.viewport_width_px);
         let editor_width = (params.viewport_width_px - editor_x).max(0.0);
 
         let cmdheight = extract_cmdheight(frame);
@@ -1674,6 +1675,37 @@ mod tests {
                 } if button == "left" && action == "press"
             )),
             "{resolved:?}"
+        );
+    }
+
+    #[test]
+    fn editor_starts_at_the_scaled_sidebar_edge_and_uses_the_remaining_width() {
+        let core = active_core();
+        let mut large = default_params();
+        large.font_size_px = 30.0;
+        let mut memory = PresentationMemory::new();
+        let scene = PresentationScene::build(core.presented_frame(), &mut memory, large);
+        assert!(
+            (scene.sidebar.width_px - 520.0).abs() < f32::EPSILON,
+            "twice the font doubles the sidebar: {}",
+            scene.sidebar.width_px
+        );
+        assert!(
+            (scene.editor_rect.x - scene.sidebar.width_px).abs() < f32::EPSILON,
+            "editor must start at the scaled sidebar edge: x={} sidebar={}",
+            scene.editor_rect.x,
+            scene.sidebar.width_px
+        );
+        assert!(
+            (scene.editor_rect.width - 680.0).abs() < f32::EPSILON,
+            "editor keeps the remaining width: {}",
+            scene.editor_rect.width
+        );
+        assert!(
+            scene
+                .windows
+                .iter()
+                .all(|w| w.rect.x >= scene.editor_rect.x)
         );
     }
 
