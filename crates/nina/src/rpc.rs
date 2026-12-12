@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -16,6 +18,7 @@ use nina_core::protocol::{
 };
 use thiserror::Error;
 
+use crate::io_batch::BatchedWriter;
 use crate::msgpack::{Value, decode, encode};
 
 /// Typed error returned by [`RpcClient`] operations.
@@ -80,9 +83,9 @@ type SyncWaiter = mpsc::Sender<Result<Value, RpcError>>;
 /// Optional callback invoked by the RPC reader thread whenever an inbound event is queued.
 pub type RpcWaker = Arc<dyn Fn() + Send + Sync>;
 
-/// Thread-safe asynchronous MsgPack-RPC client.
+/// Thread-safe asynchronous MsgPack-RPC client backed by [`BatchedWriter`].
 pub struct RpcClient {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: Arc<Mutex<BatchedWriter>>,
     next_msgid: AtomicU64,
     sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>>,
     waker: Arc<Mutex<Option<RpcWaker>>>,
@@ -91,13 +94,30 @@ pub struct RpcClient {
 }
 
 impl RpcClient {
-    /// Starts an [`RpcClient`] over the given readable and writable byte streams.
+    /// Starts an [`RpcClient`] over a generic readable and writable byte stream.
     pub fn start<R, W>(reader: R, writer: W) -> Self
     where
         R: Read + Send + 'static,
         W: Write + Send + 'static,
     {
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(writer)));
+        Self::start_with_batched(reader, BatchedWriter::from_write(writer))
+    }
+
+    /// Starts an [`RpcClient`] using a Linux `io_uring`-backed [`BatchedWriter`] over `fd`
+    /// (falling back cleanly to standard writes if `io_uring` is unavailable).
+    #[cfg(target_os = "linux")]
+    pub fn start_fd<R>(reader: R, fd: OwnedFd) -> Self
+    where
+        R: Read + Send + 'static,
+    {
+        Self::start_with_batched(reader, BatchedWriter::from_fd(fd))
+    }
+
+    fn start_with_batched<R>(reader: R, batched: BatchedWriter) -> Self
+    where
+        R: Read + Send + 'static,
+    {
+        let writer: Arc<Mutex<BatchedWriter>> = Arc::new(Mutex::new(batched));
         let sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let waker: Arc<Mutex<Option<RpcWaker>>> = Arc::new(Mutex::new(None));
@@ -107,7 +127,7 @@ impl RpcClient {
         let waiters_for_reader = Arc::clone(&sync_waiters);
         let waker_for_reader = Arc::clone(&waker);
         let reader_thread = thread::spawn(move || {
-            let mut buf_reader = BufReader::new(reader);
+            let mut buf_reader = BufReader::with_capacity(16 * 1024, reader);
             loop {
                 match decode(&mut buf_reader) {
                     Ok(frame) => {
@@ -150,6 +170,13 @@ impl RpcClient {
             events_rx,
             _reader_thread: reader_thread,
         }
+    }
+
+    /// Returns the active outbound I/O writer backend (`"io_uring"` or `"std-write"`).
+    pub fn writer_backend_name(&self) -> &'static str {
+        self.writer
+            .lock()
+            .map_or("unknown", |guard| guard.backend_name())
     }
 
     /// Registers a callback invoked immediately whenever an inbound [`RpcEvent`] is queued.
@@ -260,14 +287,39 @@ impl RpcClient {
         self.events_rx.recv_timeout(timeout).ok()
     }
 
+    /// Encodes and flushes a bounded batch of outbound RPC frames in one single batched write
+    /// using the reusable staging buffer (zero per-message heap `Vec` allocations).
+    ///
+    /// # Errors
+    /// Returns [`RpcError::SendFailed`] if the batched flush fails.
+    pub fn write_batch(&self, messages: &[Value]) -> Result<(), RpcError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| RpcError::LockPoisoned("writer"))?;
+        for msg in messages {
+            guard.stage(|buf| encode(msg, buf));
+        }
+        guard.flush().map_err(|err| RpcError::SendFailed {
+            method: "batch".to_string(),
+            detail: err.to_string(),
+        })
+    }
+
+    /// Allocates a unique RPC message ID for use in batched async requests.
+    pub fn alloc_msgid(&self) -> u64 {
+        self.next_msgid.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn write_value(&self, value: &Value) -> io::Result<()> {
-        let mut bytes = Vec::with_capacity(64);
-        encode(value, &mut bytes);
         let mut guard = self
             .writer
             .lock()
             .map_err(|_| io::Error::other("rpc writer lock poisoned"))?;
-        guard.write_all(&bytes)?;
+        guard.stage(|buf| encode(value, buf));
         guard.flush()
     }
 }
@@ -282,7 +334,7 @@ fn notify_waker(waker: &Arc<Mutex<Option<RpcWaker>>>) {
 
 fn dispatch_frame(
     frame: &Value,
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: &Arc<Mutex<BatchedWriter>>,
     sync_waiters: &Arc<Mutex<HashMap<u64, SyncWaiter>>>,
     events_tx: &mpsc::Sender<RpcEvent>,
 ) -> bool {
@@ -343,10 +395,8 @@ fn dispatch_frame(
                     Value::Str("nina does not accept server-initiated RPC requests".into()),
                     Value::Nil,
                 ]);
-                let mut bytes = Vec::new();
-                encode(&reply, &mut bytes);
                 if let Ok(mut guard) = writer.lock() {
-                    let _ = guard.write_all(&bytes);
+                    guard.stage(|buf| encode(&reply, buf));
                     let _ = guard.flush();
                 }
             }

@@ -116,10 +116,9 @@ fn steady_state_scene_and_single_line_flush_stay_within_mechanical_sympathy_budg
         ],
     });
 
-    // 1. Steady-state PresentationScene::build with 14 tabs & 60 buffers (warm cache + bump arena)
-    // previously allocated ~6,531 times per frame. With sidebar epoch cache + bump arena it must
-    // stay under 16 allocations!
-    let frame = core.presented_frame().clone();
+    // 1. Steady-state PresentationScene::build_into with 14 tabs & 60 buffers (warm cache +
+    // bump arena + reusable scene buffers) must perform ZERO heap allocations!
+    let frame = core.presented_frame_arc();
     let params = SceneParams {
         viewport_width_px: 1920.0,
         viewport_height_px: 1080.0,
@@ -132,25 +131,27 @@ fn steady_state_scene_and_single_line_flush_stay_within_mechanical_sympathy_budg
         font_resizing: false,
     };
     let mut memory = PresentationMemory::new();
-    let _warm = PresentationScene::build(&frame, &mut memory, params);
+    let mut scene = PresentationScene::build(&frame, &mut memory, params);
 
-    let (_scene, steady_allocs) =
-        count_allocs(|| PresentationScene::build(&frame, &mut memory, params));
-    assert!(
-        steady_allocs <= 16,
-        "steady-state PresentationScene::build allocated {steady_allocs} times (expected <= 16)"
+    let ((), steady_allocs) = count_allocs(|| {
+        PresentationScene::build_into(&frame, &mut memory, params, &mut scene);
+    });
+    assert_eq!(
+        steady_allocs, 0,
+        "steady-state build_into must perform 0 heap allocations, got {steady_allocs}"
     );
+    drop(frame);
 
-    // 2. Single-line edit + Flush on a 200x60 split previously allocated ~23,751 times.
-    // With flat Grid + inline SmolStr + Arc CoW it must stay well under 250 allocations!
-    let edit_batch = CoreInput::RedrawBatch {
+    // 2. Warm the double-buffered grid pool with one flush, then verify steady-state
+    // single-line edit + Flush on a 200x60 split stays under 24 allocations (down from 23,751!).
+    let make_edit = |ch: &str| CoreInput::RedrawBatch {
         events: vec![
             RedrawEvent::GridLine {
                 grid: 4,
                 row: 0,
                 col_start: 0,
                 cells: vec![GridLineCell {
-                    text: "X".into(),
+                    text: ch.into(),
                     hl_id: Some(0),
                     repeat: 1,
                 }],
@@ -159,9 +160,11 @@ fn steady_state_scene_and_single_line_flush_stay_within_mechanical_sympathy_budg
             RedrawEvent::Flush,
         ],
     };
+    core.step(make_edit("W"));
+    let edit_batch = make_edit("X");
     let (_, flush_allocs) = count_allocs(|| core.step(edit_batch));
     assert!(
-        flush_allocs <= 250,
-        "single-line 200x60 flush allocated {flush_allocs} times (expected <= 250)"
+        flush_allocs <= 24,
+        "steady-state single-line 200x60 flush allocated {flush_allocs} times (expected <= 24)"
     );
 }

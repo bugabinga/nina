@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, Styled,
-    Window, canvas, div, fill, point, px, size,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent,
+    SharedString, Styled, Window, canvas, div, fill, point, px, size,
 };
 use nina::session::LiveSession;
 use nina_core::presentation::scene::{
@@ -33,14 +33,14 @@ pub struct NinaWorkspaceView {
     memory: PresentationMemory,
     glyph_cache: Rc<RefCell<GlyphCache>>,
     focus_handle: FocusHandle,
-    font_family: String,
+    font_family: SharedString,
     font_size_px: f32,
     linespace_px: f32,
     sidebar_scroll_px: f32,
     motion_mode: MotionMode,
     effects: EffectsConfig,
     last_grid_size: (u16, u16),
-    last_scene: Option<PresentationScene>,
+    scene: Rc<RefCell<Option<PresentationScene>>>,
 }
 
 impl NinaWorkspaceView {
@@ -82,14 +82,14 @@ impl NinaWorkspaceView {
             memory: PresentationMemory::new(),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
             focus_handle,
-            font_family: DEFAULT_FONT_FAMILY.to_string(),
+            font_family: SharedString::new_static(DEFAULT_FONT_FAMILY),
             font_size_px: DEFAULT_FONT_SIZE_PX,
             linespace_px: 0.0,
             sidebar_scroll_px: 0.0,
             motion_mode: MotionMode::Auto,
             effects: EffectsConfig::default(),
             last_grid_size: initial_size,
-            last_scene: None,
+            scene: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -113,13 +113,17 @@ impl NinaWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        let Some(scene) = self.last_scene.as_ref() else {
-            return;
-        };
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
-        let frame = self.session.presented_frame().clone();
-        let Some(hit) = scene.hit_test_px(&frame, x, y) else {
+        let frame = self.session.presented_frame_arc();
+        let hit = {
+            let guard = self.scene.borrow();
+            let Some(scene) = guard.as_ref() else {
+                return;
+            };
+            scene.hit_test_px(&frame, x, y)
+        };
+        let Some(hit) = hit else {
             return;
         };
 
@@ -157,38 +161,56 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(scene) = self.last_scene.as_ref() else {
-            return;
+        let scroll_update = {
+            let guard = self.scene.borrow();
+            let Some(scene) = guard.as_ref() else {
+                return;
+            };
+            let dy = match event.delta {
+                ScrollDelta::Pixels(p) => -f32::from(p.y),
+                ScrollDelta::Lines(l) => -l.y * scene.metrics.line_height,
+            };
+            if f32::from(event.position.x) < scene.sidebar.width_px {
+                let max_scroll =
+                    (scene.sidebar.content_height_px - scene.sidebar.viewport_height_px).max(0.0);
+                Some((self.sidebar_scroll_px + dy).clamp(0.0, max_scroll))
+            } else {
+                None
+            }
         };
-        let dy = match event.delta {
-            ScrollDelta::Pixels(p) => -f32::from(p.y),
-            ScrollDelta::Lines(l) => -l.y * scene.metrics.line_height,
-        };
-        if f32::from(event.position.x) < scene.sidebar.width_px {
-            let max_scroll =
-                (scene.sidebar.content_height_px - scene.sidebar.viewport_height_px).max(0.0);
-            self.sidebar_scroll_px = (self.sidebar_scroll_px + dy).clamp(0.0, max_scroll);
+        if let Some(next_scroll) = scroll_update {
+            self.sidebar_scroll_px = next_scroll;
             cx.notify();
         }
     }
 
-    fn build_scene(&mut self, bounds: Bounds<Pixels>, metrics: CellMetrics) -> PresentationScene {
-        let frame = self.session.presented_frame().clone();
-        PresentationScene::build(
-            &frame,
-            &mut self.memory,
-            SceneParams {
-                viewport_width_px: f32::from(bounds.size.width),
-                viewport_height_px: f32::from(bounds.size.height),
-                metrics,
-                sidebar_scroll_px: self.sidebar_scroll_px,
-                motion_mode: self.motion_mode,
-                os_reduce_motion: false,
-                effects: self.effects,
-                pending_redraw_backlog: 0,
-                font_resizing: false,
-            },
-        )
+    fn rebuild_scene_in_place(
+        &mut self,
+        frame: &PresentedFrame,
+        bounds: Bounds<Pixels>,
+        metrics: CellMetrics,
+    ) -> (f32, f32) {
+        let params = SceneParams {
+            viewport_width_px: f32::from(bounds.size.width),
+            viewport_height_px: f32::from(bounds.size.height),
+            metrics,
+            sidebar_scroll_px: self.sidebar_scroll_px,
+            motion_mode: self.motion_mode,
+            os_reduce_motion: false,
+            effects: self.effects,
+            pending_redraw_backlog: 0,
+            font_resizing: false,
+        };
+        let mut guard = self.scene.borrow_mut();
+        if let Some(existing) = guard.as_mut() {
+            PresentationScene::build_into(frame, &mut self.memory, params, existing);
+            (existing.editor_rect.width, existing.editor_rect.height)
+        } else {
+            let built = PresentationScene::build(frame, &mut self.memory, params);
+            let dims = (built.editor_rect.width, built.editor_rect.height);
+            *guard = Some(built);
+            dims
+        }
     }
 }
 
@@ -211,12 +233,13 @@ impl Render for NinaWorkspaceView {
             origin: point(px(0.0), px(0.0)),
             size: bounds,
         };
-        let scene = self.build_scene(viewport_bounds, metrics);
+        let frame = self.session.presented_frame_arc();
+        let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
 
         // Synchronize Neovim grid dimensions once the session accepts input so the
         // initial viewport resize is never dropped during `SessionLifecycle::Starting`.
-        let target_cols = pixels_to_grid_u16(scene.editor_rect.width, metrics.cell_width).max(20);
-        let target_rows = pixels_to_grid_u16(scene.editor_rect.height, metrics.line_height).max(6);
+        let target_cols = pixels_to_grid_u16(editor_w, metrics.cell_width).max(20);
+        let target_rows = pixels_to_grid_u16(editor_h, metrics.line_height).max(6);
         if self.session.lifecycle().accepts_input()
             && (target_cols, target_rows) != self.last_grid_size
         {
@@ -227,9 +250,6 @@ impl Render for NinaWorkspaceView {
             });
         }
 
-        self.last_scene = Some(scene.clone());
-
-        let frame = self.session.presented_frame().clone();
         let refusal_banner = match self.session.lifecycle() {
             SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
             _ => None,
@@ -237,6 +257,7 @@ impl Render for NinaWorkspaceView {
         let font_family = self.font_family.clone();
         let font_size_px = self.font_size_px;
         let glyph_cache = Rc::clone(&self.glyph_cache);
+        let scene_ref = Rc::clone(&self.scene);
 
         div()
             .size_full()
@@ -249,17 +270,20 @@ impl Render for NinaWorkspaceView {
                 canvas(
                     |_bounds, _window, _cx| {},
                     move |_bounds, (), window, cx| {
-                        let mut cache = glyph_cache.borrow_mut();
-                        paint_scene(
-                            window,
-                            cx,
-                            &mut cache,
-                            &scene,
-                            &frame,
-                            refusal_banner.as_deref(),
-                            &font_family,
-                            font_size_px,
-                        );
+                        let scene_guard = scene_ref.borrow();
+                        if let Some(scene) = scene_guard.as_ref() {
+                            let mut cache = glyph_cache.borrow_mut();
+                            paint_scene(
+                                window,
+                                cx,
+                                &mut cache,
+                                scene,
+                                &frame,
+                                refusal_banner.as_deref(),
+                                &font_family,
+                                font_size_px,
+                            );
+                        }
                     },
                 )
                 .size_full(),

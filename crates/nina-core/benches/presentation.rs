@@ -184,11 +184,10 @@ fn scene_build_and_hit_test_14tabs_60bufs(bencher: divan::Bencher<'_, '_>) {
         font_resizing: false,
     };
     let mut memory = PresentationMemory::new();
-    // Warm one frame so steady-state caches (if present) are active.
-    let _ = PresentationScene::build(frame, &mut memory, params);
+    let mut scene = PresentationScene::build(frame, &mut memory, params);
 
     bencher.bench_local(|| {
-        let scene = PresentationScene::build(frame, &mut memory, params);
+        PresentationScene::build_into(frame, &mut memory, params, &mut scene);
         divan::black_box(scene.hit_test_px(frame, 1200.0, 12.0));
     });
 }

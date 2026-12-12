@@ -7,12 +7,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::TcpStream;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nina_core::config::{LaunchMode, ResolvedConfig};
@@ -156,7 +159,7 @@ impl LiveSession {
     /// sends redraws, async replies, or disconnects (eliminating polling timers).
     pub fn set_waker(&mut self, waker: RpcWaker) {
         if let Some(rpc) = self.transport.rpc() {
-            rpc.set_waker(std::sync::Arc::clone(&waker));
+            rpc.set_waker(Arc::clone(&waker));
         }
         self.waker = Some(waker);
     }
@@ -179,6 +182,18 @@ impl LiveSession {
     /// Returns the latest published [`PresentedFrame`].
     pub fn presented_frame(&self) -> &PresentedFrame {
         self.core.presented_frame()
+    }
+
+    /// Returns a zero-copy `Arc` handle to the latest published [`PresentedFrame`].
+    pub fn presented_frame_arc(&self) -> Arc<PresentedFrame> {
+        self.core.presented_frame_arc()
+    }
+
+    /// Returns the active outbound transport writer backend (`"io_uring"`, `"std-write"`, or `"none"`).
+    pub fn writer_backend_name(&self) -> &'static str {
+        self.transport
+            .rpc()
+            .map_or("none", RpcClient::writer_backend_name)
     }
 
     /// Sends a user action (`KeyInput`, `PointerClick`, `RequestClose`, `RequestRetry`, etc.)
@@ -364,9 +379,12 @@ impl LiveSession {
                             });
                             return;
                         };
+                        #[cfg(target_os = "linux")]
+                        let rpc = RpcClient::start_fd(stdout, OwnedFd::from(stdin));
+                        #[cfg(not(target_os = "linux"))]
                         let rpc = RpcClient::start(stdout, stdin);
                         if let Some(waker) = &self.waker {
-                            rpc.set_waker(std::sync::Arc::clone(waker));
+                            rpc.set_waker(Arc::clone(waker));
                         }
                         self.transport = TransportHandle::Owned {
                             executable: selected,
@@ -394,7 +412,7 @@ impl LiveSession {
                     let version_check =
                         rpc.call_sync("nvim_get_api_info", vec![], Duration::from_secs(5));
                     if let Some(waker) = &self.waker {
-                        rpc.set_waker(std::sync::Arc::clone(waker));
+                        rpc.set_waker(Arc::clone(waker));
                     }
                     self.transport = TransportHandle::Attach {
                         endpoint: endpoint.clone(),
@@ -467,6 +485,20 @@ impl LiveSession {
     }
 
     fn execute_effects(&mut self, effects: Vec<CoreEffect>) {
+        // Stage outbound RPC frames into a bounded batch and flush them in one batched write
+        // (via Linux `io_uring` or standard write fallback) instead of one syscall per effect.
+        let mut staged: Vec<Value> = Vec::with_capacity(effects.len());
+
+        let flush_staged = |transport: &TransportHandle, staged: &mut Vec<Value>| {
+            if staged.is_empty() {
+                return;
+            }
+            if let Some(rpc) = transport.rpc() {
+                let _ = rpc.write_batch(staged);
+            }
+            staged.clear();
+        };
+
         for effect in effects {
             match effect {
                 CoreEffect::AttachUi {
@@ -475,27 +507,28 @@ impl LiveSession {
                     options,
                 } => {
                     if let Some(rpc) = self.transport.rpc() {
-                        let params = vec![
-                            Value::Uint(u64::from(width)),
-                            Value::Uint(u64::from(height)),
-                            encode_ui_attach_options(&options),
-                        ];
-                        if let Ok(msgid) = rpc.send_request_async("nvim_ui_attach", params) {
-                            self.pending_rpcs.insert(msgid, PendingRpc::UiAttach);
-                        }
+                        let msgid = rpc.alloc_msgid();
+                        self.pending_rpcs.insert(msgid, PendingRpc::UiAttach);
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_ui_attach",
+                            vec![
+                                Value::Uint(u64::from(width)),
+                                Value::Uint(u64::from(height)),
+                                encode_ui_attach_options(&options),
+                            ],
+                        ));
                     }
                 }
                 CoreEffect::CheckEligibility => {
-                    if let Some(rpc) = self.transport.rpc()
-                        && let Ok(msgid) = rpc.send_request_async("nvim_get_api_info", vec![])
-                    {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let msgid = rpc.alloc_msgid();
                         self.pending_rpcs.insert(msgid, PendingRpc::ApiInfo);
+                        staged.push(encode_request(msgid, "nvim_get_api_info", vec![]));
                     }
                 }
                 CoreEffect::SendInput { keys } => {
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc.send_notification("nvim_input", vec![Value::Str(keys)]);
-                    }
+                    staged.push(encode_notification("nvim_input", vec![Value::Str(keys)]));
                 }
                 CoreEffect::SendMouse {
                     button,
@@ -505,30 +538,26 @@ impl LiveSession {
                     row,
                     col,
                 } => {
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc.send_notification(
-                            "nvim_input_mouse",
-                            vec![
-                                Value::Str(button),
-                                Value::Str(action),
-                                Value::Str(modifier),
-                                Value::Uint(grid),
-                                Value::Uint(u64::from(row)),
-                                Value::Uint(u64::from(col)),
-                            ],
-                        );
-                    }
+                    staged.push(encode_notification(
+                        "nvim_input_mouse",
+                        vec![
+                            Value::Str(button),
+                            Value::Str(action),
+                            Value::Str(modifier),
+                            Value::Uint(grid),
+                            Value::Uint(u64::from(row)),
+                            Value::Uint(u64::from(col)),
+                        ],
+                    ));
                 }
                 CoreEffect::ResizeUi { width, height } => {
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc.send_notification(
-                            "nvim_ui_try_resize",
-                            vec![
-                                Value::Uint(u64::from(width)),
-                                Value::Uint(u64::from(height)),
-                            ],
-                        );
-                    }
+                    staged.push(encode_notification(
+                        "nvim_ui_try_resize",
+                        vec![
+                            Value::Uint(u64::from(width)),
+                            Value::Uint(u64::from(height)),
+                        ],
+                    ));
                 }
                 CoreEffect::QueryMetadata {
                     request_id,
@@ -555,25 +584,27 @@ impl LiveSession {
                                 Value::Array(vec![Value::Int(buffer)]),
                             ]),
                         ]);
-                        if let Ok(msgid) = rpc.send_request_async("nvim_call_atomic", vec![calls]) {
-                            self.pending_rpcs.insert(
-                                msgid,
-                                PendingRpc::Metadata {
-                                    core_request_id: request_id,
-                                },
-                            );
-                        }
+                        let msgid = rpc.alloc_msgid();
+                        self.pending_rpcs.insert(
+                            msgid,
+                            PendingRpc::Metadata {
+                                core_request_id: request_id,
+                            },
+                        );
+                        staged.push(encode_request(msgid, "nvim_call_atomic", vec![calls]));
                     }
                 }
                 CoreEffect::QueryOption { name } => {
-                    if let Some(rpc) = self.transport.rpc()
-                        && let Ok(msgid) = rpc.send_request_async(
-                            "nvim_get_option_value",
-                            vec![Value::Str(name.clone()), Value::Map(vec![])],
-                        )
-                    {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let msgid = rpc.alloc_msgid();
+                        let method_params = vec![Value::Str(name.clone()), Value::Map(vec![])];
                         self.pending_rpcs
                             .insert(msgid, PendingRpc::OptionValue { name });
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_get_option_value",
+                            method_params,
+                        ));
                     }
                 }
                 CoreEffect::ClipboardRead { .. } => {
@@ -581,52 +612,60 @@ impl LiveSession {
                     // clipboard access happens in the headless transport layer.
                 }
                 CoreEffect::SetCurrentTabpage { tab } => {
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc
-                            .send_notification("nvim_set_current_tabpage", vec![Value::Int(tab)]);
-                    }
+                    staged.push(encode_notification(
+                        "nvim_set_current_tabpage",
+                        vec![Value::Int(tab)],
+                    ));
                 }
                 CoreEffect::SetCurrentBuf { buffer } => {
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ =
-                            rpc.send_notification("nvim_set_current_buf", vec![Value::Int(buffer)]);
-                    }
+                    staged.push(encode_notification(
+                        "nvim_set_current_buf",
+                        vec![Value::Int(buffer)],
+                    ));
                 }
                 CoreEffect::CloseWindow { win } => {
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc.send_notification(
-                            "nvim_win_close",
-                            vec![Value::Int(win), Value::Bool(false)],
-                        );
-                    }
+                    staged.push(encode_notification(
+                        "nvim_win_close",
+                        vec![Value::Int(win), Value::Bool(false)],
+                    ));
                 }
                 CoreEffect::DetachUi => {
+                    flush_staged(&self.transport, &mut staged);
                     if let Some(rpc) = self.transport.rpc() {
                         let _ = rpc.call_sync("nvim_ui_detach", vec![], Duration::from_secs(2));
                     }
                     self.cleanup_transport();
                 }
                 CoreEffect::RequestQuit => {
-                    if let Some(rpc) = self.transport.rpc()
-                        && let Ok(msgid) =
-                            rpc.send_request_async("nvim_command", vec![Value::Str("quit".into())])
-                    {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let msgid = rpc.alloc_msgid();
                         self.pending_rpcs.insert(msgid, PendingRpc::Quit);
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_command",
+                            vec![Value::Str("quit".into())],
+                        ));
                     }
                 }
                 CoreEffect::RefuseAndClose { detach_only, .. } => {
+                    flush_staged(&self.transport, &mut staged);
                     if detach_only && let Some(rpc) = self.transport.rpc() {
                         let _ = rpc.call_sync("nvim_ui_detach", vec![], Duration::from_secs(2));
                     }
                     self.cleanup_transport();
                 }
-                CoreEffect::RetrySession { offer } => match offer {
-                    RetryOffer::RetryServer { .. } | RetryOffer::NewOwnedLaunch { .. } => {
-                        self.connect_current_mode();
+                CoreEffect::RetrySession { offer } => {
+                    staged.clear();
+                    match offer {
+                        RetryOffer::RetryServer { .. } | RetryOffer::NewOwnedLaunch { .. } => {
+                            self.connect_current_mode();
+                        }
                     }
-                },
+                }
             }
         }
+
+        flush_staged(&self.transport, &mut staged);
     }
 
     fn handle_rpc_event(&mut self, event: RpcEvent) {
@@ -889,17 +928,40 @@ fn wait_child_bounded(child: &mut Child, timeout: Duration) -> Option<std::proce
     }
 }
 
+fn encode_request(msgid: u64, method: &str, params: Vec<Value>) -> Value {
+    Value::Array(vec![
+        Value::Uint(0),
+        Value::Uint(msgid),
+        Value::Str(method.to_string()),
+        Value::Array(params),
+    ])
+}
+
+fn encode_notification(method: &str, params: Vec<Value>) -> Value {
+    Value::Array(vec![
+        Value::Uint(2),
+        Value::Str(method.to_string()),
+        Value::Array(params),
+    ])
+}
+
 fn connect_endpoint(endpoint: &str) -> io::Result<RpcClient> {
     #[cfg(unix)]
     {
         if Path::new(endpoint).exists() || endpoint.starts_with('/') || endpoint.starts_with('.') {
             let stream = UnixStream::connect(endpoint)?;
             let reader = stream.try_clone()?;
+            #[cfg(target_os = "linux")]
+            return Ok(RpcClient::start_fd(reader, OwnedFd::from(stream)));
+            #[cfg(not(target_os = "linux"))]
             return Ok(RpcClient::start(reader, stream));
         }
     }
     let stream = TcpStream::connect(endpoint)?;
     let reader = stream.try_clone()?;
+    #[cfg(target_os = "linux")]
+    return Ok(RpcClient::start_fd(reader, OwnedFd::from(stream)));
+    #[cfg(not(target_os = "linux"))]
     Ok(RpcClient::start(reader, stream))
 }
 

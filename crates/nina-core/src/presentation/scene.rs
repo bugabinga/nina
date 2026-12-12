@@ -11,6 +11,7 @@ use std::sync::Arc;
 use bumpalo::Bump;
 use bumpalo::collections::Vec as BumpVec;
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 
 use crate::presentation::sidebar::{Rgb, SIDEBAR_WIDTH_PX, SidebarLayout, SidebarTarget};
 use crate::protocol::{CursorShape, OptionValue};
@@ -200,7 +201,7 @@ struct SidebarCacheKey {
     default_colors: Option<(u32, u32, u32)>,
     hl_group_count: usize,
     hl_attr_count: usize,
-    title: String,
+    title: SmolStr,
     viewport_height_bits: u32,
     scroll_offset_bits: u32,
 }
@@ -535,12 +536,68 @@ pub struct PresentationScene {
 }
 
 impl PresentationScene {
-    /// Builds a deterministic [`PresentationScene`] from `frame`, persistent `memory`, and `params`.
+    /// Builds a fresh [`PresentationScene`] from `frame`, persistent `memory`, and `params`.
+    ///
+    /// For zero-allocation steady-state rendering loops, prefer [`Self::build_into`] with a
+    /// long-lived reusable scene buffer.
     pub fn build(
         frame: &PresentedFrame,
         memory: &mut PresentationMemory,
         params: SceneParams,
     ) -> Self {
+        let mut scene = Self::empty(frame, memory, params);
+        Self::build_into(frame, memory, params, &mut scene);
+        scene
+    }
+
+    fn empty(frame: &PresentedFrame, memory: &mut PresentationMemory, params: SceneParams) -> Self {
+        let sidebar = resolve_cached_sidebar(frame, memory, params);
+        Self {
+            flush_index: 0,
+            viewport: Rect::new(0.0, 0.0, 0.0, 0.0),
+            editor_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            metrics: params.metrics,
+            default_fg: Rgb(DEFAULT_FG),
+            default_bg: Rgb(DEFAULT_BG),
+            sidebar,
+            windows: Vec::with_capacity(frame.placements.len().max(4)),
+            command_area: CommandAreaSummary {
+                cmdheight: 0,
+                reserved_bottom_px: 0.0,
+                active_rect: None,
+                active_grid: None,
+            },
+            floats: Vec::with_capacity(4),
+            popupmenu: None,
+            cursor_rect: None,
+            cursor_shape: CursorShape::Block,
+            feedback: ActiveFeedback {
+                interactive_motion: true,
+                decorative_motion: true,
+                effects_shed: false,
+                cursor_trail: false,
+                focus_dim: false,
+                mode_tint: false,
+                elevation: false,
+                scroll_fade: false,
+                busy_indicator: BusyIndicator::Hidden,
+                bell_ripple: false,
+                change_glow_cells: Vec::new(),
+                typing_ghost: false,
+            },
+            editable: false,
+        }
+    }
+
+    /// Rebuilds `out` in place from `frame`, `memory`, and `params`, reusing `out`'s existing
+    /// `Vec` capacities and `memory`'s bump arena so steady-state frames perform zero heap
+    /// allocations.
+    pub fn build_into(
+        frame: &PresentedFrame,
+        memory: &mut PresentationMemory,
+        params: SceneParams,
+        out: &mut Self,
+    ) {
         // Reuse one pre-allocated bump arena per frame for transient layout scratch slices.
         memory.arena.reset();
 
@@ -563,12 +620,12 @@ impl PresentationScene {
             f32::from(u16::try_from(cmdheight).unwrap_or(u16::MAX)) * params.metrics.line_height;
         let editor_rect = Rect::new(editor_x, 0.0, editor_width, params.viewport_height_px);
 
-        let feedback = resolve_feedback(frame, memory, params);
+        resolve_feedback_into(frame, memory, params, &mut out.feedback);
         memory.last_bell_count = frame.bell_count;
 
         let active_grid = frame.cursor.map(|c| c.grid);
-        let mut windows = Vec::with_capacity(frame.placements.len());
-        let mut floats = Vec::new();
+        out.windows.clear();
+        out.floats.clear();
         let mut active_cmd_rect: Option<Rect> = None;
         let mut active_cmd_grid: Option<u64> = None;
 
@@ -604,12 +661,12 @@ impl PresentationScene {
                 );
                 let scroll_frac_px =
                     scroll_offset_frac_px(&memory.scroll_offsets_px, frame, p.grid, params.metrics);
-                windows.push(TiledWindowSurface {
+                out.windows.push(TiledWindowSurface {
                     grid: p.grid,
                     win: p.win,
                     rect,
                     focused,
-                    dimmed: feedback.focus_dim && multi_window && !focused,
+                    dimmed: out.feedback.focus_dim && multi_window && !focused,
                     scroll_frac_px,
                 });
             }
@@ -633,7 +690,6 @@ impl PresentationScene {
                 classified.push((p, role));
             }
 
-            floats.reserve(classified.len());
             for &(p, role) in &classified {
                 let grid_data = frame.grids.get(&p.grid).map(AsRef::as_ref);
                 let content_cols = grid_data.map_or(p.width.max(1), grid_content_cols);
@@ -708,7 +764,7 @@ impl PresentationScene {
                     }
                 };
 
-                floats.push(FloatingSurface {
+                out.floats.push(FloatingSurface {
                     grid: p.grid,
                     win: p.win,
                     role,
@@ -745,28 +801,23 @@ impl PresentationScene {
         let cursor_rect = if frame.busy {
             None
         } else {
-            frame
-                .cursor
-                .map(|c| compute_cursor_rect(c, &windows, &floats, editor_x, params.metrics))
+            frame.cursor.map(|c| {
+                compute_cursor_rect(c, &out.windows, &out.floats, editor_x, params.metrics)
+            })
         };
 
-        Self {
-            flush_index: frame.flush_index,
-            viewport,
-            editor_rect,
-            metrics: params.metrics,
-            default_fg: default_ink,
-            default_bg: default_canvas,
-            sidebar,
-            windows,
-            command_area,
-            floats,
-            popupmenu,
-            cursor_rect,
-            cursor_shape: frame.cursor_shape,
-            feedback,
-            editable: frame.editable,
-        }
+        out.flush_index = frame.flush_index;
+        out.viewport = viewport;
+        out.editor_rect = editor_rect;
+        out.metrics = params.metrics;
+        out.default_fg = default_ink;
+        out.default_bg = default_canvas;
+        out.sidebar = sidebar;
+        out.command_area = command_area;
+        out.popupmenu = popupmenu;
+        out.cursor_rect = cursor_rect;
+        out.cursor_shape = frame.cursor_shape;
+        out.editable = frame.editable;
     }
 
     /// Hit-tests a logical pixel coordinate `(x, y)` against the presented frame the user saw.
@@ -847,11 +898,12 @@ impl PresentationScene {
     }
 }
 
-fn resolve_feedback(
+fn resolve_feedback_into(
     frame: &PresentedFrame,
     memory: &PresentationMemory,
     params: SceneParams,
-) -> ActiveFeedback {
+    out: &mut ActiveFeedback,
+) {
     let interactive_motion = match params.motion_mode {
         MotionMode::Full | MotionMode::Auto | MotionMode::Reduced => !params.font_resizing,
         MotionMode::None => false,
@@ -873,32 +925,29 @@ fn resolve_feedback(
     };
 
     let is_insert = frame.mode.starts_with("insert");
-    let change_glow_cells = if decorative
+    out.change_glow_cells.clear();
+    if decorative
         && params.effects.change_glow
         && !is_insert
         && frame.changed_cells.len() <= BULK_REDRAW_CELL_THRESHOLD
     {
-        frame.changed_cells.clone()
-    } else {
-        Vec::new()
-    };
+        out.change_glow_cells
+            .extend_from_slice(&frame.changed_cells);
+    }
 
     let bell_fired = frame.bell_count > memory.last_bell_count;
 
-    ActiveFeedback {
-        interactive_motion,
-        decorative_motion: decorative_base,
-        effects_shed,
-        cursor_trail: decorative && params.effects.cursor_trail,
-        focus_dim: params.effects.focus_dim,
-        mode_tint: params.effects.mode_tint,
-        elevation: params.effects.elevation,
-        scroll_fade: decorative && params.effects.scroll_fade,
-        busy_indicator,
-        bell_ripple: decorative && params.effects.bell_ripple && bell_fired,
-        change_glow_cells,
-        typing_ghost: decorative && params.effects.typing_ghost && is_insert,
-    }
+    out.interactive_motion = interactive_motion;
+    out.decorative_motion = decorative_base;
+    out.effects_shed = effects_shed;
+    out.cursor_trail = decorative && params.effects.cursor_trail;
+    out.focus_dim = params.effects.focus_dim;
+    out.mode_tint = params.effects.mode_tint;
+    out.elevation = params.effects.elevation;
+    out.scroll_fade = decorative && params.effects.scroll_fade;
+    out.busy_indicator = busy_indicator;
+    out.bell_ripple = decorative && params.effects.bell_ripple && bell_fired;
+    out.typing_ghost = decorative && params.effects.typing_ghost && is_insert;
 }
 
 fn layout_command_box(

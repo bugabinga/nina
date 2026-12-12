@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
 
 use crate::state::{PresentedFrame, TabSnapshot};
 
@@ -566,7 +567,7 @@ pub struct SidebarLayout {
     /// Total scrollable content height in logical pixels.
     pub content_height_px: f32,
     /// Workspace title displayed in the fixed header band.
-    pub title: String,
+    pub title: SmolStr,
     /// Resolved WCAG-verified sidebar color theme.
     pub theme: SidebarTheme,
     /// Fixed-size tab cards in Neovim's reported order.
