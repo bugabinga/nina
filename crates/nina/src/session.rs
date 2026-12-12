@@ -551,6 +551,26 @@ impl LiveSession {
                     // Host clipboard integration belongs to the native window layer; no live
                     // clipboard access happens in the headless transport layer.
                 }
+                CoreEffect::SetCurrentTabpage { tab } => {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let _ = rpc
+                            .send_notification("nvim_set_current_tabpage", vec![Value::Int(tab)]);
+                    }
+                }
+                CoreEffect::SetCurrentBuf { buffer } => {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let _ =
+                            rpc.send_notification("nvim_set_current_buf", vec![Value::Int(buffer)]);
+                    }
+                }
+                CoreEffect::CloseWindow { win } => {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let _ = rpc.send_notification(
+                            "nvim_win_close",
+                            vec![Value::Int(win), Value::Bool(false)],
+                        );
+                    }
+                }
                 CoreEffect::DetachUi => {
                     if let Some(rpc) = self.transport.rpc() {
                         let _ = rpc.call_sync("nvim_ui_detach", vec![], Duration::from_secs(2));

@@ -11,7 +11,8 @@ use std::thread;
 use std::time::Duration;
 
 use nina_core::protocol::{
-    BufferEntry, GridLineCell, OptionValue, PopupmenuItem, RedrawEvent, TabEntry,
+    BufferEntry, CursorShape, GridLineCell, ModeCursorInfo, OptionValue, PopupmenuItem,
+    RedrawEvent, TabEntry,
 };
 use thiserror::Error;
 
@@ -432,6 +433,10 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
             screen_row: args.get(9).and_then(Value::as_u32),
             screen_col: args.get(10).and_then(Value::as_u32),
         }),
+        "win_external_pos" => Some(RedrawEvent::WinExternalPos {
+            grid: args.first()?.as_u64()?,
+            win: args.get(1)?.as_nvim_handle()?,
+        }),
         "win_hide" => Some(RedrawEvent::WinHide {
             grid: args.first()?.as_u64()?,
         }),
@@ -481,13 +486,50 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
             name: args.first()?.as_string_lossy()?,
             id: args.get(1)?.as_u64()?,
         }),
-        "mode_info_set" => Some(RedrawEvent::ModeInfoSet {
-            cursor_style_enabled: args.first().and_then(Value::as_bool).unwrap_or(false),
-        }),
+        "mode_info_set" => {
+            let cursor_style_enabled = args.first().and_then(Value::as_bool).unwrap_or(false);
+            let mut modes = Vec::new();
+            if let Some(raw_modes) = args.get(1).and_then(Value::as_array) {
+                for m in raw_modes {
+                    let name = m
+                        .map_get("name")
+                        .and_then(Value::as_string_lossy)
+                        .unwrap_or_default();
+                    let cursor_shape = match m.map_get("cursor_shape").and_then(Value::as_str) {
+                        Some("vertical") => CursorShape::Vertical,
+                        Some("horizontal") => CursorShape::Horizontal,
+                        _ => CursorShape::Block,
+                    };
+                    let cell_percentage = m
+                        .map_get("cell_percentage")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u8::try_from(v).ok())
+                        .unwrap_or(0);
+                    let attr_id = m.map_get("attr_id").and_then(Value::as_u64).unwrap_or(0);
+                    modes.push(ModeCursorInfo {
+                        name,
+                        cursor_shape,
+                        cell_percentage,
+                        attr_id,
+                    });
+                }
+            }
+            Some(RedrawEvent::ModeInfoSet {
+                cursor_style_enabled,
+                modes,
+            })
+        }
         "mode_change" => Some(RedrawEvent::ModeChange {
             mode: args.first()?.as_string_lossy()?,
             mode_idx: args.get(1).and_then(Value::as_u64).unwrap_or(0),
         }),
+        "set_title" => Some(RedrawEvent::SetTitle {
+            title: args.first()?.as_string_lossy()?,
+        }),
+        "mouse_on" => Some(RedrawEvent::MouseOn),
+        "mouse_off" => Some(RedrawEvent::MouseOff),
+        "bell" => Some(RedrawEvent::Bell),
+        "visual_bell" => Some(RedrawEvent::VisualBell),
         "tabline_update" => {
             let current_tab = args.first()?.as_nvim_handle()?;
             let raw_tabs = args.get(1)?.as_array()?;

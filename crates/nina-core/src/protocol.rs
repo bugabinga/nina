@@ -255,6 +255,102 @@ pub struct PopupmenuItem {
     pub info: String,
 }
 
+/// Cursor geometry reported by `mode_info_set`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorShape {
+    /// Full-cell block cursor (e.g., normal/visual mode).
+    #[default]
+    Block,
+    /// Vertical bar cursor (e.g., insert/cmdline mode).
+    Vertical,
+    /// Horizontal underline cursor (e.g., replace/operator-pending mode).
+    Horizontal,
+}
+
+/// Per-mode cursor descriptor from `mode_info_set`.
+///
+/// Uses `attr_id` rather than deprecated `hl_id` per Neovim v0.13 protocol docs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeCursorInfo {
+    /// Mode short name or display name.
+    #[serde(default)]
+    pub name: String,
+    /// Cursor shape for this mode.
+    #[serde(default)]
+    pub cursor_shape: CursorShape,
+    /// Cell percentage width/height (`1..=100`, default `0` = unspecified).
+    #[serde(default)]
+    pub cell_percentage: u8,
+    /// Highlight attribute ID for the cursor (`attr_id`).
+    #[serde(default)]
+    pub attr_id: u64,
+}
+
+/// Resolved RGB highlight attributes from `hl_attr_define`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HlAttr {
+    /// Optional 24-bit foreground RGB (`0xRRGGBB`).
+    #[serde(default)]
+    pub foreground: Option<u32>,
+    /// Optional 24-bit background RGB (`0xRRGGBB`).
+    #[serde(default)]
+    pub background: Option<u32>,
+    /// Optional 24-bit special/underline RGB (`0xRRGGBB`).
+    #[serde(default)]
+    pub special: Option<u32>,
+    /// Bold text style.
+    #[serde(default)]
+    pub bold: bool,
+    /// Italic text style.
+    #[serde(default)]
+    pub italic: bool,
+    /// Single underline style.
+    #[serde(default)]
+    pub underline: bool,
+    /// Curly underline style.
+    #[serde(default)]
+    pub undercurl: bool,
+    /// Strikethrough text style.
+    #[serde(default)]
+    pub strikethrough: bool,
+    /// Swap foreground and background colors.
+    #[serde(default)]
+    pub reverse: bool,
+    /// Optional per-highlight GUI font family name.
+    #[serde(default)]
+    pub font: Option<String>,
+}
+
+impl HlAttr {
+    /// Extracts typed highlight attributes from a raw `hl_attr_define` map.
+    pub fn from_rgb_map(map: &BTreeMap<String, OptionValue>) -> Self {
+        let color = |key: &str| -> Option<u32> {
+            match map.get(key) {
+                Some(OptionValue::Int(v)) => u32::try_from(*v).ok(),
+                _ => None,
+            }
+        };
+        let flag =
+            |key: &str| -> bool { map.get(key).and_then(OptionValue::as_bool) == Some(true) };
+        let font = match map.get("font") {
+            Some(OptionValue::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+        Self {
+            foreground: color("foreground"),
+            background: color("background"),
+            special: color("special"),
+            bold: flag("bold"),
+            italic: flag("italic"),
+            underline: flag("underline"),
+            undercurl: flag("undercurl"),
+            strikethrough: flag("strikethrough"),
+            reverse: flag("reverse"),
+            font,
+        }
+    }
+}
+
 /// Ordered Neovim UI redraw event consumed by [`crate::state::SessionCore`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event")]
@@ -440,10 +536,13 @@ pub enum RedrawEvent {
         /// Highlight attribute ID.
         id: u64,
     },
-    /// Update mode cursor info capability flag.
+    /// Update mode cursor info capability flag and per-mode cursor table.
     ModeInfoSet {
         /// Whether cursor style info is enabled.
         cursor_style_enabled: bool,
+        /// Mode cursor descriptors indexed by `mode_idx` from `mode_change`.
+        #[serde(default)]
+        modes: Vec<ModeCursorInfo>,
     },
     /// Switch active editor mode.
     ModeChange {
@@ -452,6 +551,26 @@ pub enum RedrawEvent {
         /// Mode table index.
         mode_idx: u64,
     },
+    /// Designate a grid as an external window.
+    WinExternalPos {
+        /// Grid handle.
+        grid: u64,
+        /// Neovim window handle.
+        win: i64,
+    },
+    /// Update window/workspace title.
+    SetTitle {
+        /// Title string reported by Nvim.
+        title: String,
+    },
+    /// Enable mouse forwarding.
+    MouseOn,
+    /// Disable mouse forwarding.
+    MouseOff,
+    /// Audible bell notification.
+    Bell,
+    /// Visual bell notification.
+    VisualBell,
     /// External tabline payload with tabs and listed buffers.
     TablineUpdate {
         /// Current tabpage handle.

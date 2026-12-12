@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::LaunchMode;
 use crate::protocol::{
-    BufferEntry, NvimVersion, OptionValue, PopupmenuItem, RedrawEvent, RefusalReason, TabEntry,
-    Ui2ProbeStatus, UiAttachOptions,
+    BufferEntry, CursorShape, HlAttr, ModeCursorInfo, NvimVersion, OptionValue, PopupmenuItem,
+    RedrawEvent, RefusalReason, TabEntry, Ui2ProbeStatus, UiAttachOptions,
 };
 
 /// Cause of an unexpected session disconnect.
@@ -286,6 +286,18 @@ pub struct GridPlacement {
     pub compindex: u32,
     /// Whether this window can receive pointer focus.
     pub focusable: bool,
+    /// Float anchor corner (`"NW"`, `"NE"`, `"SW"`, `"SE"`) when floating.
+    #[serde(default)]
+    pub anchor: Option<String>,
+    /// Float anchor grid handle when floating.
+    #[serde(default)]
+    pub anchor_grid: Option<u64>,
+    /// Float anchor row (integer cell) when floating.
+    #[serde(default)]
+    pub anchor_row: Option<u32>,
+    /// Float anchor column (integer cell) when floating.
+    #[serde(default)]
+    pub anchor_col: Option<u32>,
 }
 
 /// Active cursor coordinates in grid space.
@@ -372,6 +384,93 @@ pub struct EnvironmentState {
     pub lines: u16,
 }
 
+/// Viewport line range reported by `win_viewport`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewportState {
+    /// Neovim window handle.
+    pub win: i64,
+    /// First visible buffer line (0-based).
+    pub topline: u64,
+    /// Line past last visible buffer line.
+    pub botline: u64,
+    /// Current cursor line.
+    pub curline: u64,
+    /// Current cursor column.
+    pub curcol: u64,
+    /// Total buffer line count when supplied.
+    pub line_count: Option<u64>,
+    /// Approximate displayed-line scroll delta when supplied.
+    pub scroll_delta: Option<i64>,
+}
+
+/// Non-viewport cell margins reported by `win_viewport_margins` (e.g., winbar).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewportMargins {
+    /// Top margin rows.
+    pub top: u32,
+    /// Bottom margin rows.
+    pub bottom: u32,
+    /// Left margin columns.
+    pub left: u32,
+    /// Right margin columns.
+    pub right: u32,
+}
+
+/// One frozen non-space text span in a historical tab preview snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSpan {
+    /// Zero-based row within the window.
+    pub row: u32,
+    /// Zero-based starting column.
+    pub col: u32,
+    /// Span length in cells.
+    pub len: u32,
+    /// Resolved 24-bit foreground RGB frozen at capture time (never reinterpreted via later hl IDs).
+    pub fg_rgb: u32,
+}
+
+/// One frozen tiled window inside a historical [`TabSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotWindow {
+    /// Grid handle at capture time.
+    pub grid: u64,
+    /// Zero-based screen row.
+    pub screen_row: u32,
+    /// Zero-based screen column.
+    pub screen_col: u32,
+    /// Width in cells.
+    pub width: u32,
+    /// Height in cells.
+    pub height: u32,
+    /// Frozen text runs with resolved RGB colors.
+    pub spans: Vec<SnapshotSpan>,
+}
+
+/// Historical snapshot of a visited tab's layout and content.
+///
+/// Never-visited tabs have no snapshot (`None`). Frozen RGB colors prevent stale highlight IDs
+/// from being reinterpreted as current palette colors after a colorscheme change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabSnapshot {
+    /// Flush index when this tab was last captured.
+    pub captured_at_flush: usize,
+    /// Total tiled columns across the tab layout.
+    pub total_cols: u32,
+    /// Total tiled rows across the tab layout.
+    pub total_rows: u32,
+    /// Frozen background RGB at capture time.
+    pub bg_rgb: u32,
+    /// Frozen window layouts and text runs.
+    pub windows: Vec<SnapshotWindow>,
+}
+
+/// Active IME composition state anchored at the visible cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImeState {
+    /// Active uncommitted composition string (`None` when idle).
+    pub preedit: Option<String>,
+}
+
 /// Atomic presented frame published on `RedrawEvent::Flush` (and disconnect/refusal transitions).
 ///
 /// Unflushed redraw updates remain in pending workspace state and never leak here.
@@ -385,18 +484,63 @@ pub struct PresentedFrame {
     pub placements: BTreeMap<u64, GridPlacement>,
     /// Active cursor position if reported.
     pub cursor: Option<CursorPosition>,
+    /// Most recent cursor position inside a tiled editor window.
+    #[serde(default)]
+    pub last_editor_cursor: Option<CursorPosition>,
     /// Active editor mode name.
     pub mode: String,
+    /// Active mode table index.
+    #[serde(default)]
+    pub mode_idx: u64,
+    /// Active cursor geometry resolved from `mode_info_set` and `mode_change`.
+    #[serde(default)]
+    pub cursor_shape: CursorShape,
     /// Latest external tabline state.
     pub tabline: TablineState,
     /// Verified optional metadata keyed by listed buffer handle.
     pub buffer_metadata: BTreeMap<i64, BufferMetadata>,
+    /// Historical layout/content snapshots for visited tabs, keyed by persistent tab handle.
+    #[serde(default)]
+    pub tab_snapshots: BTreeMap<i64, TabSnapshot>,
     /// External completion popupmenu if visible.
     pub popupmenu: Option<PopupmenuState>,
     /// Observed UI options from `option_set`.
     pub options: BTreeMap<String, OptionValue>,
     /// Default RGB colors `(fg, bg, sp)` if received.
     pub default_colors: Option<(u32, u32, u32)>,
+    /// Defined highlight attributes keyed by highlight ID.
+    #[serde(default)]
+    pub hl_attrs: BTreeMap<u64, HlAttr>,
+    /// Built-in highlight group name to attribute ID map (`TabLine`, `Pmenu`, `NormalFloat`, ...).
+    #[serde(default)]
+    pub hl_groups: BTreeMap<String, u64>,
+    /// Per-grid viewport state from `win_viewport`.
+    #[serde(default)]
+    pub viewports: BTreeMap<u64, ViewportState>,
+    /// Per-grid viewport margins from `win_viewport_margins`.
+    #[serde(default)]
+    pub viewport_margins: BTreeMap<u64, ViewportMargins>,
+    /// Externalized windows (`grid -> win`) from `win_external_pos`.
+    #[serde(default)]
+    pub external_windows: BTreeMap<u64, i64>,
+    /// Workspace title from `set_title`.
+    #[serde(default)]
+    pub title: String,
+    /// Whether Nvim requested mouse events (`mouse_on`/`mouse_off`).
+    #[serde(default)]
+    pub mouse_enabled: bool,
+    /// Monotonic count of audible bell events received.
+    #[serde(default)]
+    pub bell_count: u64,
+    /// Monotonic count of visual bell events received.
+    #[serde(default)]
+    pub visual_bell_count: u64,
+    /// Cells whose text changed on this flush (excluding `grid_scroll` exposed rows).
+    #[serde(default)]
+    pub changed_cells: Vec<(u64, u32, u32)>,
+    /// Active IME preedit text, if composing.
+    #[serde(default)]
+    pub ime: ImeState,
     /// Whether Nvim is currently busy.
     pub busy: bool,
     /// Non-`None` when the retained frame is visibly disconnected and read-only.
@@ -537,6 +681,38 @@ pub enum UserAction {
         columns: u16,
         /// New height in lines.
         lines: u16,
+    },
+    /// User selected a tab card by persistent Neovim tabpage handle (never by label).
+    SelectTab {
+        /// Persistent tabpage handle.
+        tab: i64,
+    },
+    /// User selected a buffer row in the sidebar by Neovim buffer handle.
+    SelectBuffer {
+        /// Buffer handle.
+        buffer: i64,
+    },
+    /// User closed an external window frame (closes that Nvim window, not the session).
+    CloseExternalWindow {
+        /// Neovim window handle.
+        win: i64,
+    },
+    /// IME preedit text updated (not yet committed to Nvim).
+    ImePreedit {
+        /// Active composition text (`""` clears preedit).
+        text: String,
+    },
+    /// IME composition committed: forwarded to Nvim exactly once.
+    ImeCommit {
+        /// Committed UTF-8 text.
+        text: String,
+    },
+    /// IME composition cancelled: inserts nothing into Nvim.
+    ImeCancel,
+    /// Native window focus changed; losing focus clears active composition, modifiers, and drag.
+    FocusChanged {
+        /// `true` when focused, `false` on blur.
+        focused: bool,
     },
     /// User requested reading the host clipboard (effect-based so replay never touches live OS clipboard).
     RequestClipboardRead,
@@ -693,6 +869,21 @@ pub enum CoreEffect {
         /// Unique request ID matched by [`AsyncCompletion::ClipboardRead`].
         request_id: u64,
     },
+    /// Switch active tabpage by persistent handle (`nvim_set_current_tabpage`).
+    SetCurrentTabpage {
+        /// Persistent tabpage handle.
+        tab: i64,
+    },
+    /// Open buffer in current window by handle (`nvim_set_current_buf`).
+    SetCurrentBuf {
+        /// Buffer handle.
+        buffer: i64,
+    },
+    /// Close an external window (`nvim_win_close(win, false)`), not the session.
+    CloseWindow {
+        /// Window handle.
+        win: i64,
+    },
     /// Detach the attached UI cleanly (`nvim_ui_detach`), leaving the server untouched.
     DetachUi,
     /// Ask an owned Nvim session to quit (`:quit`), respecting unsaved edits.
@@ -722,11 +913,28 @@ struct PendingWorkspace {
     grids: BTreeMap<u64, Grid>,
     placements: BTreeMap<u64, GridPlacement>,
     cursor: Option<CursorPosition>,
+    last_editor_cursor: Option<CursorPosition>,
     mode: String,
+    mode_idx: u64,
+    modes: Vec<ModeCursorInfo>,
+    cursor_style_enabled: bool,
     tabline: TablineState,
+    tab_snapshots: BTreeMap<i64, TabSnapshot>,
     popupmenu: Option<PopupmenuState>,
     options: BTreeMap<String, OptionValue>,
     default_colors: Option<(u32, u32, u32)>,
+    hl_attrs: BTreeMap<u64, HlAttr>,
+    hl_groups: BTreeMap<String, u64>,
+    viewports: BTreeMap<u64, ViewportState>,
+    viewport_margins: BTreeMap<u64, ViewportMargins>,
+    external_windows: BTreeMap<u64, i64>,
+    title: String,
+    mouse_enabled: bool,
+    bell_count: u64,
+    visual_bell_count: u64,
+    scrolled_rows: BTreeSet<(u64, u32)>,
+    changed_cells: Vec<(u64, u32, u32)>,
+    ime: ImeState,
     busy: bool,
 }
 
@@ -736,13 +944,120 @@ impl PendingWorkspace {
             grids: BTreeMap::new(),
             placements: BTreeMap::new(),
             cursor: None,
+            last_editor_cursor: None,
             mode: "normal".to_string(),
+            mode_idx: 0,
+            modes: Vec::new(),
+            cursor_style_enabled: false,
             tabline: TablineState::default(),
+            tab_snapshots: BTreeMap::new(),
             popupmenu: None,
             options: BTreeMap::new(),
             default_colors: None,
+            hl_attrs: BTreeMap::new(),
+            hl_groups: BTreeMap::new(),
+            viewports: BTreeMap::new(),
+            viewport_margins: BTreeMap::new(),
+            external_windows: BTreeMap::new(),
+            title: String::new(),
+            mouse_enabled: true,
+            bell_count: 0,
+            visual_bell_count: 0,
+            scrolled_rows: BTreeSet::new(),
+            changed_cells: Vec::new(),
+            ime: ImeState::default(),
             busy: false,
         }
+    }
+
+    fn resolved_cursor_shape(&self) -> CursorShape {
+        if self.cursor_style_enabled
+            && let Ok(idx) = usize::try_from(self.mode_idx)
+            && let Some(info) = self.modes.get(idx)
+        {
+            return info.cursor_shape;
+        }
+        if self.mode.starts_with("insert") || self.mode.starts_with("cmdline") {
+            CursorShape::Vertical
+        } else if self.mode.starts_with("replace") || self.mode.starts_with("operator") {
+            CursorShape::Horizontal
+        } else {
+            CursorShape::Block
+        }
+    }
+
+    fn capture_tab_snapshot(&self, flush_index: usize) -> Option<TabSnapshot> {
+        let (default_ink, default_canvas, _) =
+            self.default_colors.unwrap_or((0x00d4_d4d4, 0x0016_181d, 0));
+        let mut windows = Vec::new();
+        let mut total_cols = 0u32;
+        let mut total_rows = 0u32;
+
+        for placement in self.placements.values().filter(|p| !p.floating) {
+            let Some(grid) = self.grids.get(&placement.grid) else {
+                continue;
+            };
+            total_cols = total_cols.max(placement.screen_col.saturating_add(placement.width));
+            total_rows = total_rows.max(placement.screen_row.saturating_add(placement.height));
+
+            let mut spans = Vec::new();
+            let max_rows = (placement.height as usize).min(grid.rows.len());
+            for (r_idx, row) in grid.rows.iter().take(max_rows).enumerate() {
+                let row_u32 = u32::try_from(r_idx).unwrap_or(u32::MAX);
+                let mut run_start: Option<(u32, u32)> = None;
+                for (c_idx, cell) in row.iter().enumerate() {
+                    let is_ink = !cell.text.is_empty() && cell.text != " ";
+                    let fg = self
+                        .hl_attrs
+                        .get(&cell.hl_id)
+                        .and_then(|a| a.foreground)
+                        .unwrap_or(default_ink);
+                    let col_u32 = u32::try_from(c_idx).unwrap_or(u32::MAX);
+                    if is_ink {
+                        if run_start.is_none() {
+                            run_start = Some((col_u32, fg));
+                        }
+                    } else if let Some((start, run_fg)) = run_start.take() {
+                        spans.push(SnapshotSpan {
+                            row: row_u32,
+                            col: start,
+                            len: col_u32.saturating_sub(start),
+                            fg_rgb: run_fg,
+                        });
+                    }
+                }
+                if let Some((start, run_fg)) = run_start.take() {
+                    let end = u32::try_from(row.len()).unwrap_or(u32::MAX);
+                    spans.push(SnapshotSpan {
+                        row: row_u32,
+                        col: start,
+                        len: end.saturating_sub(start),
+                        fg_rgb: run_fg,
+                    });
+                }
+            }
+
+            windows.push(SnapshotWindow {
+                grid: placement.grid,
+                screen_row: placement.screen_row,
+                screen_col: placement.screen_col,
+                width: placement.width,
+                height: placement.height,
+                spans,
+            });
+        }
+
+        if windows.is_empty() {
+            return None;
+        }
+
+        Some(TabSnapshot {
+            captured_at_flush: flush_index,
+            total_cols: total_cols.max(1),
+            total_rows: total_rows.max(1),
+            bg_rgb: default_canvas,
+            windows,
+        })
     }
 }
 
@@ -784,12 +1099,27 @@ impl SessionCore {
             grids: BTreeMap::new(),
             placements: BTreeMap::new(),
             cursor: None,
+            last_editor_cursor: None,
             mode: "normal".to_string(),
+            mode_idx: 0,
+            cursor_shape: CursorShape::Block,
             tabline: TablineState::default(),
             buffer_metadata: BTreeMap::new(),
+            tab_snapshots: BTreeMap::new(),
             popupmenu: None,
             options: BTreeMap::new(),
             default_colors: None,
+            hl_attrs: BTreeMap::new(),
+            hl_groups: BTreeMap::new(),
+            viewports: BTreeMap::new(),
+            viewport_margins: BTreeMap::new(),
+            external_windows: BTreeMap::new(),
+            title: String::new(),
+            mouse_enabled: true,
+            bell_count: 0,
+            visual_bell_count: 0,
+            changed_cells: Vec::new(),
+            ime: ImeState::default(),
             busy: false,
             disconnected: None,
             editable: false,
@@ -982,6 +1312,9 @@ impl SessionCore {
             RedrawEvent::GridDestroy { grid } => {
                 self.pending.grids.remove(&grid);
                 self.pending.placements.remove(&grid);
+                self.pending.viewports.remove(&grid);
+                self.pending.viewport_margins.remove(&grid);
+                self.pending.external_windows.remove(&grid);
             }
             RedrawEvent::GridLine {
                 grid,
@@ -990,6 +1323,12 @@ impl SessionCore {
                 cells,
                 wrap: _,
             } => {
+                let track_change = !self.pending.scrolled_rows.contains(&(grid, row))
+                    && self
+                        .pending
+                        .placements
+                        .get(&grid)
+                        .is_some_and(|p| !p.floating);
                 if let Some(g) = self.pending.grids.get_mut(&grid) {
                     let row_idx = row as usize;
                     if row_idx < g.rows.len() {
@@ -1002,6 +1341,13 @@ impl SessionCore {
                             for _ in 0..run.repeat {
                                 if col >= g.rows[row_idx].len() {
                                     break;
+                                }
+                                if track_change
+                                    && g.rows[row_idx][col].text != run.text
+                                    && (run.text != " " || g.rows[row_idx][col].text != " ")
+                                    && let Ok(col_u32) = u32::try_from(col)
+                                {
+                                    self.pending.changed_cells.push((grid, row, col_u32));
                                 }
                                 g.rows[row_idx][col] = GridCell {
                                     text: run.text.clone(),
@@ -1022,12 +1368,32 @@ impl SessionCore {
                 rows,
                 cols: _,
             } => {
+                if rows > 0 {
+                    let exposed_start = bot.saturating_sub(rows.unsigned_abs());
+                    for r in exposed_start..bot {
+                        self.pending.scrolled_rows.insert((grid, r));
+                    }
+                } else if rows < 0 {
+                    let exposed_end = top.saturating_add(rows.unsigned_abs()).min(bot);
+                    for r in top..exposed_end {
+                        self.pending.scrolled_rows.insert((grid, r));
+                    }
+                }
                 if let Some(g) = self.pending.grids.get_mut(&grid) {
                     g.scroll(top, bot, left, right, rows);
                 }
             }
             RedrawEvent::GridCursorGoto { grid, row, col } => {
-                self.pending.cursor = Some(CursorPosition { grid, row, col });
+                let pos = CursorPosition { grid, row, col };
+                self.pending.cursor = Some(pos);
+                if self
+                    .pending
+                    .placements
+                    .get(&grid)
+                    .is_some_and(|p| !p.floating)
+                {
+                    self.pending.last_editor_cursor = Some(pos);
+                }
             }
             RedrawEvent::WinPos {
                 grid,
@@ -1037,6 +1403,7 @@ impl SessionCore {
                 width,
                 height,
             } => {
+                self.pending.external_windows.remove(&grid);
                 self.pending.placements.insert(
                     grid,
                     GridPlacement {
@@ -1050,13 +1417,17 @@ impl SessionCore {
                         zindex: 0,
                         compindex: 0,
                         focusable: true,
+                        anchor: None,
+                        anchor_grid: None,
+                        anchor_row: None,
+                        anchor_col: None,
                     },
                 );
             }
             RedrawEvent::WinFloatPos {
                 grid,
                 win,
-                anchor: _,
+                anchor,
                 anchor_grid,
                 anchor_row,
                 anchor_col,
@@ -1071,6 +1442,8 @@ impl SessionCore {
                     .grids
                     .get(&grid)
                     .map_or((0, 0), |g| (g.width, g.height));
+                let a_row = float_coord_to_u32(anchor_row);
+                let a_col = float_coord_to_u32(anchor_col);
                 let (resolved_row, resolved_col) =
                     if let (Some(r), Some(c)) = (screen_row, screen_col) {
                         (r, c)
@@ -1081,8 +1454,8 @@ impl SessionCore {
                             .get(&anchor_grid)
                             .map_or((0, 0), |p| (p.screen_row, p.screen_col));
                         (
-                            base_row.saturating_add(float_coord_to_u32(anchor_row)),
-                            base_col.saturating_add(float_coord_to_u32(anchor_col)),
+                            base_row.saturating_add(a_row),
+                            base_col.saturating_add(a_col),
                         )
                     };
                 self.pending.placements.insert(
@@ -1098,26 +1471,102 @@ impl SessionCore {
                         zindex,
                         compindex: compindex.unwrap_or(0),
                         focusable,
+                        anchor: Some(anchor),
+                        anchor_grid: Some(anchor_grid),
+                        anchor_row: Some(a_row),
+                        anchor_col: Some(a_col),
                     },
                 );
             }
+            RedrawEvent::WinExternalPos { grid, win } => {
+                self.pending.placements.remove(&grid);
+                self.pending.external_windows.insert(grid, win);
+            }
             RedrawEvent::WinHide { grid } | RedrawEvent::WinClose { grid } => {
                 self.pending.placements.remove(&grid);
+                self.pending.external_windows.remove(&grid);
             }
-            RedrawEvent::WinViewport { .. }
-            | RedrawEvent::WinViewportMargins { .. }
-            | RedrawEvent::HlAttrDefine { .. }
-            | RedrawEvent::HlGroupSet { .. }
-            | RedrawEvent::ModeInfoSet { .. }
-            | RedrawEvent::Unknown { .. } => {}
+            RedrawEvent::WinViewport {
+                grid,
+                win,
+                topline,
+                botline,
+                curline,
+                curcol,
+                line_count,
+                scroll_delta,
+            } => {
+                self.pending.viewports.insert(
+                    grid,
+                    ViewportState {
+                        win,
+                        topline,
+                        botline,
+                        curline,
+                        curcol,
+                        line_count,
+                        scroll_delta,
+                    },
+                );
+            }
+            RedrawEvent::WinViewportMargins {
+                grid,
+                win: _,
+                top,
+                bottom,
+                left,
+                right,
+            } => {
+                self.pending.viewport_margins.insert(
+                    grid,
+                    ViewportMargins {
+                        top,
+                        bottom,
+                        left,
+                        right,
+                    },
+                );
+            }
+            RedrawEvent::HlAttrDefine { id, rgb_attr } => {
+                self.pending
+                    .hl_attrs
+                    .insert(id, HlAttr::from_rgb_map(&rgb_attr));
+            }
+            RedrawEvent::HlGroupSet { name, id } => {
+                self.pending.hl_groups.insert(name, id);
+            }
+            RedrawEvent::ModeInfoSet {
+                cursor_style_enabled,
+                modes,
+            } => {
+                self.pending.cursor_style_enabled = cursor_style_enabled;
+                self.pending.modes = modes;
+            }
+            RedrawEvent::SetTitle { title } => {
+                self.pending.title = title;
+            }
+            RedrawEvent::MouseOn => {
+                self.pending.mouse_enabled = true;
+            }
+            RedrawEvent::MouseOff => {
+                self.pending.mouse_enabled = false;
+            }
+            RedrawEvent::Bell => {
+                self.pending.bell_count = self.pending.bell_count.saturating_add(1);
+            }
+            RedrawEvent::VisualBell => {
+                self.pending.visual_bell_count = self.pending.visual_bell_count.saturating_add(1);
+            }
+            RedrawEvent::Unknown { .. } => {}
             RedrawEvent::OptionSet { name, value } => {
                 self.pending.options.insert(name, value);
             }
             RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
                 self.pending.default_colors = Some((fg, bg, sp));
             }
-            RedrawEvent::ModeChange { mode, mode_idx: _ } => {
+            RedrawEvent::ModeChange { mode, mode_idx } => {
                 self.pending.mode = mode;
+                self.pending.mode_idx = mode_idx;
             }
             RedrawEvent::TablineUpdate {
                 current_tab,
@@ -1127,10 +1576,14 @@ impl SessionCore {
             } => {
                 let next_epoch = self.pending.tabline.epoch + 1;
                 let listed_ids: BTreeSet<i64> = buffers.iter().map(|b| b.buffer).collect();
+                let live_tabs: BTreeSet<i64> = tabs.iter().map(|t| t.tab).collect();
 
-                // Prune cached metadata for removed/unlisted buffers so stale replies cannot linger.
+                // Prune cached metadata for removed/unlisted buffers and snapshots for closed tabs.
                 self.buffer_metadata
                     .retain(|buf_id, _| listed_ids.contains(buf_id));
+                self.pending
+                    .tab_snapshots
+                    .retain(|tab_id, _| live_tabs.contains(tab_id));
 
                 self.pending.tabline = TablineState {
                     epoch: next_epoch,
@@ -1191,17 +1644,41 @@ impl SessionCore {
             }
             RedrawEvent::Flush => {
                 let next_flush = self.presented.flush_index + 1;
+                if self.pending.tabline.current_tab != 0
+                    && let Some(snap) = self.pending.capture_tab_snapshot(next_flush)
+                {
+                    self.pending
+                        .tab_snapshots
+                        .insert(self.pending.tabline.current_tab, snap);
+                }
+                let changed_cells = std::mem::take(&mut self.pending.changed_cells);
+                self.pending.scrolled_rows.clear();
                 self.presented = PresentedFrame {
                     flush_index: next_flush,
                     grids: self.pending.grids.clone(),
                     placements: self.pending.placements.clone(),
                     cursor: self.pending.cursor,
+                    last_editor_cursor: self.pending.last_editor_cursor,
                     mode: self.pending.mode.clone(),
+                    mode_idx: self.pending.mode_idx,
+                    cursor_shape: self.pending.resolved_cursor_shape(),
                     tabline: self.pending.tabline.clone(),
                     buffer_metadata: self.buffer_metadata.clone(),
+                    tab_snapshots: self.pending.tab_snapshots.clone(),
                     popupmenu: self.pending.popupmenu.clone(),
                     options: self.pending.options.clone(),
                     default_colors: self.pending.default_colors,
+                    hl_attrs: self.pending.hl_attrs.clone(),
+                    hl_groups: self.pending.hl_groups.clone(),
+                    viewports: self.pending.viewports.clone(),
+                    viewport_margins: self.pending.viewport_margins.clone(),
+                    external_windows: self.pending.external_windows.clone(),
+                    title: self.pending.title.clone(),
+                    mouse_enabled: self.pending.mouse_enabled,
+                    bell_count: self.pending.bell_count,
+                    visual_bell_count: self.pending.visual_bell_count,
+                    changed_cells,
+                    ime: self.pending.ime.clone(),
                     busy: self.pending.busy,
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
@@ -1261,6 +1738,48 @@ impl SessionCore {
                         width: columns,
                         height: lines,
                     });
+                }
+            }
+            UserAction::SelectTab { tab } => {
+                if self.lifecycle.accepts_input() {
+                    effects.push(CoreEffect::SetCurrentTabpage { tab });
+                }
+            }
+            UserAction::SelectBuffer { buffer } => {
+                if self.lifecycle.accepts_input() {
+                    effects.push(CoreEffect::SetCurrentBuf { buffer });
+                }
+            }
+            UserAction::CloseExternalWindow { win } => {
+                if self.lifecycle.accepts_input() {
+                    effects.push(CoreEffect::CloseWindow { win });
+                }
+            }
+            UserAction::ImePreedit { text } => {
+                let next = if text.is_empty() { None } else { Some(text) };
+                self.pending.ime.preedit.clone_from(&next);
+                self.presented.ime.preedit = next;
+            }
+            UserAction::ImeCommit { text } => {
+                self.pending.ime.preedit = None;
+                self.presented.ime.preedit = None;
+                if self.lifecycle.accepts_input() && !text.is_empty() {
+                    // Escape `<` so literal committed text is never misparsed as key notation.
+                    let escaped = text.replace('<', "<lt>");
+                    effects.push(CoreEffect::SendInput { keys: escaped });
+                }
+            }
+            UserAction::ImeCancel => {
+                // Cancelling composition clears preedit and inserts nothing into Nvim.
+                self.pending.ime.preedit = None;
+                self.presented.ime.preedit = None;
+            }
+            UserAction::FocusChanged { focused } => {
+                self.environment.focused = focused;
+                if !focused {
+                    // Loss of focus clears active IME composition so nothing leaks across focus.
+                    self.pending.ime.preedit = None;
+                    self.presented.ime.preedit = None;
                 }
             }
             UserAction::RequestClipboardRead => {
