@@ -2,15 +2,17 @@
 //! [`nina_core::presentation::scene::PresentationScene`].
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent,
-    SharedString, Styled, Window, canvas, div, fill, point, px, size,
+    App, Bounds, Context, FocusHandle, Focusable, InputHandler, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, UTF16Selection,
+    WeakEntity, Window, canvas, div, fill, point, px, size,
 };
 use nina::session::LiveSession;
 use nina_core::presentation::scene::{
@@ -47,6 +49,13 @@ pub struct NinaWorkspaceView {
     recheck_timer_armed: bool,
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
+    pointer_gesture: Option<PointerGesture>,
+    // Held, never read: dropping it would unregister the focus-out listener.
+    #[expect(
+        dead_code,
+        reason = "the subscription itself keeps the focus-out listener alive"
+    )]
+    focus_out_subscription: Subscription,
 }
 
 impl NinaWorkspaceView {
@@ -71,6 +80,12 @@ impl NinaWorkspaceView {
             view.update(cx, NinaWorkspaceView::handle_window_close)
                 .unwrap_or(true)
         });
+        // A drag in progress ends when the view loses focus, so Nvim never sees a held button.
+        let blurred = cx.entity().downgrade();
+        let focus_out_subscription =
+            window.on_focus_out(&focus_handle, cx, move |_event, _window, cx| {
+                let _ = blurred.update(cx, NinaWorkspaceView::end_pointer_gesture);
+            });
         let initial_size = (session.config().columns.value, session.config().lines.value);
         tracing::info!(
             columns = initial_size.0,
@@ -93,15 +108,11 @@ impl NinaWorkspaceView {
                     }
                     // A deferred `ui2` probe has its own deadline; RPC silence must not park it.
                     view.arm_recheck_wakeup(cx);
-                    if matches!(
-                        view.session.lifecycle(),
-                        SessionLifecycle::ExitedCleanly | SessionLifecycle::Detached
-                    ) {
+                    if view.finish_ended_session() {
                         tracing::info!(
                             lifecycle = ?view.session.lifecycle().kind(),
                             "closing GPUI app after clean session end"
                         );
-                        view.finish_capture();
                         cx.quit();
                     }
                 });
@@ -129,6 +140,8 @@ impl NinaWorkspaceView {
             recheck_timer_armed: false,
             wheel: WheelAccumulator::default(),
             capture_path,
+            pointer_gesture: None,
+            focus_out_subscription,
         };
         view.arm_recheck_wakeup(cx);
         view
@@ -150,8 +163,84 @@ impl NinaWorkspaceView {
         );
         self.session.send_user_action(UserAction::RequestClose);
         self.session.poll();
+        // Detaching answers synchronously and needs no further RPC traffic, so the waker loop
+        // would never run: finalize here and let the window close.
+        if self.finish_ended_session() {
+            return true;
+        }
         cx.notify();
         false
+    }
+
+    /// Finalizes the capture once the session has ended; returns `true` when it has.
+    fn finish_ended_session(&mut self) -> bool {
+        if matches!(
+            self.session.lifecycle(),
+            SessionLifecycle::ExitedCleanly | SessionLifecycle::Detached
+        ) {
+            self.finish_capture();
+            return true;
+        }
+        false
+    }
+
+    /// Current composition length in UTF-16 units, or `None` when nothing is marked.
+    fn marked_text_len(&self) -> Option<usize> {
+        self.session
+            .presented_frame()
+            .ime
+            .preedit
+            .as_ref()
+            .map(|text| text.encode_utf16().count())
+    }
+
+    /// Where the platform should place its candidate window: Nvim's cursor cell.
+    fn ime_cursor_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.scene
+            .borrow()
+            .as_ref()?
+            .cursor_rect
+            .map(rect_to_bounds)
+    }
+
+    /// Updates the visible composition (`""` clears it); the text is not sent to Nvim yet.
+    fn set_ime_preedit(&mut self, text: &str, cx: &mut Context<'_, Self>) {
+        let current = self
+            .session
+            .presented_frame()
+            .ime
+            .preedit
+            .clone()
+            .unwrap_or_default();
+        if current == text {
+            return;
+        }
+        tracing::debug!(chars = text.chars().count(), "IME preedit from platform");
+        self.session.send_user_action(UserAction::ImePreedit {
+            text: text.to_string(),
+        });
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Commits composed text; the core sends it to Nvim exactly once.
+    fn commit_ime_text(&mut self, text: &str, cx: &mut Context<'_, Self>) {
+        tracing::debug!(chars = text.chars().count(), "IME commit from platform");
+        self.session.send_user_action(UserAction::ImeCommit {
+            text: text.to_string(),
+        });
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// A composition that ends while its preedit is still shown was cancelled, not committed.
+    fn cancel_ime_if_composing(&mut self, cx: &mut Context<'_, Self>) {
+        if self.session.presented_frame().ime.preedit.is_none() {
+            return;
+        }
+        self.session.send_user_action(UserAction::ImeCancel);
+        self.session.poll();
+        cx.notify();
     }
 
     /// Arms a one-shot timer for the next deferred `ui2` eligibility recheck.
@@ -390,15 +479,101 @@ impl NinaWorkspaceView {
                     .send_user_action(UserAction::SelectBuffer { buffer });
             }
             SceneHit::EditorCell(target) => {
-                let button = match event.button {
-                    MouseButton::Left => "left",
-                    MouseButton::Right => "right",
-                    MouseButton::Middle => "middle",
-                    MouseButton::Navigate(_) => return,
+                let Some(button) = mouse_button_name(event.button) else {
+                    return;
                 };
                 self.send_pointer_event(button, "press", event.modifiers, &target);
+                self.pointer_gesture = Some(PointerGesture {
+                    button,
+                    last: target,
+                });
             }
         }
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Resolves the editor cell under a window position in the frame the user saw.
+    fn editor_cell_at(&self, x: f32, y: f32) -> Option<HitTarget> {
+        let frame = self.session.presented_frame_arc();
+        let guard = self.scene.borrow();
+        match guard.as_ref()?.hit_test_px(&frame, x, y) {
+            Some(SceneHit::EditorCell(target)) => Some(target),
+            _ => None,
+        }
+    }
+
+    /// Ends a press gesture: the release goes to the cell under the pointer, or to the cell
+    /// where the gesture last was once the pointer has left the grid, so Nvim always sees the end.
+    fn handle_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(gesture) = self.pointer_gesture.take() else {
+            return;
+        };
+        let target = self
+            .editor_cell_at(f32::from(event.position.x), f32::from(event.position.y))
+            .unwrap_or(gesture.last);
+        self.send_pointer_event(gesture.button, "release", event.modifiers, &target);
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Forwards drags while a button is held, once per cell change, so a pixel of movement
+    /// never becomes an RPC round trip.
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(pressed) = event.pressed_button else {
+            return;
+        };
+        let Some(pressed_name) = mouse_button_name(pressed) else {
+            return;
+        };
+        let target = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
+        let Some(gesture) = self.pointer_gesture.as_mut() else {
+            return;
+        };
+        if gesture.button != pressed_name {
+            return;
+        }
+        let Some(target) = target else {
+            return;
+        };
+        if gesture.last.grid == target.grid
+            && gesture.last.row == target.row
+            && gesture.last.col == target.col
+        {
+            return;
+        }
+        gesture.last = target.clone();
+        let button = gesture.button;
+        self.send_pointer_event(button, "drag", event.modifiers, &target);
+        self.session.poll();
+        cx.notify();
+    }
+
+    /// Releases a drag that was in progress when the view lost focus.
+    fn end_pointer_gesture(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(gesture) = self.pointer_gesture.take() else {
+            return;
+        };
+        tracing::debug!(
+            button = gesture.button,
+            "releasing pointer gesture on focus loss"
+        );
+        self.send_pointer_event(
+            gesture.button,
+            "release",
+            gpui::Modifiers::default(),
+            &gesture.last,
+        );
         self.session.poll();
         cx.notify();
     }
@@ -599,6 +774,8 @@ impl Render for NinaWorkspaceView {
         let font_size_px = self.font_size_px;
         let glyph_cache = Rc::clone(&self.glyph_cache);
         let scene_ref = Rc::clone(&self.scene);
+        let input_focus = self.focus_handle.clone();
+        let input_view = cx.entity().downgrade();
 
         div()
             .size_full()
@@ -606,11 +783,23 @@ impl Render for NinaWorkspaceView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .child(
                 canvas(
                     |_bounds, _window, _cx| {},
                     move |_bounds, (), window, cx| {
+                        // Native text input and IME composition arrive through this handler.
+                        window.handle_input(
+                            &input_focus,
+                            NinaInputHandler {
+                                view: input_view.clone(),
+                            },
+                            cx,
+                        );
                         let scene_guard = scene_ref.borrow();
                         if let Some(scene) = scene_guard.as_ref() {
                             let mut cache = glyph_cache.borrow_mut();
@@ -1171,7 +1360,8 @@ fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
         "home" => Some("Home"),
         "end" => Some("End"),
         "delete" => Some("Del"),
-        _ => None,
+        "insert" => Some("Insert"),
+        key => function_key(key),
     };
 
     if let Some(name) = special {
@@ -1196,7 +1386,125 @@ fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
         return Some(ks.key.replace('<', "<lt>"));
     }
 
+    // Only the length is logged: the key name could still be something the user typed.
+    tracing::trace!(
+        key_len = ks.key.len(),
+        "key without Nvim notation; not forwarded"
+    );
     None
+}
+
+/// Function keys `f1`..`f12` in Nvim's `<F1>`..`<F12>` notation; Nvim defines no others.
+fn function_key(key: &str) -> Option<&'static str> {
+    const NAMES: [&str; 12] = [
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    ];
+    let number = key.strip_prefix('f')?.parse::<usize>().ok()?;
+    NAMES.get(number.checked_sub(1)?).copied()
+}
+
+/// Nvim button name for a GPUI mouse button, or `None` for buttons Nina does not forward.
+fn mouse_button_name(button: MouseButton) -> Option<&'static str> {
+    match button {
+        MouseButton::Left => Some("left"),
+        MouseButton::Right => Some("right"),
+        MouseButton::Middle => Some("middle"),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+/// An in-progress editor press: the button and the last cell Nvim was told about.
+struct PointerGesture {
+    button: &'static str,
+    last: HitTarget,
+}
+
+/// GPUI text-input bridge: the platform's input-method protocol (Wayland `text-input-v3`,
+/// X11 XIM, macOS and Windows input methods) calls this, and every call becomes one of the
+/// core's IME actions. Nvim owns the document, so there is no text or selection to expose.
+struct NinaInputHandler {
+    view: WeakEntity<NinaWorkspaceView>,
+}
+
+impl InputHandler for NinaInputHandler {
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(&mut self, _window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.view
+            .read_with(cx, |view, _| view.marked_text_len())
+            .ok()
+            .flatten()
+            .map(|len| 0..len)
+    }
+
+    fn text_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = self
+            .view
+            .update(cx, |view, cx| view.commit_ime_text(text, cx));
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = self
+            .view
+            .update(cx, |view, cx| view.set_ime_preedit(new_text, cx));
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut App) {
+        let _ = self
+            .view
+            .update(cx, NinaWorkspaceView::cancel_ime_if_composing);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        self.view
+            .read_with(cx, |view, _| view.ime_cursor_bounds())
+            .ok()
+            .flatten()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        None
+    }
 }
 
 fn format_modifiers(m: gpui::Modifiers) -> String {
@@ -1278,6 +1586,7 @@ impl WheelAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
 
     #[test]
     fn wheel_accumulator_keeps_fractions_and_respects_direction() {
@@ -1310,5 +1619,174 @@ mod tests {
         assert_eq!(max_sidebar_scroll(300.0, 100.0), 200.0);
         assert_eq!(max_sidebar_scroll(50.0, 100.0), 0.0);
         assert_eq!(max_sidebar_scroll(f32::NAN, 100.0), 0.0);
+    }
+
+    #[test]
+    fn function_keys_map_to_nvim_notation_and_nothing_else_does() {
+        assert_eq!(function_key("f1"), Some("F1"));
+        assert_eq!(function_key("f12"), Some("F12"));
+        assert_eq!(function_key("f13"), None, "Nvim defines no <F13>");
+        assert_eq!(function_key("f0"), None);
+        assert_eq!(function_key("f"), None);
+        assert_eq!(function_key("tab"), None);
+    }
+
+    fn input_handler(view: &gpui::Entity<NinaWorkspaceView>) -> NinaInputHandler {
+        NinaInputHandler {
+            view: view.downgrade(),
+        }
+    }
+
+    /// Text of one grid row per grid, with wide-glyph continuation cells joined.
+    fn row_texts(frame: &PresentedFrame, row: u32) -> Vec<String> {
+        frame
+            .grids
+            .values()
+            .map(|grid| {
+                (0..grid.width)
+                    .filter_map(|col| grid.cell(row, col).map(|cell| cell.text.to_string()))
+                    .collect::<String>()
+            })
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn ime_handler_routes_composition_to_the_core_and_nvim(cx: &mut TestAppContext) {
+        use nina::session::SpawnEnv;
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nina-gpui-ime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = dir.join("init-ui2.lua");
+        std::fs::write(
+            &init,
+            "vim.api.nvim_create_autocmd('UIEnter', {\n\
+             \x20 once = true,\n\
+             \x20 callback = function()\n\
+             \x20   require('vim._core.ui2').enable({})\n\
+             \x20 end,\n\
+             })\n",
+        )
+        .unwrap();
+        let overrides = CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        };
+        let env_map: BTreeMap<String, String> = std::env::vars().collect();
+        let config = resolve_launch_config_from_parts(&overrides, &env_map, None).unwrap();
+        let spawn_env = SpawnEnv {
+            clear_inherited: false,
+            vars: BTreeMap::from([("HOME".into(), dir.display().to_string())]),
+            remove: vec![
+                "NVIM".into(),
+                "NVIM_LISTEN_ADDRESS".into(),
+                "VIMINIT".into(),
+                "EXINIT".into(),
+            ],
+        };
+        let mut session = LiveSession::start(config, spawn_env, None);
+        let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
+        assert!(
+            matches!(lifecycle, SessionLifecycle::Active),
+            "{lifecycle:?}"
+        );
+        session.send_user_action(UserAction::KeyInput { keys: "i".into() });
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        // The RPC reader thread wakes the view from its own thread, which GPUI's deterministic
+        // test scheduler forbids; this test pumps the session explicitly instead.
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+
+        // Marked text becomes the visible preedit; nothing reaches Nvim yet.
+        cx.update(|window, cx| {
+            input_handler(&view).replace_and_mark_text_in_range(None, "に", None, window, cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).marked_text_len()),
+            Some(1),
+            "one UTF-16 unit of marked text"
+        );
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).session.presented_frame().ime.preedit.clone()),
+            Some("に".into())
+        );
+        assert_eq!(
+            cx.update(|window, cx| input_handler(&view).marked_text_range(window, cx)),
+            Some(0..1)
+        );
+
+        // Committing sends the composed text to Nvim exactly once and clears the preedit.
+        cx.update(|window, cx| {
+            input_handler(&view).replace_text_in_range(None, "にほん", window, cx);
+        });
+        view.update(cx, |view, _| {
+            assert!(view.session.presented_frame().ime.preedit.is_none());
+            let inserted = view.session.wait_until(Duration::from_secs(5), |session| {
+                row_texts(session.presented_frame(), 0)
+                    .iter()
+                    .any(|t| t.trim() == "にほん")
+            });
+            let frame = view.session.presented_frame();
+            assert!(
+                inserted,
+                "committed text must reach Nvim's buffer once; mode={} rows={:?} lifecycle={:?}",
+                frame.mode,
+                row_texts(frame, 0),
+                view.session.lifecycle()
+            );
+        });
+
+        // Unmarking while a preedit is still up cancels: cleared, nothing inserted.
+        cx.update(|window, cx| {
+            input_handler(&view).replace_and_mark_text_in_range(None, "か", None, window, cx);
+        });
+        assert_eq!(cx.update(|_, cx| view.read(cx).marked_text_len()), Some(1));
+        cx.update(|window, cx| input_handler(&view).unmark_text(window, cx));
+        assert_eq!(cx.update(|_, cx| view.read(cx).marked_text_len()), None);
+        std::thread::sleep(Duration::from_millis(200));
+        view.update(cx, |view, _| {
+            view.session.poll();
+            let rows = row_texts(view.session.presented_frame(), 0);
+            assert!(
+                rows.iter().any(|t| t.trim() == "にほん"),
+                "a cancelled composition must not disturb the buffer: {rows:?}"
+            );
+            assert!(
+                !rows.iter().any(|t| t.contains('か')),
+                "a cancelled composition inserts nothing: {rows:?}"
+            );
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: "<Esc>:set nomodified<CR>".into(),
+            });
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                !session
+                    .presented_frame()
+                    .buffer_metadata
+                    .values()
+                    .any(|m| m.modified)
+            }));
+            view.session.send_user_action(UserAction::RequestClose);
+            let exited = view.session.wait_until(Duration::from_secs(5), |session| {
+                matches!(session.lifecycle(), SessionLifecycle::ExitedCleanly)
+            });
+            let frame = view.session.presented_frame();
+            assert!(
+                exited,
+                "owned Nvim must quit on request; mode={} rows={:?} lifecycle={:?}",
+                frame.mode,
+                row_texts(frame, 23),
+                view.session.lifecycle()
+            );
+        });
+        drop(view);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
