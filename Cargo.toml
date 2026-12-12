@@ -11,7 +11,7 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 gpui = "0.3.0"
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11", "font-kit"] }
 kdl = { version = "6.7.1", default-features = false, features = ["span"] }
 miette = { version = "7.6", default-features = false, features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }

@@ -18,7 +18,7 @@ use nina_core::presentation::sidebar::{
     TITLE_BAND_HEIGHT_PX,
 };
 use nina_core::protocol::CursorShape;
-use nina_core::state::{PresentedFrame, TabSnapshot, UserAction};
+use nina_core::state::{PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
 use crate::cell_painter::{
     DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, make_font, measure_cell_metrics, paint_grid,
@@ -36,13 +36,16 @@ pub struct NinaWorkspaceView {
     sidebar_scroll_px: f32,
     motion_mode: MotionMode,
     effects: EffectsConfig,
+    last_grid_size: (u16, u16),
     last_scene: Option<PresentationScene>,
 }
 
 impl NinaWorkspaceView {
     /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session.
-    pub fn new(session: LiveSession, cx: &mut Context<'_, Self>) -> Self {
+    pub fn new(session: LiveSession, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let initial_size = (session.config().columns.value, session.config().lines.value);
         // Poll inbound Neovim RPC redraws at 60 Hz while window is open.
         cx.spawn(async move |this, cx| {
             loop {
@@ -52,6 +55,12 @@ impl NinaWorkspaceView {
                 let keep_going = this.update(cx, |view, cx| {
                     if view.session.poll() > 0 {
                         cx.notify();
+                    }
+                    if matches!(
+                        view.session.lifecycle(),
+                        SessionLifecycle::ExitedCleanly | SessionLifecycle::Detached
+                    ) {
+                        cx.quit();
                     }
                 });
                 if keep_going.is_err() {
@@ -71,6 +80,7 @@ impl NinaWorkspaceView {
             sidebar_scroll_px: 0.0,
             motion_mode: MotionMode::Auto,
             effects: EffectsConfig::default(),
+            last_grid_size: initial_size,
             last_scene: None,
         }
     }
@@ -194,9 +204,25 @@ impl Render for NinaWorkspaceView {
             size: bounds,
         };
         let scene = self.build_scene(viewport_bounds, metrics);
+
+        // Synchronize Neovim grid dimensions to the actual GPUI editor viewport.
+        let target_cols = pixels_to_grid_u16(scene.editor_rect.width, metrics.cell_width).max(20);
+        let target_rows = pixels_to_grid_u16(scene.editor_rect.height, metrics.line_height).max(6);
+        if (target_cols, target_rows) != self.last_grid_size {
+            self.last_grid_size = (target_cols, target_rows);
+            self.session.send_user_action(UserAction::Resize {
+                columns: target_cols,
+                lines: target_rows,
+            });
+        }
+
         self.last_scene = Some(scene.clone());
 
         let frame = self.session.presented_frame().clone();
+        let refusal_banner = match self.session.lifecycle() {
+            SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
+            _ => None,
+        };
         let font_family = self.font_family.clone();
         let font_size_px = self.font_size_px;
 
@@ -211,7 +237,15 @@ impl Render for NinaWorkspaceView {
                 canvas(
                     |_bounds, _window, _cx| {},
                     move |_bounds, (), window, cx| {
-                        paint_scene(window, cx, &scene, &frame, &font_family, font_size_px);
+                        paint_scene(
+                            window,
+                            cx,
+                            &scene,
+                            &frame,
+                            refusal_banner.as_deref(),
+                            &font_family,
+                            font_size_px,
+                        );
                     },
                 )
                 .size_full(),
@@ -224,6 +258,7 @@ fn paint_scene(
     cx: &mut App,
     scene: &PresentationScene,
     frame: &PresentedFrame,
+    refusal_banner: Option<&str>,
     font_family: &str,
     font_size_px: f32,
 ) {
@@ -395,17 +430,21 @@ fn paint_scene(
     // 8. Fixed-width sidebar chrome.
     paint_sidebar(window, cx, scene, font_family);
 
-    // 9. Visibly disconnected read-only banner when session dropped.
-    if let Some(info) = &frame.disconnected {
+    // 9. Visibly disconnected or refused read-only banner.
+    let status_banner = refusal_banner.map(str::to_string).or_else(|| {
+        frame.disconnected.as_ref().map(|info| {
+            format!(
+                "DISCONNECTED ({}): read-only retained frame",
+                info.session_id
+            )
+        })
+    });
+    if let Some(msg) = status_banner {
         let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0);
         window.paint_quad(fill(
             rect_to_bounds(banner),
             rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
         ));
-        let msg = format!(
-            "DISCONNECTED ({}): read-only retained frame",
-            info.session_id
-        );
         let _ = paint_text_line(
             window,
             cx,
@@ -418,6 +457,20 @@ fn paint_scene(
             gpui::white(),
         );
     }
+}
+
+fn pixels_to_grid_u16(pixels: f32, step: f32) -> u16 {
+    if pixels <= 0.0 || step <= 0.0 {
+        return 1;
+    }
+    let cells = (pixels / step).floor().clamp(1.0, f32::from(u16::MAX));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to finite range [1.0, u16::MAX] above"
+    )]
+    let out = cells as u16;
+    out
 }
 
 fn paint_sidebar(window: &mut Window, cx: &mut App, scene: &PresentationScene, font_family: &str) {

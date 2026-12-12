@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gpui::{AppContext as _, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
 use miette::Report;
 use nina::cli::{Command, parse_args, usage_text};
 use nina::session::{LiveSession, SpawnEnv};
@@ -76,26 +78,34 @@ fn main() -> ExitCode {
                     }
                 };
 
-            let mut session = LiveSession::start(resolved, SpawnEnv::default(), None);
-            let _ = session.wait_for_eligibility(Duration::from_secs(5));
+            let session = LiveSession::start(resolved, SpawnEnv::default(), None);
 
-            Application::with_platform(gpui_platform::current_platform(false)).run(move |cx| {
-                let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
-                cx.spawn(async move |cx| {
-                    let _ = cx
-                        .open_window(
-                            WindowOptions {
-                                window_bounds: Some(WindowBounds::Windowed(bounds)),
+            gpui_platform::application()
+                .with_quit_mode(QuitMode::LastWindowClosed)
+                .run(move |cx| {
+                    let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+                    let opening = cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            titlebar: Some(TitlebarOptions {
+                                title: Some("Nina".into()),
                                 ..Default::default()
-                            },
-                            move |_window, cx| {
-                                cx.new(move |cx| NinaWorkspaceView::new(session, cx))
-                            },
-                        )
-                        .await;
-                })
-                .detach();
-            });
+                            }),
+                            app_id: Some("nina".to_string()),
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            cx.new(move |cx| NinaWorkspaceView::new(session, window, cx))
+                        },
+                    );
+                    cx.spawn(async move |cx| {
+                        if let Err(err) = opening.await {
+                            eprintln!("failed to open Nina GPUI window: {err:#}");
+                            cx.update(|cx| cx.quit());
+                        }
+                    })
+                    .detach();
+                });
             ExitCode::SUCCESS
         }
     }

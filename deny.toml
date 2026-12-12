@@ -10,6 +10,9 @@ version = 2
 yanked = "deny"
 ignore = [
   { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; transitive via gpui 0.3.0 / cosmic-text (no vulnerability)" },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained (merged into zbus 6); transitive via gpui_platform_linux 0.3.0 / accesskit_unix (no vulnerability)" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained (merged into zbus 6); transitive via gpui_platform_linux 0.3.0 / accesskit_unix (no vulnerability)" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained (merged into zbus 6); transitive via gpui_platform_linux 0.3.0 / accesskit_unix (no vulnerability)" },
 ]
 
 [licenses]
@@ -20,6 +23,7 @@ allow = [
   "Apache-2.0 WITH LLVM-exception",
   "BSD-2-Clause",
   "BSD-3-Clause",
+  "CC0-1.0",
   "ISC",
   "MPL-2.0",
   "Unicode-3.0",
