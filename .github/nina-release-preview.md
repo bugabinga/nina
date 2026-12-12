@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `826c621609ac405c735def17c08f6be5ded2e571`
+Main: `29be62d7caa9e34d2ae4fbad91e66081b8173539`
 
 ## Breaking
 
@@ -20,7 +20,7 @@ None.
 
 ## Fix
 
-None.
+- Type each key once and use the first installed 'guifont' candidate ([#17](https://github.com/bugabinga/nina/pull/17))
 
 ## Audit (not release notes)
 
