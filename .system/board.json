@@ -2,10 +2,10 @@
 	"schemaVersion": 0,
 	"items": {
 		"NINA-SPEC-LJZHA2XM": {
-			"state": "todo",
+			"state": "done",
 			"source": "agent",
-			"updatedAt": "2026-12-13T03:31:14.673Z",
-			"note": "AT-SPI verifies objects, cells-vs-pixel provenance, pick before Nvim, overlay, reset one/all, replay received vs published vs unpublished override. Left: no effect animates, no motion constant"
+			"updatedAt": "2026-12-13T04:59:35.974Z",
+			"note": "AT-SPI + core tests verify role scale and motion constant (menu fade) with per-value and full reset, pick, overlay, replay with recorded layout, retained tuning"
 		},
 		"NINA-SPEC-XA8JNXMP": {
 			"state": "done",
