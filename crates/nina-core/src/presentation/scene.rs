@@ -234,7 +234,6 @@ pub struct PresentationMemory {
     pum_scale: f32,
     role_handles: BTreeMap<u32, i64>,
     scroll_offsets_px: BTreeMap<u64, f32>,
-    last_bell_count: u64,
 }
 
 impl Default for PresentationMemory {
@@ -246,7 +245,6 @@ impl Default for PresentationMemory {
             pum_scale: 1.0,
             role_handles: BTreeMap::new(),
             scroll_offsets_px: BTreeMap::new(),
-            last_bell_count: 0,
         }
     }
 }
@@ -260,7 +258,6 @@ impl Clone for PresentationMemory {
             pum_scale: self.pum_scale,
             role_handles: self.role_handles.clone(),
             scroll_offsets_px: self.scroll_offsets_px.clone(),
-            last_bell_count: self.last_bell_count,
         }
     }
 }
@@ -866,8 +863,7 @@ impl PresentationScene {
             f32::from(u16::try_from(cmdheight).unwrap_or(u16::MAX)) * params.metrics.line_height;
         let editor_rect = Rect::new(editor_x, 0.0, editor_width, params.viewport_height_px);
 
-        resolve_feedback_into(frame, memory, params, &mut out.feedback);
-        memory.last_bell_count = frame.bell_count;
+        resolve_feedback_into(frame, params, &mut out.feedback);
 
         let active_grid = frame.cursor.map(|c| c.grid);
         out.windows.clear();
@@ -1094,6 +1090,17 @@ impl PresentationScene {
         out.command_area = command_area;
         out.popupmenu = popupmenu;
         out.cursor_rect = cursor_rect;
+        if out.feedback.interactive_motion
+            && let Some(jump) = frame.feedback.jump
+            && let Some(rect) = &mut out.cursor_rect
+            && let Some(from) = out.windows.iter().find(|w| w.grid == jump.origin.grid)
+        {
+            let start_x = from.rect.x + col_px(jump.origin.col, params.metrics.cell_width);
+            let start_y = from.rect.y + row_px(jump.origin.row, params.metrics.line_height);
+            let remaining = jump.remaining(85).powi(3);
+            rect.x += (start_x - rect.x) * remaining;
+            rect.y += (start_y - rect.y) * remaining;
+        }
         out.cursor_shape = frame.cursor_shape;
         out.type_scale = params.tuning.unwrap_or_default().type_scale();
         out.editable = frame.editable;
@@ -1189,30 +1196,26 @@ impl PresentationScene {
     }
 }
 
-fn resolve_feedback_into(
-    frame: &PresentedFrame,
-    memory: &PresentationMemory,
-    params: SceneParams,
-    out: &mut ActiveFeedback,
-) {
+fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut ActiveFeedback) {
     let interactive_motion = match params.tuning.unwrap_or_default().motion_mode {
         MotionMode::Full | MotionMode::Auto | MotionMode::Reduced => !params.font_resizing,
         MotionMode::None => false,
     };
     let decorative_base = match params.tuning.unwrap_or_default().motion_mode {
         MotionMode::Full => true,
-        MotionMode::Auto => !params.os_reduce_motion,
+        MotionMode::Auto => !params.os_reduce_motion && !frame.feedback.reduce_motion,
         MotionMode::Reduced | MotionMode::None => false,
     };
-    let effects_shed = params.pending_redraw_backlog >= LOAD_SHED_BACKLOG_THRESHOLD;
+    let backlog = params.pending_redraw_backlog.max(frame.feedback.backlog);
+    let effects_shed = backlog >= LOAD_SHED_BACKLOG_THRESHOLD;
     if effects_shed {
         tracing::warn!(
-            backlog = params.pending_redraw_backlog,
+            backlog,
             threshold = LOAD_SHED_BACKLOG_THRESHOLD,
             "shedding nonessential decorative effects under redraw load"
         );
     }
-    let decorative = decorative_base && !effects_shed;
+    let decorative = decorative_base && !effects_shed && !frame.high_contrast;
 
     let busy_indicator = if !frame.busy {
         BusyIndicator::Hidden
@@ -1233,7 +1236,7 @@ fn resolve_feedback_into(
             .extend_from_slice(&frame.changed_cells);
     }
 
-    let bell_fired = frame.bell_count > memory.last_bell_count;
+    let bell_fired = frame.feedback.bell.is_some();
 
     out.interactive_motion = interactive_motion;
     out.decorative_motion = decorative_base;
@@ -2575,6 +2578,132 @@ mod tests {
         let s2 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
         let replaced = s2.floats.iter().find(|f| f.grid == 29).unwrap();
         assert_eq!(replaced.role, FloatRole::UnknownFloat);
+    }
+
+    #[test]
+    fn feedback_expires_on_ticks_and_distinguishes_typing_from_insert_redraws() {
+        let mut core = active_core();
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let cursor = |col| RedrawEvent::GridCursorGoto {
+            grid: 3,
+            row: 1,
+            col,
+        };
+        let change = |col, text: &str| RedrawEvent::GridLine {
+            grid: 3,
+            row: 1,
+            col_start: col,
+            wrap: false,
+            cells: vec![GridLineCell {
+                text: text.into(),
+                hl_id: Some(0),
+                repeat: 1,
+            }],
+        };
+        core.step(redraw(vec![
+            RedrawEvent::GridResize {
+                grid: 3,
+                width: 20,
+                height: 5,
+            },
+            RedrawEvent::WinPos {
+                grid: 3,
+                win: 31,
+                start_row: 0,
+                start_col: 0,
+                width: 20,
+                height: 5,
+            },
+            cursor(0),
+            RedrawEvent::Flush,
+        ]));
+        core.step(redraw(vec![
+            cursor(10),
+            change(0, "a"),
+            RedrawEvent::Bell,
+            RedrawEvent::Flush,
+        ]));
+        let build = |core: &SessionCore| {
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                default_params(),
+            )
+        };
+        let start = build(&core);
+        assert!(start.feedback.bell_ripple);
+        assert_eq!(core.presented_frame().feedback.cells.len(), 1);
+        assert_eq!(start.cursor_rect.unwrap().x, start.editor_rect.x);
+        core.step(CoreInput::FrameTick { delta_ms: 85 });
+        assert_eq!(
+            build(&core).cursor_rect.unwrap().x,
+            start.editor_rect.x + 10.0 * start.metrics.cell_width
+        );
+        core.step(CoreInput::FrameTick { delta_ms: 815 });
+        assert!(!core.motion_active());
+        assert!(!build(&core).feedback.bell_ripple);
+
+        core.step(redraw(vec![
+            RedrawEvent::ModeChange {
+                mode: "insert".into(),
+                mode_idx: 0,
+            },
+            change(10, "x"),
+            change(15, "y"),
+            cursor(11),
+            RedrawEvent::Flush,
+        ]));
+        core.step(CoreInput::FrameTick { delta_ms: 100 });
+        core.step(redraw(vec![
+            change(11, "z"),
+            cursor(12),
+            RedrawEvent::Flush,
+        ]));
+        let cells = &core.presented_frame().feedback.cells;
+        assert_eq!(
+            cells
+                .iter()
+                .map(|p| (p.origin.col, p.age_ms))
+                .collect::<Vec<_>>(),
+            [(10, 100), (11, 0)]
+        );
+        core.step(CoreInput::FrameTick { delta_ms: 100 });
+        assert_eq!(core.presented_frame().feedback.cells.len(), 1);
+        core.step(CoreInput::EnvironmentChange {
+            scale_factor_milli: 1000,
+            focused: true,
+            reduce_motion: true,
+        });
+        core.step(redraw(vec![
+            RedrawEvent::VisualBell,
+            RedrawEvent::BusyStart,
+            RedrawEvent::Flush,
+        ]));
+        assert_eq!(
+            build(&core).feedback.busy_indicator,
+            BusyIndicator::StaticBar
+        );
+        assert!(!core.motion_active());
+        core.step(CoreInput::Tuning {
+            value: Tuning {
+                motion_mode: MotionMode::Full,
+                ..Tuning::default()
+            },
+        });
+        core.step(CoreInput::FrameTick { delta_ms: 50 });
+        assert_eq!(core.presented_frame().feedback.sweep_ms, 50);
+        assert_eq!(build(&core).feedback.busy_indicator, BusyIndicator::Shimmer);
+        core.step(CoreInput::FramePainted);
+        core.step(redraw(vec![
+            RedrawEvent::Flush;
+            LOAD_SHED_BACKLOG_THRESHOLD + 1
+        ]));
+        assert!(build(&core).feedback.effects_shed);
+        assert_eq!(
+            build(&core).feedback.busy_indicator,
+            BusyIndicator::StaticBar
+        );
+        assert!(!core.motion_active());
     }
 
     #[test]

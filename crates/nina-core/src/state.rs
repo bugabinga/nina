@@ -6,6 +6,7 @@
 //! every external observation enters via [`CoreInput`], and every requested side effect
 //! leaves as a [`CoreEffect`].
 
+use crate::presentation::feedback::FeedbackClock;
 use crate::presentation::scroll::ScrollMotion;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -611,6 +612,9 @@ pub struct PresentedFrame {
     /// Built-in highlight group name to attribute ID map (`TabLine`, `Pmenu`, `NormalFloat`, ...).
     #[serde(default)]
     pub hl_groups: Arc<BTreeMap<String, u64>>,
+    /// Time-bounded effects computed from published frames and recorded ticks.
+    #[serde(default)]
+    pub feedback: FeedbackClock,
     /// Current visual displacements keyed by grid. Empty when settled.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scroll: BTreeMap<u64, ScrollMotion>,
@@ -1378,6 +1382,7 @@ impl SessionCore {
             default_colors: None,
             hl_attrs: Arc::clone(&pending.hl_attrs),
             hl_groups: Arc::clone(&pending.hl_groups),
+            feedback: FeedbackClock::default(),
             scroll: BTreeMap::new(),
             viewports: Arc::clone(&pending.viewports),
             viewport_margins: Arc::clone(&pending.viewport_margins),
@@ -1481,7 +1486,7 @@ impl SessionCore {
     fn motion_duration_ms(&self) -> u64 {
         use crate::presentation::scene::MotionMode;
         let tuning = self.environment.tuning;
-        if self.environment.reduce_motion
+        if (self.environment.reduce_motion && tuning.motion_mode == MotionMode::Auto)
             || matches!(tuning.motion_mode, MotionMode::Reduced | MotionMode::None)
         {
             return 0;
@@ -1507,7 +1512,16 @@ impl SessionCore {
 
     /// Whether a decorative transition is still running and needs another frame tick.
     pub fn motion_active(&self) -> bool {
-        !self.presented.scroll.is_empty()
+        let f = &self.presented;
+        let motion = &f.feedback;
+        let decorative = motion.decorative(f.tuning.motion_mode)
+            && !f.high_contrast
+            && motion.backlog < crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD;
+        (f.busy && f.tuning.effects.busy_shimmer && decorative && self.lifecycle.accepts_input())
+            || motion.jump.is_some()
+            || motion.bell.is_some()
+            || !motion.cells.is_empty()
+            || !self.presented.scroll.is_empty()
             || (self.menu_shown_at_ms.is_some() && self.menu_alpha() < 1.0)
     }
 
@@ -1601,6 +1615,10 @@ impl SessionCore {
                 }
             }
             CoreInput::FrameTick { delta_ms } => {
+                let frame = Arc::make_mut(&mut self.presented);
+                frame
+                    .feedback
+                    .tick(delta_ms, frame.busy, frame.mode.starts_with("insert"));
                 Arc::make_mut(&mut self.presented)
                     .scroll
                     .retain(|_, motion| motion.tick(delta_ms));
@@ -1628,6 +1646,8 @@ impl SessionCore {
                 self.environment.scale_factor_milli = scale_factor_milli;
                 self.environment.focused = focused;
                 self.environment.reduce_motion = reduce_motion;
+                Arc::make_mut(&mut self.presented).feedback.reduce_motion = reduce_motion;
+                self.refresh_motion();
             }
             CoreInput::ResourceResolution { name, resolved } => {
                 self.resources.insert(name, resolved);
@@ -2180,7 +2200,14 @@ impl SessionCore {
                         .get(grid)
                         .is_some_and(|p| !p.floating && motion.matches(p.win))
                 });
-                let next_frame = Arc::new(PresentedFrame {
+                let mut next_frame = PresentedFrame {
+                    feedback: FeedbackClock {
+                        reduce_motion: self.environment.reduce_motion,
+                        backlog: self.painted.as_ref().map_or(0, |p| {
+                            self.presented.flush_index.saturating_sub(p.flush_index)
+                        }),
+                        ..FeedbackClock::default()
+                    },
                     scroll,
                     menu_alpha: self.menu_alpha(),
                     tuning: self.environment.tuning,
@@ -2219,7 +2246,9 @@ impl SessionCore {
                     busy: self.pending.busy,
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
-                });
+                };
+                FeedbackClock::publish(&self.presented, &mut next_frame);
+                let next_frame = Arc::new(next_frame);
                 tracing::trace!(
                     flush = next_flush,
                     grids = next_frame.grids.len(),

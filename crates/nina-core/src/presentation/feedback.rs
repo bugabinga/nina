@@ -1,0 +1,152 @@
+//! Transient feedback uses only published editor observations and recorded elapsed time.
+
+use serde::{Deserialize, Serialize};
+
+use super::scene::{BULK_REDRAW_CELL_THRESHOLD, MotionMode};
+use crate::state::{CursorPosition, PresentedFrame};
+
+/// Start point and virtual age of a cursor-relative effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pulse {
+    /// Original editor cell, not a sampled pixel position.
+    pub origin: CursorPosition,
+    /// Elapsed milliseconds since publication.
+    pub age_ms: u16,
+}
+
+impl Pulse {
+    fn new(origin: CursorPosition) -> Self {
+        Self { origin, age_ms: 0 }
+    }
+
+    /// Fraction remaining for a positive duration, clamped to the unit interval.
+    pub fn remaining(self, duration_ms: u16) -> f32 {
+        1.0 - f32::from(self.age_ms.min(duration_ms)) / f32::from(duration_ms.max(1))
+    }
+}
+
+/// A bounded set of presentation-only transients. Never changes the input cursor.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackClock {
+    /// Host preference recorded alongside the frame for Auto motion.
+    pub reduce_motion: bool,
+    /// Published redraws awaiting a host paint when this frame replaced its predecessor.
+    pub backlog: usize,
+    /// Cursor position before a move within one editor window.
+    pub jump: Option<Pulse>,
+    /// Cursor position at bell publication.
+    pub bell: Option<Pulse>,
+    /// Phase within a 1200 ms busy sweep.
+    pub sweep_ms: u16,
+    /// Localized changed cells or typed cells, in publication order.
+    pub cells: Vec<Pulse>,
+}
+
+impl FeedbackClock {
+    /// True when the current policy permits decorative motion.
+    pub fn decorative(&self, mode: MotionMode) -> bool {
+        match mode {
+            MotionMode::Full => true,
+            MotionMode::Auto => !self.reduce_motion,
+            MotionMode::None | MotionMode::Reduced => false,
+        }
+    }
+
+    pub(crate) fn publish(previous: &PresentedFrame, frame: &mut PresentedFrame) {
+        let clock = &mut frame.feedback;
+        let mode = frame.tuning.motion_mode;
+        let effects = frame.tuning.effects;
+        let same_window = |c: CursorPosition| {
+            frame.placements.get(&c.grid).is_some_and(|p| {
+                !p.floating
+                    && previous.placements.get(&c.grid) == Some(p)
+                    && !frame.scroll.contains_key(&c.grid)
+            })
+        };
+        let before = previous.cursor.filter(|&c| same_window(c));
+        let moved = before
+            .zip(frame.cursor)
+            .filter(|(a, b)| a.grid == b.grid && a != b);
+        if mode != MotionMode::None && !frame.busy && !previous.busy {
+            clock.jump = if let Some((a, _)) = moved {
+                Some(Pulse::new(a))
+            } else if before.is_some() && before == frame.cursor {
+                previous.feedback.jump
+            } else {
+                None
+            };
+        }
+        if !clock.decorative(mode)
+            || clock.backlog >= super::scene::LOAD_SHED_BACKLOG_THRESHOLD
+            || frame.high_contrast
+        {
+            return;
+        }
+        if frame.busy && effects.busy_shimmer {
+            clock.sweep_ms = previous.feedback.sweep_ms;
+        }
+        if effects.bell_ripple {
+            clock.bell = if frame.bell_count != previous.bell_count
+                || frame.visual_bell_count != previous.visual_bell_count
+            {
+                frame.cursor.map(Pulse::new)
+            } else {
+                previous.feedback.bell
+            };
+        }
+        let insert = frame.mode.starts_with("insert");
+        if frame.changed_cells.len() > BULK_REDRAW_CELL_THRESHOLD
+            || (insert && !effects.typing_ghost)
+            || (!insert && !effects.change_glow)
+        {
+            return;
+        }
+        if previous.mode == frame.mode {
+            clock.cells.extend(
+                previous
+                    .feedback
+                    .cells
+                    .iter()
+                    .copied()
+                    .filter(|p| same_window(p.origin)),
+            );
+        }
+        for &(grid, row, col) in &frame.changed_cells {
+            let origin = CursorPosition { grid, row, col };
+            if !same_window(origin) {
+                continue;
+            }
+            clock.cells.retain(|p| p.origin != origin);
+            if insert
+                && !moved.is_some_and(|(a, b)| {
+                    a.grid == grid && a.row == row && b.row == row && (a.col..b.col).contains(&col)
+                })
+            {
+                continue;
+            }
+            clock.cells.push(Pulse::new(origin));
+        }
+        if clock.cells.len() > BULK_REDRAW_CELL_THRESHOLD {
+            clock.cells.clear();
+        }
+    }
+
+    pub(crate) fn tick(&mut self, delta_ms: u64, busy: bool, insert: bool) {
+        let delta = u16::try_from(delta_ms).unwrap_or(u16::MAX);
+        let advance = |p: &mut Pulse, duration| {
+            p.age_ms = p.age_ms.saturating_add(delta);
+            p.age_ms < duration
+        };
+        if busy {
+            self.sweep_ms = (self.sweep_ms + delta % 1200) % 1200;
+        }
+        if self.jump.as_mut().is_some_and(|p| !advance(p, 260)) {
+            self.jump = None;
+        }
+        if self.bell.as_mut().is_some_and(|p| !advance(p, 700)) {
+            self.bell = None;
+        }
+        self.cells
+            .retain_mut(|p| advance(p, if insert { 190 } else { 900 }));
+    }
+}

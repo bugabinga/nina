@@ -549,6 +549,18 @@ impl LiveSession {
         });
     }
 
+    /// Record host motion preference changes for both the live and replay clocks.
+    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        let env = self.core.environment();
+        if env.reduce_motion != reduce_motion {
+            self.feed_core_input(CoreInput::EnvironmentChange {
+                scale_factor_milli: env.scale_factor_milli,
+                focused: env.focused,
+                reduce_motion,
+            });
+        }
+    }
+
     /// Record the remainder of a wheel gesture for deterministic pixel scrolling.
     pub fn wheel_offset(&mut self, grid: u64, win: i64, rows: f32) {
         self.feed_core_input(CoreInput::WheelOffset { grid, win, rows });

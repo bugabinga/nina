@@ -17,8 +17,8 @@ use gpui::{
 use nina::session::LiveSession;
 use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
 use nina_core::presentation::scene::{
-    BusyIndicator, CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit,
-    SceneParams, Tuning,
+    CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit, SceneParams,
+    Tuning,
 };
 use nina_core::presentation::sidebar::{DisambiguatedLabel, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
@@ -905,8 +905,8 @@ impl NinaWorkspaceView {
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
             tuning: Some(frame.tuning),
-            os_reduce_motion: false,
-            pending_redraw_backlog: 0,
+            os_reduce_motion: frame.feedback.reduce_motion,
+            pending_redraw_backlog: frame.feedback.backlog,
             // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).
             font_resizing: self.font_changed_this_frame,
         }
@@ -1058,6 +1058,7 @@ impl Focusable for NinaWorkspaceView {
 
 impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.session.set_reduce_motion(cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
         self.apply_nvim_font(&frame, window);
         let metrics = measure_cell_metrics(
@@ -1393,6 +1394,7 @@ fn paint_scene(
                 alpha,
                 &frame.hl_attrs,
             );
+            crate::feedback::tile(window, scene, frame, win);
             if scene.feedback.scroll_fade && win.scroll_frac_px != 0.0 && !frame.high_contrast {
                 let r = win.scroll_rect;
                 let depth = (scene.metrics.line_height * 0.65).min(r.height * 0.5);
@@ -1628,21 +1630,7 @@ fn paint_scene(
         window.paint_quad(fill(cur_bounds, rgb_to_hsla(scene.default_fg, 0.85)));
     }
 
-    // 7. Busy bar indicator.
-    if scene.feedback.busy_indicator != BusyIndicator::Hidden {
-        let bar_alpha = if scene.feedback.busy_indicator == BusyIndicator::Shimmer {
-            0.75
-        } else {
-            0.45
-        };
-        window.paint_quad(fill(
-            Bounds {
-                origin: point(px(scene.editor_rect.x), px(0.0)),
-                size: size(px(scene.editor_rect.width), px(2.0)),
-            },
-            rgb_to_hsla(scene.default_fg, bar_alpha),
-        ));
-    }
+    crate::feedback::busy(window, scene, frame);
 
     // 8. Fixed-width sidebar chrome, with a visible keyboard focus ring when focused.
     paint_sidebar(
