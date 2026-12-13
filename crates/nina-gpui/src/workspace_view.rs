@@ -2275,6 +2275,9 @@ fn paint_disambiguated_label(
 fn is_paste(event: &KeyDownEvent) -> bool {
     let ks = &event.keystroke;
     let m = ks.modifiers;
+    if ks.key == "paste" {
+        return m == gpui::Modifiers::default();
+    }
     ks.key.eq_ignore_ascii_case("v")
         && !m.alt
         && !m.function
@@ -2740,6 +2743,9 @@ mod tests {
         view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
         cx.run_until_parked();
         // GPUI's test platform has its own in-memory clipboard.
+        // GPUI reports the dedicated XF86Paste key as "paste".
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("鍵".into()));
+        cx.simulate_keystrokes("paste");
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("<Esc>界\r\nsecond".into()));
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-v"
@@ -2768,7 +2774,7 @@ mod tests {
             assert_eq!(
                 result,
                 nina::msgpack::Value::Array(vec![
-                    nina::msgpack::Value::Str("a<Esc>界".into()),
+                    nina::msgpack::Value::Str("a鍵<Esc>界".into()),
                     nina::msgpack::Value::Str("second".into()),
                 ])
             );
