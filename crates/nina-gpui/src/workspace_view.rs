@@ -26,7 +26,7 @@ use nina_core::protocol::{CursorShape, OptionValue};
 use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
 use crate::cell_painter::{
-    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridPaint, make_font,
+    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridFont, GridPaint, make_font,
     measure_cell_metrics, measure_text_width, paint_grid, paint_text_line, rect_to_bounds,
     rgb_to_hsla,
 };
@@ -43,6 +43,7 @@ pub struct NinaWorkspaceView {
     glyph_cache: Rc<RefCell<GlyphCache>>,
     focus_handle: FocusHandle,
     font_family: SharedString,
+    grid_face: nina_core::font::GridFace,
     font_size_px: f32,
     linespace_px: f32,
     sidebar_scroll_px: f32,
@@ -234,6 +235,7 @@ impl NinaWorkspaceView {
             glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
             focus_handle,
             font_family: SharedString::new_static(DEFAULT_FONT_FAMILY),
+            grid_face: nina_core::font::GridFace::default(),
             font_size_px: DEFAULT_FONT_SIZE_PX,
             linespace_px: 0.0,
             sidebar_scroll_px: 0.0,
@@ -981,6 +983,7 @@ impl NinaWorkspaceView {
             metrics,
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
+            grid_face: self.grid_face,
             tuning: Some(frame.tuning),
             os_reduce_motion: frame.feedback.reduce_motion,
             pending_redraw_backlog: frame.feedback.backlog,
@@ -1030,6 +1033,7 @@ impl NinaWorkspaceView {
             metrics,
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
+            grid_face: self.grid_face,
         };
         // The core records what the host measured, so a replay of this session lays every
         // frame out exactly as it is painted here.
@@ -1108,7 +1112,12 @@ impl NinaWorkspaceView {
         // cache above must never pin a stale value or reset it on the fallback path.
         self.resolved_font.linespace_px = effective.linespace_px;
         let effective = &self.resolved_font;
-        let changed = effective.family != self.font_family.as_ref()
+        let face = nina_core::font::GridFace {
+            bold: effective.bold,
+            italic: effective.italic,
+        };
+        let changed = face != self.grid_face
+            || effective.family != self.font_family.as_ref()
             || (effective.size_px - self.font_size_px).abs() > f32::EPSILON
             || (effective.linespace_px - self.linespace_px).abs() > f32::EPSILON;
         if changed {
@@ -1119,6 +1128,7 @@ impl NinaWorkspaceView {
                 from_defaults = effective.from_defaults,
                 "applying Neovim guifont/linespace to workspace"
             );
+            self.grid_face = face;
             self.font_family = SharedString::new(effective.family.clone());
             self.font_size_px = effective.size_px;
             self.linespace_px = effective.linespace_px;
@@ -1140,8 +1150,11 @@ impl Render for NinaWorkspaceView {
         self.apply_nvim_font(&frame, window);
         let metrics = measure_cell_metrics(
             window,
-            &self.font_family,
-            self.font_size_px,
+            GridFont {
+                family: &self.font_family,
+                size_px: self.font_size_px,
+                face: self.grid_face,
+            },
             self.linespace_px,
         );
         let bounds = window.viewport_size();
@@ -1402,6 +1415,11 @@ fn paint_scene(
     // Neovim owns the font: every chrome size below is the editor font scaled per role.
     let type_scale = &scene.type_scale;
 
+    let grid_font = GridFont {
+        family: font_family,
+        size_px: font_size_px,
+        face: scene.grid_face,
+    };
     // 1. Editor background.
     window.paint_quad(fill(
         rect_to_bounds(scene.viewport),
@@ -1418,8 +1436,7 @@ fn paint_scene(
             (0, 0),
             None,
             scene.metrics,
-            font_family,
-            font_size_px,
+            grid_font,
             scene.default_fg,
             scene.default_bg,
             GridPaint::Opacity(1.0),
@@ -1472,8 +1489,7 @@ fn paint_scene(
                             (0, 0),
                             None,
                             scene.metrics,
-                            font_family,
-                            font_size_px,
+                            grid_font,
                             scene.default_fg,
                             scene.default_bg,
                             style,
@@ -1490,8 +1506,7 @@ fn paint_scene(
                 (0, 0),
                 Some(win),
                 scene.metrics,
-                font_family,
-                font_size_px,
+                grid_font,
                 scene.default_fg,
                 scene.default_bg,
                 style,
@@ -1531,8 +1546,7 @@ fn paint_scene(
                 old.start,
                 None,
                 scene.metrics,
-                font_family,
-                font_size_px,
+                grid_font,
                 ink,
                 bg,
                 GridPaint::Opacity(alpha),
@@ -1600,8 +1614,7 @@ fn paint_scene(
                 (fl.scroll_row_start, fl.scroll_col_start),
                 None,
                 scene.metrics,
-                font_family,
-                font_size_px,
+                grid_font,
                 scene.default_fg,
                 fl.background,
                 GridPaint::Opacity(panel_alpha),

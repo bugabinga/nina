@@ -154,6 +154,9 @@ impl Node {
                 } else {
                     let mut attributes =
                         frame.hl_attrs.get(&cell.hl_id).cloned().unwrap_or_default();
+                    let face = scene.grid_face.highlighted(Some(&attributes));
+                    attributes.bold = face.bold;
+                    attributes.italic = face.italic;
                     attributes.foreground.get_or_insert(scene.default_fg.0);
                     attributes.background.get_or_insert(clip.background.0);
                     if attributes.reverse {

@@ -1746,6 +1746,7 @@ mod tests {
                 line_height: 22.0,
             },
             font_size_px: 14.0,
+            grid_face: crate::font::GridFace::default(),
             sidebar_scroll_px: 0.0,
         };
         let narrow = LayoutParams {
@@ -1756,6 +1757,10 @@ mod tests {
                 line_height: 28.0,
             },
             font_size_px: 20.0,
+            grid_face: crate::font::GridFace {
+                bold: true,
+                italic: true,
+            },
             sidebar_scroll_px: 30.0,
         };
         recorder.record(CoreInput::Presentation { layout: wide });
@@ -1799,6 +1804,8 @@ mod tests {
         assert_eq!(scenes[3].viewport.width, 800.0);
         assert_eq!(scenes[4].viewport.width, 800.0);
         assert_eq!(scenes[4].metrics, narrow.metrics);
+        assert!(!scenes[2].grid_face.bold);
+        assert!(scenes[3].grid_face.bold && scenes[4].grid_face.italic);
 
         let built = |index: usize| {
             PresentationScene::build(

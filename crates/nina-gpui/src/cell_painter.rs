@@ -121,14 +121,25 @@ pub fn make_font(family: &str, bold: bool, italic: bool) -> Font {
     }
 }
 
+/// Host-selected grid font. All cells retain the measured primary advance.
+#[derive(Clone, Copy)]
+pub struct GridFont<'a> {
+    /// Installed primary family.
+    pub family: &'a str,
+    /// Logical text size.
+    pub size_px: f32,
+    /// Base emphasis before highlight attributes.
+    pub face: nina_core::font::GridFace,
+}
+
 /// Measures primary monospace [`CellMetrics`] via GPUI's active `WindowTextSystem`.
 pub fn measure_cell_metrics(
     window: &Window,
-    font_family: &str,
-    font_size_px: f32,
+    grid_font: GridFont<'_>,
     linespace_px: f32,
 ) -> CellMetrics {
-    let font = make_font(font_family, false, false);
+    let font_size_px = grid_font.size_px;
+    let font = make_font(grid_font.family, grid_font.face.bold, grid_font.face.italic);
     let run = TextRun {
         len: 1,
         font,
@@ -290,8 +301,7 @@ pub fn paint_grid_row(
     col_start: u32,
     max_cols: u32,
     metrics: CellMetrics,
-    font_family: &str,
-    font_size_px: f32,
+    grid_font: GridFont<'_>,
     default_ink: Rgb,
     default_canvas: Rgb,
     paint: GridPaint,
@@ -349,12 +359,20 @@ pub fn paint_grid_row(
             continue;
         }
 
-        let family = attr.and_then(|a| a.font.as_deref()).unwrap_or(font_family);
-        let bold = attr.is_some_and(|a| a.bold);
-        let italic = attr.is_some_and(|a| a.italic);
+        let family = attr
+            .and_then(|a| a.font.as_deref())
+            .unwrap_or(grid_font.family);
+        let font_size_px = grid_font.size_px;
+        let face = grid_font.face.highlighted(attr);
         let color = paint.color(fg_rgb);
-        let shaped =
-            glyph_cache.get_or_shape(window, family, bold, italic, font_size_px, &cell.text);
+        let shaped = glyph_cache.get_or_shape(
+            window,
+            family,
+            face.bold,
+            face.italic,
+            font_size_px,
+            &cell.text,
+        );
 
         let extra_x = if is_wide {
             ((span_w - f32::from(shaped.width)) * 0.5).max(0.0)
@@ -471,8 +489,7 @@ pub fn paint_grid(
     (row_start, col_start): (u32, u32),
     tile: Option<&nina_core::presentation::scene::TiledWindowSurface>,
     metrics: CellMetrics,
-    font_family: &str,
-    font_size_px: f32,
+    grid_font: GridFont<'_>,
     default_ink: Rgb,
     default_canvas: Rgb,
     style: GridPaint,
@@ -518,8 +535,7 @@ pub fn paint_grid(
                     col_start,
                     max_cols,
                     metrics,
-                    font_family,
-                    font_size_px,
+                    grid_font,
                     default_ink,
                     default_canvas,
                     style,
@@ -759,8 +775,15 @@ mod tests {
         let frame = core.presented_frame().clone();
         let (_view, cx) = cx.add_window_view(|_window, _cx| gpui::Empty);
         cx.update(|window, _app| {
-            let metrics =
-                measure_cell_metrics(window, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, 0.0);
+            let metrics = measure_cell_metrics(
+                window,
+                GridFont {
+                    family: DEFAULT_FONT_FAMILY,
+                    size_px: DEFAULT_FONT_SIZE_PX,
+                    face: nina_core::font::GridFace::default(),
+                },
+                0.0,
+            );
             assert!(metrics.cell_width > 0.0);
             assert!(metrics.line_height > 0.0);
 

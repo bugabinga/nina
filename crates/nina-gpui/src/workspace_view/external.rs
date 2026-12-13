@@ -260,6 +260,7 @@ impl Render for External {
         let shape = scene.cursor_shape;
         let elevation = scene.feedback.elevation;
         let (fg, bg) = (scene.default_fg, scene.default_bg);
+        let face = scene.grid_face;
         let family = view.font_family.clone();
         let font_size = view.font_size_px;
         let cache = view.glyph_cache.clone();
@@ -389,8 +390,11 @@ impl Render for External {
                             (0, 0),
                             None,
                             metrics,
-                            &family,
-                            font_size,
+                            super::GridFont {
+                                family: &family,
+                                size_px: font_size,
+                                face,
+                            },
                             fg,
                             bg,
                             super::GridPaint::Opacity(1.0),

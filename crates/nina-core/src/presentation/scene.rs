@@ -624,6 +624,7 @@ impl SceneParams {
             metrics,
             font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
             sidebar_scroll_px: 0.0,
+            grid_face: crate::font::GridFace::default(),
             os_reduce_motion: false,
             pending_redraw_backlog: 0,
             font_resizing: false,
@@ -694,6 +695,9 @@ pub struct LayoutParams {
     pub metrics: CellMetrics,
     /// Editor font size in logical pixels.
     pub font_size_px: f32,
+    /// Base editor face selected on the recording host.
+    #[serde(default)]
+    pub grid_face: crate::font::GridFace,
     /// Sidebar scroll offset in logical pixels.
     pub sidebar_scroll_px: f32,
 }
@@ -708,6 +712,7 @@ impl Default for LayoutParams {
             metrics: CellMetrics::default(),
             font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
             sidebar_scroll_px: 0.0,
+            grid_face: crate::font::GridFace::default(),
         }
     }
 }
@@ -721,6 +726,7 @@ impl LayoutParams {
             viewport_height_px: self.viewport_height_px,
             metrics: self.metrics,
             font_size_px: self.font_size_px,
+            grid_face: self.grid_face,
             sidebar_scroll_px: self.sidebar_scroll_px,
             tuning,
             os_reduce_motion: false,
@@ -742,6 +748,9 @@ pub struct SceneParams {
     /// Editor font size in logical pixels resolved from `'guifont'`. Neovim owns the font, so
     /// the native chrome scales its text and sidebar geometry from this base.
     pub font_size_px: f32,
+    /// Base editor face selected on the recording host.
+    #[serde(default)]
+    pub grid_face: crate::font::GridFace,
     /// Sidebar vertical scroll offset in pixels.
     pub sidebar_scroll_px: f32,
     /// Session-local presentation overrides. `None` uses the values recorded on the frame, so
@@ -789,6 +798,10 @@ pub struct PresentationScene {
     pub cursor_shape: CursorShape,
     /// Effective chrome type scale after applying `tuning`.
     pub type_scale: TypeScale,
+    /// Base editor face selected on the recording host.
+    #[serde(default)]
+    pub grid_face: crate::font::GridFace,
+
     /// Effective feedback/animation flags after motion policy and load-shedding.
     pub feedback: ActiveFeedback,
     /// Whether the scene is currently editable (`false` when disconnected or refused).
@@ -833,6 +846,7 @@ impl PresentationScene {
             cursor_rect: None,
             cursor_shape: CursorShape::Block,
             type_scale: TypeScale::default(),
+            grid_face: crate::font::GridFace::default(),
             feedback: ActiveFeedback {
                 interactive_motion: true,
                 decorative_motion: true,
@@ -1250,6 +1264,7 @@ impl PresentationScene {
             rect.y += (start_y - rect.y) * remaining;
         }
         out.cursor_shape = frame.cursor_shape;
+        out.grid_face = params.grid_face;
         out.type_scale = params.tuning.unwrap_or_default().type_scale();
         out.editable = frame.editable;
     }
