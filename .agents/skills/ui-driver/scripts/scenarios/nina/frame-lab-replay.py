@@ -30,6 +30,10 @@ def evidence_line(tree):
     return label(tree, ("Received ", "Flush", "No redraw", "No input"))
 
 
+def step_count(tree):
+    return int(label(tree, "Step ").split()[3])
+
+
 def run(s):
     s.step("replay lab lists recorded steps")
     tree = s.ready()
@@ -48,21 +52,28 @@ def run(s):
     )
 
     s.step("scrub to before any input shows nothing to pick")
-    for _ in range(200):
-        if any(n["name"] == FIRST for n in s.tree(role="label")):
+    total = step_count(tree)
+    for _ in range(total):
+        before = label(tree, "Step ")
+        if before.startswith("Step 0 /"):
             break
-        s.act("activate", role="button", name="◀")
+        tree = advance(s, tree, "◀")
+        if not tree:
+            s.fail("replay did not rewind", at=before)
+    s.check(label(tree, "Step ").startswith("Step 0 /"), "not at the start")
     s.wait(role="label", name=FIRST)
     s.wait(role="label", name="No input yet")
     s.absent(role="button", name="Tab card · tab 1")
 
     s.step("stepping on reaches a step with a pickable editor window")
-    for _ in range(200):
-        tree = s.tree()
+    for _ in range(total):
+        before = label(tree, "Step ")
+        tree = advance(s, tree)
+        if not tree:
+            s.fail("replay did not advance", at=before)
         window = editor_window(tree)
         if window:
             break
-        s.act("activate", role="button", name="▶")
     else:
         s.fail("no step ever publishes an editor window")
     # The object list shows the newest published frame; the evidence line describes the
@@ -93,10 +104,10 @@ def run(s):
     s.absent(role="button", name="Pick in editor")
 
 
-def advance(s, tree):
+def advance(s, tree, button="▶"):
     """Return the first fresh snapshot that confirms the counter changed."""
     before = label(tree, "Step ")
-    s.act("activate", role="button", name="▶")
+    s.act("activate", role="button", name=button)
     for _ in range(40):
         tree = s.tree()
         after = label(tree, "Step ")
@@ -117,7 +128,7 @@ def split(s):
     # Nvim flushes every batch, so the split is the only step that received redraw events
     # without flushing, wherever the capture happens to end. Walk until it shows up.
     tree = s.tree()
-    for _ in range(400):
+    for _ in range(step_count(tree)):
         if "awaiting flush" in evidence_line(tree):
             break
         following = advance(s, tree)
@@ -162,7 +173,7 @@ def retained(s):
     if not steps:
         s.fail("no recorded tuning change", marks=marks)
     target = max(steps)
-    for _ in range(400):
+    for _ in range(step_count(tree)):
         before = label(tree, "Step ")
         if before.startswith(f"Step {target} /"):
             break
