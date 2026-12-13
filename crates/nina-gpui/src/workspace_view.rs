@@ -53,12 +53,7 @@ pub struct NinaWorkspaceView {
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
-    // Held, never read: dropping it would unregister the focus-out listener.
-    #[expect(
-        dead_code,
-        reason = "the subscription itself keeps the focus-out listener alive"
-    )]
-    focus_out_subscription: Subscription,
+    _focus_subscriptions: [Subscription; 2],
     font_candidates: Vec<GuifontCandidate>,
     resolved_font: EffectiveFont,
 }
@@ -164,12 +159,19 @@ impl NinaWorkspaceView {
             view.update(cx, NinaWorkspaceView::handle_window_close)
                 .unwrap_or(true)
         });
-        // A drag in progress ends when the view loses focus, so Nvim never sees a held button.
-        let blurred = cx.entity().downgrade();
-        let focus_out_subscription =
-            window.on_focus_out(&focus_handle, cx, move |_event, _window, cx| {
-                let _ = blurred.update(cx, NinaWorkspaceView::end_pointer_gesture);
-            });
+        let focus_subscriptions = [
+            cx.on_focus_out(&focus_handle, window, |view, _, _, cx| {
+                view.end_pointer_gesture(cx);
+                view.wheel = WheelAccumulator::default();
+                view.session
+                    .send_user_action(UserAction::FocusChanged { focused: false });
+                cx.notify();
+            }),
+            cx.on_focus_in(&focus_handle, window, |view, _, _| {
+                view.session
+                    .send_user_action(UserAction::FocusChanged { focused: true });
+            }),
+        ];
         let initial_size = (session.config().columns.value, session.config().lines.value);
         tracing::info!(
             columns = initial_size.0,
@@ -228,7 +230,7 @@ impl NinaWorkspaceView {
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
-            focus_out_subscription,
+            _focus_subscriptions: focus_subscriptions,
             font_candidates: Vec::new(),
             resolved_font: EffectiveFont::default_with_scale(1.0),
         };
@@ -2225,6 +2227,39 @@ mod tests {
             }
         }
         panic!("painted scene matching the flushed frame");
+    }
+
+    #[gpui::test]
+    fn window_deactivation_ends_drag_and_composition(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("nina-blur-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(std::time::Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.update(|window, _| window.activate_window());
+        let rect = painted_window_rect(&view, cx);
+        let pos = point(px(rect.x + 2.0), px(rect.y + 2.0));
+        cx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(pos, MouseButton::Right, gpui::Modifiers::default());
+        view.update(cx, |view, cx| {
+            assert!(view.pointer_gesture.is_some());
+            view.set_ime_preedit("に", cx);
+            assert!(view.marked_text_len().is_some());
+        });
+        cx.deactivate_window();
+        view.update(cx, |view, _| {
+            assert!(view.pointer_gesture.is_none());
+            assert!(view.marked_text_len().is_none());
+            assert!(!view.session.core().environment().focused);
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).session.core().environment().focused));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
