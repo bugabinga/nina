@@ -197,7 +197,12 @@ def main():
     if screenshots and not shutil.which("weston-screenshooter"):
         raise SystemExit("--screenshots requires weston-screenshooter")
     sp.run(["mise", "run", "build", "nina-gpui"], check=True)
-    with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
+    # Every check has reported by the time cleanup runs; a sandbox that unmounts something
+    # under the work directory early must not turn a passing run into a failure.
+    with (
+        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp,
+        ExitStack() as cleanup,
+    ):
         work = Path(temp)
         env = {
             k: v
@@ -418,6 +423,9 @@ end})
                 raise RuntimeError("retained replay scenario failed")
             print("Replay: an override no flush published is shown from its step.")
             stop(retained)
+
+    if Path(temp).exists():
+        print(f"Work directory left behind: {temp}", flush=True)
 
 
 if __name__ == "__main__":
