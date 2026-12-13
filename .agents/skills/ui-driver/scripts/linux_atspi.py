@@ -66,8 +66,10 @@ ELEMENT_REQUESTS = (
     (DBUS + ".Properties", "Get", "ss", (ATSPI + "Accessible", "Name")),
 )
 TREE_REQUESTS = (*ELEMENT_REQUESTS, (ATSPI + "Accessible", "GetChildren", None, ()))
-ACTION_REQUESTS = ((ATSPI + "Action", "GetActions", None, ()),)
-# Nodes per exchange. Both socket buffers are finite: a larger batch can fill the sender's
+ACTION_REQUEST = (ATSPI + "Action", "GetActions", None, ())
+BUS_REF = (DBUS, "/org/freedesktop/DBus")
+PID_METHOD = "GetConnectionUnixProcessID"
+# Nodes or owners per exchange. A larger batch can fill the sender's
 # buffer with requests while the replies it cannot read yet fill the receiver's.
 READ_CHUNK = 50
 
@@ -101,18 +103,19 @@ class Driver:
     def roots(self):
         self.owners = set()
         roots = self.call(ROOT, ATSPI + "Accessible", "GetChildren")
-        for owner, _ in roots:
-            if not owner.startswith(":"):
-                raise RuntimeError("registry did not return a unique bus owner")
-            pid = self.call(
-                (DBUS, "/org/freedesktop/DBus"),
-                DBUS,
-                "GetConnectionUnixProcessID",
-                "s",
-                owner,
+        # Check each distinct connection once per snapshot, never across snapshots.
+        owners = {owner: {} for owner, _ in roots}
+        if any(not owner.startswith(":") for owner in owners):
+            raise RuntimeError("registry did not return a unique bus owner")
+        rows = list(owners.items())
+        for start in range(0, len(rows), READ_CHUNK):
+            self._exchange(
+                (BUS_REF, result, (DBUS, PID_METHOD, "s", (owner,)))
+                for owner, result in rows[start : start + READ_CHUNK]
             )
-            if pid == self.pid:
-                self.owners.add(owner)
+        self.owners = {
+            owner for owner, result in rows if result[PID_METHOD] == self.pid
+        }
         return [ref for ref in roots if ref[0] in self.owners]
 
     def read(self, objs):
@@ -137,24 +140,24 @@ class Driver:
         return self._element(obj, result)
 
     def _query(self, rows, requests):
-        self._exchange(rows, requests)
-        actionable = [
-            row for row in rows if ATSPI + "Action" in row[1]["GetInterfaces"]
-        ]
-        self._exchange(actionable, ACTION_REQUESTS)
+        self._exchange((obj, result, req) for obj, result in rows for req in requests)
+        self._exchange(
+            (obj, result, ACTION_REQUEST)
+            for obj, result in rows
+            if ATSPI + "Action" in result["GetInterfaces"]
+        )
 
-    def _exchange(self, rows, requests):
+    def _exchange(self, batch):
+        """Route replies by serial into each destination's result dict, keyed by method."""
         pending = {}
-        for (owner, path), result in rows:
-            for interface, method, signature, args in requests:
-                serial = next(self.bus.outgoing_serial)
-                self.bus.send_message(
-                    new_method_call(
-                        DBusAddress(path, owner, interface), method, signature, args
-                    ),
-                    serial=serial,
-                )
-                pending[serial] = (result, interface, method)
+        for (owner, path), result, request in batch:
+            interface, method, signature, args = request
+            serial = next(self.bus.outgoing_serial)
+            address = DBusAddress(path, owner, interface)
+            self.bus.send_message(
+                new_method_call(address, method, signature, args), serial=serial
+            )
+            pending[serial] = (result, interface, method)
         # Drain the entire batch before reporting failure so retries start clean.
         error = None
         while pending:
