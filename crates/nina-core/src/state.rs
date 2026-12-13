@@ -869,6 +869,8 @@ pub enum UserAction {
     },
     /// IME composition cancelled: inserts nothing into Nvim.
     ImeCancel,
+    /// Discard uncommitted wheel displacement without reversing editor actions.
+    CancelWheel,
     /// Native window focus changed; losing focus clears active composition, modifiers, and drag.
     FocusChanged {
         /// `true` when focused, `false` on blur.
@@ -2409,6 +2411,14 @@ impl SessionCore {
         });
     }
 
+    fn cancel_wheel(&mut self) {
+        if !self.presented.scroll.is_empty() {
+            Arc::make_mut(&mut self.presented)
+                .scroll
+                .retain(|_, motion| motion.outgoing().is_some());
+        }
+    }
+
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
         // Clicking an editor or opening a sidebar item directly returns key handling
         // to the editor. Merely focusing a sidebar item must not activate it.
@@ -2562,10 +2572,12 @@ impl SessionCore {
                 self.pending.ime.preedit = None;
                 Arc::make_mut(&mut self.presented).ime.preedit = None;
             }
+            UserAction::CancelWheel => self.cancel_wheel(),
             UserAction::FocusChanged { focused } => {
                 tracing::debug!(focused, "window focus changed");
                 self.environment.focused = focused;
                 if !focused {
+                    self.cancel_wheel();
                     // Loss of focus clears active IME composition so nothing leaks across focus.
                     self.pending.ime.preedit = None;
                     Arc::make_mut(&mut self.presented).ime.preedit = None;

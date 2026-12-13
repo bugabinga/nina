@@ -493,9 +493,27 @@ impl FloatingSurface {
     }
 }
 
+/// Insert completion span, measured in protocol cells rather than item-label bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionWord {
+    /// Grid receiving the edit.
+    pub grid: u64,
+    /// Row shared by the popup anchor and cursor.
+    pub row: u32,
+    /// First cell at the reported anchor.
+    pub start: u32,
+    /// Exclusive cursor column after the completed text.
+    pub end: u32,
+    /// Menu background for completed cells except reverse-video highlights.
+    pub background: Rgb,
+}
+
 /// Positioned external completion popupmenu (`Pmenu` / `PmenuSel`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PopupmenuSurface {
+    /// Word joined to this menu when the insert cursor confirms its extent.
+    #[serde(default)]
+    pub word: Option<CompletionWord>,
     /// Menu bounding rectangle in logical pixels (kept strictly on-screen).
     pub rect: Rect,
     /// Optional fixed-size info panel rectangle (`Some` only when any item has non-empty `info`).
@@ -522,6 +540,21 @@ pub struct PopupmenuSurface {
     pub foreground: Rgb,
     /// Selected item foreground RGB (`PmenuSel`).
     pub selected_foreground: Rgb,
+}
+
+impl PopupmenuSurface {
+    /// Paint bounds during an insert-menu entrance. Grow away from the word
+    /// without reflowing entries or delaying selection or accessible content.
+    pub fn reveal(&self, progress: f32) -> Rect {
+        let mut r = self.rect;
+        if self.word.is_some() {
+            r.height *= progress.clamp(0.0, 1.0);
+            if self.flipped_above {
+                r.y += self.rect.height - r.height;
+            }
+        }
+        r
+    }
 }
 
 /// Resolved command area reservation and active command geometry.
@@ -624,6 +657,7 @@ impl SceneParams {
             metrics,
             font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
             sidebar_scroll_px: 0.0,
+            grid_face: crate::font::GridFace::default(),
             os_reduce_motion: false,
             pending_redraw_backlog: 0,
             font_resizing: false,
@@ -694,6 +728,9 @@ pub struct LayoutParams {
     pub metrics: CellMetrics,
     /// Editor font size in logical pixels.
     pub font_size_px: f32,
+    /// Base editor face selected on the recording host.
+    #[serde(default)]
+    pub grid_face: crate::font::GridFace,
     /// Sidebar scroll offset in logical pixels.
     pub sidebar_scroll_px: f32,
 }
@@ -708,6 +745,7 @@ impl Default for LayoutParams {
             metrics: CellMetrics::default(),
             font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
             sidebar_scroll_px: 0.0,
+            grid_face: crate::font::GridFace::default(),
         }
     }
 }
@@ -721,6 +759,7 @@ impl LayoutParams {
             viewport_height_px: self.viewport_height_px,
             metrics: self.metrics,
             font_size_px: self.font_size_px,
+            grid_face: self.grid_face,
             sidebar_scroll_px: self.sidebar_scroll_px,
             tuning,
             os_reduce_motion: false,
@@ -742,6 +781,9 @@ pub struct SceneParams {
     /// Editor font size in logical pixels resolved from `'guifont'`. Neovim owns the font, so
     /// the native chrome scales its text and sidebar geometry from this base.
     pub font_size_px: f32,
+    /// Base editor face selected on the recording host.
+    #[serde(default)]
+    pub grid_face: crate::font::GridFace,
     /// Sidebar vertical scroll offset in pixels.
     pub sidebar_scroll_px: f32,
     /// Session-local presentation overrides. `None` uses the values recorded on the frame, so
@@ -789,6 +831,10 @@ pub struct PresentationScene {
     pub cursor_shape: CursorShape,
     /// Effective chrome type scale after applying `tuning`.
     pub type_scale: TypeScale,
+    /// Base editor face selected on the recording host.
+    #[serde(default)]
+    pub grid_face: crate::font::GridFace,
+
     /// Effective feedback/animation flags after motion policy and load-shedding.
     pub feedback: ActiveFeedback,
     /// Whether the scene is currently editable (`false` when disconnected or refused).
@@ -833,6 +879,7 @@ impl PresentationScene {
             cursor_rect: None,
             cursor_shape: CursorShape::Block,
             type_scale: TypeScale::default(),
+            grid_face: crate::font::GridFace::default(),
             feedback: ActiveFeedback {
                 interactive_motion: true,
                 decorative_motion: true,
@@ -1250,6 +1297,7 @@ impl PresentationScene {
             rect.y += (start_y - rect.y) * remaining;
         }
         out.cursor_shape = frame.cursor_shape;
+        out.grid_face = params.grid_face;
         out.type_scale = params.tuning.unwrap_or_default().type_scale();
         out.editable = frame.editable;
     }
@@ -1579,7 +1627,26 @@ fn layout_popupmenu(
         (bg, fg, selected_background, selected_foreground)
     };
 
+    let word = frame
+        .cursor
+        .filter(|c| {
+            !joined_to_command
+                && frame.mode.starts_with("insert")
+                && u64::try_from(pum.grid) == Ok(c.grid)
+                && i64::from(c.row) == pum.row
+        })
+        .and_then(|c| {
+            let start = u32::try_from(pum.col).ok()?;
+            (start < c.col).then_some(CompletionWord {
+                grid: c.grid,
+                row: c.row,
+                start,
+                end: c.col,
+                background: bg,
+            })
+        });
     Some(PopupmenuSurface {
+        word,
         rect,
         info_rect,
         joined_to_command,
@@ -1607,6 +1674,15 @@ pub(crate) fn float_colors(frame: &PresentedFrame) -> (Rgb, Rgb) {
 }
 
 impl PresentationScene {
+    /// Completion attached to this grid, excluding unrelated native surfaces.
+    pub fn completion_word(&self, grid: u64) -> Option<CompletionWord> {
+        self.popupmenu
+            .as_ref()
+            .or_else(|| self.external_popupmenu.as_ref().map(|(_, m)| m))
+            .and_then(|m| m.word)
+            .filter(|word| word.grid == grid)
+    }
+
     /// Clip reported plugin geometry to the editor without moving its cells into the sidebar.
     pub fn plugin_rect(&self, placement: &GridPlacement) -> Rect {
         plugin_bounds(placement, self.editor_rect, self.metrics)
@@ -2639,6 +2715,15 @@ mod tests {
                     grid: 10,
                     win: 1001,
                 },
+                RedrawEvent::ModeChange {
+                    mode: "insert".into(),
+                    mode_idx: 0,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 10,
+                    row: 1,
+                    col: 6,
+                },
                 RedrawEvent::PopupmenuShow {
                     items: vec![PopupmenuItem {
                         word: "choice".into(),
@@ -2660,10 +2745,20 @@ mod tests {
             default_params(),
         );
         assert!(scene.popupmenu.is_none());
+        let word = scene.completion_word(10).unwrap();
+        assert_eq!((word.row, word.start, word.end), (1, 3, 6));
+        assert_eq!(scene.completion_word(1), None);
         let (grid, menu) = scene.external_popupmenu.unwrap();
         assert_eq!(grid, 10);
         assert_eq!(menu.rect.x, 3.0 * scene.metrics.cell_width);
         assert_eq!(menu.rect.y, 2.0 * scene.metrics.line_height);
+        assert_eq!(menu.reveal(0.5).y, menu.rect.y);
+        assert_eq!(menu.reveal(0.5).height, menu.rect.height * 0.5);
+        let mut above = menu;
+        above.flipped_above = true;
+        let half = above.reveal(0.5);
+        assert_eq!(half.y + half.height, above.rect.y + above.rect.height);
+        assert_eq!(above.reveal(1.0), above.rect);
     }
 
     #[test]
@@ -3239,6 +3334,35 @@ mod tests {
         );
         core.step(CoreInput::FrameTick { delta_ms: 100 });
         assert_eq!(core.presented_frame().feedback.cells.len(), 1);
+        // A single publication can carry a whole word in arbitrary redraw order.
+        core.step(redraw(vec![
+            change(15, "Z"),
+            change(14, ""),
+            change(13, "界"),
+            change(12, "A"),
+            cursor(16),
+            RedrawEvent::Flush,
+        ]));
+        core.step(redraw(vec![
+            change(16, "!"),
+            cursor(17),
+            RedrawEvent::Flush,
+        ]));
+        core.step(CoreInput::FrameTick { delta_ms: 100 });
+        let cells = &core.presented_frame().feedback.cells;
+        let ghost = |col| {
+            cells
+                .iter()
+                .find(|p| p.origin.col == col)
+                .unwrap()
+                .remaining(190)
+        };
+        assert!(ghost(12) < ghost(13));
+        assert_eq!(ghost(13), ghost(14));
+        assert!(ghost(14) < ghost(15));
+        assert!(ghost(15) <= ghost(16));
+        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        assert!(!core.motion_active());
         core.step(CoreInput::EnvironmentChange {
             scale_factor_milli: 1000,
             focused: true,

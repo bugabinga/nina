@@ -26,8 +26,9 @@ use nina_core::protocol::{CursorShape, OptionValue};
 use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
 use crate::cell_painter::{
-    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, make_font, measure_cell_metrics,
-    measure_text_width, paint_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
+    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridFont, GridPaint, make_font,
+    measure_cell_metrics, measure_text_width, paint_grid, paint_text_line, rect_to_bounds,
+    rgb_to_hsla,
 };
 
 mod external;
@@ -42,6 +43,7 @@ pub struct NinaWorkspaceView {
     glyph_cache: Rc<RefCell<GlyphCache>>,
     focus_handle: FocusHandle,
     font_family: SharedString,
+    grid_face: nina_core::font::GridFace,
     font_size_px: f32,
     linespace_px: f32,
     sidebar_scroll_px: f32,
@@ -233,6 +235,7 @@ impl NinaWorkspaceView {
             glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
             focus_handle,
             font_family: SharedString::new_static(DEFAULT_FONT_FAMILY),
+            grid_face: nina_core::font::GridFace::default(),
             font_size_px: DEFAULT_FONT_SIZE_PX,
             linespace_px: 0.0,
             sidebar_scroll_px: 0.0,
@@ -842,6 +845,19 @@ impl NinaWorkspaceView {
         cx.notify();
     }
 
+    // A cancelled gesture may end outside a grid. Unwind it before hit-testing.
+    fn begin_scroll_event(&mut self, phase: gpui::TouchPhase, cx: &mut Context<'_, Self>) -> bool {
+        let cancelled = phase == gpui::TouchPhase::Cancelled;
+        if cancelled || phase == gpui::TouchPhase::Started {
+            self.wheel = WheelAccumulator::default();
+            if !self.session.presented_frame().scroll.is_empty() {
+                self.session.send_user_action(UserAction::CancelWheel);
+                cx.notify();
+            }
+        }
+        !cancelled
+    }
+
     /// Handles wheel and trackpad scrolling over the sidebar (Nina-owned offset) or the editor
     /// (Nvim owns whole actions; the fractional remainder shifts the painted viewport).
     fn handle_scroll_wheel(
@@ -850,6 +866,9 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.begin_scroll_event(event.touch_phase, cx) {
+            return;
+        }
         let Some(frame) = self.session.core().painted_frame() else {
             return;
         };
@@ -964,6 +983,7 @@ impl NinaWorkspaceView {
             metrics,
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
+            grid_face: self.grid_face,
             tuning: Some(frame.tuning),
             os_reduce_motion: frame.feedback.reduce_motion,
             pending_redraw_backlog: frame.feedback.backlog,
@@ -1013,6 +1033,7 @@ impl NinaWorkspaceView {
             metrics,
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
+            grid_face: self.grid_face,
         };
         // The core records what the host measured, so a replay of this session lays every
         // frame out exactly as it is painted here.
@@ -1091,7 +1112,12 @@ impl NinaWorkspaceView {
         // cache above must never pin a stale value or reset it on the fallback path.
         self.resolved_font.linespace_px = effective.linespace_px;
         let effective = &self.resolved_font;
-        let changed = effective.family != self.font_family.as_ref()
+        let face = nina_core::font::GridFace {
+            bold: effective.bold,
+            italic: effective.italic,
+        };
+        let changed = face != self.grid_face
+            || effective.family != self.font_family.as_ref()
             || (effective.size_px - self.font_size_px).abs() > f32::EPSILON
             || (effective.linespace_px - self.linespace_px).abs() > f32::EPSILON;
         if changed {
@@ -1102,6 +1128,7 @@ impl NinaWorkspaceView {
                 from_defaults = effective.from_defaults,
                 "applying Neovim guifont/linespace to workspace"
             );
+            self.grid_face = face;
             self.font_family = SharedString::new(effective.family.clone());
             self.font_size_px = effective.size_px;
             self.linespace_px = effective.linespace_px;
@@ -1123,8 +1150,11 @@ impl Render for NinaWorkspaceView {
         self.apply_nvim_font(&frame, window);
         let metrics = measure_cell_metrics(
             window,
-            &self.font_family,
-            self.font_size_px,
+            GridFont {
+                family: &self.font_family,
+                size_px: self.font_size_px,
+                face: self.grid_face,
+            },
             self.linespace_px,
         );
         let bounds = window.viewport_size();
@@ -1385,6 +1415,11 @@ fn paint_scene(
     // Neovim owns the font: every chrome size below is the editor font scaled per role.
     let type_scale = &scene.type_scale;
 
+    let grid_font = GridFont {
+        family: font_family,
+        size_px: font_size_px,
+        face: scene.grid_face,
+    };
     // 1. Editor background.
     window.paint_quad(fill(
         rect_to_bounds(scene.viewport),
@@ -1401,23 +1436,28 @@ fn paint_scene(
             (0, 0),
             None,
             scene.metrics,
-            font_family,
-            font_size_px,
+            grid_font,
             scene.default_fg,
             scene.default_bg,
-            1.0,
+            scene
+                .completion_word(1)
+                .map_or(GridPaint::Opacity(1.0), GridPaint::Completing),
             &frame.hl_attrs,
         );
     }
 
     // 3. Tiled editor windows.
     for win in &scene.windows {
-        window.paint_quad(fill(
-            rect_to_bounds(win.rect),
-            rgb_to_hsla(scene.default_bg, 1.0),
-        ));
+        let (style, canvas) = if win.dimmed {
+            (
+                GridPaint::Inactive(scene.default_bg),
+                scene.default_bg.inactive(scene.default_bg),
+            )
+        } else {
+            (GridPaint::Opacity(1.0), scene.default_bg)
+        };
+        window.paint_quad(fill(rect_to_bounds(win.rect), rgb_to_hsla(canvas, 1.0)));
         if let Some(grid) = frame.grids.get(&win.grid) {
-            let alpha = if win.dimmed { 0.72 } else { 1.0 };
             let shift = win.scroll_frac_px;
             if shift != 0.0
                 && let Some((old, rows)) = frame
@@ -1451,11 +1491,10 @@ fn paint_scene(
                             (0, 0),
                             None,
                             scene.metrics,
-                            font_family,
-                            font_size_px,
+                            grid_font,
                             scene.default_fg,
                             scene.default_bg,
-                            alpha,
+                            style,
                             &frame.hl_attrs,
                         );
                     },
@@ -1469,11 +1508,12 @@ fn paint_scene(
                 (0, 0),
                 Some(win),
                 scene.metrics,
-                font_family,
-                font_size_px,
+                grid_font,
                 scene.default_fg,
                 scene.default_bg,
-                alpha,
+                scene
+                    .completion_word(win.grid)
+                    .map_or(style, GridPaint::Completing),
                 &frame.hl_attrs,
             );
             crate::feedback::tile(window, scene, frame, win);
@@ -1510,11 +1550,10 @@ fn paint_scene(
                 old.start,
                 None,
                 scene.metrics,
-                font_family,
-                font_size_px,
+                grid_font,
                 ink,
                 bg,
-                alpha,
+                GridPaint::Opacity(alpha),
                 &old.attrs,
             );
         }
@@ -1579,11 +1618,12 @@ fn paint_scene(
                 (fl.scroll_row_start, fl.scroll_col_start),
                 None,
                 scene.metrics,
-                font_family,
-                font_size_px,
+                grid_font,
                 scene.default_fg,
                 fl.background,
-                panel_alpha,
+                scene
+                    .completion_word(fl.grid)
+                    .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing),
                 &frame.hl_attrs,
             );
         }
@@ -1609,7 +1649,7 @@ fn paint_scene(
     if scene.feedback.elevation
         && let Some(menu) = &scene.popupmenu
     {
-        paint_shadow(window, menu.rect, frame.menu_alpha);
+        paint_shadow(window, menu.reveal(frame.menu_alpha), frame.menu_alpha);
     }
     paint_completion(
         window,
@@ -1709,6 +1749,40 @@ fn cursor_bounds(cur: Rect, shape: CursorShape) -> Bounds<Pixels> {
 }
 
 fn paint_completion(
+    window: &mut Window,
+    cx: &mut App,
+    glyph_cache: &mut GlyphCache,
+    layout: Option<&nina_core::presentation::scene::PopupmenuSurface>,
+    frame: &PresentedFrame,
+    font_family: &str,
+    pum_text_px: f32,
+) {
+    let clip = layout
+        .filter(|menu| menu.word.is_some() && frame.menu_alpha < 1.0)
+        .map(|menu| {
+            let mut r = menu.reveal(frame.menu_alpha);
+            if let Some(info) = menu.info_rect {
+                r.x = r.x.min(info.x);
+                r.width += info.width;
+            }
+            gpui::ContentMask {
+                bounds: rect_to_bounds(r),
+            }
+        });
+    window.with_content_mask(clip, |window| {
+        paint_completion_rows(
+            window,
+            cx,
+            glyph_cache,
+            layout,
+            frame,
+            font_family,
+            pum_text_px,
+        );
+    });
+}
+
+fn paint_completion_rows(
     window: &mut Window,
     cx: &mut App,
     glyph_cache: &mut GlyphCache,
@@ -2659,6 +2733,106 @@ mod tests {
                 ])
             );
         });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn trackpad_click_uses_painted_row_and_cancel_discards_partial_input(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-trackpad-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let _ = painted_window_rect(&view, cx);
+        view.update(cx, |view, _| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: concat!(
+                    ":set mouse=a scrolloff=3<CR>",
+                    ":call setline(1,map(range(1,500),'string(v:val)'))<CR>250Gzz"
+                )
+                .into(),
+            });
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .viewports
+                    .values()
+                    .any(|v| v.curline == 249 && v.topline > 0)
+            }));
+            view.session.frame_tick(500);
+        });
+        let rect = painted_window_rect(&view, cx);
+        let (grid, h) = cx.update(|_, cx| {
+            let scene = view.read(cx).scene.borrow();
+            let scene = scene.as_ref().unwrap();
+            (scene.windows[0].grid, scene.metrics.line_height)
+        });
+        let top =
+            cx.update(|_, cx| view.read(cx).session.presented_frame().viewports[&grid].topline);
+        let pos = point(px(rect.x + 2.0), px(rect.y + 2.75 * h));
+        let scroll = |phase, rows: f32| ScrollEvent {
+            position: pos,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-h * rows))),
+            touch_phase: phase,
+            ..Default::default()
+        };
+        let offset = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                view.read(cx).scene.borrow().as_ref().unwrap().windows[0].scroll_frac_px
+            })
+        };
+        cx.simulate_event(scroll(gpui::TouchPhase::Started, 0.5));
+        assert_eq!(offset(cx), h * 0.5);
+        cx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::default());
+        view.update(cx, |view, _| {
+            let hit = &view.pointer_gesture.as_ref().unwrap().last;
+            assert_eq!((hit.grid, hit.row, hit.cell_text.as_str()), (grid, 3, "2"));
+        });
+        cx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_event(ScrollEvent {
+            position: point(px(30.0), px(60.0)),
+            ..scroll(gpui::TouchPhase::Cancelled, 0.0)
+        });
+        assert_eq!(offset(cx), 0.0);
+        cx.simulate_event(scroll(gpui::TouchPhase::Moved, 0.5));
+        assert_eq!(offset(cx), h * 0.5);
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().viewports[&grid].curline
+                        == top + 3)
+            );
+            view.session
+                .send_user_action(UserAction::KeyInput { keys: "G".into() });
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().viewports[&grid].curline
+                        == 499)
+            );
+            view.session.frame_tick(500);
+        });
+        let _ = painted_window_rect(&view, cx);
+        cx.simulate_event(scroll(gpui::TouchPhase::Started, 0.5));
+        assert_eq!(
+            offset(cx),
+            0.0,
+            "no downward displacement past the last line"
+        );
+        cx.update(|_, cx| {
+            let scene = view.read(cx).scene.borrow();
+            let scene = scene.as_ref().unwrap();
+            let cursor = scene.cursor_rect.unwrap();
+            let viewport = scene.windows[0].scroll_rect;
+            assert!(
+                cursor.y >= viewport.y && cursor.y + cursor.height <= viewport.y + viewport.height
+            );
+        });
+        drop(view);
         let _ = std::fs::remove_dir_all(dir);
     }
 

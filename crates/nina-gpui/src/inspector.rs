@@ -414,13 +414,14 @@ impl Sample {
                 Some(resolved)
             };
             let mut styles = Vec::new();
+            let face = scene.grid_face.highlighted(attr);
+            if face.bold {
+                styles.push("Bold");
+            }
+            if face.italic {
+                styles.push("Italic");
+            }
             if let Some(a) = attr {
-                if a.bold {
-                    styles.push("Bold");
-                }
-                if a.italic {
-                    styles.push("Italic");
-                }
                 if a.underline {
                     styles.push("Underline");
                 }

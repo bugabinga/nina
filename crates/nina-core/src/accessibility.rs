@@ -130,23 +130,31 @@ impl Node {
             .min(cells.height.saturating_sub(clip.row));
         self.omitted_cells =
             u64::from(cells.width) * u64::from(cells.height) - u64::from(cols) * u64::from(rows);
+        let word = scene.completion_word(grid);
         for row in 0..rows {
+            let span = word.filter(|w| w.row == clip.row + row);
+            let mut previous_background = None;
             if row != 0 {
                 self.value.push('\n');
             }
-            for cell in cells
+            for (col, cell) in cells
                 .row_slice(clip.row + row)
                 .unwrap_or_default()
                 .iter()
+                .enumerate()
                 .skip(clip.start as usize)
                 .take(cols as usize)
             {
                 if cell.text.is_empty() {
                     continue;
                 }
+                let background = span
+                    .filter(|w| (w.start as usize..w.end as usize).contains(&col))
+                    .map(|w| w.background);
                 let start = self.value.len();
                 self.value.push_str(&cell.text);
                 if let Some(last) = self.styles.last_mut()
+                    && previous_background == Some(background)
                     && last.highlight == cell.hl_id
                     && last.bytes.end == start
                 {
@@ -154,11 +162,23 @@ impl Node {
                 } else {
                     let mut attributes =
                         frame.hl_attrs.get(&cell.hl_id).cloned().unwrap_or_default();
+                    let face = scene.grid_face.highlighted(Some(&attributes));
+                    attributes.bold = face.bold;
+                    attributes.italic = face.italic;
                     attributes.foreground.get_or_insert(scene.default_fg.0);
+                    previous_background = Some(background);
                     attributes.background.get_or_insert(clip.background.0);
                     if attributes.reverse {
                         std::mem::swap(&mut attributes.foreground, &mut attributes.background);
                         attributes.reverse = false;
+                    } else if let Some(bg) = background {
+                        attributes.background = Some(bg.0);
+                    }
+                    if clip.dimmed {
+                        let dim = |rgb| Rgb(rgb).inactive(scene.default_bg).0;
+                        attributes.foreground = attributes.foreground.map(dim);
+                        attributes.background = attributes.background.map(dim);
+                        attributes.special = attributes.special.map(dim);
                     }
                     self.styles.push(Style {
                         attributes,
@@ -185,6 +205,7 @@ impl Node {
 
 #[derive(Clone, Copy)]
 struct GridClip {
+    dimmed: bool,
     rect: Rect,
     row: u32,
     start: u32,
@@ -253,6 +274,7 @@ pub fn external_window(
         grid,
         win,
         GridClip {
+            dimmed: false,
             rect,
             start: 0,
             row: 0,
@@ -413,6 +435,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             w.grid,
             w.win,
             GridClip {
+                dimmed: w.dimmed,
                 rect: w.rect,
                 start: 0,
                 row: 0,
@@ -436,6 +459,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             f.grid,
             f.win,
             GridClip {
+                dimmed: false,
                 rect: f.content_rect(scene.command_area.cmdheight, scene.metrics),
                 start: f.scroll_col_start,
                 row: f.scroll_row_start,

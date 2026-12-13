@@ -190,7 +190,9 @@ impl External {
 
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
-            if let Some(hit) = self.hit(view, e.position) {
+            if view.begin_scroll_event(e.touch_phase, cx)
+                && let Some(hit) = self.hit(view, e.position)
+            {
                 view.scroll_cell(e, &hit, self.metrics, cx);
             }
         });
@@ -258,6 +260,8 @@ impl Render for External {
         let shape = scene.cursor_shape;
         let elevation = scene.feedback.elevation;
         let (fg, bg) = (scene.default_fg, scene.default_bg);
+        let face = scene.grid_face;
+        let word = scene.completion_word(grid);
         let family = view.font_family.clone();
         let font_size = view.font_size_px;
         let cache = view.glyph_cache.clone();
@@ -387,15 +391,25 @@ impl Render for External {
                             (0, 0),
                             None,
                             metrics,
-                            &family,
-                            font_size,
+                            super::GridFont {
+                                family: &family,
+                                size_px: font_size,
+                                face,
+                            },
                             fg,
                             bg,
-                            1.0,
+                            word.map_or(
+                                super::GridPaint::Opacity(1.0),
+                                super::GridPaint::Completing,
+                            ),
                             &frame.hl_attrs,
                         );
                         if elevation && let Some(layout) = &menu {
-                            super::paint_shadow(window, layout.rect, frame.menu_alpha);
+                            super::paint_shadow(
+                                window,
+                                layout.reveal(frame.menu_alpha),
+                                frame.menu_alpha,
+                            );
                         }
                         super::paint_completion(
                             window,

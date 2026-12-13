@@ -14,6 +14,26 @@ pub const DEFAULT_FONT_FAMILY: &str = "JetBrains Mono";
 /// Built-in font size in logical pixels when `'guifont'` carries no `:h` height.
 pub const DEFAULT_FONT_SIZE_PX: f32 = 15.0;
 
+/// Base grid face selected by the host from the available font candidates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridFace {
+    /// Use the bold face even for unhighlighted cells.
+    pub bold: bool,
+    /// Use the italic face even for unhighlighted cells.
+    pub italic: bool,
+}
+
+impl GridFace {
+    /// Highlight emphasis adds to, rather than replaces, the selected face.
+    #[must_use]
+    pub fn highlighted(self, attr: Option<&crate::protocol::HlAttr>) -> Self {
+        Self {
+            bold: self.bold || attr.is_some_and(|a| a.bold),
+            italic: self.italic || attr.is_some_and(|a| a.italic),
+        }
+    }
+}
+
 /// One parsed `'guifont'` candidate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GuifontCandidate {
