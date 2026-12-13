@@ -29,9 +29,8 @@ class Stale(RuntimeError):
 def snapshot(driver):
     """Every node of the tree in pre-order, each with its native handle.
 
-    The walk reads a level at a time: every request for the nodes of one level goes out
-    together, so the walk costs one round trip per level instead of several per node. A
-    request that fails on any node invalidates the whole snapshot; it is never trusted in part.
+    Reading one level at a time lets adapters batch native requests across siblings.
+    A failed request invalidates the entire snapshot.
     """
     frontier = [(str(i), root) for i, root in enumerate(driver.roots())]
     nodes = []

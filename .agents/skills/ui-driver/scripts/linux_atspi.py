@@ -59,28 +59,17 @@ STATES = {
     25: "showing",
     30: "visible",
 }
-# Every request one node needs, sent without waiting for the previous reply. A round trip
-# costs several times what the request itself does, so a walk pays for its depth, not for
-# its node count.
 NODE_REQUESTS = (
     (ATSPI + "Accessible", "GetRole", None, ()),
     (ATSPI + "Accessible", "GetInterfaces", None, ()),
     (ATSPI + "Accessible", "GetState", None, ()),
     (DBUS + ".Properties", "Get", "ss", (ATSPI + "Accessible", "Name")),
-    (ATSPI + "Action", "GetActions", None, ()),
     (ATSPI + "Accessible", "GetChildren", None, ()),
 )
+ACTION_REQUESTS = ((ATSPI + "Action", "GetActions", None, ()),)
 # Nodes per exchange. Both socket buffers are finite: a larger batch can fill the sender's
 # buffer with requests while the replies it cannot read yet fill the receiver's.
 READ_CHUNK = 50
-
-
-def _answer(result, method):
-    """One node's reply to `method`; a failed request is raised where it is needed."""
-    answer = result[method]
-    if isinstance(answer, RuntimeError):
-        raise answer
-    return answer
 
 
 def call(bus, ref, interface, method, signature=None, *args):
@@ -127,69 +116,62 @@ class Driver:
         return [ref for ref in roots if ref[0] in self.owners]
 
     def read(self, objs):
-        """Describes each of `objs` and lists its children, in order.
-
-        All requests of a chunk go out before any reply is read, so a chunk costs one round
-        trip instead of one per request.
-        """
+        """Read each chunk in two batches: metadata, then advertised actions only."""
         out = []
         for start in range(0, len(objs), READ_CHUNK):
-            out.extend(self._read_chunk(objs[start : start + READ_CHUNK]))
+            rows = [(obj, {}) for obj in objs[start : start + READ_CHUNK]]
+            self._exchange(rows, NODE_REQUESTS)
+            actionable = [
+                row for row in rows if ATSPI + "Action" in row[1]["GetInterfaces"]
+            ]
+            self._exchange(actionable, ACTION_REQUESTS)
+            for obj, result in rows:
+                children = [
+                    (owner or obj[0], path)
+                    for owner, path in result["GetChildren"]
+                    if not owner or owner in self.owners
+                ]
+                out.append((self._element(obj, result), children))
         return out
 
-    def _read_chunk(self, objs):
+    def _exchange(self, rows, requests):
         pending = {}
-        for index, obj in enumerate(objs):
-            for interface, method, signature, args in NODE_REQUESTS:
+        for (owner, path), result in rows:
+            for interface, method, signature, args in requests:
                 serial = next(self.bus.outgoing_serial)
                 self.bus.send_message(
                     new_method_call(
-                        DBusAddress(obj[1], obj[0], interface), method, signature, args
+                        DBusAddress(path, owner, interface), method, signature, args
                     ),
                     serial=serial,
                 )
-                pending[serial] = (index, interface, method)
-        results = [{} for _ in objs]
+                pending[serial] = (result, interface, method)
+        # Drain the entire batch before reporting failure so retries start clean.
+        error = None
         while pending:
             reply = self.bus.receive(timeout=3)
             serial = reply.header.fields.get(HeaderFields.reply_serial, -1)
             if serial not in pending:
                 continue  # a signal, or a reply to something else on this connection
-            index, interface, method = pending.pop(serial)
+            result, interface, method = pending.pop(serial)
             if reply.header.message_type == MessageType.error:
-                results[index][method] = RuntimeError(
-                    f"AT-SPI request failed: {interface}.{method}"
-                )
+                error = error or f"AT-SPI request failed: {interface}.{method}"
             else:
-                results[index][method] = (
-                    reply.body[0] if len(reply.body) == 1 else reply.body
-                )
-        return [
-            (self._element(obj, result), self._children(obj, result))
-            for obj, result in zip(objs, results)
-        ]
-
-    def _children(self, obj, result):
-        return [
-            (owner or obj[0], path)
-            for owner, path in _answer(result, "GetChildren")
-            if not owner or owner in self.owners
-        ]
+                result[method] = reply.body[0] if len(reply.body) == 1 else reply.body
+        if error:
+            raise RuntimeError(error)
 
     def _element(self, obj, result):
-        role_id = _answer(result, "GetRole")
+        role_id = result["GetRole"]
         role = ROLES.get(role_id, f"atspi:{role_id}")
-        interfaces = _answer(result, "GetInterfaces")
-        bits = _answer(result, "GetState")[0]
+        interfaces = result["GetInterfaces"]
+        bits = result["GetState"][0]
         states = [name for bit, name in STATES.items() if bits & (1 << bit)]
         if "defunct" in states:
             raise RuntimeError("defunct accessible; inspect again")
-        name = _answer(result, "Get")[1]
+        name = result["Get"][1]
         actions = {}
-        # Ignore speculative replies unless the node actually advertises Action.
-        advertised = (
-            _answer(result, "GetActions") if ATSPI + "Action" in interfaces else ()
-        )
+        advertised = result.get("GetActions", ())
         for i, (action, _, _) in enumerate(advertised):
             key = (
                 "activate"
