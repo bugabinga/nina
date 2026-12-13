@@ -913,7 +913,7 @@ pub enum AsyncCompletion {
         /// Clipboard text or error string.
         result: Result<String, String>,
     },
-    /// Owned `:qall` request completed (either exited or refused, e.g., E37).
+    /// An owned editor exited successfully or answered a host quit request.
     QuitResult {
         /// `true` when Nvim accepted quit.
         ok: bool,
@@ -2633,7 +2633,10 @@ impl SessionCore {
                 }
             }
             AsyncCompletion::QuitResult { ok, error } => {
-                if !matches!(self.lifecycle, SessionLifecycle::QuitPending) {
+                if !matches!(self.launch_mode, LaunchMode::Owned { .. })
+                    || !self.lifecycle.accepts_input()
+                    || (!ok && self.lifecycle != SessionLifecycle::QuitPending)
+                {
                     return;
                 }
                 if ok {

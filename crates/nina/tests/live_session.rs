@@ -914,11 +914,23 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
     );
     assert_eq!(run.final_lifecycle, SessionLifecycleKind::Active);
 
-    // Cleanly close replacement session.
-    session.send_user_action(UserAction::RequestClose);
+    // An editor-initiated quit does not go through the native close handler.
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":qall<CR>".into(),
+    });
     assert!(session.wait_until(Duration::from_secs(5), |s| {
-        s.lifecycle().kind() == SessionLifecycleKind::ExitedCleanly
+        matches!(
+            s.lifecycle(),
+            SessionLifecycle::ExitedCleanly | SessionLifecycle::Disconnected { .. }
+        )
     }));
+    assert_eq!(
+        session.lifecycle().kind(),
+        SessionLifecycleKind::ExitedCleanly
+    );
+    let run =
+        verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
+    assert_eq!(run.final_lifecycle, SessionLifecycleKind::ExitedCleanly);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
