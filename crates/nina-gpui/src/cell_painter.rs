@@ -306,11 +306,14 @@ pub enum GridPaint {
     Opacity(f32),
     /// Desaturate against the workspace canvas without showing underlying grids.
     Inactive(Rgb),
+    /// Opaque grid with the completed span joined to its menu.
+    Completing(nina_core::presentation::scene::CompletionWord),
 }
 
 impl GridPaint {
     fn color(self, rgb: Rgb) -> Hsla {
         match self {
+            Self::Completing(_) => rgb_to_hsla(rgb, 1.0),
             Self::Opacity(alpha) => rgb_to_hsla(rgb, alpha),
             Self::Inactive(canvas) => rgb_to_hsla(rgb.inactive(canvas), 1.0),
         }
@@ -590,6 +593,24 @@ pub fn paint_grid(
                 continue;
             }
             let mut paint = |window: &mut Window| {
+                if let GridPaint::Completing(word) = style
+                    && usize::try_from(word.row.saturating_sub(row_start)) == Ok(row_idx)
+                    && word.row >= row_start
+                {
+                    let x = |col: u32| {
+                        rect.x
+                            + f32::from(
+                                u16::try_from(col.saturating_sub(col_start)).unwrap_or(u16::MAX),
+                            ) * metrics.cell_width
+                    };
+                    let r = Rect::new(
+                        x(word.start),
+                        row_y,
+                        x(word.end) - x(word.start),
+                        metrics.line_height,
+                    );
+                    window.paint_quad(fill(rect_to_bounds(r), rgb_to_hsla(word.background, 1.0)));
+                }
                 paint_grid_row(
                     window,
                     glyph_cache,

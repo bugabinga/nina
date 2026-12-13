@@ -493,9 +493,27 @@ impl FloatingSurface {
     }
 }
 
+/// Insert completion span, measured in protocol cells rather than item-label bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionWord {
+    /// Grid receiving the edit.
+    pub grid: u64,
+    /// Row shared by the popup anchor and cursor.
+    pub row: u32,
+    /// First cell at the reported anchor.
+    pub start: u32,
+    /// Exclusive cursor column after the completed text.
+    pub end: u32,
+    /// Menu background used in place of the default cell background.
+    pub background: Rgb,
+}
+
 /// Positioned external completion popupmenu (`Pmenu` / `PmenuSel`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PopupmenuSurface {
+    /// Word joined to this menu when the insert cursor confirms its extent.
+    #[serde(default)]
+    pub word: Option<CompletionWord>,
     /// Menu bounding rectangle in logical pixels (kept strictly on-screen).
     pub rect: Rect,
     /// Optional fixed-size info panel rectangle (`Some` only when any item has non-empty `info`).
@@ -1594,7 +1612,26 @@ fn layout_popupmenu(
         (bg, fg, selected_background, selected_foreground)
     };
 
+    let word = frame
+        .cursor
+        .filter(|c| {
+            !joined_to_command
+                && frame.mode.starts_with("insert")
+                && u64::try_from(pum.grid) == Ok(c.grid)
+                && i64::from(c.row) == pum.row
+        })
+        .and_then(|c| {
+            let start = u32::try_from(pum.col).ok()?;
+            (start < c.col).then_some(CompletionWord {
+                grid: c.grid,
+                row: c.row,
+                start,
+                end: c.col,
+                background: bg,
+            })
+        });
     Some(PopupmenuSurface {
+        word,
         rect,
         info_rect,
         joined_to_command,
@@ -1622,6 +1659,15 @@ pub(crate) fn float_colors(frame: &PresentedFrame) -> (Rgb, Rgb) {
 }
 
 impl PresentationScene {
+    /// Completion attached to this grid, excluding unrelated native surfaces.
+    pub fn completion_word(&self, grid: u64) -> Option<CompletionWord> {
+        self.popupmenu
+            .as_ref()
+            .or_else(|| self.external_popupmenu.as_ref().map(|(_, m)| m))
+            .and_then(|m| m.word)
+            .filter(|word| word.grid == grid)
+    }
+
     /// Clip reported plugin geometry to the editor without moving its cells into the sidebar.
     pub fn plugin_rect(&self, placement: &GridPlacement) -> Rect {
         plugin_bounds(placement, self.editor_rect, self.metrics)
@@ -2654,6 +2700,15 @@ mod tests {
                     grid: 10,
                     win: 1001,
                 },
+                RedrawEvent::ModeChange {
+                    mode: "insert".into(),
+                    mode_idx: 0,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 10,
+                    row: 1,
+                    col: 6,
+                },
                 RedrawEvent::PopupmenuShow {
                     items: vec![PopupmenuItem {
                         word: "choice".into(),
@@ -2675,6 +2730,9 @@ mod tests {
             default_params(),
         );
         assert!(scene.popupmenu.is_none());
+        let word = scene.completion_word(10).unwrap();
+        assert_eq!((word.row, word.start, word.end), (1, 3, 6));
+        assert_eq!(scene.completion_word(1), None);
         let (grid, menu) = scene.external_popupmenu.unwrap();
         assert_eq!(grid, 10);
         assert_eq!(menu.rect.x, 3.0 * scene.metrics.cell_width);

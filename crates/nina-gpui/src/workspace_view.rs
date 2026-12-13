@@ -1439,7 +1439,9 @@ fn paint_scene(
             grid_font,
             scene.default_fg,
             scene.default_bg,
-            GridPaint::Opacity(1.0),
+            scene
+                .completion_word(1)
+                .map_or(GridPaint::Opacity(1.0), GridPaint::Completing),
             &frame.hl_attrs,
         );
     }
@@ -1509,7 +1511,9 @@ fn paint_scene(
                 grid_font,
                 scene.default_fg,
                 scene.default_bg,
-                style,
+                scene
+                    .completion_word(win.grid)
+                    .map_or(style, GridPaint::Completing),
                 &frame.hl_attrs,
             );
             crate::feedback::tile(window, scene, frame, win);
@@ -1617,7 +1621,9 @@ fn paint_scene(
                 grid_font,
                 scene.default_fg,
                 fl.background,
-                GridPaint::Opacity(panel_alpha),
+                scene
+                    .completion_word(fl.grid)
+                    .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing),
                 &frame.hl_attrs,
             );
         }

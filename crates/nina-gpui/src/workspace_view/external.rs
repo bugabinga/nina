@@ -261,6 +261,7 @@ impl Render for External {
         let elevation = scene.feedback.elevation;
         let (fg, bg) = (scene.default_fg, scene.default_bg);
         let face = scene.grid_face;
+        let word = scene.completion_word(grid);
         let family = view.font_family.clone();
         let font_size = view.font_size_px;
         let cache = view.glyph_cache.clone();
@@ -397,7 +398,10 @@ impl Render for External {
                             },
                             fg,
                             bg,
-                            super::GridPaint::Opacity(1.0),
+                            word.map_or(
+                                super::GridPaint::Opacity(1.0),
+                                super::GridPaint::Completing,
+                            ),
                             &frame.hl_attrs,
                         );
                         if elevation && let Some(layout) = &menu {
