@@ -120,7 +120,7 @@ pub struct StepObservation {
 }
 
 /// Complete deterministic output of replaying a [`Capture`] through [`SessionCore`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayRun {
     /// Initial effects from [`SessionCore::begin_launch`] when `emit_initial_attach` is `true`.
     pub initial_effects: Vec<CoreEffect>,
@@ -560,6 +560,27 @@ fn compare_node(
         path.pop();
     }
     Ok(())
+}
+
+/// Scenes for every published flush of `run`, each built with the tuning recorded on that
+/// frame and the presentation memory carried across flushes exactly as a live session does.
+///
+/// Live inspection and the development replay view resolve identical geometry from this.
+pub fn scenes_for(run: &ReplayRun) -> Vec<crate::presentation::scene::PresentationScene> {
+    use crate::presentation::scene::{
+        CellMetrics, PresentationMemory, PresentationScene, SceneParams,
+    };
+    let params = SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
+        .with_font_size(crate::font::DEFAULT_FONT_SIZE_PX);
+    let mut memory = PresentationMemory::new();
+    let mut scenes = Vec::with_capacity(run.published_frames.len());
+    for frame in &run.published_frames {
+        match scenes.last_mut() {
+            Some(previous) => PresentationScene::build_into(frame, &mut memory, params, previous),
+            None => scenes.push(PresentationScene::build(frame, &mut memory, params)),
+        }
+    }
+    scenes
 }
 
 /// Rebuilds the semantic tree at a one-based flush with fixed 1200 × 700 logical pixels

@@ -42,7 +42,6 @@ pub struct NinaWorkspaceView {
     font_size_px: f32,
     linespace_px: f32,
     sidebar_scroll_px: f32,
-    tuning: Tuning,
     pick_armed: bool,
     selected: Option<nina_core::inspection::ObjectId>,
     last_grid_size: (u16, u16),
@@ -68,7 +67,7 @@ impl NinaWorkspaceView {
     pub fn open_inspector(&mut self, cx: &mut Context<'_, Self>) {
         self.inspector = Some(crate::inspector::open(
             cx.entity().downgrade(),
-            self.tuning,
+            self.session.presented_frame().tuning,
             cx,
         ));
     }
@@ -76,15 +75,16 @@ impl NinaWorkspaceView {
     /// Applies one session-local presentation override.
     ///
     /// Overrides are dev-only, never reach Nvim or the launch settings, and take effect on the
-    /// next painted frame. Call only for a session that opted into the inspector.
+    /// next painted frame. Feeding the core keeps a development capture reproducible.
+    /// Call only for a session that opted into the inspector.
     pub fn tune(&mut self, tuning: Tuning, cx: &mut Context<'_, Self>) {
-        self.tuning = tuning;
+        self.session.set_tuning(tuning);
         cx.notify();
     }
 
     /// Current effective presentation overrides.
     pub fn tuning(&self) -> Tuning {
-        self.tuning
+        self.session.presented_frame().tuning
     }
 
     /// Arms or disarms inspector picking. While armed, the next click in the workspace selects
@@ -103,6 +103,12 @@ impl NinaWorkspaceView {
     /// Object currently selected in the inspector, if any.
     pub fn selected(&self) -> Option<nina_core::inspection::ObjectId> {
         self.selected
+    }
+
+    /// Ends the session the same way closing the workspace window does, so a development
+    /// capture is finalized and written. Call only for a session that opted into the inspector.
+    pub fn request_close(&mut self, cx: &mut Context<'_, Self>) {
+        self.handle_window_close(cx);
     }
 
     /// Selects an object for inspection without sending input to Nvim.
@@ -190,7 +196,6 @@ impl NinaWorkspaceView {
             font_size_px: DEFAULT_FONT_SIZE_PX,
             linespace_px: 0.0,
             sidebar_scroll_px: 0.0,
-            tuning: Tuning::default(),
             pick_armed: false,
             selected: None,
             last_grid_size: initial_size,
@@ -767,7 +772,7 @@ impl NinaWorkspaceView {
             metrics,
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
-            tuning: self.tuning,
+            tuning: Some(frame.tuning),
             os_reduce_motion: false,
             pending_redraw_backlog: 0,
             // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).

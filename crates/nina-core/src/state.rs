@@ -419,11 +419,14 @@ pub struct PopupmenuState {
 }
 
 /// Presentation environment inputs supplied explicitly for deterministic replay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnvironmentState {
     /// Explicit high-contrast palette preference.
     #[serde(default)]
     pub high_contrast: bool,
+    /// Session-local presentation overrides from the development inspector.
+    #[serde(default)]
+    pub tuning: crate::presentation::scene::Tuning,
     /// Display scale factor in thousandths (e.g., `1000` = 1.0x, `2000` = 2.0x).
     pub scale_factor_milli: u32,
     /// Whether the native window currently has focus.
@@ -542,7 +545,7 @@ pub struct SourcePalette {
 /// Atomic presented frame published on `RedrawEvent::Flush` (and disconnect/refusal transitions).
 ///
 /// Unflushed redraw updates remain in pending workspace state and never leak here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresentedFrame {
     /// Original palette when overridden; otherwise the frame colors are already original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,6 +553,9 @@ pub struct PresentedFrame {
     /// True when Nina substituted the high-contrast palette at publication.
     #[serde(default)]
     pub high_contrast: bool,
+    /// Session-local presentation values in effect at this flush.
+    #[serde(default)]
+    pub tuning: crate::presentation::scene::Tuning,
     /// Sequential flush number (`0` before the first flush).
     pub flush_index: usize,
     /// Deterministic map of copy-on-write live grids by handle (`Arc` avoids cloning unchanged grids).
@@ -930,6 +936,13 @@ pub enum CoreInput {
         /// False restores the original editor palette.
         enabled: bool,
     },
+    /// Session-local presentation override tried from the development inspector.
+    ///
+    /// Recorded in development captures so replay reproduces the experiment.
+    Tuning {
+        /// Effective presentation values.
+        value: crate::presentation::scene::Tuning,
+    },
     /// Explicit host environment update.
     EnvironmentChange {
         /// Scale factor in thousandths (`1000` = 1.0x).
@@ -1270,6 +1283,7 @@ impl SessionCore {
     pub fn new(launch_mode: LaunchMode, initial_columns: u16, initial_lines: u16) -> Self {
         let environment = EnvironmentState {
             high_contrast: false,
+            tuning: crate::presentation::scene::Tuning::default(),
             scale_factor_milli: 1000,
             focused: true,
             reduce_motion: false,
@@ -1281,6 +1295,7 @@ impl SessionCore {
         let presented = Arc::new(PresentedFrame {
             source_palette: None,
             high_contrast: false,
+            tuning: crate::presentation::scene::Tuning::default(),
             flush_index: 0,
             grids: Arc::clone(&pending.grids),
             placements: Arc::clone(&pending.placements),
@@ -1452,6 +1467,12 @@ impl SessionCore {
             }
             CoreInput::HighContrast { enabled } => {
                 self.environment.high_contrast = enabled;
+            }
+            CoreInput::Tuning { value } => {
+                self.environment.tuning = value;
+                // Presentation overrides change nothing Nvim owns, so they take effect on the
+                // retained frame at once instead of waiting for a redraw that may never come.
+                Arc::make_mut(&mut self.presented).tuning = value;
             }
             CoreInput::EnvironmentChange {
                 scale_factor_milli,
@@ -1978,6 +1999,7 @@ impl SessionCore {
                     )
                 };
                 let next_frame = Arc::new(PresentedFrame {
+                    tuning: self.environment.tuning,
                     source_palette: high_contrast.then(|| SourcePalette {
                         defaults: self.pending.default_colors,
                         attrs: Arc::clone(&self.pending.hl_attrs),

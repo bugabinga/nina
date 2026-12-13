@@ -574,6 +574,13 @@ impl Default for Tuning {
 }
 
 impl SceneParams {
+    /// Baseline with explicit presentation overrides, overriding any recorded on the frame.
+    #[must_use]
+    pub fn with_tuning(mut self, tuning: Tuning) -> Self {
+        self.tuning = Some(tuning);
+        self
+    }
+
     /// Baseline with a different editor font size in logical pixels.
     #[must_use]
     pub fn with_font_size(mut self, font_size_px: f32) -> Self {
@@ -592,7 +599,7 @@ impl SceneParams {
             os_reduce_motion: false,
             pending_redraw_backlog: 0,
             font_resizing: false,
-            tuning: Tuning::default(),
+            tuning: None,
         }
     }
 }
@@ -657,8 +664,9 @@ pub struct SceneParams {
     pub font_size_px: f32,
     /// Sidebar vertical scroll offset in pixels.
     pub sidebar_scroll_px: f32,
-    /// Session-local presentation overrides being tried from the development inspector.
-    pub tuning: Tuning,
+    /// Session-local presentation overrides. `None` uses the values recorded on the frame, so
+    /// live painting and replay resolve identical geometry from the same input.
+    pub tuning: Option<Tuning>,
     /// OS `reduce-motion` preference.
     pub os_reduce_motion: bool,
     /// Pending redraw batch backlog (triggers load-shedding when `>= LOAD_SHED_BACKLOG_THRESHOLD`).
@@ -781,6 +789,7 @@ impl PresentationScene {
             params.viewport_width_px,
             params.viewport_height_px,
         );
+        let params = resolve_tuning(frame, params);
         let sidebar = resolve_cached_sidebar(frame, memory, params);
         // The sidebar widens with the editor font, so the editor starts at its resolved edge.
         let editor_x = sidebar.width_px.min(params.viewport_width_px);
@@ -998,7 +1007,7 @@ impl PresentationScene {
         out.popupmenu = popupmenu;
         out.cursor_rect = cursor_rect;
         out.cursor_shape = frame.cursor_shape;
-        out.type_scale = params.tuning.type_scale();
+        out.type_scale = params.tuning.unwrap_or_default().type_scale();
         out.editable = frame.editable;
     }
 
@@ -1091,11 +1100,11 @@ fn resolve_feedback_into(
     params: SceneParams,
     out: &mut ActiveFeedback,
 ) {
-    let interactive_motion = match params.tuning.motion_mode {
+    let interactive_motion = match params.tuning.unwrap_or_default().motion_mode {
         MotionMode::Full | MotionMode::Auto | MotionMode::Reduced => !params.font_resizing,
         MotionMode::None => false,
     };
-    let decorative_base = match params.tuning.motion_mode {
+    let decorative_base = match params.tuning.unwrap_or_default().motion_mode {
         MotionMode::Full => true,
         MotionMode::Auto => !params.os_reduce_motion,
         MotionMode::Reduced | MotionMode::None => false,
@@ -1112,7 +1121,7 @@ fn resolve_feedback_into(
 
     let busy_indicator = if !frame.busy {
         BusyIndicator::Hidden
-    } else if decorative && params.tuning.effects.busy_shimmer {
+    } else if decorative && params.tuning.unwrap_or_default().effects.busy_shimmer {
         BusyIndicator::Shimmer
     } else {
         BusyIndicator::StaticBar
@@ -1121,7 +1130,7 @@ fn resolve_feedback_into(
     let is_insert = frame.mode.starts_with("insert");
     out.change_glow_cells.clear();
     if decorative
-        && params.tuning.effects.change_glow
+        && params.tuning.unwrap_or_default().effects.change_glow
         && !is_insert
         && frame.changed_cells.len() <= BULK_REDRAW_CELL_THRESHOLD
     {
@@ -1134,14 +1143,16 @@ fn resolve_feedback_into(
     out.interactive_motion = interactive_motion;
     out.decorative_motion = decorative_base;
     out.effects_shed = effects_shed;
-    out.cursor_trail = decorative && params.tuning.effects.cursor_trail;
-    out.focus_dim = params.tuning.effects.focus_dim;
-    out.mode_tint = params.tuning.effects.mode_tint;
-    out.elevation = params.tuning.effects.elevation;
-    out.scroll_fade = decorative && params.tuning.effects.scroll_fade;
+    out.cursor_trail = decorative && params.tuning.unwrap_or_default().effects.cursor_trail;
+    out.focus_dim = params.tuning.unwrap_or_default().effects.focus_dim;
+    out.mode_tint = params.tuning.unwrap_or_default().effects.mode_tint;
+    out.elevation = params.tuning.unwrap_or_default().effects.elevation;
+    out.scroll_fade = decorative && params.tuning.unwrap_or_default().effects.scroll_fade;
     out.busy_indicator = busy_indicator;
-    out.bell_ripple = decorative && params.tuning.effects.bell_ripple && bell_fired;
-    out.typing_ghost = decorative && params.tuning.effects.typing_ghost && is_insert;
+    out.bell_ripple =
+        decorative && params.tuning.unwrap_or_default().effects.bell_ripple && bell_fired;
+    out.typing_ghost =
+        decorative && params.tuning.unwrap_or_default().effects.typing_ghost && is_insert;
 }
 
 fn layout_command_box(
@@ -1413,6 +1424,14 @@ fn group_fg(frame: &PresentedFrame, name: &str) -> Option<Rgb> {
         .map(Rgb)
 }
 
+/// Resolves the frame-recorded tuning when the caller supplies none.
+fn resolve_tuning(frame: &PresentedFrame, mut params: SceneParams) -> SceneParams {
+    if params.tuning.is_none() {
+        params.tuning = Some(frame.tuning);
+    }
+    params
+}
+
 fn resolve_cached_sidebar(
     frame: &PresentedFrame,
     memory: &mut PresentationMemory,
@@ -1427,6 +1446,15 @@ fn resolve_cached_sidebar(
     let viewport_height_bits = params.viewport_height_px.to_bits();
     let scroll_offset_bits = params.sidebar_scroll_px.to_bits();
     let font_size_bits = params.font_size_px.to_bits();
+    let Some(tuning) = params.tuning else {
+        // Callers resolve the frame's recorded values before layout; never guess here.
+        return Arc::new(SidebarLayout::build(
+            frame,
+            params.viewport_height_px,
+            params.sidebar_scroll_px,
+            params.font_size_px,
+        ));
+    };
     if let Some((cached_key, cached_layout)) = &memory.cached_sidebar
         && cached_key.tabline_epoch == frame.tabline.epoch
         && cached_key.buffer_metadata_version == frame.buffer_metadata_version
@@ -1437,7 +1465,7 @@ fn resolve_cached_sidebar(
         && cached_key.viewport_height_bits == viewport_height_bits
         && cached_key.scroll_offset_bits == scroll_offset_bits
         && cached_key.font_size_bits == font_size_bits
-        && cached_key.tuning == params.tuning
+        && cached_key.tuning == tuning
         && cached_key.title == frame.title
     {
         return Arc::clone(cached_layout);
@@ -1454,14 +1482,14 @@ fn resolve_cached_sidebar(
         viewport_height_bits,
         scroll_offset_bits,
         font_size_bits,
-        tuning: params.tuning,
+        tuning,
     };
     let built = Arc::new(SidebarLayout::build_tuned(
         frame,
         params.viewport_height_px,
         params.sidebar_scroll_px,
         params.font_size_px,
-        &params.tuning,
+        &tuning,
     ));
     memory.cached_sidebar = Some((key, Arc::clone(&built)));
     built
@@ -1557,9 +1585,7 @@ mod tests {
         let frame = active_core().presented_frame().clone();
         let base =
             PresentationScene::build(&frame, &mut PresentationMemory::new(), default_params());
-        let tuned = default_params()
-            .tuning
-            .with_role_scale(ChromeRole::Header, 1.4);
+        let tuned = Tuning::default().with_role_scale(ChromeRole::Header, 1.4);
         let motion = Tuning {
             motion_mode: MotionMode::None,
             ..Tuning::default()
@@ -1567,18 +1593,12 @@ mod tests {
         let header = PresentationScene::build(
             &frame,
             &mut PresentationMemory::new(),
-            SceneParams {
-                tuning: tuned,
-                ..default_params()
-            },
+            default_params().with_tuning(tuned),
         );
         let still = PresentationScene::build(
             &frame,
             &mut PresentationMemory::new(),
-            SceneParams {
-                tuning: motion,
-                ..default_params()
-            },
+            default_params().with_tuning(motion),
         );
 
         assert_eq!(header.type_scale.header, 1.4);
@@ -2237,7 +2257,10 @@ mod tests {
 
         let mut memory = PresentationMemory::new();
         let mut reduced = default_params();
-        reduced.tuning.motion_mode = MotionMode::Reduced;
+        reduced.tuning = Some(Tuning {
+            motion_mode: MotionMode::Reduced,
+            ..Tuning::default()
+        });
         let scene = PresentationScene::build(core.presented_frame(), &mut memory, reduced);
         assert!(scene.feedback.interactive_motion);
         assert!(!scene.feedback.decorative_motion);
@@ -2247,7 +2270,10 @@ mod tests {
 
         // Under redraw load backlog -> sheds nonessential decorative effects first!
         let mut overloaded = default_params();
-        overloaded.tuning.motion_mode = MotionMode::Full;
+        overloaded.tuning = Some(Tuning {
+            motion_mode: MotionMode::Full,
+            ..Tuning::default()
+        });
         overloaded.pending_redraw_backlog = LOAD_SHED_BACKLOG_THRESHOLD + 2;
         let shed_scene = PresentationScene::build(core.presented_frame(), &mut memory, overloaded);
         assert!(shed_scene.feedback.effects_shed);

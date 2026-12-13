@@ -436,6 +436,118 @@ mod tests {
         );
     }
 
+    /// A recorded tuning change reproduces the tuned geometry at every later flush, and
+    /// replaying the same capture twice yields identical evidence.
+    #[test]
+    fn replay_reproduces_a_recorded_tuning_change_at_every_later_flush() {
+        use crate::presentation::scene::Tuning;
+        use crate::protocol::RedrawEvent;
+        use crate::replay::{Recorder, replay_capture};
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridCursorGoto {
+                    grid: 1,
+                    row: 1,
+                    col: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let mut recorder = Recorder::new(
+            crate::config::LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "inspection-test",
+            "unit",
+        );
+        // The capture replays `begin_launch` itself, so only the post-attach inputs follow.
+        let mut replayed = SessionCore::new(
+            crate::config::LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        replayed.begin_launch();
+        for input in [
+            CoreInput::AsyncCompletion {
+                completion: crate::state::AsyncCompletion::EligibilityChecked {
+                    version: crate::protocol::NvimVersion::new(0, 13, 0, false),
+                    ui2: crate::protocol::Ui2ProbeStatus::Active,
+                },
+            },
+            CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 80,
+                    height: 24,
+                }],
+            },
+            CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::GridCursorGoto {
+                    grid: 1,
+                    row: 1,
+                    col: 1,
+                }],
+            },
+            CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::Flush],
+            },
+        ] {
+            recorder.record(input.clone());
+            replayed.step(input);
+        }
+        let scene_of = |frame: &PresentedFrame| {
+            PresentationScene::build(
+                frame,
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(1200.0, 700.0, CellMetrics::default()),
+            )
+        };
+        let baseline = scene_of(replayed.presented_frame());
+        let tuned_input = CoreInput::Tuning {
+            value: Tuning::default().with_sidebar_scale(1.5),
+        };
+        recorder.record(tuned_input.clone());
+        replayed.step(tuned_input);
+        let after_tuning = scene_of(replayed.presented_frame());
+        assert!(
+            after_tuning.sidebar.width_px > baseline.sidebar.width_px,
+            "the override widens the sidebar"
+        );
+        // A later flush must still carry the override.
+        let later = CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        };
+        recorder.record(later.clone());
+        replayed.step(later);
+        assert_eq!(
+            replayed.presented_frame().tuning.sidebar_scale,
+            1.5,
+            "the next flush publishes the effective tuning"
+        );
+
+        let capture = recorder.finish();
+        let first = replay_capture(&capture);
+        let second = replay_capture(&capture);
+        assert_eq!(first.published_frames, second.published_frames);
+        let last = first.published_frames.last().expect("published frame");
+        assert_eq!(last.tuning.sidebar_scale, 1.5);
+        let scene = scene_of(last);
+        let inspection = Inspection::build(last, &scene);
+        let tab = inspection
+            .objects
+            .iter()
+            .find(|object| matches!(object.id, ObjectId::Cursor))
+            .expect("cursor object");
+        assert_eq!(tab.role_source, Provenance::Reported);
+    }
+
     #[test]
     fn pick_returns_the_frontmost_object_and_cursor_without_input() {
         let mut core = active_core();

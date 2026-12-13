@@ -12,7 +12,7 @@ use nina_core::presentation::scene::{MotionMode, PresentationScene, Tuning};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::state::PresentedFrame;
 
-use crate::cell_painter::resolve_cell_colors;
+use crate::cell_painter::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, resolve_cell_colors};
 use crate::workspace_view::NinaWorkspaceView;
 
 const LIME: u32 = 0x00c8_f487;
@@ -446,7 +446,17 @@ pub(crate) struct Inspector {
     baseline_objects: Option<Inspection>,
     selected: Option<ObjectId>,
     pick_armed: bool,
-    owner: WeakEntity<NinaWorkspaceView>,
+    owner: Option<WeakEntity<NinaWorkspaceView>>,
+    /// Recorded frames and their scenes when the lab scrubs a capture instead of a live session.
+    replay: Option<Replay>,
+    flush: usize,
+}
+
+/// A recorded capture opened for scrubbing.
+struct Replay {
+    frames: Vec<PresentedFrame>,
+    scenes: Vec<PresentationScene>,
+    tuning_inputs: Vec<usize>,
 }
 
 pub(crate) fn open(
@@ -464,7 +474,9 @@ pub(crate) fn open(
         baseline_objects: None,
         selected: None,
         pick_armed: false,
-        owner,
+        owner: Some(owner),
+        replay: None,
+        flush: 0,
     });
     let weak = inspector.downgrade();
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
@@ -492,6 +504,71 @@ pub(crate) fn open(
     })
     .detach();
     weak
+}
+
+/// Opens the lab on a recorded capture: no Nvim, no session, only scrubbing.
+///
+/// # Errors
+/// Returns a message when the window cannot be opened.
+pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result<(), String> {
+    let run = nina_core::replay::replay_capture(capture);
+    let frames = run.published_frames.clone();
+    let scenes = nina_core::replay::scenes_for(&run);
+    // Flush at which each recorded tuning change became visible, to mark it on the timeline.
+    let tuning_inputs = run
+        .steps
+        .iter()
+        .filter(|step| {
+            matches!(
+                capture.inputs.get(step.step_index),
+                Some(nina_core::state::CoreInput::Tuning { .. })
+            )
+        })
+        .map(|step| step.flush_index)
+        .collect();
+    let inspector = cx.new(|cx| Inspector {
+        focus: cx.focus_handle(),
+        sample: None,
+        index: 0,
+        tuning: Tuning::default(),
+        objects: None,
+        baseline_objects: None,
+        selected: None,
+        pick_armed: false,
+        owner: None,
+        replay: Some(Replay {
+            frames,
+            scenes,
+            tuning_inputs,
+        }),
+        flush: 0,
+    });
+    inspector.update(cx, |view, cx| {
+        let last = view.replay.as_ref().map_or(0, |r| r.frames.len());
+        view.scrub(last, cx);
+    });
+    let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
+    let opening = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Nina · Frame lab · replay".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |window, cx| {
+            window.focus(&inspector.read(cx).focus.clone(), cx);
+            inspector
+        },
+    );
+    cx.spawn(async move |_| {
+        if let Err(error) = opening.await {
+            tracing::error!(%error, "failed to open replay inspector");
+        }
+    })
+    .detach();
+    Ok(())
 }
 
 pub(crate) fn publish(
@@ -593,7 +670,9 @@ impl Inspector {
         let owner = self.owner.clone();
         cx.notify();
         cx.defer(move |cx| {
-            let _ = owner.update(cx, |view, cx| view.tune(tuning, cx));
+            if let Some(owner) = owner {
+                let _ = owner.update(cx, |view, cx| view.tune(tuning, cx));
+            }
         });
     }
 
@@ -603,19 +682,72 @@ impl Inspector {
         let owner = self.owner.clone();
         cx.notify();
         cx.defer(move |cx| {
-            let _ = owner.update(cx, |view, cx| view.select(id, cx));
+            if let Some(owner) = owner {
+                let _ = owner.update(cx, |view, cx| view.select(id, cx));
+            }
         });
     }
 
     /// Arms or disarms picking in the editor window.
+    /// Ends the live session cleanly so a development capture is written.
+    fn end_session(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(owner) = self.owner.clone() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, NinaWorkspaceView::request_close);
+        });
+    }
+
     fn toggle_pick(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(owner) = self.owner.clone() else {
+            return;
+        };
         self.pick_armed = !self.pick_armed;
         let armed = self.pick_armed;
-        let owner = self.owner.clone();
         cx.notify();
         cx.defer(move |cx| {
             let _ = owner.update(cx, |view, cx| view.set_pick_armed(armed, cx));
         });
+    }
+
+    /// Shows one recorded flush: its objects, the baseline they compare against, and its cursor row.
+    fn scrub(&mut self, flush: usize, cx: &mut Context<'_, Self>) {
+        let Some(replay) = &self.replay else {
+            return;
+        };
+        let flush = flush.min(replay.frames.len());
+        self.flush = flush;
+        if flush == 0 {
+            self.sample = None;
+            self.objects = None;
+            self.baseline_objects = None;
+        } else {
+            let frame = &replay.frames[flush - 1];
+            let scene = &replay.scenes[flush - 1];
+            self.sample = Some(Sample::painted(
+                frame,
+                scene,
+                DEFAULT_FONT_FAMILY,
+                DEFAULT_FONT_SIZE_PX,
+            ));
+            self.objects = Some(Inspection::build(frame, scene));
+            // Baseline is the same frame laid out with built-in values, not the recorded overrides.
+            let mut baseline_memory = nina_core::presentation::scene::PresentationMemory::new();
+            let baseline = PresentationScene::build(
+                frame,
+                &mut baseline_memory,
+                nina_core::presentation::scene::SceneParams::baseline(
+                    scene.viewport.width,
+                    scene.viewport.height,
+                    scene.metrics,
+                )
+                .with_font_size(DEFAULT_FONT_SIZE_PX)
+                .with_tuning(Tuning::default()),
+            );
+            self.baseline_objects = Some(Inspection::build(frame, &baseline));
+        }
+        cx.notify();
     }
 
     fn step_row(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
@@ -869,6 +1001,116 @@ fn objects_panel(
 
 impl Render for Inspector {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self.replay.is_some() {
+            return self.render_replay(cx).into_any_element();
+        }
+        self.render_live(cx).into_any_element()
+    }
+}
+
+impl Inspector {
+    /// Recorded capture: scrub flushes, inspect objects, compare with the built-in baseline.
+    fn render_replay(&mut self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let Some(replay) = self.replay.as_ref() else {
+            return div().child("Not in replay mode").into_any_element();
+        };
+        let total = replay.frames.len();
+        let flush = self.flush;
+        let tuned_here = replay.tuning_inputs.contains(&flush);
+        let next = self.flush.saturating_add(1).min(total);
+        let previous = self.flush.saturating_sub(1);
+        let root = div()
+            .id("frame-lab")
+            .role(Role::Group)
+            .aria_label("Frame lab")
+            .track_focus(&self.focus)
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(0x0014_1716))
+            .text_color(rgb(0x00e4_ebe4))
+            .text_sm()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .bg(rgb(LIME))
+                            .text_color(rgb(PANEL))
+                            .child("NINA / DEV"),
+                    )
+                    .child(div().flex_1().text_xl().child("Frame lab · replay"))
+                    .child(label("mode", format!("{total} recorded flushes"))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_4()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(0x0037_423d))
+                    .child(button("◀", "flush-previous", cx, |this, cx| {
+                        let target = this.flush.saturating_sub(1);
+                        this.scrub(target, cx);
+                    }))
+                    .child(label(
+                        "flush",
+                        format!(
+                            "Flush {flush} / {total}{}",
+                            if tuned_here { " · tuning changed" } else { "" }
+                        ),
+                    ))
+                    .child(button("▶", "flush-next", cx, |this, cx| {
+                        let target = this.flush + 1;
+                        this.scrub(target, cx);
+                    }))
+                    .child(label(
+                        "tuning-marks",
+                        format!("Tuning changes at flushes {:?}", replay.tuning_inputs),
+                    )),
+            );
+        let Some(objects) = self.objects.as_ref() else {
+            return root
+                .child(label(
+                    "state",
+                    if flush == 0 {
+                        "Before the first flush"
+                    } else {
+                        "No objects"
+                    },
+                ))
+                .into_any_element();
+        };
+        let _ = (previous, next);
+        root.child(label(
+            "state",
+            format!(
+                "Frame {} · tuning sidebar {} · motion {:?}",
+                objects.flush_index,
+                replay.frames[flush.saturating_sub(1)].tuning.sidebar_scale,
+                replay.frames[flush.saturating_sub(1)].tuning.motion_mode
+            ),
+        ))
+        .child(objects_panel(
+            self.objects.as_ref(),
+            self.baseline_objects.as_ref(),
+            self.selected,
+            false,
+            cx,
+        ))
+        .into_any_element()
+    }
+
+    fn render_live(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let tuning = self.tuning;
         let mut rows = Vec::new();
         let any_override = SCALES
@@ -912,6 +1154,9 @@ impl Render for Inspector {
                             .child("NINA / DEV"),
                     )
                     .child(div().flex_1().text_xl().child("Frame lab"))
+                    .child(button("End session", "end-session", cx, |this, cx| {
+                        this.end_session(cx);
+                    }))
                     .child(
                         div()
                             .id("close")

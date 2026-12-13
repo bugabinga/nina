@@ -160,6 +160,13 @@ impl LiveSession {
         self.feed_core_input(CoreInput::HighContrast { enabled });
     }
 
+    /// Applies session-local presentation overrides from the development inspector.
+    ///
+    /// Recorded in a development capture so replay reproduces the experiment; never sent to Nvim.
+    pub fn set_tuning(&mut self, value: nina_core::presentation::scene::Tuning) {
+        self.feed_core_input(CoreInput::Tuning { value });
+    }
+
     /// Registers an event-driven waker invoked by the RPC reader thread whenever Neovim
     /// sends redraws, async replies, or disconnects (eliminating polling timers).
     pub fn set_waker(&mut self, waker: RpcWaker) {
