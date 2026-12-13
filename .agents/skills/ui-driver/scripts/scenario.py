@@ -34,6 +34,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+import session
+
 SCENARIOS = Path(__file__).resolve().parent / "scenarios"
 
 
@@ -51,7 +53,7 @@ class Failure(Exception):
 
 
 class Scenario:
-    """One process, observed through fresh snapshots, with one action per step at most."""
+    """One process, observed through fresh snapshots, with named steps."""
 
     def __init__(self, driver):
         self.driver = driver
@@ -92,7 +94,7 @@ class Scenario:
         deadline = time.monotonic() + timeout
         while True:
             try:
-                nodes = _snapshot(self.driver)
+                nodes = session.settled(self.driver)
             except (RuntimeError, ConnectionError) as exc:
                 if "no accessible root" not in str(exc):
                     raise
@@ -105,8 +107,8 @@ class Scenario:
 
     def tree(self, role=None, name=None) -> list[dict]:
         """Describes every matching node in a fresh snapshot (possibly none)."""
-        nodes = _snapshot(self.driver)
-        return [n.describe(p) for p, n in nodes if _matches(p, n, role, name)]
+        described = [n.describe(p) for p, n in session.settled(self.driver)]
+        return [node for node in described if _matches(node, role, name)]
 
     def select(
         self, tree: list[dict], role=None, name=None, path=None, action=None, state=None
@@ -121,10 +123,7 @@ class Scenario:
             n
             for n in tree
             if n["path"].startswith(prefix)
-            and (role is None or n["role"] == role)
-            and (name is None or n["name"] == name)
-            and (action is None or action in n["actions"])
-            and (state is None or state in n["states"])
+            and _matches(n, role, name, action=action, state=state)
         ]
         if len(matches) == 1:
             return matches[0]
@@ -137,7 +136,7 @@ class Scenario:
         deadline = time.monotonic() + timeout
         prefix = (within["path"] + ".") if within else ""
         while True:
-            found, nodes = self._find(role, name, None, None, None)
+            found, nodes = self._find(role, name)
             scoped = [n for n in found if n["path"].startswith(prefix)]
             matches = [n for n in scoped if action is None or action in n["actions"]]
             if len(matches) == 1:
@@ -156,7 +155,7 @@ class Scenario:
         """
         deadline = time.monotonic() + timeout
         while True:
-            matches, nodes = self._find(role, name, path, None, None)
+            matches, nodes = self._find(role, name, path)
             if len(matches) == 1 and (state is None or state in matches[0]["states"]):
                 self._current.detail["observed"] = matches[0]
                 return matches[0]
@@ -165,12 +164,7 @@ class Scenario:
             time.sleep(0.1)
 
     def control(self, container: dict, role=None, name=None, action=None) -> dict:
-        """Resolves one child of an observed `container` and returns it with its `path`.
-
-        Containers (a settings row, a toolbar) repeat control names, so the parent scopes the
-        selector. Prefer `act(..., within=container)`, which resolves container and control in
-        the snapshot it dispatches on; this is for reading a control before deciding.
-        """
+        """Read one control within an observed container."""
         return self.resolve(role=role, name=name, within=container, action=action)
 
     def absent(self, role=None, name=None, timeout=0.0) -> list[dict]:
@@ -181,17 +175,12 @@ class Scenario:
         """
         deadline = time.monotonic() + timeout
         while True:
-            nodes = self._all()
+            nodes = self.tree()
             # Absence is only meaningful in a tree that still exists; an empty or unreadable
             # tree proves nothing and must never pass as absence.
             if not nodes:
                 self.fail("cannot prove absence: the tree is empty")
-            hits = [
-                n
-                for n in nodes
-                if (role is None or n["role"] == role)
-                and (name is None or n["name"] == name)
-            ]
+            hits = [n for n in nodes if _matches(n, role, name)]
             if not hits:
                 return [
                     n
@@ -220,32 +209,9 @@ class Scenario:
         observations cannot redirect the action to another row's control. A container given
         only by `path` still scopes by position, which cannot be re-checked that way.
         """
-        matches, nodes = self._find(role, name, path, None, None)
-        if within is not None:
-            if within.get("role") is None and within.get("name") is None:
-                prefix = within["path"] + "."
-            else:
-                containers = [
-                    n
-                    for n in nodes
-                    if (within.get("role") is None or n["role"] == within["role"])
-                    and (within.get("name") is None or n["name"] == within["name"])
-                ]
-                if len(containers) != 1:
-                    self._selector_error(
-                        within.get("role"),
-                        within.get("name"),
-                        None,
-                        None,
-                        None,
-                        containers,
-                        nodes,
-                    )
-                prefix = containers[0]["path"] + "."
-            matches = [n for n in matches if n["path"].startswith(prefix)]
-        if len(matches) != 1:
-            self._selector_error(role, name, path, action, None, matches, nodes)
-        node = matches[0]
+        if self._current is None:
+            raise Failure("call step() before act(); no action dispatched")
+        node, handle = self._one(role, name, path, action, within=within)
         if action not in node["actions"]:
             self.fail(
                 f"unsupported action: {action}",
@@ -254,33 +220,27 @@ class Scenario:
                 advertised=node["actions"],
             )
         try:
-            self._dispatch(self._handle(node), action)
+            session.act(handle, action)
         except (RuntimeError, ConnectionError) as exc:
             self.fail(f"{action} failed: {exc}", node=node, action=action)
         self._current.detail["dispatched"] = {"action": action, "node": node}
         return node
 
     def text(self, role=None, name=None, path=None) -> str:
-        matches, nodes = self._find(role, name, path, None, None)
-        if len(matches) != 1:
-            self._selector_error(role, name, path, None, None, matches, nodes)
-        node = matches[0]
+        node, handle = self._one(role, name, path)
         if not node["readable"]:
             self.fail("text unavailable or protected", node=node)
-        value = self._read(self._handle(node))
+        value = session.read_text(handle)
         self._current.detail["observed"] = node
         self._current.detail["length"] = len(value)
         return value
 
     def styles(self, offset: int, role=None, name=None, path=None) -> dict:
-        matches, nodes = self._find(role, name, path, None, None)
-        if len(matches) != 1:
-            self._selector_error(role, name, path, None, None, matches, nodes)
-        node = matches[0]
+        node, handle = self._one(role, name, path)
         if not node["readable"]:
             self.fail("native text attributes unavailable or protected", node=node)
         try:
-            value = self._style(self._handle(node), offset)
+            value = session.read_styles(handle, offset)
         except RuntimeError as exc:
             self.fail(str(exc), node=node, offset=offset)
         self._current.detail["observed"] = node
@@ -289,57 +249,34 @@ class Scenario:
 
     # -- internals -------------------------------------------------------------
 
-    def _all(self) -> list[dict]:
-        import session
+    def _find(self, role=None, name=None, path=None):
+        nodes = self.tree()
+        return [n for n in nodes if _matches(n, role, name, path)], nodes
 
-        return [n.describe(p) for p, n in session.settled(self.driver)]
+    def _one(self, role=None, name=None, path=None, action=None, within=None):
+        """Resolve the selector and its native handle in the same snapshot."""
+        handles = dict(session.settled(self.driver))
+        nodes = [handle.describe(p) for p, handle in handles.items()]
+        prefix = self._container(within, nodes) + "." if within is not None else ""
+        matches = [
+            n
+            for n in nodes
+            if n["path"].startswith(prefix) and _matches(n, role, name, path)
+        ]
+        if len(matches) != 1:
+            self._selector_error(role, name, path, action, None, matches, nodes)
+        node = matches[0]
+        return node, handles[node["path"]]
 
-    def _find(self, role, name, path, action, state) -> tuple[list[dict], list[dict]]:
-        """One fresh snapshot. Returns the matches and the whole tree they came from.
-
-        Each match keeps its native handle so an action can be dispatched on the very node
-        that was observed; the whole tree is what an error lists, never a later snapshot.
-        """
-        import session
-
-        self._handles = {}
-        nodes = []
-        out = []
-        for p, n in session.settled(self.driver):
-            d = n.describe(p)
-            nodes.append(d)
-            if (
-                (role is None or d["role"] == role)
-                and (name is None or d["name"] == name)
-                and (path is None or p == path)
-                and (action is None or action in d["actions"])
-                and (state is None or state in d["states"])
-            ):
-                self._handles[p] = n
-                out.append(d)
-        return out, nodes
-
-    def _handle(self, node: dict):
-        """The native handle of a node found by the last `_find`, valid for this snapshot only."""
-        handle = getattr(self, "_handles", {}).get(node["path"])
-        if handle is None:
-            self.fail("node handle expired; observe again before acting", node=node)
-        return handle
-
-    def _dispatch(self, handle, action: str) -> bool:
-        import session
-
-        return session.act(handle, action)
-
-    def _read(self, handle) -> str:
-        import session
-
-        return session.read_text(handle)
-
-    def _style(self, handle, offset: int) -> dict:
-        import session
-
-        return session.read_styles(handle, offset)
+    def _container(self, within: dict, nodes: list[dict]) -> str:
+        """Path of the container `within` names in this snapshot."""
+        role, name = within.get("role"), within.get("name")
+        if role is None and name is None:
+            return within["path"]
+        containers = [n for n in nodes if _matches(n, role, name)]
+        if len(containers) != 1:
+            self._selector_error(role, name, None, None, None, containers, nodes)
+        return containers[0]["path"]
 
     def _selector_error(self, role, name, path, action, state, matches, nodes):
         """Fails with what was there in the same snapshot, so the report teaches the truth."""
@@ -378,7 +315,7 @@ class Scenario:
         deadline = time.monotonic() + timeout
         while True:
             try:
-                tree_readable = bool(self._all())
+                tree_readable = bool(self.tree())
             except (RuntimeError, ConnectionError):
                 tree_readable = False
             if not tree_readable and not _process_alive(self.driver.pid):
@@ -450,18 +387,17 @@ def _process_alive(pid: int) -> bool:
     return bool(state) and not state.startswith("Z")
 
 
-def _matches(path, node, role, name, path_=None) -> bool:
+def _matches(
+    node: dict, role=None, name=None, path=None, action=None, state=None
+) -> bool:
+    """Whether a described node answers a selector; every part that is given must hold."""
     return (
-        (role is None or node.role == role)
-        and (name is None or node.name == name)
-        and (path_ is None or path == path_)
+        (role is None or node["role"] == role)
+        and (name is None or node["name"] == name)
+        and (path is None or node["path"] == path)
+        and (action is None or action in node["actions"])
+        and (state is None or state in node["states"])
     )
-
-
-def _snapshot(driver):
-    import session
-
-    return session.settled(driver)
 
 
 def load(path: Path, entry: str):
@@ -528,8 +464,6 @@ A failing step stops the scenario. Fix the application or the scenario; never re
     if args.pid <= 0:
         parser.error("invalid PID")
     try:
-        import session
-
         path = resolve_scenario(args.scenario)
         run = load(path, args.entry)
         scenario = Scenario(session.adapter(args.pid))

@@ -15,13 +15,13 @@ import sys
 # Set before importing siblings so a one-shot call never writes bytecode beside the sources.
 sys.dont_write_bytecode = True
 
-from session import Stale, act, adapter, observe, read_styles, read_text, snapshot
+from session import SelectorMiss, act, adapter, observe, read_styles, read_text
 
 
 def execute(driver, args):
     """One observation: waits up to `args.timeout` for the selector, then acts at most once."""
     try:
-        nodes, matches = observe(
+        _, matches = observe(
             driver,
             role=args.role,
             name=args.name,
@@ -29,24 +29,15 @@ def execute(driver, args):
             state=args.state if args.command == "wait" else None,
             timeout=args.timeout if args.command == "wait" else 0.0,
         )
-    except Stale:
-        raise
-    except RuntimeError as exc:
-        # `observe` reports a bare outcome; one more snapshot tells the reader what exists.
-        raise missing(snapshot(driver), args, cause=str(exc)) from exc
+    except SelectorMiss as exc:
+        raise missing(exc.nodes, args, str(exc)) from exc
     if args.command == "tree":
         return [n.describe(p) for p, n in matches]
     if len(matches) > 1:
         raise ambiguous(matches)
-    if not matches:
-        raise missing(nodes, args)
     path, node = matches[0]
     result = node.describe(path)
     if args.command == "act":
-        if args.action not in node.actions:
-            raise RuntimeError(
-                f"unsupported action: {args.action}; advertised: {list(node.actions)}"
-            )
         act(node, args.action)
         return {"dispatched": args.action, "verified": False, "before": result}
     if args.command == "styles":
@@ -63,7 +54,7 @@ def ambiguous(matches):
     return RuntimeError(f"ambiguous selector: {len(matches)} matches: {listed}{more}")
 
 
-def missing(nodes, args, cause=None):
+def missing(nodes, args, cause):
     """Says what shared the role or the name in the same snapshot, so the error teaches."""
     near = [
         (p, n.role, n.name, list(n.actions))
@@ -72,13 +63,11 @@ def missing(nodes, args, cause=None):
         or (args.name is not None and n.name == args.name)
     ]
     if not near:
-        return RuntimeError(
-            f"no matching node ({cause})" if cause else "no matching node"
-        )
+        return RuntimeError(cause)
     listed = ", ".join(
         f"{p} {r} {name!r} {actions}" for p, r, name, actions in near[:12]
     )
-    return RuntimeError(f"no matching node; similar: {listed}")
+    return RuntimeError(f"{cause}; similar: {listed}")
 
 
 def main():

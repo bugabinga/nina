@@ -1,11 +1,3 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = [
-#   "jeepney==0.9.0; sys_platform == 'linux'",
-#   "pyobjc-framework-ApplicationServices==13.1; sys_platform == 'darwin'",
-#   "uiautomation==2.0.29; sys_platform == 'win32'",
-# ]
-# ///
 """One process, one native accessibility snapshot per observation, at most one action.
 
 Shared by the one-shot CLI (`drive.py`) and multi-step scenarios (`scenario.py`).
@@ -44,7 +36,7 @@ def snapshot(driver):
     frontier = [(str(i), root) for i, root in enumerate(driver.roots())]
     nodes = []
     while frontier:
-        if len(nodes) + len(frontier) > 2000:
+        if len(nodes) + len(frontier) > 2000 or frontier[0][0].count(".") > 64:
             raise RuntimeError("incomplete tree: traversal limit exceeded")
         try:
             read = driver.read([obj for _, obj in frontier])
@@ -57,8 +49,6 @@ def snapshot(driver):
             raise
         deeper = []
         for (path, _), (described, children) in zip(frontier, read, strict=True):
-            if path.count(".") > 64:
-                raise RuntimeError("incomplete tree: traversal limit exceeded")
             nodes.append((path, described))
             deeper.extend((f"{path}.{i}", child) for i, child in enumerate(children))
         frontier = deeper
@@ -78,11 +68,19 @@ def settled(driver, timeout=2.0):
             time.sleep(0.05)
 
 
+class SelectorMiss(RuntimeError):
+    """A complete observation failed the selector, not the native transport."""
+
+    def __init__(self, reason, nodes):
+        super().__init__(reason)
+        self.nodes = nodes
+
+
 def observe(driver, role=None, name=None, path=None, state=None, timeout=0.0):
     """Polls fresh snapshots until the selector matches (and carries `state`).
 
-    Returns `(nodes, matches)`. `matches` is every matching `(path, element)`; the caller
-    decides whether many matches are a list answer (`tree`) or an ambiguity error.
+    Returns the snapshot and every matching `(path, element)`; the caller decides whether many matches are a
+    list answer (`tree`) or an ambiguity error.
     """
     deadline = time.monotonic() + timeout
     while True:
@@ -103,7 +101,7 @@ def observe(driver, role=None, name=None, path=None, state=None, timeout=0.0):
         else:
             return nodes, matches
         if time.monotonic() >= deadline:
-            raise RuntimeError(error)
+            raise SelectorMiss(error, nodes)
         time.sleep(0.1)
 
 
@@ -120,7 +118,7 @@ def read_styles(node, offset):
 
 
 def act(node, action):
-    """Dispatches one advertised action; returns whether the application accepted it.
+    """Dispatches one advertised action; raises unless the application accepted it.
 
     The node is read again immediately before dispatch. A walk can take thousands of round
     trips, so the node observed earlier may have been relabelled, replaced or removed, and an
@@ -128,7 +126,9 @@ def act(node, action):
     click the wrong thing; a mismatch stops the action instead.
     """
     if action not in node.actions:
-        raise RuntimeError(f"unsupported action: {action}")
+        raise RuntimeError(
+            f"unsupported action: {action}; advertised: {list(node.actions)}"
+        )
     target = node
     if node.refresh is not None:
         try:
@@ -145,7 +145,6 @@ def act(node, action):
             f"node changed before dispatch: {action} is no longer advertised; "
             f"advertised: {list(target.actions)}"
         )
-    accepted = bool(target.actions[action]())
-    if not accepted:
+    if not target.actions[action]():
         raise RuntimeError("native action rejected; inspect again before retrying")
-    return accepted
+    return True
