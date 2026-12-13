@@ -578,6 +578,17 @@ impl LiveSession {
         }
     }
 
+    /// Record the flush used by one external surface without advancing main-window hits.
+    pub fn mark_external_painted(&mut self, grid: u64) {
+        if self
+            .core
+            .grid_paint(grid)
+            .is_none_or(|frame| frame.flush_index != self.presented_frame().flush_index)
+        {
+            self.feed_core_input(CoreInput::ExternalFramePainted { grid });
+        }
+    }
+
     fn feed_core_input(&mut self, input: CoreInput) -> Vec<CoreEffect> {
         if let Some(rec) = &mut self.recorder {
             rec.record(input.clone());

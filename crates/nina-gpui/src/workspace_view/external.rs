@@ -10,8 +10,8 @@ use gpui::{
 use super::{
     App, Bounds, CellMetrics, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     NinaInputHandler, NinaWorkspaceView, ParentElement, PresentedFrame, Rect, Render,
-    SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas, div,
-    fill, paint_grid, px, rect_to_bounds, rgb_to_hsla, size,
+    SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas,
+    cursor_bounds, div, fill, paint_grid, px, rect_to_bounds, rgb_to_hsla, size,
 };
 
 const HEADER: f32 = 30.0;
@@ -141,7 +141,7 @@ impl NinaWorkspaceView {
 
 impl External {
     fn hit(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<HitTarget> {
-        let frame = view.session.core().painted_frame()?;
+        let frame = view.session.core().grid_paint(self.grid)?;
         let (x, y) = (f32::from(pos.x), f32::from(pos.y) - HEADER);
         if frame.external_windows.get(&self.grid) != Some(&self.win)
             || view
@@ -219,6 +219,11 @@ impl Render for External {
             window.remove_window();
             return div().into_any_element();
         };
+        owner.update(cx, |view, _| {
+            if view.session.presented_frame().external_windows.get(&grid) == Some(&win) {
+                view.session.mark_external_painted(grid);
+            }
+        });
         let view = owner.read(cx);
         let frame = view.session.presented_frame_arc();
         if frame.external_windows.get(&grid) != Some(&win) {
@@ -250,6 +255,7 @@ impl Render for External {
                 window.resize(requested);
             }
         }
+        let shape = scene.cursor_shape;
         let (fg, bg) = (scene.default_fg, scene.default_bg);
         let family = view.font_family.clone();
         let font_size = view.font_size_px;
@@ -404,7 +410,10 @@ impl Render for External {
                                 metrics.line_height,
                             );
                             if !frame.busy {
-                                window.paint_quad(fill(rect_to_bounds(cur), rgb_to_hsla(fg, 0.8)));
+                                window.paint_quad(fill(
+                                    cursor_bounds(cur, shape),
+                                    rgb_to_hsla(fg, 0.85),
+                                ));
                             }
                             window.handle_input(
                                 &focus,

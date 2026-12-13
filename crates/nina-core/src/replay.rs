@@ -2295,6 +2295,17 @@ mod tests {
             CoreInput::FramePainted,
             click.clone(),
             redraw(vec![place(42), RedrawEvent::Flush]),
+            click.clone(),
+            redraw(vec![
+                RedrawEvent::WinExternalPos { grid: 4, win: 42 },
+                line("C"),
+                RedrawEvent::Flush,
+            ]),
+            CoreInput::ExternalFramePainted { grid: 4 },
+            redraw(vec![line("D"), RedrawEvent::Flush]),
+            CoreInput::FramePainted,
+            click.clone(),
+            CoreInput::ExternalFramePainted { grid: 4 },
             click,
         ]);
         let mut recorder = Recorder::new(
@@ -2325,7 +2336,9 @@ mod tests {
             [
                 (1, "A", Some(41), 1),
                 (2, "B", Some(41), 1),
-                (2, "B", Some(41), 0)
+                (2, "B", Some(41), 0),
+                (4, "C", Some(42), 1),
+                (5, "D", Some(42), 1)
             ]
         );
     }

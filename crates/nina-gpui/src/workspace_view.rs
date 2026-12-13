@@ -709,7 +709,7 @@ impl NinaWorkspaceView {
         target: HitTarget,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(frame) = self.session.core().painted_frame() else {
+        let Some(frame) = self.session.core().grid_paint(target.grid) else {
             return;
         };
         if self.pointer_gesture.is_some() {
@@ -904,7 +904,7 @@ impl NinaWorkspaceView {
         metrics: CellMetrics,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(frame) = self.session.core().painted_frame() else {
+        let Some(frame) = self.session.core().grid_paint(target.grid) else {
             return;
         };
         if !frame.mouse_enabled || !self.session.presented_frame().mouse_enabled {
@@ -1546,18 +1546,10 @@ fn paint_scene(
 
     // 6. Active cursor (hidden while busy).
     if let Some(cur) = scene.cursor_rect {
-        let cur_bounds = match scene.cursor_shape {
-            CursorShape::Vertical => Bounds {
-                origin: point(px(cur.x), px(cur.y + 2.0)),
-                size: size(px(2.0), px((cur.height - 4.0).max(2.0))),
-            },
-            CursorShape::Horizontal => Bounds {
-                origin: point(px(cur.x), px(cur.y + cur.height - 2.0)),
-                size: size(px(cur.width), px(2.0)),
-            },
-            CursorShape::Block => rect_to_bounds(cur),
-        };
-        window.paint_quad(fill(cur_bounds, rgb_to_hsla(scene.default_fg, 0.85)));
+        window.paint_quad(fill(
+            cursor_bounds(cur, scene.cursor_shape),
+            rgb_to_hsla(scene.default_fg, 0.85),
+        ));
     }
 
     crate::feedback::busy(window, scene, frame);
@@ -1610,6 +1602,20 @@ fn paint_scene(
 
     #[cfg(feature = "profiling-tracy")]
     profiling::finish_frame!();
+}
+
+fn cursor_bounds(cur: Rect, shape: CursorShape) -> Bounds<Pixels> {
+    match shape {
+        CursorShape::Vertical => Bounds {
+            origin: point(px(cur.x), px(cur.y + 2.0)),
+            size: size(px(2.0), px((cur.height - 4.0).max(2.0))),
+        },
+        CursorShape::Horizontal => Bounds {
+            origin: point(px(cur.x), px(cur.y + cur.height - 2.0)),
+            size: size(px(cur.width), px(2.0)),
+        },
+        CursorShape::Block => rect_to_bounds(cur),
+    }
 }
 
 fn paint_completion(

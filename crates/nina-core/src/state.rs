@@ -978,6 +978,11 @@ pub enum CoreInput {
     /// The host used the current flush for its scene. Pin its cells for pointer input
     /// until the next scene, even if several new redraws arrive in between.
     FramePainted,
+    /// An independent native surface painted the current flush.
+    ExternalFramePainted {
+        /// Grid owned by that surface.
+        grid: u64,
+    },
     /// Host wheel displacement left after whole mouse actions, in fractions of a row.
     WheelOffset {
         /// Tiled grid under the pointer.
@@ -1348,6 +1353,7 @@ pub struct SessionCore {
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
     painted: Option<Arc<PresentedFrame>>,
+    external_paints: BTreeMap<u64, Arc<PresentedFrame>>,
     grid_pool: Vec<Grid>,
     buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
     buffer_metadata_version: u64,
@@ -1434,6 +1440,7 @@ impl SessionCore {
             pending,
             presented,
             painted: None,
+            external_paints: BTreeMap::new(),
             grid_pool: Vec::with_capacity(MAX_POOLED_GRIDS),
             buffer_metadata,
             buffer_metadata_version: 0,
@@ -1622,6 +1629,12 @@ impl SessionCore {
             }
             CoreInput::FramePainted => {
                 self.painted = Some(self.presented_frame_arc());
+            }
+            CoreInput::ExternalFramePainted { grid } => {
+                if self.presented.external_windows.contains_key(&grid) {
+                    self.external_paints
+                        .insert(grid, self.presented_frame_arc());
+                }
             }
             CoreInput::WheelOffset { grid, win, rows } => {
                 if self.lifecycle.accepts_input()
@@ -2274,6 +2287,9 @@ impl SessionCore {
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
                 };
+                self.external_paints.retain(|grid, old| {
+                    old.external_windows.get(grid) == next_frame.external_windows.get(grid)
+                });
                 FeedbackClock::publish(&self.presented, &mut next_frame);
                 let next_frame = Arc::new(next_frame);
                 tracing::trace!(
@@ -2306,6 +2322,16 @@ impl SessionCore {
     #[must_use]
     pub fn painted_frame(&self) -> Option<&PresentedFrame> {
         self.painted.as_deref()
+    }
+
+    /// Last paint on this grid's own surface, independent of covered windows.
+    /// No snapshot exists before the surface's first paint.
+    pub fn grid_paint(&self, grid: u64) -> Option<&PresentedFrame> {
+        if self.presented.external_windows.contains_key(&grid) {
+            self.external_paints.get(&grid).map(AsRef::as_ref)
+        } else {
+            self.painted_frame()
+        }
     }
 
     fn pointer_frame(&self) -> &PresentedFrame {
@@ -2429,7 +2455,10 @@ impl SessionCore {
                 row,
                 col,
             } => {
-                let hit = self.pointer_frame().grid_cell_target(grid, row, col);
+                let hit = self
+                    .grid_paint(grid)
+                    .unwrap_or_else(|| self.pointer_frame())
+                    .grid_cell_target(grid, row, col);
                 self.forward_pointer(hit, button, action, modifier, effects);
             }
             UserAction::Resize { columns, lines } => {
