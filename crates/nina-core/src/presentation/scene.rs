@@ -548,6 +548,10 @@ pub struct FloatingSurface {
     /// Unpadded dialog cells in pixels. Give these space before adding decoration.
     #[serde(default)]
     pub dialog_extent: Option<(f32, f32)>,
+    /// For wrapped dialogs, each visual row's original (row, column, cell count).
+    /// Empty when the protocol rows fit intact.
+    #[serde(default)]
+    pub wrapped_rows: Vec<(u32, u32, u32)>,
     /// First row visible after revealing the focused cell in a constrained float.
     #[serde(default)]
     pub scroll_row_start: u32,
@@ -571,6 +575,15 @@ pub struct FloatingSurface {
 }
 
 impl FloatingSurface {
+    fn visual_cell(&self, cursor: CursorPosition) -> (u32, u32) {
+        for (index, &(row, start, len)) in self.wrapped_rows.iter().enumerate() {
+            if row == cursor.row && (start..start + len).contains(&cursor.col) {
+                return (u32::try_from(index).unwrap_or(u32::MAX), cursor.col - start);
+            }
+        }
+        (cursor.row, cursor.col)
+    }
+
     /// Rectangle of the text cells inside [`Self::rect`].
     ///
     /// Dialog, message and pager surfaces and the zero-`'cmdheight'` command surface are drawn
@@ -1127,6 +1140,7 @@ impl PresentationScene {
                 let grid_rows = grid_data.map_or(p.height.max(1), |g| g.height.max(1));
 
                 let mut dialog_extent = None;
+                let mut wrapped_rows = Vec::new();
                 let (rect, dim_workspace, bg, border, anchor_stem) = match role {
                     FloatRole::Pager => {
                         let r = pager_rect.unwrap_or(editor_rect);
@@ -1146,7 +1160,20 @@ impl PresentationScene {
                     }
                     FloatRole::Dialog => {
                         let text_w = col_px(content_cols, params.metrics.cell_width);
-                        let text_h = row_px(grid_rows, params.metrics.line_height);
+                        if text_w > editor_width
+                            && let Some(grid) = grid_data
+                        {
+                            wrapped_rows = wrap_dialog(
+                                grid,
+                                px_to_index(editor_width, params.metrics.cell_width),
+                            );
+                        }
+                        let height = if wrapped_rows.is_empty() {
+                            grid_rows
+                        } else {
+                            u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX)
+                        };
+                        let text_h = row_px(height, params.metrics.line_height);
                         dialog_extent = Some((text_w, text_h));
                         let w = (text_w + 4.0 * params.metrics.cell_width).min(editor_width);
                         let h = (text_h + 28.0).min(params.viewport_height_px);
@@ -1191,6 +1218,7 @@ impl PresentationScene {
                     scroll_row_start: 0,
                     entrance: 0.0,
                     dialog_extent,
+                    wrapped_rows,
                     dim_workspace,
                     focused: active_grid == Some(p.grid),
                     background: bg,
@@ -1280,8 +1308,9 @@ impl PresentationScene {
                 let content = surface.content_rect(cmdheight, params.metrics);
                 let cols = px_to_index(content.width, params.metrics.cell_width);
                 let rows = px_to_index(content.height, params.metrics.line_height);
-                surface.scroll_col_start = cursor.col.saturating_sub(cols.saturating_sub(1));
-                surface.scroll_row_start = cursor.row.saturating_sub(rows.saturating_sub(1));
+                let (row, col) = surface.visual_cell(cursor);
+                surface.scroll_col_start = col.saturating_sub(cols.saturating_sub(1));
+                surface.scroll_row_start = row.saturating_sub(rows.saturating_sub(1));
             } else if surface.role == FloatRole::Pager
                 && let Some(origin) = frame
                     .feedback
@@ -1428,6 +1457,17 @@ impl PresentationScene {
                 let row = px_to_index(y - content.y, self.metrics.line_height)
                     .saturating_add(float_surf.scroll_row_start)
                     .min(grid.height.saturating_sub(1));
+                let (row, col) = if float_surf.wrapped_rows.is_empty() {
+                    (row, col)
+                } else {
+                    let visual = px_to_index(y - content.y, self.metrics.line_height)
+                        .saturating_add(float_surf.scroll_row_start);
+                    let &(original, start, len) = float_surf
+                        .wrapped_rows
+                        .get(visual as usize)
+                        .or_else(|| float_surf.wrapped_rows.last())?;
+                    (original, start + col.min(len - 1))
+                };
                 if let Some(cell) = grid.cell(row, col) {
                     let is_wide_continuation = cell.text.is_empty()
                         && col > 0
@@ -1821,15 +1861,12 @@ fn compute_cursor_rect(
     cmdheight: u32,
 ) -> Rect {
     if let Some(f) = floats.iter().find(|f| f.grid == cursor.grid) {
-        let rel_col = cursor.col.saturating_sub(f.scroll_col_start);
+        let (row, col) = f.visual_cell(cursor);
+        let rel_col = col.saturating_sub(f.scroll_col_start);
         let content = f.content_rect(cmdheight, metrics);
         return Rect::new(
             content.x + col_px(rel_col, metrics.cell_width),
-            content.y
-                + row_px(
-                    cursor.row.saturating_sub(f.scroll_row_start),
-                    metrics.line_height,
-                ),
+            content.y + row_px(row.saturating_sub(f.scroll_row_start), metrics.line_height),
             metrics.cell_width,
             metrics.line_height,
         );
@@ -1947,16 +1984,46 @@ fn grid_has_non_blank_text(grid: &crate::state::Grid) -> bool {
         .any(|c| !c.text.is_empty() && c.text != " ")
 }
 
+fn row_content_cols(row: &[crate::state::GridCell]) -> u32 {
+    // A wide continuation is part of the preceding glyph, not padding.
+    let len = row
+        .iter()
+        .rposition(|cell| cell.text != " ")
+        .map_or(1, |i| i + 1);
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
 fn grid_content_cols(grid: &crate::state::Grid) -> u32 {
-    let mut widest = 1usize;
-    for row in grid.rows_iter() {
-        let mut end = row.len();
-        while end > 0 && (row[end - 1].text == " " || row[end - 1].text.is_empty()) {
-            end -= 1;
+    grid.rows_iter().map(row_content_cols).max().unwrap_or(1)
+}
+
+fn wrap_dialog(grid: &crate::state::Grid, columns: u32) -> Vec<(u32, u32, u32)> {
+    let mut lines = Vec::new();
+    for row in 0..grid.height {
+        let cells = grid.row_slice(row).unwrap_or_default();
+        let width = row_content_cols(cells);
+        let mut start = 0u32;
+        while start < width {
+            let mut end = start.saturating_add(columns.max(2)).min(width);
+            if cells
+                .get(end as usize)
+                .is_some_and(|cell| cell.text.is_empty())
+            {
+                end -= 1;
+            }
+            // Prefer a nearby cell boundary after whitespace without dropping any cells.
+            if end < width
+                && let Some(split) = (start + (end - start) / 2..end)
+                    .rev()
+                    .find(|&col| cells[col as usize].text == " ")
+            {
+                end = split + 1;
+            }
+            lines.push((row, start, end - start));
+            start = end;
         }
-        widest = widest.max(end);
     }
-    u32::try_from(widest).unwrap_or(u32::MAX)
+    lines
 }
 
 fn col_px(cols: u32, cell_width: f32) -> f32 {
@@ -2449,6 +2516,20 @@ mod tests {
             content.y + 1.5 * m.line_height,
         );
         assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if t.cell_text == "?"));
+        let tree = crate::accessibility::tree(frame, &scene, None);
+        assert!(tree.children.iter().any(|node| node.value.ends_with('?')));
+
+        // A protocol row may exceed the viewport even with all padding removed.
+        params.viewport_width_px = full.editor_rect.x + m.cell_width * 20.0;
+        params.viewport_height_px = m.line_height * 6.0;
+        let scene = PresentationScene::build(frame, &mut memory, params);
+        let content = scene.floats[0].content_rect(0, m);
+        let hit = scene.hit_test_px(
+            frame,
+            content.x + 19.5 * m.cell_width,
+            content.y + 2.5 * m.line_height,
+        );
+        assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if (t.grid,t.row,t.col)==(12,1,39)));
         let tree = crate::accessibility::tree(frame, &scene, None);
         assert!(tree.children.iter().any(|node| node.value.ends_with('?')));
     }

@@ -126,24 +126,34 @@ impl Node {
         self.count = frame.viewports.get(&grid).and_then(|v| v.line_count);
         let cols = visible_cells(clip.rect.width, scene.metrics.cell_width)
             .min(cells.width.saturating_sub(clip.start));
+        let wrapped = scene
+            .floats
+            .iter()
+            .find(|f| f.grid == grid && !f.wrapped_rows.is_empty());
+        let height = wrapped.map_or(cells.height, |f| {
+            u32::try_from(f.wrapped_rows.len()).unwrap_or(u32::MAX)
+        });
         let rows = visible_cells(clip.rect.height, scene.metrics.line_height)
-            .min(cells.height.saturating_sub(clip.row));
-        self.omitted_cells =
-            u64::from(cells.width) * u64::from(cells.height) - u64::from(cols) * u64::from(rows);
+            .min(height.saturating_sub(clip.row));
+        self.omitted_cells = u64::from(cells.width) * u64::from(cells.height);
         let word = scene.completion_word(grid);
         for row in 0..rows {
-            let span = word.filter(|w| w.row == clip.row + row);
+            let (source, start, len) = wrapped.map_or((clip.row + row, clip.start, cols), |f| {
+                f.wrapped_rows[(clip.row + row) as usize]
+            });
+            self.omitted_cells = self.omitted_cells.saturating_sub(u64::from(len));
+            let span = word.filter(|w| w.row == source);
             let mut previous_background = None;
-            if row != 0 {
+            if row != 0 && start == clip.start {
                 self.value.push('\n');
             }
             for (col, cell) in cells
-                .row_slice(clip.row + row)
+                .row_slice(source)
                 .unwrap_or_default()
                 .iter()
                 .enumerate()
-                .skip(clip.start as usize)
-                .take(cols as usize)
+                .skip(start as usize)
+                .take(len as usize)
             {
                 if cell.text.is_empty() {
                     continue;

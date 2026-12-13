@@ -1597,22 +1597,56 @@ fn paint_scene(
         if let Some(grid) = frame.grids.get(&fl.grid) {
             // One shared content rectangle: painting, cursor placement and hit-testing agree.
             let inset_rect = fl.content_rect(scene.command_area.cmdheight, scene.metrics);
-            paint_grid(
-                window,
-                glyph_cache,
-                grid,
-                inset_rect,
-                (fl.scroll_row_start, fl.scroll_col_start),
-                None,
-                scene.metrics,
-                grid_font,
-                scene.default_fg,
-                fl.background,
-                scene
-                    .completion_word(fl.grid)
-                    .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing),
-                &frame.hl_attrs,
-            );
+            if fl.wrapped_rows.is_empty() {
+                paint_grid(
+                    window,
+                    glyph_cache,
+                    grid,
+                    inset_rect,
+                    (fl.scroll_row_start, fl.scroll_col_start),
+                    None,
+                    scene.metrics,
+                    grid_font,
+                    scene.default_fg,
+                    fl.background,
+                    scene
+                        .completion_word(fl.grid)
+                        .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing),
+                    &frame.hl_attrs,
+                );
+            } else {
+                let mut y = inset_rect.y;
+                window.with_content_mask(
+                    Some(gpui::ContentMask {
+                        bounds: rect_to_bounds(inset_rect),
+                    }),
+                    |window| {
+                        for &(row, start, len) in
+                            fl.wrapped_rows.iter().skip(fl.scroll_row_start as usize)
+                        {
+                            if y >= inset_rect.y + inset_rect.height {
+                                break;
+                            }
+                            crate::cell_painter::paint_grid_row(
+                                window,
+                                glyph_cache,
+                                grid.row_slice(row).unwrap_or_default(),
+                                inset_rect.x,
+                                y,
+                                start,
+                                len,
+                                scene.metrics,
+                                grid_font,
+                                scene.default_fg,
+                                fl.background,
+                                GridPaint::Opacity(panel_alpha),
+                                &frame.hl_attrs,
+                            );
+                            y += scene.metrics.line_height;
+                        }
+                    },
+                );
+            }
         }
         if fl.role == FloatRole::Pager && fl.focused {
             let r = fl.rect;
