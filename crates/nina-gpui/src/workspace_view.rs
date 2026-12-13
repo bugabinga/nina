@@ -1534,7 +1534,94 @@ fn paint_scene(
     }
 
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
-    if let (Some(pum_surf), Some(pum_data)) = (&scene.popupmenu, &frame.popupmenu)
+    paint_completion(
+        window,
+        cx,
+        glyph_cache,
+        scene.popupmenu.as_ref(),
+        frame,
+        font_family,
+        type_scale.size_px(font_size_px, ChromeRole::Popupmenu),
+    );
+
+    // 6. Active cursor (hidden while busy).
+    if let Some(cur) = scene.cursor_rect {
+        let cur_bounds = match scene.cursor_shape {
+            CursorShape::Vertical => Bounds {
+                origin: point(px(cur.x), px(cur.y + 2.0)),
+                size: size(px(2.0), px((cur.height - 4.0).max(2.0))),
+            },
+            CursorShape::Horizontal => Bounds {
+                origin: point(px(cur.x), px(cur.y + cur.height - 2.0)),
+                size: size(px(cur.width), px(2.0)),
+            },
+            CursorShape::Block => rect_to_bounds(cur),
+        };
+        window.paint_quad(fill(cur_bounds, rgb_to_hsla(scene.default_fg, 0.85)));
+    }
+
+    crate::feedback::busy(window, scene, frame);
+
+    // 8. Fixed-width sidebar chrome, with a visible keyboard focus ring when focused.
+    paint_sidebar(
+        window,
+        cx,
+        scene,
+        frame.sidebar_focus.focused.as_ref(),
+        font_family,
+        type_scale,
+        font_size_px,
+    );
+
+    // 9. Visibly disconnected or refused read-only banner.
+    if let Some(msg) = refusal_banner {
+        let s = font_size_px / DEFAULT_FONT_SIZE_PX;
+        let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
+        window.paint_quad(fill(
+            rect_to_bounds(banner),
+            rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
+        ));
+        let _ = paint_text_line(
+            window,
+            cx,
+            msg,
+            banner.x + 12.0 * s,
+            banner.y + 4.0 * s,
+            20.0 * s,
+            make_font(font_family, true, false),
+            type_scale.size_px(font_size_px, ChromeRole::Status),
+            gpui::white(),
+        );
+    }
+
+    // 10. Development overlay: where the selected object sat before the current overrides.
+    if let Some(rect) = overlay {
+        window.paint_quad(fill(rect_to_bounds(rect), gpui::hsla(0.25, 0.9, 0.6, 0.18)));
+        let edge = 2.0;
+        for band in [
+            Rect::new(rect.x, rect.y, rect.width, edge),
+            Rect::new(rect.x, rect.y + rect.height - edge, rect.width, edge),
+            Rect::new(rect.x, rect.y, edge, rect.height),
+            Rect::new(rect.x + rect.width - edge, rect.y, edge, rect.height),
+        ] {
+            window.paint_quad(fill(rect_to_bounds(band), gpui::hsla(0.25, 0.9, 0.6, 0.9)));
+        }
+    }
+
+    #[cfg(feature = "profiling-tracy")]
+    profiling::finish_frame!();
+}
+
+fn paint_completion(
+    window: &mut Window,
+    cx: &mut App,
+    glyph_cache: &mut GlyphCache,
+    layout: Option<&nina_core::presentation::scene::PopupmenuSurface>,
+    frame: &PresentedFrame,
+    font_family: &str,
+    pum_text_px: f32,
+) {
+    if let (Some(pum_surf), Some(pum_data)) = (layout, &frame.popupmenu)
         && frame.menu_alpha > 0.0
     {
         // The menu fades in over the motion duration; nothing about it waits for input.
@@ -1547,7 +1634,6 @@ fn paint_scene(
             fade(rgb_to_hsla(pum_surf.background, 1.0)),
         ));
         let item_font = make_font(font_family, false, false);
-        let pum_text_px = type_scale.size_px(font_size_px, ChromeRole::Popupmenu);
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -1695,73 +1781,6 @@ fn paint_scene(
             });
         }
     }
-
-    // 6. Active cursor (hidden while busy).
-    if let Some(cur) = scene.cursor_rect {
-        let cur_bounds = match scene.cursor_shape {
-            CursorShape::Vertical => Bounds {
-                origin: point(px(cur.x), px(cur.y + 2.0)),
-                size: size(px(2.0), px((cur.height - 4.0).max(2.0))),
-            },
-            CursorShape::Horizontal => Bounds {
-                origin: point(px(cur.x), px(cur.y + cur.height - 2.0)),
-                size: size(px(cur.width), px(2.0)),
-            },
-            CursorShape::Block => rect_to_bounds(cur),
-        };
-        window.paint_quad(fill(cur_bounds, rgb_to_hsla(scene.default_fg, 0.85)));
-    }
-
-    crate::feedback::busy(window, scene, frame);
-
-    // 8. Fixed-width sidebar chrome, with a visible keyboard focus ring when focused.
-    paint_sidebar(
-        window,
-        cx,
-        scene,
-        frame.sidebar_focus.focused.as_ref(),
-        font_family,
-        type_scale,
-        font_size_px,
-    );
-
-    // 9. Visibly disconnected or refused read-only banner.
-    if let Some(msg) = refusal_banner {
-        let s = font_size_px / DEFAULT_FONT_SIZE_PX;
-        let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
-        window.paint_quad(fill(
-            rect_to_bounds(banner),
-            rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
-        ));
-        let _ = paint_text_line(
-            window,
-            cx,
-            msg,
-            banner.x + 12.0 * s,
-            banner.y + 4.0 * s,
-            20.0 * s,
-            make_font(font_family, true, false),
-            type_scale.size_px(font_size_px, ChromeRole::Status),
-            gpui::white(),
-        );
-    }
-
-    // 10. Development overlay: where the selected object sat before the current overrides.
-    if let Some(rect) = overlay {
-        window.paint_quad(fill(rect_to_bounds(rect), gpui::hsla(0.25, 0.9, 0.6, 0.18)));
-        let edge = 2.0;
-        for band in [
-            Rect::new(rect.x, rect.y, rect.width, edge),
-            Rect::new(rect.x, rect.y + rect.height - edge, rect.width, edge),
-            Rect::new(rect.x, rect.y, edge, rect.height),
-            Rect::new(rect.x + rect.width - edge, rect.y, edge, rect.height),
-        ] {
-            window.paint_quad(fill(rect_to_bounds(band), gpui::hsla(0.25, 0.9, 0.6, 0.9)));
-        }
-    }
-
-    #[cfg(feature = "profiling-tracy")]
-    profiling::finish_frame!();
 }
 
 fn pixels_to_grid_u16(pixels: f32, step: f32) -> u16 {

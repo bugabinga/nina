@@ -763,6 +763,9 @@ pub struct PresentationScene {
     pub floats: Vec<FloatingSurface>,
     /// External completion popupmenu layout, if open.
     pub popupmenu: Option<PopupmenuSurface>,
+    /// Completion owned by a separate grid, in pixels relative to its first cell.
+    #[serde(default)]
+    pub external_popupmenu: Option<(u64, PopupmenuSurface)>,
     /// Visible cursor rectangle in logical pixels (`None` while busy or cursor absent).
     pub cursor_rect: Option<Rect>,
     /// Active cursor geometry.
@@ -809,6 +812,7 @@ impl PresentationScene {
             },
             floats: Vec::with_capacity(4),
             popupmenu: None,
+            external_popupmenu: None,
             cursor_rect: None,
             cursor_shape: CursorShape::Block,
             type_scale: TypeScale::default(),
@@ -1051,12 +1055,27 @@ impl PresentationScene {
             active_grid: active_cmd_grid,
         };
 
+        let external_anchor = frame
+            .popupmenu
+            .as_ref()
+            .and_then(|menu| u64::try_from(menu.grid).ok())
+            .filter(|grid| frame.external_windows.contains_key(grid));
+        let menu_bounds = external_anchor
+            .and_then(|grid| frame.grids.get(&grid))
+            .map_or(editor_rect, |cells| {
+                Rect::new(
+                    0.0,
+                    0.0,
+                    col_px(cells.width, params.metrics.cell_width),
+                    row_px(cells.height, params.metrics.line_height),
+                )
+            });
         let popupmenu = layout_popupmenu(
             frame,
             memory,
             &command_area,
             PopupGeometry {
-                editor_rect,
+                editor_rect: menu_bounds,
                 metrics: params.metrics,
                 popup_scale: popup_scale(params.tuning),
             },
@@ -1088,7 +1107,13 @@ impl PresentationScene {
         out.default_bg = default_canvas;
         out.sidebar = sidebar;
         out.command_area = command_area;
-        out.popupmenu = popupmenu;
+        if let Some(grid) = external_anchor {
+            out.external_popupmenu = popupmenu.map(|menu| (grid, menu));
+            out.popupmenu = None;
+        } else {
+            out.external_popupmenu = None;
+            out.popupmenu = popupmenu;
+        }
         out.cursor_rect = cursor_rect;
         if out.feedback.interactive_motion
             && let Some(jump) = frame.feedback.jump
@@ -2360,6 +2385,47 @@ mod tests {
 
     /// The popup override scales the font the painter uses; rows and columns have to scale
     /// with it, or a larger popup draws clipped and overlapping text.
+    #[test]
+    fn completion_uses_the_external_grid_origin_without_a_main_window_copy() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 10,
+                    width: 42,
+                    height: 7,
+                },
+                RedrawEvent::WinExternalPos {
+                    grid: 10,
+                    win: 1001,
+                },
+                RedrawEvent::PopupmenuShow {
+                    items: vec![PopupmenuItem {
+                        word: "choice".into(),
+                        kind: String::new(),
+                        menu: String::new(),
+                        info: String::new(),
+                    }],
+                    selected: 0,
+                    row: 1,
+                    col: 3,
+                    grid: 10,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let scene = PresentationScene::build(
+            core.presented_frame(),
+            &mut PresentationMemory::new(),
+            default_params(),
+        );
+        assert!(scene.popupmenu.is_none());
+        let (grid, menu) = scene.external_popupmenu.unwrap();
+        assert_eq!(grid, 10);
+        assert_eq!(menu.rect.x, 3.0 * scene.metrics.cell_width);
+        assert_eq!(menu.rect.y, 2.0 * scene.metrics.line_height);
+    }
+
     #[test]
     fn popupmenu_rows_and_columns_scale_with_the_override() {
         let mut core = active_core();

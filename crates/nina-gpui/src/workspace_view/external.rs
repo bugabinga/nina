@@ -229,6 +229,18 @@ impl Render for External {
         let Some(scene) = scene.as_ref() else {
             return div().into_any_element();
         };
+        // A covered main window may stop painting entirely. Never pair a new grid with
+        // its old completion layout or palette.
+        let refreshed = (scene.flush_index != frame.flush_index).then(|| {
+            let params = view.scene_params(
+                &frame,
+                scene.viewport.width,
+                scene.viewport.height,
+                scene.metrics,
+            );
+            super::PresentationScene::build(&frame, &mut view.memory.clone(), params)
+        });
+        let scene = refreshed.as_ref().unwrap_or(scene);
         let metrics = scene.metrics;
         self.metrics = metrics;
         if let Some(cells) = frame.grids.get(&grid) {
@@ -259,6 +271,29 @@ impl Render for External {
                     node, active, None,
                 )
             });
+        let mut menu = scene
+            .external_popupmenu
+            .as_ref()
+            .filter(|(anchor, _)| *anchor == grid)
+            .map(|(_, layout)| layout.clone());
+        let completion = window
+            .is_a11y_active()
+            .then(|| nina_core::accessibility::completion(&frame, menu.as_ref()))
+            .flatten()
+            .map(|node| {
+                crate::accessibility::surface::<fn(SidebarTarget, accesskit::Action, &mut App)>(
+                    node, None, None,
+                )
+            });
+        if let Some(layout) = &mut menu {
+            layout.rect.y += HEADER;
+            if let Some(info) = &mut layout.info_rect {
+                info.y += HEADER;
+            }
+        }
+        let menu_font = scene
+            .type_scale
+            .size_px(font_size, super::ChromeRole::Popupmenu);
         let close = self.owner.clone();
         let button = self.owner.clone();
         let keys = self.owner.clone();
@@ -352,6 +387,15 @@ impl Render for External {
                             1.0,
                             &frame.hl_attrs,
                         );
+                        super::paint_completion(
+                            window,
+                            cx,
+                            &mut cache.borrow_mut(),
+                            menu.as_ref(),
+                            &frame,
+                            &family,
+                            menu_font,
+                        );
                         if let Some(cursor) = frame.cursor.filter(|c| c.grid == grid) {
                             let cur = Rect::new(
                                 rect.x + extent(cursor.col, metrics.cell_width),
@@ -377,6 +421,7 @@ impl Render for External {
                 .w_full(),
             )
             .children(text)
+            .children(completion)
             .into_any_element()
     }
 }
