@@ -1317,7 +1317,9 @@ fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut 
     out.cursor_trail = decorative && params.tuning.unwrap_or_default().effects.cursor_trail;
     out.focus_dim = params.tuning.unwrap_or_default().effects.focus_dim;
     out.mode_tint = params.tuning.unwrap_or_default().effects.mode_tint;
-    out.elevation = params.tuning.unwrap_or_default().effects.elevation;
+    out.elevation = !effects_shed
+        && !frame.high_contrast
+        && params.tuning.unwrap_or_default().effects.elevation;
     out.scroll_fade = decorative && params.tuning.unwrap_or_default().effects.scroll_fade;
     out.busy_indicator = busy_indicator;
     out.bell_ripple =
@@ -3006,6 +3008,19 @@ mod tests {
         assert!(shed_scene.feedback.effects_shed);
         assert_eq!(shed_scene.feedback.busy_indicator, BusyIndicator::StaticBar);
         assert!(!shed_scene.feedback.cursor_trail);
+        assert!(scene.feedback.elevation, "static shadows need no animation");
+        assert!(!shed_scene.feedback.elevation);
+        let mut flat = Tuning::default();
+        flat.effects.elevation = false;
+        assert!(
+            !PresentationScene::build(
+                core.presented_frame(),
+                &mut memory,
+                default_params().with_tuning(flat)
+            )
+            .feedback
+            .elevation
+        );
         assert_eq!(shed_scene.feedback.change_glow_cells, Vec::new());
 
         // IME commit inserts once; cancel inserts nothing; focus loss clears preedit.

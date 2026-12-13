@@ -256,6 +256,7 @@ impl Render for External {
             }
         }
         let shape = scene.cursor_shape;
+        let elevation = scene.feedback.elevation;
         let (fg, bg) = (scene.default_fg, scene.default_bg);
         let family = view.font_family.clone();
         let font_size = view.font_size_px;
@@ -393,6 +394,9 @@ impl Render for External {
                             1.0,
                             &frame.hl_attrs,
                         );
+                        if elevation && let Some(layout) = &menu {
+                            super::paint_shadow(window, layout.rect, frame.menu_alpha);
+                        }
                         super::paint_completion(
                             window,
                             cx,

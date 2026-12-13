@@ -1503,6 +1503,22 @@ fn paint_scene(
                 gpui::hsla(0.0, 0.0, 0.0, 0.25),
             ));
         }
+        if scene.feedback.elevation
+            && !(fl.role == FloatRole::Command && scene.command_area.cmdheight > 0)
+        {
+            paint_shadow(window, fl.rect, 1.0);
+        }
+        // The frame sits outside the cell mask. Nvim may have drawn its own
+        // border as text; no margin or highlight authorizes dropping cells.
+        if let Some(border) = fl.border {
+            let r = fl.rect;
+            let bounds = Rect::new(r.x - 1.0, r.y - 1.0, r.width + 2.0, r.height + 2.0);
+            window.paint_quad(gpui::outline(
+                rect_to_bounds(bounds),
+                rgb_to_hsla(border, 1.0),
+                gpui::BorderStyle::default(),
+            ));
+        }
         let panel_alpha = if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
             0.85
         } else {
@@ -1555,6 +1571,11 @@ fn paint_scene(
     }
 
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
+    if scene.feedback.elevation
+        && let Some(menu) = &scene.popupmenu
+    {
+        paint_shadow(window, menu.rect, frame.menu_alpha);
+    }
     paint_completion(
         window,
         cx,
@@ -1623,6 +1644,19 @@ fn paint_scene(
 
     #[cfg(feature = "profiling-tracy")]
     profiling::finish_frame!();
+}
+
+fn paint_shadow(window: &mut Window, rect: Rect, opacity: f32) {
+    if opacity > 0.0 && rect.width > 0.0 && rect.height > 0.0 {
+        window.paint_drop_shadows(
+            rect_to_bounds(rect),
+            gpui::Corners::default(),
+            &[
+                gpui::BoxShadow::new(px(2.0), px(5.0), gpui::hsla(0.0, 0.0, 0.0, 0.35 * opacity))
+                    .blur_radius(px(8.0)),
+            ],
+        );
+    }
 }
 
 fn cursor_bounds(cur: Rect, shape: CursorShape) -> Bounds<Pixels> {
