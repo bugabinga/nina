@@ -46,12 +46,10 @@ def snapshot(driver):
             described = driver.describe(obj)
             children = driver.children(obj)
         except RuntimeError as exc:
-            # A node that vanished or went defunct mid-walk invalidates this snapshot only.
-            if (
-                "defunct" in str(exc)
-                or "GetRole" in str(exc)
-                or "GetChildren" in str(exc)
-            ):
+            # A node that vanished, went defunct or was rebuilt mid-walk invalidates this
+            # snapshot only. Any failed request on a node is that kind of change: the node was
+            # described while the application was replacing the tree around it.
+            if "defunct" in str(exc) or "AT-SPI request failed" in str(exc):
                 raise Stale(str(exc)) from exc
             raise
         nodes.append((path, described))
