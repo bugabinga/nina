@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `a88c9c5ef3f079dfc3fde3ba41daf39045c80ae3`
+Main: `b17551b278caa097e83056e4b5f909543523a96a`
 
 ## Breaking
 
@@ -20,6 +20,7 @@ None.
 - Let 'guifont' size the sidebar and status chrome ([#18](https://github.com/bugabinga/nina/pull/18))
 - Make the editor accessible beyond the pixels ([#23](https://github.com/bugabinga/nina/pull/23))
 - Show what Nina drew, why, and what a change would do ([#24](https://github.com/bugabinga/nina/pull/24))
+- Keep clicks aligned with the workspace you see ([#27](https://github.com/bugabinga/nina/pull/27))
 
 ## Fix
 

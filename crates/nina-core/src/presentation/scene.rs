@@ -234,7 +234,6 @@ pub struct PresentationMemory {
     pum_scale: f32,
     role_handles: BTreeMap<u32, i64>,
     scroll_offsets_px: BTreeMap<u64, f32>,
-    last_bell_count: u64,
 }
 
 impl Default for PresentationMemory {
@@ -246,7 +245,6 @@ impl Default for PresentationMemory {
             pum_scale: 1.0,
             role_handles: BTreeMap::new(),
             scroll_offsets_px: BTreeMap::new(),
-            last_bell_count: 0,
         }
     }
 }
@@ -260,7 +258,6 @@ impl Clone for PresentationMemory {
             pum_scale: self.pum_scale,
             role_handles: self.role_handles.clone(),
             scroll_offsets_px: self.scroll_offsets_px.clone(),
-            last_bell_count: self.last_bell_count,
         }
     }
 }
@@ -418,6 +415,8 @@ pub struct TiledWindowSurface {
     pub focused: bool,
     /// Whether focus dimming applies to this inactive window.
     pub dimmed: bool,
+    /// Rows outside this pixel band (winbar, status margins) stay stationary.
+    pub scroll_rect: Rect,
     /// Fractional vertical scroll shift in pixels (0 when aligned).
     pub scroll_frac_px: f32,
 }
@@ -764,6 +763,9 @@ pub struct PresentationScene {
     pub floats: Vec<FloatingSurface>,
     /// External completion popupmenu layout, if open.
     pub popupmenu: Option<PopupmenuSurface>,
+    /// Completion owned by a separate grid, in pixels relative to its first cell.
+    #[serde(default)]
+    pub external_popupmenu: Option<(u64, PopupmenuSurface)>,
     /// Visible cursor rectangle in logical pixels (`None` while busy or cursor absent).
     pub cursor_rect: Option<Rect>,
     /// Active cursor geometry.
@@ -810,6 +812,7 @@ impl PresentationScene {
             },
             floats: Vec::with_capacity(4),
             popupmenu: None,
+            external_popupmenu: None,
             cursor_rect: None,
             cursor_shape: CursorShape::Block,
             type_scale: TypeScale::default(),
@@ -864,8 +867,7 @@ impl PresentationScene {
             f32::from(u16::try_from(cmdheight).unwrap_or(u16::MAX)) * params.metrics.line_height;
         let editor_rect = Rect::new(editor_x, 0.0, editor_width, params.viewport_height_px);
 
-        resolve_feedback_into(frame, memory, params, &mut out.feedback);
-        memory.last_bell_count = frame.bell_count;
+        resolve_feedback_into(frame, params, &mut out.feedback);
 
         let active_grid = frame.cursor.map(|c| c.grid);
         out.windows.clear();
@@ -903,8 +905,26 @@ impl PresentationScene {
                     col_px(p.width, params.metrics.cell_width),
                     row_px(p.height, params.metrics.line_height),
                 );
-                let scroll_frac_px =
-                    scroll_offset_frac_px(&memory.scroll_offsets_px, frame, p.grid, params.metrics);
+                let margins = frame
+                    .viewport_margins
+                    .get(&p.grid)
+                    .copied()
+                    .unwrap_or_default();
+                let top = row_px(margins.top.min(p.height), params.metrics.line_height);
+                let height = row_px(
+                    p.height
+                        .saturating_sub(margins.top)
+                        .saturating_sub(margins.bottom),
+                    params.metrics.line_height,
+                );
+                let scroll_rect = Rect::new(rect.x, rect.y + top, rect.width, height);
+                let scroll_frac_px = if !out.feedback.interactive_motion {
+                    0.0
+                } else if let Some(motion) = frame.scroll.get(&p.grid) {
+                    motion.offset(frame, p.grid, params.metrics.line_height)
+                } else {
+                    scroll_offset_frac_px(&memory.scroll_offsets_px, frame, p.grid, params.metrics)
+                };
                 out.windows.push(TiledWindowSurface {
                     grid: p.grid,
                     win: p.win,
@@ -914,6 +934,7 @@ impl PresentationScene {
                         && out.feedback.focus_dim
                         && multi_window
                         && !focused,
+                    scroll_rect,
                     scroll_frac_px,
                 });
             }
@@ -1034,12 +1055,27 @@ impl PresentationScene {
             active_grid: active_cmd_grid,
         };
 
+        let external_anchor = frame
+            .popupmenu
+            .as_ref()
+            .and_then(|menu| u64::try_from(menu.grid).ok())
+            .filter(|grid| frame.external_windows.contains_key(grid));
+        let menu_bounds = external_anchor
+            .and_then(|grid| frame.grids.get(&grid))
+            .map_or(editor_rect, |cells| {
+                Rect::new(
+                    0.0,
+                    0.0,
+                    col_px(cells.width, params.metrics.cell_width),
+                    row_px(cells.height, params.metrics.line_height),
+                )
+            });
         let popupmenu = layout_popupmenu(
             frame,
             memory,
             &command_area,
             PopupGeometry {
-                editor_rect,
+                editor_rect: menu_bounds,
                 metrics: params.metrics,
                 popup_scale: popup_scale(params.tuning),
             },
@@ -1048,7 +1084,7 @@ impl PresentationScene {
             panel_bg,
         );
 
-        let cursor_rect = if frame.busy {
+        let cursor_rect = if frame.busy || frame.active_external_window().is_some() {
             None
         } else {
             frame.cursor.map(|c| {
@@ -1071,8 +1107,25 @@ impl PresentationScene {
         out.default_bg = default_canvas;
         out.sidebar = sidebar;
         out.command_area = command_area;
-        out.popupmenu = popupmenu;
+        if let Some(grid) = external_anchor {
+            out.external_popupmenu = popupmenu.map(|menu| (grid, menu));
+            out.popupmenu = None;
+        } else {
+            out.external_popupmenu = None;
+            out.popupmenu = popupmenu;
+        }
         out.cursor_rect = cursor_rect;
+        if out.feedback.interactive_motion
+            && let Some(jump) = frame.feedback.jump
+            && let Some(rect) = &mut out.cursor_rect
+            && let Some(from) = out.windows.iter().find(|w| w.grid == jump.origin.grid)
+        {
+            let start_x = from.rect.x + col_px(jump.origin.col, params.metrics.cell_width);
+            let start_y = from.rect.y + row_px(jump.origin.row, params.metrics.line_height);
+            let remaining = jump.remaining(85).powi(3);
+            rect.x += (start_x - rect.x) * remaining;
+            rect.y += (start_y - rect.y) * remaining;
+        }
         out.cursor_shape = frame.cursor_shape;
         out.type_scale = params.tuning.unwrap_or_default().type_scale();
         out.editable = frame.editable;
@@ -1129,10 +1182,17 @@ impl PresentationScene {
                 && let Some(grid) = frame.grids.get(&win.grid)
             {
                 let col = px_to_index(x - win.rect.x, self.metrics.cell_width);
-                let row = px_to_index(
-                    (y - win.rect.y + win.scroll_frac_px).max(0.0),
-                    self.metrics.line_height,
-                );
+                let source_y = if win.scroll_rect.contains(x, y) {
+                    let source = y + win.scroll_frac_px;
+                    if !win.scroll_rect.contains(x, source) {
+                        // A spring gap contains no editor cell. Never fall through to grid 1.
+                        return None;
+                    }
+                    source
+                } else {
+                    y
+                };
+                let row = px_to_index(source_y - win.rect.y, self.metrics.line_height);
                 if let Some(cell) = grid.cell(row, col) {
                     let is_wide_continuation = cell.text.is_empty()
                         && col > 0
@@ -1161,30 +1221,26 @@ impl PresentationScene {
     }
 }
 
-fn resolve_feedback_into(
-    frame: &PresentedFrame,
-    memory: &PresentationMemory,
-    params: SceneParams,
-    out: &mut ActiveFeedback,
-) {
+fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut ActiveFeedback) {
     let interactive_motion = match params.tuning.unwrap_or_default().motion_mode {
         MotionMode::Full | MotionMode::Auto | MotionMode::Reduced => !params.font_resizing,
         MotionMode::None => false,
     };
     let decorative_base = match params.tuning.unwrap_or_default().motion_mode {
         MotionMode::Full => true,
-        MotionMode::Auto => !params.os_reduce_motion,
+        MotionMode::Auto => !params.os_reduce_motion && !frame.feedback.reduce_motion,
         MotionMode::Reduced | MotionMode::None => false,
     };
-    let effects_shed = params.pending_redraw_backlog >= LOAD_SHED_BACKLOG_THRESHOLD;
+    let backlog = params.pending_redraw_backlog.max(frame.feedback.backlog);
+    let effects_shed = backlog >= LOAD_SHED_BACKLOG_THRESHOLD;
     if effects_shed {
         tracing::warn!(
-            backlog = params.pending_redraw_backlog,
+            backlog,
             threshold = LOAD_SHED_BACKLOG_THRESHOLD,
             "shedding nonessential decorative effects under redraw load"
         );
     }
-    let decorative = decorative_base && !effects_shed;
+    let decorative = decorative_base && !effects_shed && !frame.high_contrast;
 
     let busy_indicator = if !frame.busy {
         BusyIndicator::Hidden
@@ -1205,7 +1261,7 @@ fn resolve_feedback_into(
             .extend_from_slice(&frame.changed_cells);
     }
 
-    let bell_fired = frame.bell_count > memory.last_bell_count;
+    let bell_fired = frame.feedback.bell.is_some();
 
     out.interactive_motion = interactive_motion;
     out.decorative_motion = decorative_base;
@@ -1470,9 +1526,15 @@ fn compute_cursor_rect(
         );
     }
     if let Some(w) = windows.iter().find(|w| w.grid == cursor.grid) {
+        let y = w.rect.y + row_px(cursor.row, metrics.line_height);
+        let shift = if w.scroll_rect.contains(w.rect.x, y) {
+            w.scroll_frac_px
+        } else {
+            0.0
+        };
         return Rect::new(
             w.rect.x + col_px(cursor.col, metrics.cell_width),
-            w.rect.y + row_px(cursor.row, metrics.line_height) - w.scroll_frac_px,
+            y - shift,
             metrics.cell_width,
             metrics.line_height,
         );
@@ -1758,6 +1820,28 @@ mod tests {
         let first = project(core.presented_frame());
         assert_eq!(first.children[0].active, Some(Id::Tab(42)));
         let win = core.presented_frame().active_external_window().unwrap();
+        let scene = PresentationScene::build(
+            core.presented_frame(),
+            &mut PresentationMemory::new(),
+            default_params(),
+        );
+        assert_eq!(scene.cursor_rect, None);
+        let external = crate::accessibility::external_window(
+            core.presented_frame(),
+            &scene,
+            10,
+            scene.viewport,
+        )
+        .unwrap();
+        assert_eq!(external.id, Id::Window(win));
+        assert_eq!(external.active, Some(Id::Cursor(win)));
+        assert_eq!(
+            core.presented_frame()
+                .grid_cell_target(10, 0, 0)
+                .unwrap()
+                .win,
+            Some(win)
+        );
         assert_eq!(
             core.step(CoreInput::UserAction {
                 action: UserAction::CloseExternalWindow { win }
@@ -2124,6 +2208,151 @@ mod tests {
     }
 
     #[test]
+    fn scroll_pixels_move_cursor_and_hit_as_one_without_replaying_wheel_acknowledgement() {
+        let mut core = active_core();
+        let viewport = |topline, delta| RedrawEvent::WinViewport {
+            grid: 3,
+            win: 31,
+            topline,
+            botline: topline + 6,
+            curline: topline + 2,
+            curcol: 0,
+            line_count: Some(20),
+            scroll_delta: Some(delta),
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        core.step(redraw(vec![
+            RedrawEvent::GridResize {
+                grid: 3,
+                width: 10,
+                height: 8,
+            },
+            RedrawEvent::WinPos {
+                grid: 3,
+                win: 31,
+                start_row: 0,
+                start_col: 0,
+                width: 10,
+                height: 8,
+            },
+            RedrawEvent::WinViewportMargins {
+                grid: 3,
+                win: 31,
+                top: 1,
+                bottom: 1,
+                left: 0,
+                right: 0,
+            },
+            RedrawEvent::GridCursorGoto {
+                grid: 3,
+                row: 3,
+                col: 0,
+            },
+            viewport(2, 0),
+            RedrawEvent::Flush,
+        ]));
+        let wheel = CoreInput::WheelOffset {
+            grid: 3,
+            win: 31,
+            rows: 0.5,
+        };
+        core.step(wheel.clone());
+        let build = |core: &SessionCore| {
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                default_params(),
+            )
+        };
+        let scene = build(&core);
+        let h = scene.metrics.line_height;
+        let x = scene.editor_rect.x + 1.0;
+        assert_eq!(scene.cursor_rect.unwrap().y, 2.5 * h);
+        let at = |y| scene.hit_test_px(core.presented_frame(), x, y * h);
+        assert!(matches!(at(0.9), Some(SceneHit::EditorCell(hit)) if hit.row == 0));
+        assert!(matches!(at(2.6), Some(SceneHit::EditorCell(hit)) if hit.row == 3));
+        assert_eq!(at(6.8), None);
+        assert!(matches!(at(7.1), Some(SceneHit::EditorCell(hit)) if hit.row == 7));
+        core.step(redraw(vec![viewport(5, 3), RedrawEvent::Flush]));
+        assert_eq!(build(&core).windows[0].scroll_frac_px, h * 0.5);
+        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        assert!(!core.motion_active());
+        core.step(redraw(vec![viewport(6, 1), RedrawEvent::Flush]));
+        assert_eq!(build(&core).windows[0].scroll_frac_px, -h);
+        core.step(CoreInput::FrameTick { delta_ms: 60 });
+        assert_eq!(build(&core).windows[0].scroll_frac_px, -h / 8.0);
+        core.step(redraw(vec![RedrawEvent::Flush]));
+        assert_eq!(build(&core).windows[0].scroll_frac_px, -h / 8.0);
+        core.step(redraw(vec![viewport(14, 8), RedrawEvent::Flush]));
+        core.step(wheel.clone());
+        assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
+        core.step(redraw(vec![
+            viewport(3, -11),
+            RedrawEvent::GridCursorGoto {
+                grid: 3,
+                row: 1,
+                col: 0,
+            },
+            RedrawEvent::Flush,
+        ]));
+        core.step(wheel);
+        assert_eq!(build(&core).cursor_rect.unwrap().y, h);
+    }
+
+    #[test]
+    fn mouse_mode_changes_at_flush_and_does_not_strand_a_pressed_button() {
+        let mut core = active_core();
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        core.step(redraw(vec![
+            RedrawEvent::GridResize {
+                grid: 1,
+                width: 10,
+                height: 4,
+            },
+            RedrawEvent::MouseOn,
+            RedrawEvent::Flush,
+            RedrawEvent::MouseOff,
+        ]));
+        let click = |action: &str| CoreInput::UserAction {
+            action: UserAction::PointerCellClick {
+                button: "right".into(),
+                action: action.into(),
+                modifier: String::new(),
+                grid: 1,
+                row: 0,
+                col: 0,
+            },
+        };
+        assert!(matches!(
+            core.step(click("press")).as_slice(),
+            [CoreEffect::SendMouse { .. }]
+        ));
+        core.step(redraw(vec![RedrawEvent::Flush]));
+        assert!(matches!(
+            core.step(click("release")).as_slice(),
+            [CoreEffect::SendMouse { .. }]
+        ));
+        assert_eq!(core.step(click("press")), []);
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::PointerClick {
+                    button: "right".into(),
+                    action: "press".into(),
+                    modifier: String::new(),
+                    screen_col: 0,
+                    screen_row: 0,
+                },
+            }),
+            []
+        );
+        core.step(redraw(vec![RedrawEvent::MouseOn, RedrawEvent::Flush]));
+        assert!(matches!(
+            core.step(click("press")).as_slice(),
+            [CoreEffect::SendMouse { .. }]
+        ));
+    }
+
+    #[test]
     fn editor_starts_at_the_scaled_sidebar_edge_and_uses_the_remaining_width() {
         let core = active_core();
         let mut large = default_params();
@@ -2156,6 +2385,47 @@ mod tests {
 
     /// The popup override scales the font the painter uses; rows and columns have to scale
     /// with it, or a larger popup draws clipped and overlapping text.
+    #[test]
+    fn completion_uses_the_external_grid_origin_without_a_main_window_copy() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 10,
+                    width: 42,
+                    height: 7,
+                },
+                RedrawEvent::WinExternalPos {
+                    grid: 10,
+                    win: 1001,
+                },
+                RedrawEvent::PopupmenuShow {
+                    items: vec![PopupmenuItem {
+                        word: "choice".into(),
+                        kind: String::new(),
+                        menu: String::new(),
+                        info: String::new(),
+                    }],
+                    selected: 0,
+                    row: 1,
+                    col: 3,
+                    grid: 10,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let scene = PresentationScene::build(
+            core.presented_frame(),
+            &mut PresentationMemory::new(),
+            default_params(),
+        );
+        assert!(scene.popupmenu.is_none());
+        let (grid, menu) = scene.external_popupmenu.unwrap();
+        assert_eq!(grid, 10);
+        assert_eq!(menu.rect.x, 3.0 * scene.metrics.cell_width);
+        assert_eq!(menu.rect.y, 2.0 * scene.metrics.line_height);
+    }
+
     #[test]
     fn popupmenu_rows_and_columns_scale_with_the_override() {
         let mut core = active_core();
@@ -2396,6 +2666,132 @@ mod tests {
         let s2 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
         let replaced = s2.floats.iter().find(|f| f.grid == 29).unwrap();
         assert_eq!(replaced.role, FloatRole::UnknownFloat);
+    }
+
+    #[test]
+    fn feedback_expires_on_ticks_and_distinguishes_typing_from_insert_redraws() {
+        let mut core = active_core();
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let cursor = |col| RedrawEvent::GridCursorGoto {
+            grid: 3,
+            row: 1,
+            col,
+        };
+        let change = |col, text: &str| RedrawEvent::GridLine {
+            grid: 3,
+            row: 1,
+            col_start: col,
+            wrap: false,
+            cells: vec![GridLineCell {
+                text: text.into(),
+                hl_id: Some(0),
+                repeat: 1,
+            }],
+        };
+        core.step(redraw(vec![
+            RedrawEvent::GridResize {
+                grid: 3,
+                width: 20,
+                height: 5,
+            },
+            RedrawEvent::WinPos {
+                grid: 3,
+                win: 31,
+                start_row: 0,
+                start_col: 0,
+                width: 20,
+                height: 5,
+            },
+            cursor(0),
+            RedrawEvent::Flush,
+        ]));
+        core.step(redraw(vec![
+            cursor(10),
+            change(0, "a"),
+            RedrawEvent::Bell,
+            RedrawEvent::Flush,
+        ]));
+        let build = |core: &SessionCore| {
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                default_params(),
+            )
+        };
+        let start = build(&core);
+        assert!(start.feedback.bell_ripple);
+        assert_eq!(core.presented_frame().feedback.cells.len(), 1);
+        assert_eq!(start.cursor_rect.unwrap().x, start.editor_rect.x);
+        core.step(CoreInput::FrameTick { delta_ms: 85 });
+        assert_eq!(
+            build(&core).cursor_rect.unwrap().x,
+            start.editor_rect.x + 10.0 * start.metrics.cell_width
+        );
+        core.step(CoreInput::FrameTick { delta_ms: 815 });
+        assert!(!core.motion_active());
+        assert!(!build(&core).feedback.bell_ripple);
+
+        core.step(redraw(vec![
+            RedrawEvent::ModeChange {
+                mode: "insert".into(),
+                mode_idx: 0,
+            },
+            change(10, "x"),
+            change(15, "y"),
+            cursor(11),
+            RedrawEvent::Flush,
+        ]));
+        core.step(CoreInput::FrameTick { delta_ms: 100 });
+        core.step(redraw(vec![
+            change(11, "z"),
+            cursor(12),
+            RedrawEvent::Flush,
+        ]));
+        let cells = &core.presented_frame().feedback.cells;
+        assert_eq!(
+            cells
+                .iter()
+                .map(|p| (p.origin.col, p.age_ms))
+                .collect::<Vec<_>>(),
+            [(10, 100), (11, 0)]
+        );
+        core.step(CoreInput::FrameTick { delta_ms: 100 });
+        assert_eq!(core.presented_frame().feedback.cells.len(), 1);
+        core.step(CoreInput::EnvironmentChange {
+            scale_factor_milli: 1000,
+            focused: true,
+            reduce_motion: true,
+        });
+        core.step(redraw(vec![
+            RedrawEvent::VisualBell,
+            RedrawEvent::BusyStart,
+            RedrawEvent::Flush,
+        ]));
+        assert_eq!(
+            build(&core).feedback.busy_indicator,
+            BusyIndicator::StaticBar
+        );
+        assert!(!core.motion_active());
+        core.step(CoreInput::Tuning {
+            value: Tuning {
+                motion_mode: MotionMode::Full,
+                ..Tuning::default()
+            },
+        });
+        core.step(CoreInput::FrameTick { delta_ms: 50 });
+        assert_eq!(core.presented_frame().feedback.sweep_ms, 50);
+        assert_eq!(build(&core).feedback.busy_indicator, BusyIndicator::Shimmer);
+        core.step(CoreInput::FramePainted);
+        core.step(redraw(vec![
+            RedrawEvent::Flush;
+            LOAD_SHED_BACKLOG_THRESHOLD + 1
+        ]));
+        assert!(build(&core).feedback.effects_shed);
+        assert_eq!(
+            build(&core).feedback.busy_indicator,
+            BusyIndicator::StaticBar
+        );
+        assert!(!core.motion_active());
     }
 
     #[test]

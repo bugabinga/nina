@@ -104,7 +104,7 @@ fn text_runs(builder: &mut gpui::A11ySubtreeBuilder<'_>, node: &Node) {
     }
 }
 
-pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
+pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone + 'static>(
     mut node: Node,
     active: Option<Id>,
     activate: Option<&F>,
@@ -133,8 +133,10 @@ pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
                 .aria_label(child.name)
                 .aria_selected(child.selected.unwrap_or(false));
             if let Some(invoke) = activate.cloned() {
-                item = item
-                    .on_a11y_action(accesskit::Action::Click, move |_, _, cx| invoke(target, cx));
+                for action in [accesskit::Action::Click, accesskit::Action::Focus] {
+                    let handler = invoke.clone();
+                    item = item.on_a11y_action(action, move |_, _, cx| handler(target, action, cx));
+                }
             }
             if let Some(modified) = child.modified {
                 item = item.aria_description(if modified { "Modified" } else { "Unmodified" });

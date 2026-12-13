@@ -6,6 +6,8 @@
 //! every external observation enters via [`CoreInput`], and every requested side effect
 //! leaves as a [`CoreEffect`].
 
+use crate::presentation::feedback::FeedbackClock;
+use crate::presentation::scroll::ScrollMotion;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -610,6 +612,12 @@ pub struct PresentedFrame {
     /// Built-in highlight group name to attribute ID map (`TabLine`, `Pmenu`, `NormalFloat`, ...).
     #[serde(default)]
     pub hl_groups: Arc<BTreeMap<String, u64>>,
+    /// Time-bounded effects computed from published frames and recorded ticks.
+    #[serde(default)]
+    pub feedback: FeedbackClock,
+    /// Current visual displacements keyed by grid. Empty when settled.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scroll: BTreeMap<u64, ScrollMotion>,
     /// Per-grid viewport state from `win_viewport`.
     #[serde(default)]
     pub viewports: Arc<BTreeMap<u64, ViewportState>>,
@@ -649,6 +657,13 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    fn grid_window(&self, grid: u64) -> Option<i64> {
+        self.placements
+            .get(&grid)
+            .map(|p| p.win)
+            .or_else(|| self.external_windows.get(&grid).copied())
+    }
+
     /// External window under the editor cursor, if still presented.
     pub fn active_external_window(&self) -> Option<i64> {
         self.external_windows.get(&self.cursor?.grid).copied()
@@ -736,7 +751,7 @@ impl PresentedFrame {
                 .is_some_and(|prev| !prev.text.is_empty());
         Some(HitTarget {
             grid,
-            win: self.placements.get(&grid).map(|p| p.win),
+            win: self.grid_window(grid),
             row,
             col,
             cell_text: cell.text.to_string(),
@@ -825,6 +840,18 @@ pub enum UserAction {
         /// Buffer handle.
         buffer: i64,
     },
+    /// The main surface regained focus. Prefer its last tiled window if still present.
+    FocusMainWindow {
+        /// Last painted tiled window, if observed before switching away.
+        previous: Option<i64>,
+    },
+    /// A native external window gained focus. Select only its still-published grid.
+    FocusExternalWindow {
+        /// External grid id.
+        grid: u64,
+        /// Expected Nvim window handle.
+        win: i64,
+    },
     /// User closed an external window frame (closes that Nvim window, not the session).
     CloseExternalWindow {
         /// Neovim window handle.
@@ -849,11 +876,18 @@ pub enum UserAction {
     },
     /// User requested reading the host clipboard (effect-based so replay never touches live OS clipboard).
     RequestClipboardRead,
+    /// Request text from the host clipboard for one explicit user paste.
+    RequestPaste,
     /// Keyboard: enter or leave Nina's sidebar focus mode.
     ///
     /// While active, `SidebarMove`/`SidebarActivate` navigate the tab and buffer list and
     /// keystrokes are not forwarded to Nvim. This is Nina-owned chrome, not an editor mapping.
     SidebarFocusToggle,
+    /// Focus a listed sidebar item by handle without activating it.
+    SidebarFocusItem {
+        /// Handle requested by the native accessibility client.
+        target: SidebarTarget,
+    },
     /// Keyboard: move the sidebar focus by `delta` items (negative = up).
     SidebarMove {
         /// Signed item delta.
@@ -941,6 +975,23 @@ pub enum CoreInput {
         /// Action payload.
         action: UserAction,
     },
+    /// The host used the current flush for its scene. Pin its cells for pointer input
+    /// until the next scene, even if several new redraws arrive in between.
+    FramePainted,
+    /// An independent native surface painted the current flush.
+    ExternalFramePainted {
+        /// Grid owned by that surface.
+        grid: u64,
+    },
+    /// Host wheel displacement left after whole mouse actions, in fractions of a row.
+    WheelOffset {
+        /// Tiled grid under the pointer.
+        grid: u64,
+        /// Window identity at hit time.
+        win: i64,
+        /// Fraction of a line, positive toward the end of the buffer.
+        rows: f32,
+    },
     /// Deterministic virtual frame tick (never wall clock).
     FrameTick {
         /// Elapsed milliseconds since previous tick.
@@ -1011,6 +1062,11 @@ pub enum CoreEffect {
         /// Neovim key notation string.
         keys: String,
     },
+    /// Deliver literal clipboard contents in one non-streaming `nvim_paste` call.
+    Paste {
+        /// Unescaped text, including any line breaks and literal angle brackets.
+        text: String,
+    },
     /// Forward pointer click via `nvim_input_mouse` targeting a resolved grid cell.
     SendMouse {
         /// Button name.
@@ -1061,6 +1117,11 @@ pub enum CoreEffect {
     SetCurrentBuf {
         /// Buffer handle.
         buffer: i64,
+    },
+    /// Select the reactivated editor window (`nvim_set_current_win`).
+    SetCurrentWindow {
+        /// Window handle.
+        win: i64,
     },
     /// Close an external window (`nvim_win_close(win, false)`), not the session.
     CloseWindow {
@@ -1119,6 +1180,7 @@ struct PendingWorkspace {
     bell_count: u64,
     visual_bell_count: u64,
     scrolled_rows: BTreeSet<(u64, u32)>,
+    viewport_updates: BTreeSet<u64>,
     changed_cells: Vec<(u64, u32, u32)>,
     ime: ImeState,
     sidebar_focus: SidebarFocus,
@@ -1152,6 +1214,7 @@ impl PendingWorkspace {
             bell_count: 0,
             visual_bell_count: 0,
             scrolled_rows: BTreeSet::new(),
+            viewport_updates: BTreeSet::new(),
             changed_cells: Vec::new(),
             ime: ImeState::default(),
             sidebar_focus: SidebarFocus::default(),
@@ -1289,17 +1352,25 @@ pub struct SessionCore {
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
+    painted: Option<Arc<PresentedFrame>>,
+    external_paints: BTreeMap<u64, Arc<PresentedFrame>>,
     grid_pool: Vec<Grid>,
     buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
     buffer_metadata_version: u64,
     in_flight_metadata: BTreeMap<u64, PendingMetadataRequest>,
-    in_flight_clipboard: BTreeSet<u64>,
+    in_flight_clipboard: BTreeMap<u64, ClipboardPurpose>,
     last_clipboard_read: Option<Result<String, String>>,
     last_quit_error: Option<String>,
     pointer_pos: Option<(u32, u32)>,
     last_hit_target: Option<HitTarget>,
     next_request_id: u64,
     nvim_version: Option<NvimVersion>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ClipboardPurpose {
+    Read,
+    Paste,
 }
 
 impl SessionCore {
@@ -1341,6 +1412,8 @@ impl SessionCore {
             default_colors: None,
             hl_attrs: Arc::clone(&pending.hl_attrs),
             hl_groups: Arc::clone(&pending.hl_groups),
+            feedback: FeedbackClock::default(),
+            scroll: BTreeMap::new(),
             viewports: Arc::clone(&pending.viewports),
             viewport_margins: Arc::clone(&pending.viewport_margins),
             external_windows: Arc::clone(&pending.external_windows),
@@ -1366,11 +1439,13 @@ impl SessionCore {
             resources: BTreeMap::new(),
             pending,
             presented,
+            painted: None,
+            external_paints: BTreeMap::new(),
             grid_pool: Vec::with_capacity(MAX_POOLED_GRIDS),
             buffer_metadata,
             buffer_metadata_version: 0,
             in_flight_metadata: BTreeMap::new(),
-            in_flight_clipboard: BTreeSet::new(),
+            in_flight_clipboard: BTreeMap::new(),
             last_clipboard_read: None,
             last_quit_error: None,
             pointer_pos: None,
@@ -1442,7 +1517,7 @@ impl SessionCore {
     fn motion_duration_ms(&self) -> u64 {
         use crate::presentation::scene::MotionMode;
         let tuning = self.environment.tuning;
-        if self.environment.reduce_motion
+        if (self.environment.reduce_motion && tuning.motion_mode == MotionMode::Auto)
             || matches!(tuning.motion_mode, MotionMode::Reduced | MotionMode::None)
         {
             return 0;
@@ -1468,7 +1543,17 @@ impl SessionCore {
 
     /// Whether a decorative transition is still running and needs another frame tick.
     pub fn motion_active(&self) -> bool {
-        self.menu_shown_at_ms.is_some() && self.menu_alpha() < 1.0
+        let f = &self.presented;
+        let motion = &f.feedback;
+        let decorative = motion.decorative(f.tuning.motion_mode)
+            && !f.high_contrast
+            && motion.backlog < crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD;
+        (f.busy && f.tuning.effects.busy_shimmer && decorative && self.lifecycle.accepts_input())
+            || motion.jump.is_some()
+            || motion.bell.is_some()
+            || !motion.cells.is_empty()
+            || !self.presented.scroll.is_empty()
+            || (self.menu_shown_at_ms.is_some() && self.menu_alpha() < 1.0)
     }
 
     /// Applies the current opacity to the retained frame and ends a finished transition.
@@ -1542,7 +1627,38 @@ impl SessionCore {
             CoreInput::UserAction { action } => {
                 self.apply_user_action(action, &mut effects);
             }
+            CoreInput::FramePainted => {
+                self.painted = Some(self.presented_frame_arc());
+            }
+            CoreInput::ExternalFramePainted { grid } => {
+                if self.presented.external_windows.contains_key(&grid) {
+                    self.external_paints
+                        .insert(grid, self.presented_frame_arc());
+                }
+            }
+            CoreInput::WheelOffset { grid, win, rows } => {
+                if self.lifecycle.accepts_input()
+                    && self.presented.mouse_enabled
+                    && rows.is_finite()
+                    && self
+                        .presented
+                        .placements
+                        .get(&grid)
+                        .is_some_and(|p| !p.floating && p.win == win)
+                {
+                    Arc::make_mut(&mut self.presented)
+                        .scroll
+                        .insert(grid, ScrollMotion::wheel(win, rows));
+                }
+            }
             CoreInput::FrameTick { delta_ms } => {
+                let frame = Arc::make_mut(&mut self.presented);
+                frame
+                    .feedback
+                    .tick(delta_ms, frame.busy, frame.mode.starts_with("insert"));
+                Arc::make_mut(&mut self.presented)
+                    .scroll
+                    .retain(|_, motion| motion.tick(delta_ms));
                 self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
                 self.refresh_motion();
             }
@@ -1567,6 +1683,8 @@ impl SessionCore {
                 self.environment.scale_factor_milli = scale_factor_milli;
                 self.environment.focused = focused;
                 self.environment.reduce_motion = reduce_motion;
+                Arc::make_mut(&mut self.presented).feedback.reduce_motion = reduce_motion;
+                self.refresh_motion();
             }
             CoreInput::ResourceResolution { name, resolved } => {
                 self.resources.insert(name, resolved);
@@ -1805,6 +1923,9 @@ impl SessionCore {
                     .grids
                     .get(&grid)
                     .map_or((0, 0), |g| (g.width, g.height));
+                if self.pending.external_windows.contains_key(&grid) {
+                    Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
+                }
                 let a_row = float_coord_to_u32(anchor_row);
                 let a_col = float_coord_to_u32(anchor_col);
                 let (resolved_row, resolved_col) =
@@ -1868,6 +1989,7 @@ impl SessionCore {
                 line_count,
                 scroll_delta,
             } => {
+                self.pending.viewport_updates.insert(grid);
                 Arc::make_mut(&mut self.pending.viewports).insert(
                     grid,
                     ViewportState {
@@ -2103,7 +2225,30 @@ impl SessionCore {
                 } else if self.pending.popupmenu.is_none() {
                     self.menu_shown_at_ms = None;
                 }
-                let next_frame = Arc::new(PresentedFrame {
+                let mut scroll = self.presented.scroll.clone();
+                for &grid in &self.pending.viewport_updates {
+                    if let Some(&next) = self.pending.viewports.get(&grid)
+                        && let Some(motion) = ScrollMotion::viewport(&self.presented, grid, next)
+                    {
+                        scroll.insert(grid, motion);
+                    }
+                }
+                self.pending.viewport_updates.clear();
+                scroll.retain(|grid, motion| {
+                    self.pending
+                        .placements
+                        .get(grid)
+                        .is_some_and(|p| !p.floating && motion.matches(p.win))
+                });
+                let mut next_frame = PresentedFrame {
+                    feedback: FeedbackClock {
+                        reduce_motion: self.environment.reduce_motion,
+                        backlog: self.painted.as_ref().map_or(0, |p| {
+                            self.presented.flush_index.saturating_sub(p.flush_index)
+                        }),
+                        ..FeedbackClock::default()
+                    },
+                    scroll,
                     menu_alpha: self.menu_alpha(),
                     tuning: self.environment.tuning,
                     source_palette: high_contrast.then(|| SourcePalette {
@@ -2141,7 +2286,12 @@ impl SessionCore {
                     busy: self.pending.busy,
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
+                };
+                self.external_paints.retain(|grid, old| {
+                    old.external_windows.get(grid) == next_frame.external_windows.get(grid)
                 });
+                FeedbackClock::publish(&self.presented, &mut next_frame);
+                let next_frame = Arc::new(next_frame);
                 tracing::trace!(
                     flush = next_flush,
                     grids = next_frame.grids.len(),
@@ -2168,8 +2318,104 @@ impl SessionCore {
         }
     }
 
+    /// Last frame used by the native scene, absent before first paint or after retry.
+    #[must_use]
+    pub fn painted_frame(&self) -> Option<&PresentedFrame> {
+        self.painted.as_deref()
+    }
+
+    /// Last paint on this grid's own surface, independent of covered windows.
+    /// No snapshot exists before the surface's first paint.
+    pub fn grid_paint(&self, grid: u64) -> Option<&PresentedFrame> {
+        if self.presented.external_windows.contains_key(&grid) {
+            self.external_paints.get(&grid).map(AsRef::as_ref)
+        } else {
+            self.painted_frame()
+        }
+    }
+
+    fn pointer_frame(&self) -> &PresentedFrame {
+        // Headless callers and older captures do not report native paint boundaries.
+        self.painted_frame().unwrap_or(&self.presented)
+    }
+
+    fn forward_pointer(
+        &mut self,
+        hit: Option<HitTarget>,
+        button: String,
+        action: String,
+        modifier: String,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        self.last_hit_target = hit;
+        if !self.lifecycle.accepts_input() {
+            if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
+                info.dropped_inputs += 1;
+                Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
+            }
+            return;
+        }
+        let Some(target) = &self.last_hit_target else {
+            return;
+        };
+        let HitTarget {
+            grid,
+            row,
+            col,
+            flush_index: flush,
+            ..
+        } = *target;
+        // Never redirect a click to a different window reusing the grid, or clamp
+        // an out-of-bounds click onto a newly resized grid.
+        if self.presented.grid_window(grid) != target.win
+            || self
+                .presented
+                .grids
+                .get(&grid)
+                .is_none_or(|g| g.cell(row, col).is_none())
+        {
+            tracing::debug!(
+                flush,
+                grid,
+                row,
+                col,
+                "painted pointer target no longer addressable"
+            );
+            return;
+        }
+        tracing::debug!(flush, grid, row, col, "pointer click resolved");
+        effects.push(CoreEffect::SendMouse {
+            button,
+            action,
+            modifier,
+            grid,
+            row,
+            col,
+        });
+    }
+
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
+        // Clicking an editor or opening a sidebar item directly returns key handling
+        // to the editor. Merely focusing a sidebar item must not activate it.
+        if self.pending.sidebar_focus.focused.is_some()
+            && self.lifecycle.accepts_input()
+            && match &action {
+                UserAction::SelectBuffer { .. } | UserAction::SelectTab { .. } => true,
+                UserAction::PointerClick { action, .. }
+                | UserAction::PointerCellClick { action, .. } => {
+                    action == "press" && self.presented.mouse_enabled
+                }
+                _ => false,
+            }
+        {
+            self.pending.sidebar_focus.focused = None;
+            Arc::make_mut(&mut self.presented).sidebar_focus.focused = None;
+        }
         match action {
+            // Finish a gesture even if the press changed Nvim's mode and disabled the mouse.
+            UserAction::PointerClick { ref action, .. }
+            | UserAction::PointerCellClick { ref action, .. }
+                if !self.presented.mouse_enabled && action != "release" => {}
             UserAction::KeyInput { keys } => {
                 if self.lifecycle.accepts_input() {
                     effects.push(CoreEffect::SendInput { keys });
@@ -2188,7 +2434,7 @@ impl SessionCore {
                 screen_row,
             } => {
                 self.pointer_pos = Some((screen_col, screen_row));
-                self.last_hit_target = self.presented.hit_test(screen_col, screen_row);
+                self.last_hit_target = self.pointer_frame().hit_test(screen_col, screen_row);
             }
             UserAction::PointerClick {
                 button,
@@ -2198,31 +2444,8 @@ impl SessionCore {
                 screen_row,
             } => {
                 self.pointer_pos = Some((screen_col, screen_row));
-                let hit = self.presented.hit_test(screen_col, screen_row);
-                self.last_hit_target.clone_from(&hit);
-                if self.lifecycle.accepts_input() {
-                    if let Some(target) = hit {
-                        tracing::debug!(
-                            flush = target.flush_index,
-                            grid = target.grid,
-                            row = target.row,
-                            col = target.col,
-                            wide_continuation = target.is_wide_continuation,
-                            "pointer click resolved"
-                        );
-                        effects.push(CoreEffect::SendMouse {
-                            button,
-                            action,
-                            modifier,
-                            grid: target.grid,
-                            row: target.row,
-                            col: target.col,
-                        });
-                    }
-                } else if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
-                    info.dropped_inputs += 1;
-                    Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
-                }
+                let hit = self.pointer_frame().hit_test(screen_col, screen_row);
+                self.forward_pointer(hit, button, action, modifier, effects);
             }
             UserAction::PointerCellClick {
                 button,
@@ -2232,40 +2455,11 @@ impl SessionCore {
                 row,
                 col,
             } => {
-                let Some(target) = self.presented.grid_cell_target(grid, row, col) else {
-                    tracing::warn!(
-                        grid,
-                        row,
-                        col,
-                        "dropped pointer cell click: cell not in frame"
-                    );
-                    return;
-                };
-                self.last_hit_target = Some(target);
-                if self.lifecycle.accepts_input() {
-                    tracing::debug!(
-                        flush = self.presented.flush_index,
-                        grid,
-                        row,
-                        col,
-                        "pointer cell click from presenter layout"
-                    );
-                    effects.push(CoreEffect::SendMouse {
-                        button,
-                        action,
-                        modifier,
-                        grid,
-                        row,
-                        col,
-                    });
-                } else {
-                    let lifecycle = self.lifecycle.kind();
-                    tracing::warn!(grid, row, col, ?lifecycle, "dropped pointer cell click");
-                    if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
-                        info.dropped_inputs += 1;
-                        Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
-                    }
-                }
+                let hit = self
+                    .grid_paint(grid)
+                    .unwrap_or_else(|| self.pointer_frame())
+                    .grid_cell_target(grid, row, col);
+                self.forward_pointer(hit, button, action, modifier, effects);
             }
             UserAction::Resize { columns, lines } => {
                 self.environment.columns = columns;
@@ -2293,6 +2487,30 @@ impl SessionCore {
                 } else {
                     let lifecycle = self.lifecycle.kind();
                     tracing::warn!(buffer, ?lifecycle, "dropped buffer selection");
+                }
+            }
+            UserAction::FocusMainWindow { previous } => {
+                if self.lifecycle.accepts_input()
+                    && self.presented.active_external_window().is_some()
+                    && let Some(tile) = self
+                        .presented
+                        .placements
+                        .values()
+                        .filter(|p| !p.floating && p.focusable)
+                        .min_by_key(|p| (Some(p.win) != previous, p.screen_row, p.screen_col))
+                {
+                    effects.push(CoreEffect::SetCurrentWindow { win: tile.win });
+                }
+            }
+            UserAction::FocusExternalWindow { grid, win } => {
+                if self.lifecycle.accepts_input()
+                    && self.presented.external_windows.get(&grid) == Some(&win)
+                {
+                    self.pending.sidebar_focus.focused = None;
+                    Arc::make_mut(&mut self.presented).sidebar_focus.focused = None;
+                    if self.presented.active_external_window() != Some(win) {
+                        effects.push(CoreEffect::SetCurrentWindow { win });
+                    }
                 }
             }
             UserAction::CloseExternalWindow { win } => {
@@ -2338,11 +2556,16 @@ impl SessionCore {
                     Arc::make_mut(&mut self.presented).ime.preedit = None;
                 }
             }
-            UserAction::RequestClipboardRead => {
+            UserAction::RequestClipboardRead | UserAction::RequestPaste => {
                 if self.lifecycle.accepts_input() {
                     let request_id = self.alloc_request_id();
                     tracing::debug!(request_id, "requesting clipboard read");
-                    self.in_flight_clipboard.insert(request_id);
+                    let purpose = if matches!(action, UserAction::RequestPaste) {
+                        ClipboardPurpose::Paste
+                    } else {
+                        ClipboardPurpose::Read
+                    };
+                    self.in_flight_clipboard.insert(request_id, purpose);
                     effects.push(CoreEffect::ClipboardRead { request_id });
                 }
             }
@@ -2373,6 +2596,13 @@ impl SessionCore {
                 self.pending.sidebar_focus.focused = next;
                 Arc::make_mut(&mut self.presented).sidebar_focus =
                     self.pending.sidebar_focus.clone();
+            }
+            UserAction::SidebarFocusItem { target } => {
+                if self.lifecycle.accepts_input() && self.sidebar_items().contains(&target) {
+                    self.pending.sidebar_focus.focused = Some(target);
+                    Arc::make_mut(&mut self.presented).sidebar_focus =
+                        self.pending.sidebar_focus.clone();
+                }
             }
             UserAction::SidebarMove { delta } => {
                 if !self.lifecycle.accepts_input() || delta == 0 {
@@ -2627,9 +2857,16 @@ impl SessionCore {
                 Arc::make_mut(&mut self.presented).options = Arc::clone(&self.pending.options);
             }
             AsyncCompletion::ClipboardRead { request_id, result } => {
-                if self.in_flight_clipboard.remove(&request_id) {
-                    tracing::debug!(request_id, ok = result.is_ok(), "clipboard read completed");
-                    self.last_clipboard_read = Some(result);
+                match self.in_flight_clipboard.remove(&request_id) {
+                    Some(ClipboardPurpose::Read) => self.last_clipboard_read = Some(result),
+                    Some(ClipboardPurpose::Paste) if self.lifecycle.accepts_input() => {
+                        if let Ok(text) = result
+                            && !text.is_empty()
+                        {
+                            effects.push(CoreEffect::Paste { text });
+                        }
+                    }
+                    _ => {}
                 }
             }
             AsyncCompletion::QuitResult { ok, error } => {

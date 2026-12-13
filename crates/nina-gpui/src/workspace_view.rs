@@ -17,8 +17,8 @@ use gpui::{
 use nina::session::LiveSession;
 use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
 use nina_core::presentation::scene::{
-    BusyIndicator, CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit,
-    SceneParams, Tuning,
+    CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit, SceneParams,
+    Tuning,
 };
 use nina_core::presentation::sidebar::{DisambiguatedLabel, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
@@ -30,9 +30,12 @@ use crate::cell_painter::{
     measure_text_width, paint_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
 };
 
+mod external;
+
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
 pub struct NinaWorkspaceView {
     session: LiveSession,
+    external: std::collections::BTreeSet<(u64, i64)>,
     inspector: Option<WeakEntity<crate::inspector::Inspector>>,
     announcements: nina_core::accessibility::Announcements,
     memory: PresentationMemory,
@@ -53,12 +56,8 @@ pub struct NinaWorkspaceView {
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
-    // Held, never read: dropping it would unregister the focus-out listener.
-    #[expect(
-        dead_code,
-        reason = "the subscription itself keeps the focus-out listener alive"
-    )]
-    focus_out_subscription: Subscription,
+    _focus_subscriptions: [Subscription; 2],
+    last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
     resolved_font: EffectiveFont,
 }
@@ -164,12 +163,30 @@ impl NinaWorkspaceView {
             view.update(cx, NinaWorkspaceView::handle_window_close)
                 .unwrap_or(true)
         });
-        // A drag in progress ends when the view loses focus, so Nvim never sees a held button.
-        let blurred = cx.entity().downgrade();
-        let focus_out_subscription =
-            window.on_focus_out(&focus_handle, cx, move |_event, _window, cx| {
-                let _ = blurred.update(cx, NinaWorkspaceView::end_pointer_gesture);
-            });
+        let focus_subscriptions = [
+            cx.on_focus_out(&focus_handle, window, |view, _, _, cx| {
+                view.end_pointer_gesture(cx);
+                view.wheel = WheelAccumulator::default();
+                view.session
+                    .send_user_action(UserAction::FocusChanged { focused: false });
+                cx.notify();
+            }),
+            cx.on_focus_in(&focus_handle, window, |view, window, _| {
+                if window.is_window_active()
+                    && view
+                        .session
+                        .presented_frame()
+                        .active_external_window()
+                        .is_some()
+                {
+                    view.session.send_user_action(UserAction::FocusMainWindow {
+                        previous: view.last_tile,
+                    });
+                }
+                view.session
+                    .send_user_action(UserAction::FocusChanged { focused: true });
+            }),
+        ];
         let initial_size = (session.config().columns.value, session.config().lines.value);
         tracing::info!(
             columns = initial_size.0,
@@ -209,6 +226,7 @@ impl NinaWorkspaceView {
 
         let mut view = Self {
             session,
+            external: std::collections::BTreeSet::new(),
             inspector: None,
             announcements: nina_core::accessibility::Announcements::default(),
             memory: PresentationMemory::new(),
@@ -228,7 +246,8 @@ impl NinaWorkspaceView {
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
-            focus_out_subscription,
+            _focus_subscriptions: focus_subscriptions,
+            last_tile: None,
             font_candidates: Vec::new(),
             resolved_font: EffectiveFont::default_with_scale(1.0),
         };
@@ -466,6 +485,28 @@ impl NinaWorkspaceView {
             self.session.send_user_action(UserAction::RequestRetry);
             self.session.poll();
             cx.notify();
+        } else if is_paste(event) {
+            if !event.is_held
+                && self
+                    .session
+                    .presented_frame()
+                    .sidebar_focus
+                    .focused
+                    .is_none()
+                && let [nina_core::state::CoreEffect::ClipboardRead { request_id }] = self
+                    .session
+                    .send_user_action(UserAction::RequestPaste)
+                    .as_slice()
+            {
+                // Finish before the next key: a later keystroke must not overtake this paste.
+                let text = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .ok_or_else(|| "clipboard has no text".to_owned());
+                self.session.complete_clipboard_read(*request_id, text);
+                self.session.poll();
+                cx.notify();
+            }
         } else if !self.handle_sidebar_key(event, cx)
             && let Some(keys) = translate_keystroke(event)
         {
@@ -597,8 +638,11 @@ impl NinaWorkspaceView {
         window.focus(&self.focus_handle, cx);
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
-        let frame = self.session.presented_frame_arc();
+        let Some(frame) = self.session.core().painted_frame() else {
+            return;
+        };
         if self.pick_armed {
+            let frame = self.session.presented_frame_arc();
             let painted = self
                 .scene
                 .borrow()
@@ -632,7 +676,7 @@ impl NinaWorkspaceView {
                 tracing::warn!("pointer event before the first scene was built; ignored");
                 return;
             };
-            scene.hit_test_px(&frame, x, y)
+            scene.hit_test_px(frame, x, y)
         };
         let Some(hit) = hit else {
             // A click that resolves to no target is the "does nothing" symptom; leave a trace.
@@ -641,6 +685,7 @@ impl NinaWorkspaceView {
         };
 
         match hit {
+            SceneHit::Sidebar(_) if event.button != MouseButton::Left => return,
             SceneHit::Sidebar(SidebarTarget::Tab(tab)) => {
                 tracing::debug!(tab, "sidebar tab clicked");
                 self.session.send_user_action(UserAction::SelectTab { tab });
@@ -651,25 +696,57 @@ impl NinaWorkspaceView {
                     .send_user_action(UserAction::SelectBuffer { buffer });
             }
             SceneHit::EditorCell(target) => {
-                let Some(button) = mouse_button_name(event.button) else {
-                    return;
-                };
-                self.send_pointer_event(button, "press", event.modifiers, &target);
-                self.pointer_gesture = Some(PointerGesture {
-                    button,
-                    last: target,
-                });
+                return self.press_cell(event, target, cx);
             }
         }
         self.session.poll();
         cx.notify();
     }
 
+    fn press_cell(
+        &mut self,
+        event: &MouseDownEvent,
+        target: HitTarget,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(frame) = self.session.core().grid_paint(target.grid) else {
+            return;
+        };
+        if self.pointer_gesture.is_some() {
+            return;
+        }
+        if !frame.mouse_enabled || !self.session.presented_frame().mouse_enabled {
+            if event.button == MouseButton::Left
+                && self
+                    .session
+                    .presented_frame()
+                    .sidebar_focus
+                    .focused
+                    .is_some()
+            {
+                self.session
+                    .send_user_action(UserAction::SidebarFocusToggle);
+                self.after_sidebar_action(cx);
+            }
+            return;
+        }
+        let Some(button) = mouse_button_name(event.button) else {
+            return;
+        };
+        self.send_pointer_event(button, "press", event.modifiers, &target);
+        self.pointer_gesture = Some(PointerGesture {
+            button,
+            last: target,
+        });
+        self.session.poll();
+        cx.notify();
+    }
+
     /// Resolves the editor cell under a window position in the frame the user saw.
     fn editor_cell_at(&self, x: f32, y: f32) -> Option<HitTarget> {
-        let frame = self.session.presented_frame_arc();
+        let frame = self.session.core().painted_frame()?;
         let guard = self.scene.borrow();
-        match guard.as_ref()?.hit_test_px(&frame, x, y) {
+        match guard.as_ref()?.hit_test_px(frame, x, y) {
             Some(SceneHit::EditorCell(target)) => Some(target),
             _ => None,
         }
@@ -683,12 +760,23 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let hit = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
+        self.release_cell(event, hit, cx);
+    }
+
+    fn release_cell(
+        &mut self,
+        event: &MouseUpEvent,
+        hit: Option<HitTarget>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.pointer_gesture.as_ref().map(|g| g.button) != mouse_button_name(event.button) {
+            return;
+        }
         let Some(gesture) = self.pointer_gesture.take() else {
             return;
         };
-        let target = self
-            .editor_cell_at(f32::from(event.position.x), f32::from(event.position.y))
-            .unwrap_or(gesture.last);
+        let target = hit.unwrap_or(gesture.last);
         self.send_pointer_event(gesture.button, "release", event.modifiers, &target);
         self.session.poll();
         cx.notify();
@@ -702,13 +790,19 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(pressed) = event.pressed_button else {
-            return;
-        };
-        let Some(pressed_name) = mouse_button_name(pressed) else {
-            return;
-        };
         let target = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
+        self.drag_cell(event, target, cx);
+    }
+
+    fn drag_cell(
+        &mut self,
+        event: &MouseMoveEvent,
+        target: Option<HitTarget>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(pressed_name) = event.pressed_button.and_then(mouse_button_name) else {
+            return;
+        };
         let Some(gesture) = self.pointer_gesture.as_mut() else {
             return;
         };
@@ -751,14 +845,16 @@ impl NinaWorkspaceView {
     }
 
     /// Handles wheel and trackpad scrolling over the sidebar (Nina-owned offset) or the editor
-    /// (forwarded to Nvim, which owns scroll position; pixel-level presentation is unchanged).
+    /// (Nvim owns whole actions; the fractional remainder shifts the painted viewport).
     fn handle_scroll_wheel(
         &mut self,
         event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let frame = self.session.presented_frame_arc();
+        let Some(frame) = self.session.core().painted_frame() else {
+            return;
+        };
         let outcome = {
             let guard = self.scene.borrow();
             let Some(scene) = guard.as_ref() else {
@@ -779,20 +875,13 @@ impl NinaWorkspaceView {
             } else {
                 // GPUI reports negative deltas for down and right (X11 `Down => -SCROLL_LINES`,
                 // Wayland `vertical_modifier = -1.0`), so negating yields clicks toward the end.
-                let Some(SceneHit::EditorCell(target)) = scene.hit_test_px(&frame, x, y) else {
+                let Some(SceneHit::EditorCell(target)) = scene.hit_test_px(frame, x, y) else {
                     tracing::trace!(x, y, "wheel event outside the editor grid; ignored");
                     return;
                 };
-                let (dx, dy) = match event.delta {
-                    ScrollDelta::Pixels(p) => (
-                        -f32::from(p.x) / scene.metrics.cell_width,
-                        -f32::from(p.y) / scene.metrics.line_height,
-                    ),
-                    ScrollDelta::Lines(l) => (-l.x, -l.y),
-                };
                 ScrollOutcome::Editor {
                     target,
-                    actions: self.wheel.push(dx, dy),
+                    metrics: scene.metrics,
                 }
             }
         };
@@ -802,24 +891,64 @@ impl NinaWorkspaceView {
                 tracing::trace!(sidebar_scroll_px = next_scroll, "scrolled sidebar");
                 cx.notify();
             }
-            ScrollOutcome::Editor { target, actions } => {
-                if actions.is_empty() {
-                    return;
-                }
-                tracing::trace!(
-                    grid = target.grid,
-                    row = target.row,
-                    col = target.col,
-                    clicks = actions.len(),
-                    "forwarding wheel input"
-                );
-                for action in actions {
-                    self.send_pointer_event("wheel", action, event.modifiers, &target);
-                }
-                self.session.poll();
-                cx.notify();
+            ScrollOutcome::Editor { target, metrics } => {
+                self.scroll_cell(event, &target, metrics, cx);
             }
         }
+    }
+
+    fn scroll_cell(
+        &mut self,
+        event: &ScrollEvent,
+        target: &HitTarget,
+        metrics: CellMetrics,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(frame) = self.session.core().grid_paint(target.grid) else {
+            return;
+        };
+        if !frame.mouse_enabled || !self.session.presented_frame().mouse_enabled {
+            return;
+        }
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(p) => (
+                -f32::from(p.x) / metrics.cell_width,
+                -f32::from(p.y) / metrics.line_height,
+            ),
+            ScrollDelta::Lines(l) => (-l.x, -l.y),
+        };
+        let owner = (target.grid, target.win);
+        if self.wheel.owner != Some(owner) {
+            self.wheel = WheelAccumulator {
+                owner: Some(owner),
+                ..WheelAccumulator::default()
+            };
+        }
+        let actions = self.wheel.push(dx, dy);
+        if !frame.external_windows.contains_key(&target.grid)
+            && dy.is_finite()
+            && dy != 0.0
+            && let Some(win) = target.win
+        {
+            self.session
+                .wheel_offset(target.grid, win, self.wheel.vertical_rest);
+            cx.notify();
+        }
+        if actions.is_empty() {
+            return;
+        }
+        tracing::trace!(
+            grid = target.grid,
+            row = target.row,
+            col = target.col,
+            clicks = actions.len(),
+            "forwarding wheel input"
+        );
+        for action in actions {
+            self.send_pointer_event("wheel", action, event.modifiers, target);
+        }
+        self.session.poll();
+        cx.notify();
     }
 
     /// Scene parameters for the live viewport: what the host last reported and the frame's
@@ -838,8 +967,8 @@ impl NinaWorkspaceView {
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
             tuning: Some(frame.tuning),
-            os_reduce_motion: false,
-            pending_redraw_backlog: 0,
+            os_reduce_motion: frame.feedback.reduce_motion,
+            pending_redraw_backlog: frame.feedback.backlog,
             // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).
             font_resizing: self.font_changed_this_frame,
         }
@@ -991,6 +1120,7 @@ impl Focusable for NinaWorkspaceView {
 
 impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.session.set_reduce_motion(cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
         self.apply_nvim_font(&frame, window);
         let metrics = measure_cell_metrics(
@@ -1005,6 +1135,13 @@ impl Render for NinaWorkspaceView {
             size: bounds,
         };
         let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
+        if let Some(tile) = frame.cursor.and_then(|c| frame.placements.get(&c.grid))
+            && !tile.floating
+        {
+            self.last_tile = Some(tile.win);
+        }
+        self.session.mark_frame_painted();
+        self.sync_external_windows(&frame, metrics, cx);
         self.arm_motion_ticks(cx);
 
         // Synchronize Neovim grid dimensions once the session accepts input so the
@@ -1061,6 +1198,34 @@ impl Render for NinaWorkspaceView {
         let input_focus = self.focus_handle.clone();
         let input_view = cx.entity().downgrade();
 
+        // A focused path can exceed both the character budget and the actual
+        // shaped width (notably for wide glyphs). Give it the viewport to wrap.
+        let focused_name = frame.sidebar_focus.focused.as_ref().and_then(|target| {
+            let guard = self.scene.borrow();
+            let sb = &guard.as_ref()?.sidebar;
+            let ring = sb.focus_ring(target)?;
+            let (label, _) = sb.focused_item(target)?;
+            if !label.truncated && label.segments.is_empty() && label.basename.is_ascii() {
+                return None;
+            }
+            let panel = div()
+                .occlude()
+                .absolute()
+                .left(px(8.0))
+                .max_w((bounds.width - px(16.0)).max(px(1.0)))
+                .bg(rgb_to_hsla(sb.theme.fill_bg, 1.0))
+                .text_color(rgb_to_hsla(sb.theme.fill_fg, 1.0))
+                .text_size(px(self.font_size_px))
+                .px_2()
+                .py_1()
+                .shadow_md()
+                .child(label.full_name.clone());
+            Some(if ring.y > sb.viewport_height_px * 0.5 {
+                panel.top(px(8.0))
+            } else {
+                panel.bottom(px(8.0))
+            })
+        });
         let mut workspace = div().id("workspace").role(gpui::Role::Application);
         if let Some(tree) = tree {
             let speech = self
@@ -1086,29 +1251,33 @@ impl Render for NinaWorkspaceView {
                     builder.parent_node().set_live_atomic();
                 });
             let view = cx.entity().downgrade();
-            let activate = move |target: SidebarTarget, cx: &mut App| {
-                let _ = view.update(cx, |view, cx| {
-                    let frame = view.session.presented_frame();
-                    if !frame.editable {
-                        return;
-                    }
-                    let action = match target {
-                        SidebarTarget::Tab(tab)
-                            if frame.tabline.tabs.iter().any(|t| t.tab == tab) =>
-                        {
-                            UserAction::SelectTab { tab }
+            let activate =
+                move |target: SidebarTarget, request: gpui::accesskit::Action, cx: &mut App| {
+                    let _ = view.update(cx, |view, cx| {
+                        let frame = view.session.presented_frame();
+                        if !frame.editable {
+                            return;
                         }
-                        SidebarTarget::Buffer(buffer)
-                            if frame.tabline.buffers.iter().any(|b| b.buffer == buffer) =>
-                        {
-                            UserAction::SelectBuffer { buffer }
-                        }
-                        _ => return,
-                    };
-                    view.session.send_user_action(action);
-                    view.after_sidebar_action(cx);
-                });
-            };
+                        let action = match target {
+                            _ if request == gpui::accesskit::Action::Focus => {
+                                UserAction::SidebarFocusItem { target }
+                            }
+                            SidebarTarget::Tab(tab)
+                                if frame.tabline.tabs.iter().any(|t| t.tab == tab) =>
+                            {
+                                UserAction::SelectTab { tab }
+                            }
+                            SidebarTarget::Buffer(buffer)
+                                if frame.tabline.buffers.iter().any(|b| b.buffer == buffer) =>
+                            {
+                                UserAction::SelectBuffer { buffer }
+                            }
+                            _ => return,
+                        };
+                        view.session.send_user_action(action);
+                        view.after_sidebar_action(cx);
+                    });
+                };
             workspace = workspace.child(live).aria_label(tree.name).children(
                 tree.children.into_iter().map(|node| {
                     crate::accessibility::surface(
@@ -1122,13 +1291,29 @@ impl Render for NinaWorkspaceView {
         workspace
             .size_full()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_down(cx.listener(|view, event, window, cx| {
+                // Nvim may still be switching windows or may have refused the switch.
+                if view.session.lifecycle().accepts_input()
+                    && view
+                        .session
+                        .presented_frame()
+                        .active_external_window()
+                        .is_some()
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                view.handle_key_down(event, window, cx);
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .child(
@@ -1140,6 +1325,7 @@ impl Render for NinaWorkspaceView {
                             &input_focus,
                             NinaInputHandler {
                                 view: input_view.clone(),
+                                external: None,
                             },
                             cx,
                         );
@@ -1175,6 +1361,7 @@ impl Render for NinaWorkspaceView {
                 )
                 .size_full(),
             )
+            .children(focused_name)
     }
 }
 
@@ -1212,7 +1399,7 @@ fn paint_scene(
             grid1,
             scene.editor_rect,
             0,
-            0.0,
+            None,
             scene.metrics,
             font_family,
             font_size_px,
@@ -1231,13 +1418,56 @@ fn paint_scene(
         ));
         if let Some(grid) = frame.grids.get(&win.grid) {
             let alpha = if win.dimmed { 0.72 } else { 1.0 };
+            let shift = win.scroll_frac_px;
+            if shift != 0.0
+                && let Some((old, rows)) = frame
+                    .scroll
+                    .get(&win.grid)
+                    .and_then(|motion| motion.outgoing())
+                && (old.width, old.height) == (grid.width, grid.height)
+            {
+                let r = win.scroll_rect;
+                let height = shift.abs().min(r.height);
+                let top = if shift < 0.0 {
+                    r.y
+                } else {
+                    r.y + r.height - height
+                };
+                let strip = Rect::new(r.x, top, r.width, height);
+                let previous = Rect {
+                    y: win.rect.y + rows * scene.metrics.line_height - shift,
+                    ..win.rect
+                };
+                window.with_content_mask(
+                    Some(gpui::ContentMask {
+                        bounds: rect_to_bounds(strip),
+                    }),
+                    |window| {
+                        paint_grid(
+                            window,
+                            glyph_cache,
+                            old,
+                            previous,
+                            0,
+                            None,
+                            scene.metrics,
+                            font_family,
+                            font_size_px,
+                            scene.default_fg,
+                            scene.default_bg,
+                            alpha,
+                            &frame.hl_attrs,
+                        );
+                    },
+                );
+            }
             paint_grid(
                 window,
                 glyph_cache,
                 grid,
                 win.rect,
                 0,
-                win.scroll_frac_px,
+                Some(win),
                 scene.metrics,
                 font_family,
                 font_size_px,
@@ -1246,6 +1476,22 @@ fn paint_scene(
                 alpha,
                 &frame.hl_attrs,
             );
+            crate::feedback::tile(window, scene, frame, win);
+            if scene.feedback.scroll_fade && win.scroll_frac_px != 0.0 && !frame.high_contrast {
+                let r = win.scroll_rect;
+                let depth = (scene.metrics.line_height * 0.65).min(r.height * 0.5);
+                for i in 0..8_u8 {
+                    let inset = depth * f32::from(i) / 8.0;
+                    let band = depth / 8.0;
+                    let ink = rgb_to_hsla(scene.default_bg, 0.55 * (1.0 - f32::from(i) / 8.0));
+                    for y in [r.y + inset, r.y + r.height - inset - band] {
+                        window.paint_quad(fill(
+                            rect_to_bounds(Rect::new(r.x, y, r.width, band)),
+                            ink,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1275,7 +1521,7 @@ fn paint_scene(
                 grid,
                 inset_rect,
                 fl.scroll_col_start,
-                0.0,
+                None,
                 scene.metrics,
                 font_family,
                 font_size_px,
@@ -1288,7 +1534,100 @@ fn paint_scene(
     }
 
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
-    if let (Some(pum_surf), Some(pum_data)) = (&scene.popupmenu, &frame.popupmenu)
+    paint_completion(
+        window,
+        cx,
+        glyph_cache,
+        scene.popupmenu.as_ref(),
+        frame,
+        font_family,
+        type_scale.size_px(font_size_px, ChromeRole::Popupmenu),
+    );
+
+    // 6. Active cursor (hidden while busy).
+    if let Some(cur) = scene.cursor_rect {
+        window.paint_quad(fill(
+            cursor_bounds(cur, scene.cursor_shape),
+            rgb_to_hsla(scene.default_fg, 0.85),
+        ));
+    }
+
+    crate::feedback::busy(window, scene, frame);
+
+    // 8. Fixed-width sidebar chrome, with a visible keyboard focus ring when focused.
+    paint_sidebar(
+        window,
+        cx,
+        scene,
+        frame.sidebar_focus.focused.as_ref(),
+        font_family,
+        type_scale,
+        font_size_px,
+    );
+
+    // 9. Visibly disconnected or refused read-only banner.
+    if let Some(msg) = refusal_banner {
+        let s = font_size_px / DEFAULT_FONT_SIZE_PX;
+        let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
+        window.paint_quad(fill(
+            rect_to_bounds(banner),
+            rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
+        ));
+        let _ = paint_text_line(
+            window,
+            cx,
+            msg,
+            banner.x + 12.0 * s,
+            banner.y + 4.0 * s,
+            20.0 * s,
+            make_font(font_family, true, false),
+            type_scale.size_px(font_size_px, ChromeRole::Status),
+            gpui::white(),
+        );
+    }
+
+    // 10. Development overlay: where the selected object sat before the current overrides.
+    if let Some(rect) = overlay {
+        window.paint_quad(fill(rect_to_bounds(rect), gpui::hsla(0.25, 0.9, 0.6, 0.18)));
+        let edge = 2.0;
+        for band in [
+            Rect::new(rect.x, rect.y, rect.width, edge),
+            Rect::new(rect.x, rect.y + rect.height - edge, rect.width, edge),
+            Rect::new(rect.x, rect.y, edge, rect.height),
+            Rect::new(rect.x + rect.width - edge, rect.y, edge, rect.height),
+        ] {
+            window.paint_quad(fill(rect_to_bounds(band), gpui::hsla(0.25, 0.9, 0.6, 0.9)));
+        }
+    }
+
+    #[cfg(feature = "profiling-tracy")]
+    profiling::finish_frame!();
+}
+
+fn cursor_bounds(cur: Rect, shape: CursorShape) -> Bounds<Pixels> {
+    match shape {
+        CursorShape::Vertical => Bounds {
+            origin: point(px(cur.x), px(cur.y + 2.0)),
+            size: size(px(2.0), px((cur.height - 4.0).max(2.0))),
+        },
+        CursorShape::Horizontal => Bounds {
+            origin: point(px(cur.x), px(cur.y + cur.height - 2.0)),
+            size: size(px(cur.width), px(2.0)),
+        },
+        CursorShape::Block => rect_to_bounds(cur),
+    }
+}
+
+fn paint_completion(
+    window: &mut Window,
+    cx: &mut App,
+    glyph_cache: &mut GlyphCache,
+    layout: Option<&nina_core::presentation::scene::PopupmenuSurface>,
+    frame: &PresentedFrame,
+    font_family: &str,
+    pum_text_px: f32,
+) {
+    if let (Some(pum_surf), Some(pum_data)) = (layout, &frame.popupmenu)
         && frame.menu_alpha > 0.0
     {
         // The menu fades in over the motion duration; nothing about it waits for input.
@@ -1301,7 +1640,6 @@ fn paint_scene(
             fade(rgb_to_hsla(pum_surf.background, 1.0)),
         ));
         let item_font = make_font(font_family, false, false);
-        let pum_text_px = type_scale.size_px(font_size_px, ChromeRole::Popupmenu);
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -1449,87 +1787,6 @@ fn paint_scene(
             });
         }
     }
-
-    // 6. Active cursor (hidden while busy).
-    if let Some(cur) = scene.cursor_rect {
-        let cur_bounds = match scene.cursor_shape {
-            CursorShape::Vertical => Bounds {
-                origin: point(px(cur.x), px(cur.y + 2.0)),
-                size: size(px(2.0), px((cur.height - 4.0).max(2.0))),
-            },
-            CursorShape::Horizontal => Bounds {
-                origin: point(px(cur.x), px(cur.y + cur.height - 2.0)),
-                size: size(px(cur.width), px(2.0)),
-            },
-            CursorShape::Block => rect_to_bounds(cur),
-        };
-        window.paint_quad(fill(cur_bounds, rgb_to_hsla(scene.default_fg, 0.85)));
-    }
-
-    // 7. Busy bar indicator.
-    if scene.feedback.busy_indicator != BusyIndicator::Hidden {
-        let bar_alpha = if scene.feedback.busy_indicator == BusyIndicator::Shimmer {
-            0.75
-        } else {
-            0.45
-        };
-        window.paint_quad(fill(
-            Bounds {
-                origin: point(px(scene.editor_rect.x), px(0.0)),
-                size: size(px(scene.editor_rect.width), px(2.0)),
-            },
-            rgb_to_hsla(scene.default_fg, bar_alpha),
-        ));
-    }
-
-    // 8. Fixed-width sidebar chrome, with a visible keyboard focus ring when focused.
-    paint_sidebar(
-        window,
-        cx,
-        scene,
-        frame.sidebar_focus.focused.as_ref(),
-        font_family,
-        type_scale,
-        font_size_px,
-    );
-
-    // 9. Visibly disconnected or refused read-only banner.
-    if let Some(msg) = refusal_banner {
-        let s = font_size_px / DEFAULT_FONT_SIZE_PX;
-        let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
-        window.paint_quad(fill(
-            rect_to_bounds(banner),
-            rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
-        ));
-        let _ = paint_text_line(
-            window,
-            cx,
-            msg,
-            banner.x + 12.0 * s,
-            banner.y + 4.0 * s,
-            20.0 * s,
-            make_font(font_family, true, false),
-            type_scale.size_px(font_size_px, ChromeRole::Status),
-            gpui::white(),
-        );
-    }
-
-    // 10. Development overlay: where the selected object sat before the current overrides.
-    if let Some(rect) = overlay {
-        window.paint_quad(fill(rect_to_bounds(rect), gpui::hsla(0.25, 0.9, 0.6, 0.18)));
-        let edge = 2.0;
-        for band in [
-            Rect::new(rect.x, rect.y, rect.width, edge),
-            Rect::new(rect.x, rect.y + rect.height - edge, rect.width, edge),
-            Rect::new(rect.x, rect.y, edge, rect.height),
-            Rect::new(rect.x + rect.width - edge, rect.y, edge, rect.height),
-        ] {
-            window.paint_quad(fill(rect_to_bounds(band), gpui::hsla(0.25, 0.9, 0.6, 0.9)));
-        }
-    }
-
-    #[cfg(feature = "profiling-tracy")]
-    profiling::finish_frame!();
 }
 
 fn pixels_to_grid_u16(pixels: f32, step: f32) -> u16 {
@@ -1588,7 +1845,7 @@ fn paint_sidebar(
                 sb.title_band_height_px(),
                 make_font(font_family, true, false),
                 role_px(ChromeRole::Title),
-                rgb_to_hsla(sb.theme.inactive.base, 1.0),
+                rgb_to_hsla(sb.theme.fill_fg, 1.0),
             );
         }
 
@@ -1604,7 +1861,7 @@ fn paint_sidebar(
             } else {
                 sb.theme.inactive
             };
-            if card.active {
+            if pal.background != sb.theme.fill_bg {
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(px(padding - 4.0 * s), px(y - 4.0 * s)),
@@ -1663,7 +1920,7 @@ fn paint_sidebar(
                     line_h(header_px),
                     make_font(font_family, false, false),
                     header_px,
-                    rgb_to_hsla(sb.theme.inactive.remaining, 1.0),
+                    rgb_to_hsla(sb.theme.fill_fg, 1.0),
                 );
             }
         }
@@ -1678,7 +1935,7 @@ fn paint_sidebar(
             } else {
                 sb.theme.inactive
             };
-            if row.active {
+            if pal.background != sb.theme.fill_bg {
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(px(padding - 4.0 * s), px(y)),
@@ -1718,11 +1975,14 @@ fn paint_sidebar(
 
     // Keyboard focus ring: drawn above the sidebar content so a keyboard-only user can
     // always see which tab/buffer Enter will activate. Hidden when the sidebar is not focused.
-    if let Some(ring) = focus.and_then(|t| sb.focus_ring(t)) {
+    if let Some(target) = focus
+        && let Some(ring) = sb.focus_ring(target)
+        && let Some((_, palette)) = sb.focused_item(target)
+    {
         let (x0, y0) = (ring.x + 2.0, ring.y + 2.0);
         let (x1, y1) = (ring.x + ring.width - 2.0, ring.y + ring.height - 2.0);
         let stroke = 2.0;
-        let color = rgb_to_hsla(sb.theme.active.base, 1.0);
+        let color = rgb_to_hsla(palette.base, 1.0);
         for (origin, sz) in [
             (point(px(x0), px(y0)), size(px(x1 - x0), px(stroke))),
             (
@@ -1853,6 +2113,20 @@ fn paint_disambiguated_label(
     }
 }
 
+// Keep Ctrl-V for Nvim's block selection and literal input.
+fn is_paste(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let m = ks.modifiers;
+    ks.key.eq_ignore_ascii_case("v")
+        && !m.alt
+        && !m.function
+        && if cfg!(target_os = "macos") {
+            m.platform && !m.control && !m.shift
+        } else {
+            m.control && m.shift && !m.platform
+        }
+}
+
 fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
     let ks = &event.keystroke;
     let special = match ks.key.as_str() {
@@ -1934,6 +2208,25 @@ struct PointerGesture {
 /// core's IME actions. Nvim owns the document, so there is no text or selection to expose.
 struct NinaInputHandler {
     view: WeakEntity<NinaWorkspaceView>,
+    external: Option<(i64, Bounds<Pixels>)>,
+}
+
+impl NinaInputHandler {
+    fn accepts(&self, view: &NinaWorkspaceView) -> bool {
+        view.session.presented_frame().active_external_window() == self.external.map(|(win, _)| win)
+    }
+
+    fn apply(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut NinaWorkspaceView, &mut Context<'_, NinaWorkspaceView>),
+    ) {
+        let _ = self.view.update(cx, |view, cx| {
+            if self.accepts(view) {
+                f(view, cx);
+            }
+        });
+    }
 }
 
 impl InputHandler for NinaInputHandler {
@@ -1948,7 +2241,9 @@ impl InputHandler for NinaInputHandler {
 
     fn marked_text_range(&mut self, _window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
         self.view
-            .read_with(cx, |view, _| view.marked_text_len())
+            .read_with(cx, |view, _| {
+                self.accepts(view).then(|| view.marked_text_len()).flatten()
+            })
             .ok()
             .flatten()
             .map(|len| 0..len)
@@ -1971,9 +2266,7 @@ impl InputHandler for NinaInputHandler {
         _window: &mut Window,
         cx: &mut App,
     ) {
-        let _ = self
-            .view
-            .update(cx, |view, cx| view.commit_ime_text(text, cx));
+        self.apply(cx, |view, cx| view.commit_ime_text(text, cx));
     }
 
     fn replace_and_mark_text_in_range(
@@ -1984,15 +2277,11 @@ impl InputHandler for NinaInputHandler {
         _window: &mut Window,
         cx: &mut App,
     ) {
-        let _ = self
-            .view
-            .update(cx, |view, cx| view.set_ime_preedit(new_text, cx));
+        self.apply(cx, |view, cx| view.set_ime_preedit(new_text, cx));
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut App) {
-        let _ = self
-            .view
-            .update(cx, NinaWorkspaceView::cancel_ime_if_composing);
+        self.apply(cx, NinaWorkspaceView::cancel_ime_if_composing);
     }
 
     fn bounds_for_range(
@@ -2002,7 +2291,14 @@ impl InputHandler for NinaInputHandler {
         cx: &mut App,
     ) -> Option<Bounds<Pixels>> {
         self.view
-            .read_with(cx, |view, _| view.ime_cursor_bounds())
+            .read_with(cx, |view, _| {
+                if !self.accepts(view) {
+                    return None;
+                }
+                self.external
+                    .map(|(_, bounds)| bounds)
+                    .or_else(|| view.ime_cursor_bounds())
+            })
             .ok()
             .flatten()
     }
@@ -2041,7 +2337,7 @@ enum ScrollOutcome {
     /// Wheel actions to forward to the editor cell under the pointer.
     Editor {
         target: HitTarget,
-        actions: Vec<&'static str>,
+        metrics: CellMetrics,
     },
 }
 
@@ -2059,6 +2355,7 @@ const MAX_WHEEL_ACTIONS_PER_AXIS: usize = 16;
 /// still accumulates to a click instead of being rounded away event by event.
 #[derive(Debug, Default)]
 struct WheelAccumulator {
+    owner: Option<(u64, Option<i64>)>,
     horizontal_rest: f32,
     vertical_rest: f32,
 }
@@ -2216,6 +2513,296 @@ mod tests {
             }
         }
         panic!("painted scene matching the flushed frame");
+    }
+
+    #[gpui::test]
+    fn paste_keeps_key_notation_literal_and_inserts_each_line_once(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-paste-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput { keys: "ia".into() });
+        assert!(session.wait_until(Duration::from_secs(5), |session| {
+            row_texts(session.presented_frame(), 0)
+                .iter()
+                .any(|row| row.trim() == "a")
+        }));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        // GPUI's test platform has its own in-memory clipboard.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("<Esc>界\r\nsecond".into()));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-shift-v"
+        });
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                row_texts(session.presented_frame(), 1)
+                    .iter()
+                    .any(|row| row.trim() == "second")
+            }));
+            let result = view
+                .session
+                .rpc_call_sync(
+                    "nvim_buf_get_lines",
+                    vec![
+                        nina::msgpack::Value::Int(0),
+                        nina::msgpack::Value::Int(0),
+                        nina::msgpack::Value::Int(-1),
+                        nina::msgpack::Value::Bool(true),
+                    ],
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert_eq!(
+                result,
+                nina::msgpack::Value::Array(vec![
+                    nina::msgpack::Value::Str("a<Esc>界".into()),
+                    nina::msgpack::Value::Str("second".into()),
+                ])
+            );
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn pointer_release_outside_and_mouse_off_return_control_to_editor(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-pointer-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let rect = painted_window_rect(&view, cx);
+        let inside = point(px(rect.x + 3.0), px(rect.y + 3.0));
+        let mods = gpui::Modifiers::default();
+        cx.simulate_mouse_down(inside, MouseButton::Left, mods);
+        assert!(cx.update(|_, cx| view.read(cx).pointer_gesture.is_some()));
+        cx.simulate_mouse_up(point(px(-20.0), px(-20.0)), MouseButton::Left, mods);
+        view.update(cx, |view, cx| {
+            assert!(view.pointer_gesture.is_none());
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: ":set mouse=<CR>".into(),
+            });
+            assert!(view.session.wait_until(Duration::from_secs(5), |s| {
+                !s.presented_frame().mouse_enabled
+            }));
+            view.session
+                .send_user_action(UserAction::SidebarFocusToggle);
+            view.after_sidebar_action(cx);
+        });
+        let _ = painted_window_rect(&view, cx);
+        let tab = cx.update(|_, cx| {
+            let view = view.read(cx);
+            let scene = view.scene.borrow();
+            point(
+                px(30.0),
+                px(scene.as_ref().unwrap().sidebar.tabs[0].y + 10.0),
+            )
+        });
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            cx.simulate_mouse_down(tab, button, mods);
+            cx.simulate_mouse_up(tab, button, mods);
+            assert!(cx.update(|_, cx| {
+                view.read(cx)
+                    .session
+                    .presented_frame()
+                    .sidebar_focus
+                    .focused
+                    .is_some()
+            }));
+        }
+        cx.simulate_mouse_down(inside, MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .presented_frame()
+                    .sidebar_focus
+                    .focused
+                    .is_none()
+            );
+            assert!(view.pointer_gesture.is_none());
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn external_activation_restores_the_editor_for_composition(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-external-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: concat!(
+                ":lua vim.api.nvim_open_win(vim.api.nvim_create_buf(false,true),",
+                "false,{external=true,width=42,height=7})<CR>"
+            )
+            .into(),
+        });
+        let timeout = Duration::from_secs(20);
+        assert!(session.wait_until(timeout, |s| {
+            !s.presented_frame().external_windows.is_empty()
+        }));
+        let (&grid, &win) = session
+            .presented_frame()
+            .external_windows
+            .iter()
+            .next()
+            .unwrap();
+        assert_eq!(session.presented_frame().active_external_window(), None);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        let mut child = cx
+            .windows()
+            .into_iter()
+            .map(|w| gpui::VisualTestContext::from_window(w, cx))
+            .find_map(|mut c| {
+                (c.window_title().as_deref() == Some("Nina · External window")).then_some(c)
+            })
+            .unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        child.update(|window, _| window.activate_window());
+        child.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().active_external_window()
+                        == Some(win))
+            );
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: ":set cmdheight=0<CR>".into(),
+            });
+            cx.notify();
+        });
+        child.run_until_parked();
+        child.simulate_input(":");
+        view.update(cx, |view, cx| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().mode.starts_with("cmdline"))
+            );
+            cx.notify();
+        });
+        child.run_until_parked();
+        child.simulate_keystrokes("escape");
+        view.update(cx, |view, cx| {
+            assert!(view.session.wait_until(timeout, |s| {
+                !s.presented_frame().mode.starts_with("cmdline")
+            }));
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: ":set mouse=a<CR>:lua vim.api.nvim_win_set_width(0,55)<CR>".into(),
+            });
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame().grids[&grid].width == 55 && s.presented_frame().mouse_enabled
+            }));
+            cx.notify();
+        });
+        child.run_until_parked();
+        let metrics = cx.update(|_, cx| view.read(cx).scene.borrow().as_ref().unwrap().metrics);
+        let width = child.update(|window, _| window.bounds().size.width);
+        assert!(f32::from(width) >= 55.0 * metrics.cell_width);
+        let pos = point(
+            px(3.5 * metrics.cell_width),
+            px(30.0 + 1.5 * metrics.line_height),
+        );
+        child.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::default());
+        view.update(cx, |view, _| {
+            let hit = &view.pointer_gesture.as_ref().unwrap().last;
+            assert_eq!(
+                (hit.grid, hit.win, hit.row, hit.col),
+                (grid, Some(win), 1, 3)
+            );
+        });
+        child.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::default());
+        view.update(cx, |view, _| {
+            assert!(view.pointer_gesture.is_none());
+            view.session
+                .send_user_action(UserAction::KeyInput { keys: "ggi".into() });
+        });
+        child.run_until_parked();
+        let mut handler = NinaInputHandler {
+            view: view.downgrade(),
+            external: Some((win, Bounds::default())),
+        };
+        child.update(|window, cx| {
+            handler.replace_and_mark_text_in_range(None, "に", None, window, cx);
+            assert_eq!(handler.marked_text_range(window, cx), Some(0..1));
+            handler.replace_text_in_range(None, "に", window, cx);
+            assert_eq!(handler.marked_text_range(window, cx), None);
+        });
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().cell_text(grid, 0, 0)
+                        == Some("に"))
+            );
+        });
+        child.update(|window, cx| {
+            handler.replace_and_mark_text_in_range(None, "か", None, window, cx);
+        });
+        child.deactivate_window();
+        assert_eq!(cx.update(|_, cx| view.read(cx).marked_text_len()), None);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(timeout, |s| {
+                let frame = s.presented_frame();
+                frame
+                    .cursor
+                    .and_then(|c| frame.placements.get(&c.grid))
+                    .is_some_and(|p| !p.floating)
+            }));
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn window_deactivation_ends_drag_and_composition(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("nina-blur-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(std::time::Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.update(|window, _| window.activate_window());
+        let rect = painted_window_rect(&view, cx);
+        let pos = point(px(rect.x + 2.0), px(rect.y + 2.0));
+        cx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(pos, MouseButton::Right, gpui::Modifiers::default());
+        view.update(cx, |view, cx| {
+            assert!(view.pointer_gesture.is_some());
+            view.set_ime_preedit("に", cx);
+            assert!(view.marked_text_len().is_some());
+        });
+        cx.deactivate_window();
+        view.update(cx, |view, _| {
+            assert!(view.pointer_gesture.is_none());
+            assert!(view.marked_text_len().is_none());
+            assert!(!view.session.core().environment().focused);
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).session.core().environment().focused));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
@@ -2413,6 +3000,7 @@ mod tests {
     fn input_handler(view: &gpui::Entity<NinaWorkspaceView>) -> NinaInputHandler {
         NinaInputHandler {
             view: view.downgrade(),
+            external: None,
         }
     }
 

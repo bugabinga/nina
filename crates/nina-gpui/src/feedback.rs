@@ -1,0 +1,157 @@
+//! Bounded overlays painted above their own tiled grid, below floats and completion.
+
+use gpui::{ContentMask, Window, fill, outline, px};
+use nina_core::presentation::scene::{BusyIndicator, PresentationScene, Rect, TiledWindowSurface};
+use nina_core::presentation::sidebar::Rgb;
+use nina_core::state::{CursorPosition, PresentedFrame};
+
+use crate::cell_painter::{rect_to_bounds, rgb_to_hsla};
+
+pub(crate) fn busy(window: &mut Window, scene: &PresentationScene, frame: &PresentedFrame) {
+    let state = scene.feedback.busy_indicator;
+    if state == BusyIndicator::Hidden {
+        return;
+    }
+    let r = scene
+        .windows
+        .iter()
+        .find(|win| win.focused)
+        .map_or(scene.editor_rect, |w| w.rect);
+    let bar = Rect::new(r.x, r.y, r.width, 2.0);
+    let moving = state == BusyIndicator::Shimmer;
+    window.paint_quad(fill(
+        rect_to_bounds(bar),
+        rgb_to_hsla(scene.default_fg, if moving { 0.12 } else { 0.45 }),
+    ));
+    if moving {
+        let width = r.width * 0.3;
+        let x = r.x - width + (r.width + width) * f32::from(frame.feedback.sweep_ms) / 1200.0;
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: rect_to_bounds(bar),
+            }),
+            |window| {
+                window.paint_quad(fill(
+                    rect_to_bounds(Rect::new(x, r.y, width, 2.0)),
+                    rgb_to_hsla(scene.default_fg, 0.72),
+                ));
+            },
+        );
+    }
+}
+
+pub(crate) fn tile(
+    window: &mut Window,
+    scene: &PresentationScene,
+    frame: &PresentedFrame,
+    tile: &TiledWindowSurface,
+) {
+    if frame.high_contrast || scene.feedback.effects_shed {
+        return;
+    }
+    let r = tile.rect;
+    let m = scene.metrics;
+    let cell = |c: CursorPosition| {
+        let x = r.x + f32::from(u16::try_from(c.col).unwrap_or(u16::MAX)) * m.cell_width;
+        let y = r.y + f32::from(u16::try_from(c.row).unwrap_or(u16::MAX)) * m.line_height;
+        Rect::new(x, y - tile.scroll_frac_px, m.cell_width, m.line_height)
+    };
+    let fx = &scene.feedback;
+    let clock = &frame.feedback;
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: rect_to_bounds(r),
+        }),
+        |window| {
+            if fx.mode_tint && tile.focused {
+                let group = if frame.mode.starts_with("insert") {
+                    Some("MoreMsg")
+                } else if frame.mode.starts_with("visual") {
+                    Some("Question")
+                } else {
+                    None
+                };
+                if let Some(color) = group
+                    .and_then(|name| frame.hl_groups.get(name))
+                    .and_then(|id| frame.hl_attrs.get(id))
+                    .and_then(|attr| attr.foreground)
+                {
+                    for i in 0..8_u8 {
+                        let d = f32::from(i);
+                        if r.width <= d * 2.0 || r.height <= d * 2.0 {
+                            break;
+                        }
+                        let edge =
+                            Rect::new(r.x + d, r.y + d, r.width - 2.0 * d, r.height - 2.0 * d);
+                        window.paint_quad(outline(
+                            rect_to_bounds(edge),
+                            rgb_to_hsla(Rgb(color), 0.14 * (1.0 - d / 8.0)),
+                            gpui::BorderStyle::default(),
+                        ));
+                    }
+                }
+            }
+            if !fx.decorative_motion {
+                return;
+            }
+            if fx.bell_ripple
+                && let Some(p) = clock.bell.filter(|p| p.origin.grid == tile.grid)
+            {
+                let c = cell(p.origin);
+                let remaining = p.remaining(700);
+                let radius = m.line_height * (0.5 + 6.0 * (1.0 - remaining));
+                let ring = Rect::new(
+                    c.x + c.width / 2.0 - radius,
+                    c.y + c.height / 2.0 - radius,
+                    2.0 * radius,
+                    2.0 * radius,
+                );
+                let mut q = outline(
+                    rect_to_bounds(ring),
+                    rgb_to_hsla(scene.default_fg, remaining * 0.65),
+                    gpui::BorderStyle::default(),
+                );
+                q.corner_radii = px(radius).into();
+                window.paint_quad(q);
+            }
+            if fx.cursor_trail
+                && tile.focused
+                && let (Some(p), Some(end)) = (clock.jump, scene.cursor_rect)
+            {
+                let start = cell(p.origin);
+                let (dx, dy) = (end.x - start.x, end.y - start.y);
+                if dx.hypot(dy) > m.cell_width * 3.0 {
+                    for i in 1..=32_u8 {
+                        let t = f32::from(i) / 32.0;
+                        let radius = m.line_height * 0.38 * t;
+                        let dot = Rect::new(
+                            start.x + dx * t + m.cell_width / 2.0 - radius,
+                            start.y + dy * t + m.line_height / 2.0 - radius,
+                            2.0 * radius,
+                            2.0 * radius,
+                        );
+                        let mut q = fill(
+                            rect_to_bounds(dot),
+                            rgb_to_hsla(scene.default_fg, 0.18 * t * p.remaining(260)),
+                        );
+                        q.corner_radii = px(radius).into();
+                        window.paint_quad(q);
+                    }
+                }
+            }
+            for p in clock.cells.iter().filter(|p| p.origin.grid == tile.grid) {
+                let (color, opacity) = if fx.typing_ghost {
+                    (scene.default_bg, 0.44 * p.remaining(190))
+                } else if !frame.mode.starts_with("insert") && frame.tuning.effects.change_glow {
+                    (scene.default_fg, 0.16 * p.remaining(900))
+                } else {
+                    continue;
+                };
+                window.paint_quad(fill(
+                    rect_to_bounds(cell(p.origin)),
+                    rgb_to_hsla(color, opacity),
+                ));
+            }
+        },
+    );
+}

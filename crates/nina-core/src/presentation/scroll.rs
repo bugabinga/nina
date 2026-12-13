@@ -1,0 +1,112 @@
+//! Short-lived visual offsets. Nvim owns the viewport, including folds and wrapped lines.
+
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+use crate::state::{Grid, PresentedFrame, ViewportState};
+
+/// One window's displacement from its published grid, in displayed rows.
+/// The host feeds fractional wheel input and elapsed time, never a guessed buffer line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScrollMotion {
+    win: i64,
+    rows: f32,
+    age_ms: u64,
+    outgoing: Option<Arc<Grid>>,
+}
+
+impl ScrollMotion {
+    /// A trackpad gesture retains the fractional part briefly before settling.
+    pub(crate) fn wheel(win: i64, rows: f32) -> Self {
+        Self {
+            win,
+            rows: rows.clamp(-1.0, 1.0),
+            age_ms: 0,
+            outgoing: None,
+        }
+    }
+
+    pub(crate) fn tick(&mut self, delta_ms: u64) -> bool {
+        self.age_ms = self.age_ms.saturating_add(delta_ms);
+        self.age_ms < self.hold_ms() + 120
+    }
+
+    fn hold_ms(&self) -> u64 {
+        if self.outgoing.is_none() { 80 } else { 0 }
+    }
+
+    fn rows(&self) -> f32 {
+        let elapsed = u16::try_from(self.age_ms.saturating_sub(self.hold_ms())).unwrap_or(120);
+        let remaining = 1.0 - f32::from(elapsed.min(120)) / 120.0;
+        self.rows * remaining.powi(3)
+    }
+
+    pub(crate) fn viewport(
+        previous: &PresentedFrame,
+        grid: u64,
+        next: ViewportState,
+    ) -> Option<Self> {
+        let old = previous.viewports.get(&grid)?;
+        if old.win != next.win {
+            return None;
+        }
+        let active = previous.scroll.get(&grid).filter(|s| s.win == next.win);
+        let delta = next.scroll_delta.unwrap_or(0);
+        // Wheel requests already moved the presentation. Do not animate their acknowledgement.
+        if delta == 0 || active.is_some_and(|s| s.outgoing.is_none()) {
+            return active.cloned();
+        }
+        // Large jumps are approximate in win_viewport. Bound the displacement, not the input.
+        let shift = i16::try_from(delta.clamp(-4, 4)).unwrap_or_default();
+        Some(Self {
+            win: next.win,
+            rows: -f32::from(shift),
+            age_ms: 0,
+            outgoing: Some(Arc::clone(previous.grids.get(&grid)?)),
+        })
+    }
+
+    /// Rows still leaving the viewport during editor-driven scroll and their
+    /// displacement from the *new* grid. They are historical, never input targets.
+    pub fn outgoing(&self) -> Option<(&Grid, f32)> {
+        Some((self.outgoing.as_deref()?, self.rows))
+    }
+
+    pub(crate) fn matches(&self, win: i64) -> bool {
+        self.win == win
+    }
+
+    pub(crate) fn offset(&self, frame: &PresentedFrame, grid: u64, line_height: f32) -> f32 {
+        let Some(p) = frame.placements.get(&grid).filter(|p| p.win == self.win) else {
+            return 0.0;
+        };
+        let margins = frame
+            .viewport_margins
+            .get(&grid)
+            .copied()
+            .unwrap_or_default();
+        let top = margins.top;
+        let end = p.height.saturating_sub(margins.bottom);
+        if top >= end {
+            return 0.0;
+        }
+        let mut rows = self.rows();
+        if let Some(vp) = frame.viewports.get(&grid) {
+            if rows > 0.0 && vp.line_count.is_some_and(|count| vp.botline >= count) {
+                return 0.0;
+            }
+            if self.outgoing.is_none() && rows < 0.0 && vp.topline == 0 {
+                rows *= 0.3;
+            }
+        }
+        if let Some(c) = frame
+            .cursor
+            .filter(|c| c.grid == grid && (top..end).contains(&c.row))
+        {
+            let above = u16::try_from(c.row - top).unwrap_or(u16::MAX);
+            let below = u16::try_from(end - 1 - c.row).unwrap_or(u16::MAX);
+            rows = rows.clamp(-f32::from(below), f32::from(above));
+        }
+        rows * line_height
+    }
+}
