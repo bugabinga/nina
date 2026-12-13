@@ -1249,6 +1249,7 @@ impl Render for NinaWorkspaceView {
                             &input_focus,
                             NinaInputHandler {
                                 view: input_view.clone(),
+                                external: None,
                             },
                             cx,
                         );
@@ -2106,6 +2107,25 @@ struct PointerGesture {
 /// core's IME actions. Nvim owns the document, so there is no text or selection to expose.
 struct NinaInputHandler {
     view: WeakEntity<NinaWorkspaceView>,
+    external: Option<(i64, Bounds<Pixels>)>,
+}
+
+impl NinaInputHandler {
+    fn accepts(&self, view: &NinaWorkspaceView) -> bool {
+        view.session.presented_frame().active_external_window() == self.external.map(|(win, _)| win)
+    }
+
+    fn apply(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut NinaWorkspaceView, &mut Context<'_, NinaWorkspaceView>),
+    ) {
+        let _ = self.view.update(cx, |view, cx| {
+            if self.accepts(view) {
+                f(view, cx);
+            }
+        });
+    }
 }
 
 impl InputHandler for NinaInputHandler {
@@ -2120,7 +2140,9 @@ impl InputHandler for NinaInputHandler {
 
     fn marked_text_range(&mut self, _window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
         self.view
-            .read_with(cx, |view, _| view.marked_text_len())
+            .read_with(cx, |view, _| {
+                self.accepts(view).then(|| view.marked_text_len()).flatten()
+            })
             .ok()
             .flatten()
             .map(|len| 0..len)
@@ -2143,9 +2165,7 @@ impl InputHandler for NinaInputHandler {
         _window: &mut Window,
         cx: &mut App,
     ) {
-        let _ = self
-            .view
-            .update(cx, |view, cx| view.commit_ime_text(text, cx));
+        self.apply(cx, |view, cx| view.commit_ime_text(text, cx));
     }
 
     fn replace_and_mark_text_in_range(
@@ -2156,15 +2176,11 @@ impl InputHandler for NinaInputHandler {
         _window: &mut Window,
         cx: &mut App,
     ) {
-        let _ = self
-            .view
-            .update(cx, |view, cx| view.set_ime_preedit(new_text, cx));
+        self.apply(cx, |view, cx| view.set_ime_preedit(new_text, cx));
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut App) {
-        let _ = self
-            .view
-            .update(cx, NinaWorkspaceView::cancel_ime_if_composing);
+        self.apply(cx, NinaWorkspaceView::cancel_ime_if_composing);
     }
 
     fn bounds_for_range(
@@ -2174,7 +2190,14 @@ impl InputHandler for NinaInputHandler {
         cx: &mut App,
     ) -> Option<Bounds<Pixels>> {
         self.view
-            .read_with(cx, |view, _| view.ime_cursor_bounds())
+            .read_with(cx, |view, _| {
+                if !self.accepts(view) {
+                    return None;
+                }
+                self.external
+                    .map(|(_, bounds)| bounds)
+                    .or_else(|| view.ime_cursor_bounds())
+            })
             .ok()
             .flatten()
     }
@@ -2513,6 +2536,85 @@ mod tests {
     }
 
     #[gpui::test]
+    fn external_activation_restores_the_editor_for_composition(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-external-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: concat!(
+                ":lua vim.api.nvim_open_win(vim.api.nvim_create_buf(false,true),",
+                "false,{external=true,width=42,height=7})<CR>"
+            )
+            .into(),
+        });
+        let timeout = Duration::from_secs(20);
+        assert!(session.wait_until(timeout, |s| {
+            !s.presented_frame().external_windows.is_empty()
+        }));
+        let (&grid, &win) = session
+            .presented_frame()
+            .external_windows
+            .iter()
+            .next()
+            .unwrap();
+        assert_eq!(session.presented_frame().active_external_window(), None);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        let mut child = cx
+            .windows()
+            .into_iter()
+            .map(|w| gpui::VisualTestContext::from_window(w, cx))
+            .find_map(|mut c| {
+                (c.window_title().as_deref() == Some("Nina · External window")).then_some(c)
+            })
+            .unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        child.update(|window, _| window.activate_window());
+        child.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().active_external_window()
+                        == Some(win))
+            );
+            view.session
+                .send_user_action(UserAction::KeyInput { keys: "i".into() });
+            cx.notify();
+        });
+        child.run_until_parked();
+        let mut handler = NinaInputHandler {
+            view: view.downgrade(),
+            external: Some((win, Bounds::default())),
+        };
+        child.update(|window, cx| {
+            handler.replace_and_mark_text_in_range(None, "に", None, window, cx);
+            assert_eq!(handler.marked_text_range(window, cx), Some(0..1));
+            handler.replace_text_in_range(None, "に", window, cx);
+            assert_eq!(handler.marked_text_range(window, cx), None);
+        });
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().cell_text(grid, 0, 0)
+                        == Some("に"))
+            );
+        });
+        child.update(|window, cx| {
+            handler.replace_and_mark_text_in_range(None, "か", None, window, cx);
+        });
+        child.deactivate_window();
+        assert_eq!(cx.update(|_, cx| view.read(cx).marked_text_len()), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
     fn window_deactivation_ends_drag_and_composition(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("nina-blur-{}", std::process::id()));
         let mut session = ui2_session(&dir);
@@ -2740,6 +2842,7 @@ mod tests {
     fn input_handler(view: &gpui::Entity<NinaWorkspaceView>) -> NinaInputHandler {
         NinaInputHandler {
             view: view.downgrade(),
+            external: None,
         }
     }
 

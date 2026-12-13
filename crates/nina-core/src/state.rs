@@ -840,6 +840,13 @@ pub enum UserAction {
         /// Buffer handle.
         buffer: i64,
     },
+    /// A native external window gained focus. Select only its still-published grid.
+    FocusExternalWindow {
+        /// External grid id.
+        grid: u64,
+        /// Expected Nvim window handle.
+        win: i64,
+    },
     /// User closed an external window frame (closes that Nvim window, not the session).
     CloseExternalWindow {
         /// Neovim window handle.
@@ -1100,6 +1107,11 @@ pub enum CoreEffect {
     SetCurrentBuf {
         /// Buffer handle.
         buffer: i64,
+    },
+    /// Select the reactivated external window (`nvim_set_current_win`).
+    SetCurrentWindow {
+        /// Window handle.
+        win: i64,
     },
     /// Close an external window (`nvim_win_close(win, false)`), not the session.
     CloseWindow {
@@ -2441,6 +2453,17 @@ impl SessionCore {
                 } else {
                     let lifecycle = self.lifecycle.kind();
                     tracing::warn!(buffer, ?lifecycle, "dropped buffer selection");
+                }
+            }
+            UserAction::FocusExternalWindow { grid, win } => {
+                if self.lifecycle.accepts_input()
+                    && self.presented.external_windows.get(&grid) == Some(&win)
+                {
+                    self.pending.sidebar_focus.focused = None;
+                    Arc::make_mut(&mut self.presented).sidebar_focus.focused = None;
+                    if self.presented.active_external_window() != Some(win) {
+                        effects.push(CoreEffect::SetCurrentWindow { win });
+                    }
                 }
             }
             UserAction::CloseExternalWindow { win } => {

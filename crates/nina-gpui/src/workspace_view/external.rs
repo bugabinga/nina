@@ -5,9 +5,9 @@ use gpui::{AppContext as _, WindowBounds, WindowOptions, accesskit};
 
 use super::{
     App, Bounds, CellMetrics, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
-    NinaWorkspaceView, ParentElement, PresentedFrame, Rect, Render, SidebarTarget,
-    StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas, div, fill,
-    paint_grid, px, rect_to_bounds, rgb_to_hsla, size,
+    NinaInputHandler, NinaWorkspaceView, ParentElement, PresentedFrame, Rect, Render,
+    SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas, div,
+    fill, paint_grid, px, rect_to_bounds, rgb_to_hsla, size,
 };
 
 const HEADER: f32 = 30.0;
@@ -63,7 +63,7 @@ impl NinaWorkspaceView {
                     window.on_window_should_close(cx, move |_, cx| {
                         External::close(&close, grid, win, cx)
                     });
-                    cx.new(|cx| {
+                    cx.new(|cx: &mut Context<'_, External>| {
                         cx.observe_release_in(&workspace, window, |_, _, window, _| {
                             window.remove_window();
                         })
@@ -84,6 +84,29 @@ impl NinaWorkspaceView {
                         })
                         .detach();
                         let focus = cx.focus_handle();
+                        cx.on_focus_in(&focus, window, move |this, window, cx| {
+                            if window.is_window_active() {
+                                let _ = this.owner.update(cx, |view, cx| {
+                                    view.session.send_user_action(UserAction::FocusChanged {
+                                        focused: true,
+                                    });
+                                    view.session.send_user_action(
+                                        UserAction::FocusExternalWindow { grid, win },
+                                    );
+                                    view.session.poll();
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                        cx.on_focus_out(&focus, window, |this, _, _, cx| {
+                            let _ = this.owner.update(cx, |view, cx| {
+                                view.session
+                                    .send_user_action(UserAction::FocusChanged { focused: false });
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                         window.focus(&focus, cx);
                         External {
                             owner,
@@ -164,6 +187,8 @@ impl Render for External {
         let close = self.owner.clone();
         let button = self.owner.clone();
         let keys = self.owner.clone();
+        let input = self.owner.clone();
+        let focus = self.focus.clone();
         div()
             .size_full()
             .flex()
@@ -212,7 +237,7 @@ impl Render for External {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, (), window, _| {
+                    move |bounds, (), window, cx| {
                         let Some(cells) = frame.grids.get(&grid) else {
                             return;
                         };
@@ -237,16 +262,24 @@ impl Render for External {
                             1.0,
                             &frame.hl_attrs,
                         );
-                        if !frame.busy
-                            && let Some(cursor) = frame.cursor.filter(|c| c.grid == grid)
-                        {
+                        if let Some(cursor) = frame.cursor.filter(|c| c.grid == grid) {
                             let cur = Rect::new(
                                 rect.x + extent(cursor.col, metrics.cell_width),
                                 rect.y + extent(cursor.row, metrics.line_height),
                                 metrics.cell_width,
                                 metrics.line_height,
                             );
-                            window.paint_quad(fill(rect_to_bounds(cur), rgb_to_hsla(fg, 0.8)));
+                            if !frame.busy {
+                                window.paint_quad(fill(rect_to_bounds(cur), rgb_to_hsla(fg, 0.8)));
+                            }
+                            window.handle_input(
+                                &focus,
+                                NinaInputHandler {
+                                    view: input,
+                                    external: Some((win, rect_to_bounds(cur))),
+                                },
+                                cx,
+                            );
                         }
                     },
                 )

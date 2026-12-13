@@ -733,6 +733,12 @@ impl LiveSession {
                         vec![Value::Int(buffer)],
                     ));
                 }
+                CoreEffect::SetCurrentWindow { win } => {
+                    staged.push(encode_notification(
+                        "nvim_set_current_win",
+                        vec![Value::Int(win)],
+                    ));
+                }
                 CoreEffect::CloseWindow { win } => {
                     staged.push(encode_notification(
                         "nvim_win_close",
