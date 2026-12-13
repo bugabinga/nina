@@ -86,7 +86,7 @@ pub enum SessionLifecycle {
     StartupPrompting,
     /// Session verified eligible (`Nvim >= 0.13` with `ui2` active); editing active.
     Active,
-    /// Owned session requested `:quit` and is waiting for Nvim to accept or refuse (e.g. E37).
+    /// Owned session requested `:qall` and is waiting for Nvim to accept or refuse (e.g. E37).
     QuitPending,
     /// Attached view detached cleanly; server was left untouched.
     Detached,
@@ -876,6 +876,8 @@ pub enum UserAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "completion")]
 pub enum AsyncCompletion {
+    /// A new transport is ready for UI attachment, including after an explicit retry.
+    TransportReady,
     /// Initial `nvim_ui_attach` succeeded.
     UiAttached,
     /// Session startup/connect failed before attach completed.
@@ -911,11 +913,11 @@ pub enum AsyncCompletion {
         /// Clipboard text or error string.
         result: Result<String, String>,
     },
-    /// Owned `:quit` request completed (either exited or refused, e.g., E37).
+    /// An owned editor exited successfully or answered a host quit request.
     QuitResult {
         /// `true` when Nvim accepted quit.
         ok: bool,
-        /// Error string when Nvim refused quit (e.g., `"Vim(quit):E37: No write since last change"`).
+        /// Error string when Nvim refused quit (e.g., `"Vim(qall):E37: No write since last change"`).
         error: Option<String>,
     },
     /// Transport ended unexpectedly.
@@ -1067,7 +1069,7 @@ pub enum CoreEffect {
     },
     /// Detach the attached UI cleanly (`nvim_ui_detach`), leaving the server untouched.
     DetachUi,
-    /// Ask an owned Nvim session to quit (`:quit`), respecting unsaved edits.
+    /// Ask an owned Nvim session to quit (`:qall`), respecting unsaved edits.
     RequestQuit,
     /// Refuse an ineligible session and close transport (detaching only in attach mode).
     RefuseAndClose {
@@ -1583,6 +1585,14 @@ impl SessionCore {
         &mut self,
         input: CoreInput,
     ) -> (Vec<CoreEffect>, Vec<PresentedFrame>) {
+        self.step_with_boundaries(input, |_, _| {})
+    }
+
+    pub(crate) fn step_with_boundaries(
+        &mut self,
+        input: CoreInput,
+        mut on_redraw: impl FnMut(usize, usize),
+    ) -> (Vec<CoreEffect>, Vec<PresentedFrame>) {
         let mut effects = Vec::new();
         let mut flushed = Vec::new();
         self.last_hit_target = None;
@@ -1590,11 +1600,12 @@ impl SessionCore {
         match input {
             CoreInput::RedrawBatch { events } => {
                 for event in events {
-                    let is_flush = matches!(event, RedrawEvent::Flush);
+                    let previous = self.presented.flush_index;
                     self.apply_redraw_event(event, &mut effects);
-                    if is_flush {
+                    if self.presented.flush_index != previous {
                         flushed.push((*self.presented).clone());
                     }
+                    on_redraw(self.presented.flush_index, effects.len());
                 }
             }
             other => {
@@ -2429,7 +2440,9 @@ impl SessionCore {
                 }
             }
             UserAction::RequestClose => {
-                if !self.lifecycle.accepts_input() {
+                if !self.lifecycle.accepts_input()
+                    || self.lifecycle == SessionLifecycle::QuitPending
+                {
                     return;
                 }
                 match &self.launch_mode {
@@ -2454,18 +2467,25 @@ impl SessionCore {
                         dropped_inputs = info.dropped_inputs,
                         "retrying disconnected session cleanly"
                     );
-                    // Reset pending/presented state cleanly; never replay stale input or claim saved edits.
-                    self.pending = PendingWorkspace::new();
-                    self.contrast_attrs = None;
-                    self.buffer_metadata = Arc::new(BTreeMap::new());
-                    self.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
-                    self.in_flight_metadata.clear();
-                    self.in_flight_clipboard.clear();
-                    self.last_quit_error = None;
-                    self.lifecycle = SessionLifecycle::Starting;
-                    let presented = Arc::make_mut(&mut self.presented);
-                    presented.disconnected = None;
-                    presented.editable = false;
+                    // Only host observations and trace-wide counters survive replacement.
+                    // In particular, never make the disconnected grids editable during startup.
+                    let mut fresh = Self::new(
+                        self.launch_mode.clone(),
+                        self.environment.columns,
+                        self.environment.lines,
+                    );
+                    fresh.environment = self.environment.clone();
+                    fresh.virtual_time_ms = self.virtual_time_ms;
+                    fresh.resources = std::mem::take(&mut self.resources);
+                    fresh.next_request_id = self.next_request_id;
+                    fresh.last_clipboard_read = self.last_clipboard_read.take();
+                    fresh.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
+                    let frame = Arc::make_mut(&mut fresh.presented);
+                    frame.flush_index = self.presented.flush_index;
+                    frame.buffer_metadata_version = fresh.buffer_metadata_version;
+                    frame.tuning = self.environment.tuning;
+                    frame.high_contrast = self.environment.high_contrast;
+                    *self = fresh;
                     effects.push(CoreEffect::RetrySession { offer });
                 }
             }
@@ -2477,7 +2497,21 @@ impl SessionCore {
         completion: AsyncCompletion,
         effects: &mut Vec<CoreEffect>,
     ) {
+        if matches!(
+            self.lifecycle,
+            SessionLifecycle::Disconnected { .. }
+                | SessionLifecycle::Refused { .. }
+                | SessionLifecycle::Detached
+                | SessionLifecycle::ExitedCleanly
+        ) {
+            return;
+        }
         match completion {
+            AsyncCompletion::TransportReady => {
+                if self.lifecycle == SessionLifecycle::Starting {
+                    effects.extend(self.begin_launch());
+                }
+            }
             AsyncCompletion::UiAttached => {
                 if matches!(self.lifecycle, SessionLifecycle::Starting) {
                     // For owned processes, startup prompts must be visible and answerable while
@@ -2599,7 +2633,10 @@ impl SessionCore {
                 }
             }
             AsyncCompletion::QuitResult { ok, error } => {
-                if !matches!(self.lifecycle, SessionLifecycle::QuitPending) {
+                if !matches!(self.launch_mode, LaunchMode::Owned { .. })
+                    || !self.lifecycle.accepts_input()
+                    || (!ok && self.lifecycle != SessionLifecycle::QuitPending)
+                {
                     return;
                 }
                 if ok {

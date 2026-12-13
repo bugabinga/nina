@@ -146,11 +146,14 @@ impl LiveSession {
             transport: TransportHandle::None,
             pending_rpcs: HashMap::new(),
             pending_ui2_recheck: None,
-            recorder,
+            recorder: recorder.map(Recorder::with_recorded_transport),
             waker: None,
             hold_metadata_replies: false,
             held_metadata_replies: Vec::new(),
         };
+        if session.config.high_contrast.value {
+            session.set_high_contrast(true);
+        }
         session.connect_current_mode();
         session
     }
@@ -394,6 +397,7 @@ impl LiveSession {
     fn connect_current_mode(&mut self) {
         self.cleanup_transport();
         self.pending_rpcs.clear();
+        self.held_metadata_replies.clear();
         self.pending_ui2_recheck = None;
 
         match self.core.launch_mode().clone() {
@@ -446,8 +450,9 @@ impl LiveSession {
                             child,
                             rpc,
                         };
-                        let effects = self.core.begin_launch();
-                        self.execute_effects(effects);
+                        self.feed_core_input(CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::TransportReady,
+                        });
                     }
                     Err(err) => {
                         let reason = RefusalReason::MissingExecutable {
@@ -496,8 +501,9 @@ impl LiveSession {
                                 if let Some(rec) = &mut self.recorder {
                                     rec.set_nvim_version(ver);
                                 }
-                                let effects = self.core.begin_launch();
-                                self.execute_effects(effects);
+                                self.feed_core_input(CoreInput::AsyncCompletion {
+                                    completion: AsyncCompletion::TransportReady,
+                                });
                             }
                             Err(reason) => {
                                 self.feed_core_input(CoreInput::AsyncCompletion {
@@ -704,7 +710,7 @@ impl LiveSession {
                         staged.push(encode_request(
                             msgid,
                             "nvim_command",
-                            vec![Value::Str("quit".into())],
+                            vec![Value::Str("qall".into())],
                         ));
                     }
                 }
@@ -891,28 +897,23 @@ impl LiveSession {
                 }
             }
             RpcEvent::TransportClosed { detail } => {
-                // If an owned quit was pending and the process exited cleanly (status 0),
-                // Nvim closed stdio while executing `:quit` -> treat as clean exit!
-                if matches!(self.core.lifecycle(), SessionLifecycle::QuitPending)
-                    && let TransportHandle::Owned { child, .. } = &mut self.transport
-                {
-                    let status = wait_child_bounded(child, Duration::from_millis(500));
-                    if status.is_some_and(|s| s.success()) {
-                        self.feed_core_input(CoreInput::AsyncCompletion {
-                            completion: AsyncCompletion::QuitResult {
-                                ok: true,
-                                error: None,
-                            },
-                        });
-                        return;
-                    }
-                }
-
                 let cause = match &mut self.transport {
                     TransportHandle::Owned {
                         executable, child, ..
                     } => {
                         let status = wait_child_bounded(child, Duration::from_millis(500));
+                        // A user can also quit from inside Nvim. EOF alone is not proof.
+                        if status.is_some_and(|s| s.success())
+                            && self.core.lifecycle().accepts_input()
+                        {
+                            self.feed_core_input(CoreInput::AsyncCompletion {
+                                completion: AsyncCompletion::QuitResult {
+                                    ok: true,
+                                    error: None,
+                                },
+                            });
+                            return;
+                        }
                         let exit_code = status.and_then(|s| s.code());
                         #[cfg(unix)]
                         let signal = status.and_then(|s| s.signal());

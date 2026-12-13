@@ -16,7 +16,12 @@ All build, test, lint, and launch commands go through `mise` (`mise tasks`).
 |`--log` with `nina=debug,nina_core=debug,nina_gpui=debug` (next section). Read logs before anything heavier. `nina_gpui` carries GUI hit-testing; `nina_core` carries the action and its effect.
 
 |Is the bug deterministic given the same inputs?
-|Capture with `--capture`, then `nina replay <capture> --check-rebatch`; promote to an `Expectation` test once understood.
+|Use a development build to record with `--capture`, then run `nina replay <capture> --check-rebatch`.
+Release builds can replay captures but refuse to write them.
+Keep captures private: they can contain editor contents, input and clipboard results.
+Promote the smallest reproduction to an independent `Expectation` test.
+Use `HitTargetAtStep` for the actual recorded pointer decision and `HitTargetAtFlush` for a new hit test against a published frame.
+Steps start at zero; flushes start at one.
 
 |Is it slow or allocating in the core (`nina-core`)?
 |`mise run bench` (release, latency + exact alloc counts). Compare against the previous run before changing code.

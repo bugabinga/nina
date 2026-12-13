@@ -81,6 +81,14 @@ impl Recorder {
         }
     }
 
+    /// Record attachment only in response to an explicit transport-ready observation.
+    /// Live hosts use this before connecting, since a launch may fail before any UI request.
+    #[must_use]
+    pub fn with_recorded_transport(mut self) -> Self {
+        self.capture.emit_initial_attach = false;
+        self
+    }
+
     /// Sets the observed Neovim version once known.
     pub fn set_nvim_version(&mut self, version: NvimVersion) {
         self.capture.nvim_version = Some(version);
@@ -120,6 +128,10 @@ pub struct StepObservation {
     /// flush this step or a later one publishes. `flush` itself is not listed.
     #[serde(default)]
     pub received: Vec<String>,
+    /// For redraw batches, (published flush index, cumulative effect count in this
+    /// step) after each event. None for other inputs. Empty redraws have no observations.
+    #[serde(default)]
+    pub redraw_boundaries: Option<Vec<(usize, usize)>>,
     /// Whether this step published at least one frame at a `flush`.
     pub flushed: bool,
     /// Tuning in effect on the retained frame after this step, when it differs from the newest
@@ -222,6 +234,13 @@ pub enum Expectation {
         expected_col: u32,
         /// Expected cell text at target.
         expected_text: String,
+    },
+    /// Assert the target actually chosen by a pointer input, not a new hit test.
+    HitTargetAtStep {
+        /// Zero-based index of the pointer input in the original capture.
+        step: usize,
+        /// Expected target, or `None` if the input must miss.
+        expected: Option<HitTarget>,
     },
     /// Assert exact lifecycle kind after a specific 0-based input step.
     LifecycleAtStep {
@@ -362,7 +381,15 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
         {
             last.push(*value);
         }
-        let (effects, published) = core.step_collecting_flushes(input);
+        let mut redraw_boundaries = match &input {
+            CoreInput::RedrawBatch { events } => Some(Vec::with_capacity(events.len())),
+            _ => None,
+        };
+        let (effects, published) = core.step_with_boundaries(input, |flush, count| {
+            if let Some(boundaries) = &mut redraw_boundaries {
+                boundaries.push((flush, count));
+            }
+        });
         all_effects.extend(effects.iter().cloned());
         let flushed = !published.is_empty();
         published_layout.extend(std::iter::repeat_n(core.layout(), published.len()));
@@ -384,6 +411,7 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
             flush_index: core.presented_frame().flush_index,
             effects,
             received,
+            redraw_boundaries,
             flushed,
             retained_tuning,
             hit_target: core.last_hit_target().cloned(),
@@ -501,6 +529,21 @@ pub fn verify_expectations(
                             ),
                             None => "<none>".to_string(),
                         },
+                    });
+                }
+            }
+            Expectation::HitTargetAtStep { step, expected } => {
+                let observation = run.steps.get(*step);
+                if observation.is_none_or(|obs| obs.hit_target != *expected) {
+                    return Err(FirstDivergence {
+                        step_index: Some(*step),
+                        flush_index: observation.map(|obs| obs.flush_index).filter(|f| *f > 0),
+                        subject: "recorded pointer hit target".into(),
+                        expected: format!("{expected:?}"),
+                        actual: observation.map_or_else(
+                            || "<missing step>".into(),
+                            |obs| format!("{:?}", obs.hit_target),
+                        ),
                     });
                 }
             }
@@ -857,8 +900,25 @@ pub fn rebatch_redraws_by_flush(capture: &Capture) -> Capture {
     out
 }
 
-/// Compares two [`ReplayRun`] instances on observable results (published frames, final state,
-/// and emitted effects) and reports the first divergence if they differ.
+// A transport batch is not an observation point. Align individual redraw events
+// and other inputs, retaining the original step for diagnostics.
+fn observations(
+    run: &ReplayRun,
+) -> impl Iterator<Item = (&StepObservation, usize, Option<&[CoreEffect]>)> {
+    run.steps.iter().flat_map(|step| {
+        let mut start = 0;
+        let boundaries = step.redraw_boundaries.as_deref();
+        (0..boundaries.map_or(1, <[_]>::len)).map(move |i| {
+            let (flush, end) = boundaries.map_or((step.flush_index, step.effects.len()), |b| b[i]);
+            let effects = step.effects.get(start..end);
+            start = end;
+            (step, flush, effects)
+        })
+    })
+}
+
+/// Compare observable results in event order, independent of redraw batch boundaries.
+/// Diagnostics refer to the original capture's input step and the published flush.
 ///
 /// # Errors
 /// Returns [`FirstDivergence`] on the first frame, effect, or lifecycle difference.
@@ -866,28 +926,108 @@ pub fn compare_observable_runs(
     expected: &ReplayRun,
     actual: &ReplayRun,
 ) -> Result<(), FirstDivergence> {
-    let frame_count = expected
-        .published_frames
-        .len()
-        .max(actual.published_frames.len());
-    for i in 0..frame_count {
-        match (
-            expected.published_frames.get(i),
-            actual.published_frames.get(i),
-        ) {
-            (Some(ef), Some(af)) if ef == af => {}
-            (ef, af) => {
-                return Err(FirstDivergence {
-                    step_index: None,
-                    flush_index: Some(i + 1),
-                    subject: "published frame".to_string(),
-                    expected: format!("{ef:?}"),
-                    actual: format!("{af:?}"),
-                });
+    if expected.initial_effects != actual.initial_effects {
+        return Err(FirstDivergence {
+            step_index: None,
+            flush_index: None,
+            subject: "initial effects".into(),
+            expected: format!("{:?}", expected.initial_effects),
+            actual: format!("{:?}", actual.initial_effects),
+        });
+    }
+    let mut left = observations(expected);
+    let mut right = observations(actual);
+    let mut compared_flush = 0;
+    for event in 0.. {
+        let (a, b) = (left.next(), right.next());
+        let (Some((before, flush, effects)), Some((after, other_flush, other_effects))) = (a, b)
+        else {
+            if a.is_none() && b.is_none() {
+                break;
             }
+            return Err(FirstDivergence {
+                step_index: a.or(b).map(|(step, _, _)| step.step_index),
+                flush_index: None,
+                subject: format!("event {event}"),
+                expected: format!("present={}", a.is_some()),
+                actual: format!("present={}", b.is_some()),
+            });
+        };
+        let mismatch = |subject: &str, expected: String, actual: String| FirstDivergence {
+            step_index: Some(before.step_index),
+            flush_index: (flush > 0).then_some(flush),
+            subject: format!("{subject} at event {event}"),
+            expected,
+            actual,
+        };
+        if flush != other_flush {
+            return Err(mismatch(
+                "flush",
+                flush.to_string(),
+                other_flush.to_string(),
+            ));
+        }
+        if flush != compared_flush
+            && let Some(idx) = flush.checked_sub(1)
+        {
+            let ef = expected.published_frames.get(idx);
+            let af = actual.published_frames.get(idx);
+            if ef != af {
+                return Err(mismatch(
+                    "published frame",
+                    format!("{ef:?}"),
+                    format!("{af:?}"),
+                ));
+            }
+            compared_flush = flush;
+        }
+        if before.hit_target != after.hit_target {
+            return Err(mismatch(
+                "hit target",
+                format!("{:?}", before.hit_target),
+                format!("{:?}", after.hit_target),
+            ));
+        }
+        if effects.is_none() || effects != other_effects {
+            return Err(mismatch(
+                "emitted effects",
+                format!("{effects:?}"),
+                format!("{other_effects:?}"),
+            ));
+        }
+        // A redraw batch can span several flushes. Its retained tuning describes
+        // only its end, not the intermediate events split out by rebatching.
+        let state = |s: &StepObservation| {
+            (
+                s.lifecycle,
+                s.virtual_time_ms,
+                s.redraw_boundaries.is_none().then_some(s.retained_tuning),
+            )
+        };
+        if state(before) != state(after) {
+            return Err(mismatch(
+                "lifecycle, clock or tuning",
+                format!("{:?}", state(before)),
+                format!("{:?}", state(after)),
+            ));
         }
     }
 
+    if expected.published_frames.len() != actual.published_frames.len() {
+        return Err(FirstDivergence {
+            step_index: None,
+            flush_index: Some(
+                expected
+                    .published_frames
+                    .len()
+                    .min(actual.published_frames.len())
+                    + 1,
+            ),
+            subject: "published frame count".into(),
+            expected: expected.published_frames.len().to_string(),
+            actual: actual.published_frames.len().to_string(),
+        });
+    }
     let effect_count = expected.all_effects.len().max(actual.all_effects.len());
     for i in 0..effect_count {
         if expected.all_effects.get(i) != actual.all_effects.get(i) {
@@ -1974,6 +2114,21 @@ mod tests {
 
         let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
 
+        let click = capture.inputs.len() - 2;
+        let mut wrong = run.clone();
+        wrong.steps[click].hit_target.as_mut().unwrap().col = 2;
+        let divergence = compare_observable_runs(&run, &wrong).unwrap_err();
+        assert_eq!(divergence.step_index, Some(click));
+        assert_eq!(divergence.flush_index, Some(1));
+        assert!(divergence.subject.contains("hit target"));
+
+        // An identical flattened effect stream is insufficient: moving the click
+        // request to the next pointer move is observable.
+        let mut late = run.clone();
+        late.steps[click + 1].effects = std::mem::take(&mut late.steps[click].effects);
+        let divergence = compare_observable_runs(&run, &late).unwrap_err();
+        assert_eq!(divergence.step_index, Some(click));
+
         let root = accessible_tree(&run, 1).unwrap();
         let right = &root.children[3];
         assert_eq!(right.id, crate::accessibility::Id::Window(1001));
@@ -2277,6 +2432,16 @@ mod tests {
                     keys: "STALE_EDIT".into(),
                 },
             },
+            // A late eligibility result must not reopen the disconnected session.
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::EligibilityChecked {
+                    version: NvimVersion::new(0, 13, 0, false),
+                    ui2: crate::protocol::Ui2ProbeStatus::Active,
+                },
+            },
+            CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::Flush],
+            },
             // User clicks explicit retry -> emits RetrySession, never sends STALE_EDIT.
             CoreInput::UserAction {
                 action: UserAction::RequestRetry,
@@ -2321,7 +2486,11 @@ mod tests {
             },
         }));
         assert_eq!(run.steps[5].lifecycle, SessionLifecycleKind::Disconnected);
-        assert_eq!(run.steps[7].lifecycle, SessionLifecycleKind::Starting);
+        assert_eq!(run.steps[7].lifecycle, SessionLifecycleKind::Disconnected);
+        assert!(!run.steps[8].flushed);
+        assert_eq!(run.published_frames.len(), 1);
+        assert_eq!(run.steps[9].lifecycle, SessionLifecycleKind::Starting);
+        assert!(run.final_frame.grids.is_empty());
     }
 
     #[test]

@@ -177,7 +177,14 @@ fn missing_explicit_executable_reports_exact_path_without_path_fallback() {
     )
     .unwrap();
 
-    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+    let recorder = Recorder::new(
+        cfg.launch_mode(),
+        cfg.columns.value,
+        cfg.lines.value,
+        "missing",
+        "launch",
+    );
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), Some(recorder));
     let state = session.wait_for_eligibility(Duration::from_secs(3));
     match state {
         SessionLifecycle::Refused {
@@ -186,6 +193,13 @@ fn missing_explicit_executable_reports_exact_path_without_path_fallback() {
         other => panic!("expected MissingExecutable refusal, got {other:?}"),
     }
 
+    let run =
+        verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
+    assert!(
+        !run.all_effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::AttachUi { .. }))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -492,21 +506,26 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let dir = fresh_temp_dir("edit-replay");
     let target_file = dir.join("edited.txt");
     let init = write_ui2_init(&dir, "vim.o.mouse = 'a'\n");
+    let config_file = dir.join("config.kdl");
+    std::fs::write(&config_file, "high-contrast #true\n").unwrap();
 
-    let cfg = resolve_launch_config_from_parts(
-        &CliConfigOverrides {
-            nvim_args: Some(vec![
-                "--clean".into(),
-                "-u".into(),
-                init.display().to_string(),
-                target_file.display().to_string(),
-            ]),
-            ..Default::default()
-        },
-        &BTreeMap::new(),
-        None,
-    )
-    .unwrap();
+    let launch_config = || {
+        nina_core::config::resolve_launch_config(
+            &CliConfigOverrides {
+                nvim_args: Some(vec![
+                    "--clean".into(),
+                    "-u".into(),
+                    init.display().to_string(),
+                    target_file.display().to_string(),
+                ]),
+                ..Default::default()
+            },
+            &BTreeMap::new(),
+            Some(&config_file),
+        )
+        .unwrap()
+    };
+    let cfg = launch_config();
 
     let recorder = Recorder::new(
         cfg.launch_mode(),
@@ -522,7 +541,17 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
         SessionLifecycle::Active
     );
 
-    session.set_high_contrast(true);
+    // Editing launch settings must not change this session's palette or ownership.
+    std::fs::write(
+        &config_file,
+        "high-contrast #false\nserver \"missing.sock\"\n",
+    )
+    .unwrap();
+    assert!(session.config().high_contrast.value);
+    assert!(session.config().server.value.is_none());
+    let next = launch_config();
+    assert!(!next.high_contrast.value);
+    assert_eq!(next.server.value.as_deref(), Some("missing.sock"));
     // Edit text containing a double-width glyph `界` followed by `Z`, save, and split vertically.
     session.send_user_action(UserAction::KeyInput {
         keys: "inina界Z<Esc>:write<CR>:vsplit<CR>".into(),
@@ -564,6 +593,7 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let click_screen_row = right_split.screen_row;
     let target_flush = session.presented_frame().flush_index;
 
+    let click_step = session.snapshot_capture().unwrap().inputs.len();
     let click_effects = session.send_user_action(UserAction::PointerClick {
         button: "left".into(),
         action: "press".into(),
@@ -612,6 +642,49 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
         }],
     )
     .unwrap();
+
+    let target = nina_core::state::HitTarget {
+        grid: right_split.grid,
+        win: Some(right_split.win),
+        row: 0,
+        col: 6,
+        cell_text: "Z".into(),
+        is_wide_continuation: false,
+        flush_index: target_flush,
+    };
+    verify_expectations(
+        &run,
+        &[
+            Expectation::HitTargetAtStep {
+                step: click_step,
+                expected: Some(target.clone()),
+            },
+            Expectation::EffectEmittedAtStep {
+                step: click_step,
+                expected: CoreEffect::SendMouse {
+                    button: "left".into(),
+                    action: "press".into(),
+                    modifier: String::new(),
+                    grid: right_split.grid,
+                    row: 0,
+                    col: 6,
+                },
+            },
+        ],
+    )
+    .unwrap();
+    let wrong = verify_expectations(
+        &run,
+        &[Expectation::HitTargetAtStep {
+            step: click_step,
+            expected: Some(nina_core::state::HitTarget { col: 5, ..target }),
+        }],
+    )
+    .unwrap_err();
+    assert_eq!(wrong.step_index, Some(click_step));
+    assert_eq!(wrong.flush_index, Some(target_flush));
+    assert!(wrong.expected.contains("col: 5"));
+    assert!(wrong.actual.contains("col: 6"));
 
     // Deliberately wrong expectation must report the exact first divergence.
     let bad = verify_expectations(
@@ -679,7 +752,7 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
             == Some(true)
     }));
 
-    // Request close -> `:quit` fails with E37 -> returns to Active so editing continues!
+    // Request close -> `:qall` fails with E37 -> returns to Active so editing continues!
     session.send_user_action(UserAction::RequestClose);
     assert!(session.wait_until(Duration::from_secs(5), |s| {
         *s.lifecycle() == SessionLifecycle::Active && s.core().last_quit_error().is_some()
@@ -688,6 +761,28 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
         session.core().last_quit_error().unwrap().contains("E37"),
         "expected E37 refusal, got {:?}",
         session.core().last_quit_error()
+    );
+
+    // Closing one split can succeed with unsaved edits still visible in another.
+    // The host window owns the entire editor, not just its current split.
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":vsplit<CR>".into(),
+    });
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.presented_frame()
+            .placements
+            .values()
+            .filter(|p| !p.floating)
+            .count()
+            == 2
+    }));
+    session.send_user_action(UserAction::RequestClose);
+    assert!(
+        session.wait_until(Duration::from_secs(5), |s| {
+            *s.lifecycle() == SessionLifecycle::Active && s.core().last_quit_error().is_some()
+        }),
+        "a successful split close must not end the session: {:?}",
+        session.lifecycle()
     );
 
     // Continue editing and save cleanly, then close cleanly.
@@ -725,7 +820,14 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
     )
     .unwrap();
 
-    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+    let recorder = Recorder::new(
+        cfg.launch_mode(),
+        cfg.columns.value,
+        cfg.lines.value,
+        "clean",
+        "retry",
+    );
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), Some(recorder));
     assert_eq!(
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
@@ -788,7 +890,12 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         keys: "iSTALE_AFTER_CRASH<Esc>".into(),
     });
 
+    let old_flush = session.presented_frame().flush_index;
     session.send_user_action(UserAction::RequestRetry);
+    assert!(session.presented_frame().grids.is_empty());
+    assert!(session.presented_frame().buffer_metadata.is_empty());
+    assert!(session.core().nvim_version().is_none());
+    assert_eq!(session.presented_frame().flush_index, old_flush);
     assert_eq!(
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
@@ -811,11 +918,34 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         "stale input from disconnected session must never replay into replacement session"
     );
 
-    // Cleanly close replacement session.
-    session.send_user_action(UserAction::RequestClose);
+    let run =
+        verify_determinism_and_rebatch_invariance(&session.snapshot_capture().unwrap()).unwrap();
+    assert_eq!(
+        run.all_effects
+            .iter()
+            .filter(|e| matches!(e, CoreEffect::AttachUi { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(run.final_lifecycle, SessionLifecycleKind::Active);
+
+    // An editor-initiated quit does not go through the native close handler.
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":qall<CR>".into(),
+    });
     assert!(session.wait_until(Duration::from_secs(5), |s| {
-        s.lifecycle().kind() == SessionLifecycleKind::ExitedCleanly
+        matches!(
+            s.lifecycle(),
+            SessionLifecycle::ExitedCleanly | SessionLifecycle::Disconnected { .. }
+        )
     }));
+    assert_eq!(
+        session.lifecycle().kind(),
+        SessionLifecycleKind::ExitedCleanly
+    );
+    let run =
+        verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
+    assert_eq!(run.final_lifecycle, SessionLifecycleKind::ExitedCleanly);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -910,6 +1040,13 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .unwrap();
+    if !cfg!(debug_assertions) {
+        assert!(!captured.status.success());
+        assert!(String::from_utf8_lossy(&captured.stderr).contains("development build"));
+        assert!(!capture_path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
     assert!(
         captured.status.success(),
         "stderr={}",

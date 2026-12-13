@@ -85,6 +85,9 @@ where
                 let val = next_value(&items, &mut i, "--log")?;
                 overrides.log = Some(val);
             }
+            "--high-contrast" => {
+                overrides.high_contrast = Some(next_value(&items, &mut i, "--high-contrast")?);
+            }
             "--log-format" => {
                 let val = next_value(&items, &mut i, "--log-format")?;
                 overrides.log_format = Some(val);
@@ -138,6 +141,11 @@ where
                             i += 1;
                             continue;
                         }
+                        "--high-contrast" => {
+                            overrides.high_contrast = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
                         "--log-format" => {
                             overrides.log_format = Some(val.to_string());
                             i += 1;
@@ -174,6 +182,16 @@ where
         }
     }
 
+    if !cfg!(debug_assertions)
+        && let Some(path) = &capture_path
+    {
+        return Err(ConfigError {
+            key: "capture".into(),
+            origin: ConfigSource::Cli,
+            value: path.display().to_string(),
+            reason: "session recording requires a development build".into(),
+        });
+    }
     if print_config {
         Ok(Command::PrintConfig { overrides })
     } else {
@@ -216,9 +234,10 @@ Options:\n\
       --columns <N>        Initial UI width in columns (env: NINA_COLUMNS)\n\
       --lines <N>          Initial UI height in lines (env: NINA_LINES)\n\
       --log <FILTER>       Tracing filter directive (env: NINA_LOG / RUST_LOG)\n\
+      --high-contrast <BOOL>  High-contrast palette: true or false (env: NINA_HIGH_CONTRAST)\n\
       --log-format <FMT>   Log format: compact or json (env: NINA_LOG_FORMAT)\n\
       --log-file <PATH>    Opt-in non-blocking log file path (env: NINA_LOG_FILE)\n\
-      --capture <PATH>     Opt-in development trace output path (off by default)\n"
+      --capture <PATH>     Record a session (development builds only; off by default)\n"
 }
 
 fn parse_replay_args(items: &[String]) -> Result<Command, ConfigError> {
