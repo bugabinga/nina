@@ -547,33 +547,28 @@ impl NinaWorkspaceView {
         if !sidebar_focused {
             return false;
         }
-        let consumed = match ks.key.as_str() {
+        match ks.key.as_str() {
             "escape" => {
                 self.session
                     .send_user_action(UserAction::SidebarFocusToggle);
-                true
             }
             "up" => {
                 self.session
                     .send_user_action(UserAction::SidebarMove { delta: -1 });
-                true
             }
             "down" => {
                 self.session
                     .send_user_action(UserAction::SidebarMove { delta: 1 });
-                true
             }
             "tab" => {
                 self.session.send_user_action(UserAction::SidebarMove {
                     delta: if mods.shift { -1 } else { 1 },
                 });
-                true
             }
             "home" | "end" => {
                 self.session.send_user_action(UserAction::SidebarJump {
                     to_first: ks.key == "home",
                 });
-                true
             }
             // Only Nina chrome owns this chord. Never intercept editor Ctrl+W.
             "w" if mods.control && !mods.alt && !mods.shift && !mods.platform => {
@@ -583,18 +578,15 @@ impl NinaWorkspaceView {
                     self.session
                         .send_user_action(UserAction::CloseExternalWindow { win });
                 }
-                true
             }
             "enter" => {
                 self.session.send_user_action(UserAction::SidebarActivate);
-                true
             }
-            _ => false,
-        };
-        if consumed {
-            self.after_sidebar_action(cx);
+            // Chrome owns focus: unbound keys must not edit the buffer.
+            _ => return true,
         }
-        consumed
+        self.after_sidebar_action(cx);
+        true
     }
 
     fn after_sidebar_action(&mut self, cx: &mut Context<'_, Self>) {
@@ -2381,7 +2373,10 @@ struct NinaInputHandler {
 
 impl NinaInputHandler {
     fn accepts(&self, view: &NinaWorkspaceView) -> bool {
-        view.session.presented_frame().active_external_window() == self.external.map(|(win, _)| win)
+        let frame = view.session.presented_frame();
+        view.session.core().environment().focused
+            && frame.sidebar_focus.focused.is_none()
+            && frame.active_external_window() == self.external.map(|(win, _)| win)
     }
 
     fn apply(
@@ -3078,6 +3073,53 @@ mod tests {
                     .and_then(|c| frame.placements.get(&c.grid))
                     .is_some_and(|p| !p.floating)
             }));
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn sidebar_focus_isolates_the_editor_from_keys_and_stale_ime(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-sidebar-ime-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput { keys: "ia".into() });
+        assert!(session.wait_until(Duration::from_secs(5), |s| {
+            s.presented_frame().mode == "insert" && !s.presented_frame().tabline.tabs.is_empty()
+        }));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        let mut handler = NinaInputHandler {
+            view: view.downgrade(),
+            external: None,
+        };
+        cx.update(|window, cx| {
+            handler.replace_and_mark_text_in_range(None, "に", None, window, cx);
+            assert_eq!(handler.marked_text_range(window, cx), Some(0..1));
+        });
+        cx.simulate_keystrokes("ctrl-shift-tab x");
+        cx.update(|window, cx| {
+            let frame = view.read(cx).session.presented_frame();
+            assert!(frame.sidebar_focus.focused.is_some());
+            assert!(frame.ime.preedit.is_none());
+            assert!(handler.bounds_for_range(0..0, window, cx).is_none());
+            handler.replace_text_in_range(None, "日", window, cx);
+        });
+        cx.simulate_keystrokes("escape b escape");
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(Duration::from_secs(5), |s| {
+                s.presented_frame().mode == "normal"
+            }));
+            assert!(
+                row_texts(view.session.presented_frame(), 0)
+                    .iter()
+                    .any(|row| row.trim() == "ab")
+            );
         });
         let _ = std::fs::remove_dir_all(dir);
     }
