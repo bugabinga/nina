@@ -1040,6 +1040,13 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .unwrap();
+    if !cfg!(debug_assertions) {
+        assert!(!captured.status.success());
+        assert!(String::from_utf8_lossy(&captured.stderr).contains("development build"));
+        assert!(!capture_path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
     assert!(
         captured.status.success(),
         "stderr={}",
