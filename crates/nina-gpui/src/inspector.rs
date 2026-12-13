@@ -476,6 +476,8 @@ struct Replay {
     frames: Vec<PresentedFrame>,
     /// Layout inputs recorded for each frame; empty for a capture that recorded none.
     layout: Vec<nina_core::presentation::scene::LayoutParams>,
+    /// Tuning changes made between each frame and the next flush.
+    transitions: Vec<Vec<Tuning>>,
     scenes: Vec<PresentationScene>,
     /// One entry per recorded input: the event kinds it received and the frame it ended on.
     steps: Vec<nina_core::replay::StepObservation>,
@@ -583,6 +585,7 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
         replay: Some(Replay {
             frames,
             layout: run.published_layout,
+            transitions: run.tuning_transitions,
             scenes,
             steps: run.steps,
             tuning_inputs,
@@ -810,6 +813,7 @@ impl Inspector {
             nina_core::replay::scene_with_tuning(
                 &replay.frames,
                 &replay.layout,
+                &replay.transitions,
                 frame_index,
                 tuning,
             )
@@ -835,6 +839,7 @@ impl Inspector {
         self.baseline_objects = nina_core::replay::scene_with_tuning(
             &replay.frames,
             &replay.layout,
+            &replay.transitions,
             frame_index,
             Tuning::default(),
         )

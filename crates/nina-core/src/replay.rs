@@ -145,10 +145,17 @@ pub struct ReplayRun {
     pub steps: Vec<StepObservation>,
     /// Every [`PresentedFrame`] published at each `RedrawEvent::Flush` (1-indexed by `flush_index`).
     pub published_frames: Vec<PresentedFrame>,
-    /// Layout inputs in effect at each published flush, in the same order. Empty for a capture
-    /// that predates recorded layout, which then lays out at the default viewport.
+    /// Layout inputs each published frame was last painted with, in the same order. The host
+    /// paints a retained frame again whenever its layout changes, so this is the layout in
+    /// effect just before the next flush, or the final one for the last frame. Empty for a
+    /// capture that predates recorded layout, which then lays out at the default viewport.
     #[serde(default)]
     pub published_layout: Vec<crate::presentation::scene::LayoutParams>,
+    /// Tuning values applied to the retained frame after each published frame and before the
+    /// next flush, in order. Live rendering lays the retained frame out again for each, which
+    /// leaves marks in presentation memory; replay applies them so its memory matches.
+    #[serde(default)]
+    pub tuning_transitions: Vec<Vec<crate::presentation::scene::Tuning>>,
     /// All outbound effects flattened in exact emission order.
     pub all_effects: Vec<CoreEffect>,
     /// Final presented frame at the end of the trace.
@@ -339,6 +346,7 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
     let mut steps = Vec::with_capacity(capture.inputs.len());
     let mut published_frames = Vec::new();
     let mut published_layout = Vec::new();
+    let mut tuning_transitions: Vec<Vec<crate::presentation::scene::Tuning>> = Vec::new();
 
     for (step_index, input) in capture.inputs.iter().cloned().enumerate() {
         let received = match &input {
@@ -349,10 +357,21 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
                 .collect(),
             _ => Vec::new(),
         };
+        if let CoreInput::Tuning { value } = &input
+            && let Some(last) = tuning_transitions.last_mut()
+        {
+            last.push(*value);
+        }
         let (effects, published) = core.step_collecting_flushes(input);
         all_effects.extend(effects.iter().cloned());
         let flushed = !published.is_empty();
+        // Every retained frame is painted with the layout in effect now, the one before this
+        // flush; the host measures a change only after it has processed the batch.
+        for layout in &mut published_layout {
+            *layout = core.layout();
+        }
         published_layout.extend(std::iter::repeat_n(core.layout(), published.len()));
+        tuning_transitions.extend(std::iter::repeat_n(Vec::new(), published.len()));
         published_frames.extend(published);
         let retained_tuning = published_frames
             .last()
@@ -371,11 +390,16 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
         });
     }
 
+    // The last frame stays painted with whatever the host measured last.
+    for layout in &mut published_layout {
+        *layout = core.layout();
+    }
     ReplayRun {
         initial_effects,
         steps,
         published_frames,
         published_layout,
+        tuning_transitions,
         all_effects,
         final_frame: core.presented_frame().clone(),
         final_lifecycle: core.lifecycle().kind(),
@@ -634,12 +658,45 @@ pub fn scenes_for(run: &ReplayRun) -> Vec<crate::presentation::scene::Presentati
     let mut scratch =
         PresentationScene::build(first, &mut memory, params_for(&run.published_layout, 0));
     scenes.push(scratch.clone());
+    apply_transitions(
+        first,
+        &run.tuning_transitions,
+        0,
+        &run.published_layout,
+        &mut memory,
+        &mut scratch,
+    );
     for (index, frame) in run.published_frames[1..].iter().enumerate() {
         let params = params_for(&run.published_layout, index + 1);
         PresentationScene::build_into(frame, &mut memory, params, &mut scratch);
         scenes.push(scratch.clone());
+        apply_transitions(
+            frame,
+            &run.tuning_transitions,
+            index + 1,
+            &run.published_layout,
+            &mut memory,
+            &mut scratch,
+        );
     }
     scenes
+}
+
+/// Lays the retained frame out again for each tuning change made before the next flush, as the
+/// live view does, so presentation memory carries the same marks.
+fn apply_transitions(
+    frame: &PresentedFrame,
+    transitions: &[Vec<crate::presentation::scene::Tuning>],
+    index: usize,
+    layout: &[crate::presentation::scene::LayoutParams],
+    memory: &mut crate::presentation::scene::PresentationMemory,
+    scratch: &mut crate::presentation::scene::PresentationScene,
+) {
+    use crate::presentation::scene::PresentationScene;
+    let params = params_for(layout, index);
+    for tuning in transitions.get(index).into_iter().flatten() {
+        PresentationScene::build_into(frame, memory, params.with_tuning(*tuning), scratch);
+    }
 }
 
 /// Scene parameters for the frame at `index`: its recorded layout, or the default viewport when
@@ -661,12 +718,14 @@ fn params_for(
 /// Replay keeps presentation memory across frames: float roles pinned by handle history, the
 /// widest popupmenu, scroll offsets. A fresh layout could differ from what the session showed
 /// for reasons other than `tuning`; this differs only by it. `frames` is
-/// [`ReplayRun::published_frames`] in order and `layout` its [`ReplayRun::published_layout`];
-/// a `flush` beyond them lays out the last frame, and `None` means nothing was published.
+/// [`ReplayRun::published_frames`] in order, `layout` its [`ReplayRun::published_layout`] and
+/// `transitions` its [`ReplayRun::tuning_transitions`]; a `flush` beyond them lays out the last
+/// frame, and `None` means nothing was published.
 #[must_use]
 pub fn scene_with_tuning(
     frames: &[PresentedFrame],
     layout: &[crate::presentation::scene::LayoutParams],
+    transitions: &[Vec<crate::presentation::scene::Tuning>],
     flush: usize,
     tuning: crate::presentation::scene::Tuning,
 ) -> Option<crate::presentation::scene::PresentationScene> {
@@ -683,9 +742,18 @@ pub fn scene_with_tuning(
         ));
     };
     let mut scratch = PresentationScene::build(first, &mut memory, params_for(layout, 0));
+    apply_transitions(first, transitions, 0, layout, &mut memory, &mut scratch);
     for (index, frame) in rest.iter().enumerate() {
         let params = params_for(layout, index + 1);
         PresentationScene::build_into(frame, &mut memory, params, &mut scratch);
+        apply_transitions(
+            frame,
+            transitions,
+            index + 1,
+            layout,
+            &mut memory,
+            &mut scratch,
+        );
     }
     Some(PresentationScene::build(
         last,
@@ -1178,12 +1246,19 @@ mod tests {
         );
 
         // The lab shows the retained state by laying the newest published frame out again.
-        let scene = scene_with_tuning(&run.published_frames, &run.published_layout, 1, tuning)
-            .expect("published");
+        let scene = scene_with_tuning(
+            &run.published_frames,
+            &run.published_layout,
+            &run.tuning_transitions,
+            1,
+            tuning,
+        )
+        .expect("published");
         assert_eq!(
             scene_with_tuning(
                 &run.published_frames,
                 &run.published_layout,
+                &run.tuning_transitions,
                 1,
                 crate::presentation::scene::Tuning::default()
             )
@@ -1277,6 +1352,40 @@ mod tests {
         });
         assert_eq!(core.menu_alpha(), 0.0);
 
+        // An unflushed show must not change what is presented: the old menu keeps its opacity
+        // until the flush that publishes the new one.
+        let mut pending = core_with(120);
+        pending.step(CoreInput::FrameTick { delta_ms: 120 });
+        assert_eq!(pending.menu_alpha(), 1.0);
+        pending.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::PopupmenuShow {
+                items: vec![PopupmenuItem {
+                    word: "write".into(),
+                    kind: "f".into(),
+                    menu: String::new(),
+                    info: String::new(),
+                }],
+                selected: 0,
+                row: 1,
+                col: 1,
+                grid: 1,
+            }],
+        });
+        assert_eq!(
+            pending.presented_frame().menu_alpha,
+            1.0,
+            "an unflushed event must not leak into presentation"
+        );
+        assert!(!pending.motion_active());
+        pending.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+        assert_eq!(
+            pending.menu_alpha(),
+            0.0,
+            "the published menu starts its fade"
+        );
+
         // Built-in values and reduced motion are instant.
         assert_eq!(core_with(0).menu_alpha(), 1.0);
         assert!(!core_with(0).motion_active());
@@ -1360,6 +1469,106 @@ mod tests {
         assert_eq!(run.final_frame.menu_alpha, 1.0);
     }
 
+    /// Live rendering lays the retained frame out again for every tuning change, which leaves
+    /// marks in presentation memory (a popup scale change forgets the remembered menu width).
+    /// Replay applies the same transitions between flushes.
+    #[test]
+    fn replay_applies_tuning_changes_made_between_flushes() {
+        use crate::config::LaunchMode;
+        use crate::presentation::scene::{
+            PresentationMemory, PresentationScene, SceneParams, Tuning,
+        };
+        use crate::protocol::{PopupmenuItem, RedrawEvent};
+
+        fn item(word: &str) -> PopupmenuItem {
+            PopupmenuItem {
+                word: word.into(),
+                kind: "f".into(),
+                menu: String::new(),
+                info: String::new(),
+            }
+        }
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "transition-test",
+            "unit",
+        );
+        recorder.record(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: crate::protocol::Ui2ProbeStatus::Active,
+            },
+        });
+        let show = |word: &str| CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuShow {
+                    items: vec![item(word)],
+                    selected: 0,
+                    row: 1,
+                    col: 1,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        };
+        recorder.record(show("a-very-wide-completion-word"));
+        recorder.record(show("narrow"));
+        let scale = |factor: f32| CoreInput::Tuning {
+            value: Tuning {
+                popupmenu_scale: factor,
+                ..Tuning::default()
+            },
+        };
+        let base = Tuning::default().popupmenu_scale;
+        recorder.record(scale(base * 2.0));
+        recorder.record(scale(base));
+        recorder.record(show("narrow"));
+
+        let run = replay_capture(&recorder.finish());
+        assert_eq!(run.tuning_transitions.len(), 3);
+        assert_eq!(run.tuning_transitions[1].len(), 2);
+        assert!(run.tuning_transitions[0].is_empty() && run.tuning_transitions[2].is_empty());
+        let params = SceneParams::baseline(
+            1200.0,
+            700.0,
+            crate::presentation::scene::CellMetrics::default(),
+        );
+        let build = |with_transitions: bool| {
+            let mut memory = PresentationMemory::new();
+            let mut scratch =
+                PresentationScene::build(&run.published_frames[0], &mut memory, params);
+            for (index, frame) in run.published_frames[1..].iter().enumerate() {
+                if with_transitions {
+                    for tuning in &run.tuning_transitions[index] {
+                        PresentationScene::build_into(
+                            &run.published_frames[index],
+                            &mut memory,
+                            params.with_tuning(*tuning),
+                            &mut scratch,
+                        );
+                    }
+                }
+                PresentationScene::build_into(frame, &mut memory, params, &mut scratch);
+            }
+            scratch.popupmenu.expect("menu").rect.width
+        };
+        let scenes = scenes_for(&run);
+        assert!(
+            (scenes[2].popupmenu.as_ref().expect("menu").rect.width - build(true)).abs()
+                < f32::EPSILON,
+            "replay carries the same memory as live"
+        );
+        assert!(
+            build(false) > build(true),
+            "without the transitions the wide word would still be remembered"
+        );
+    }
+
     /// A capture records the viewport, cell geometry, font size and sidebar scroll the host
     /// measured, and replay lays every frame out with them instead of a normalized viewport.
     #[test]
@@ -1431,9 +1640,11 @@ mod tests {
         });
 
         let run = replay_capture(&recorder.finish());
-        assert_eq!(run.published_layout, [wide, narrow]);
+        // The host repaints a retained frame when its layout changes, so the first frame was
+        // last painted with the second layout, and so was the second.
+        assert_eq!(run.published_layout, [narrow, narrow]);
         let scenes = scenes_for(&run);
-        assert_eq!(scenes[0].viewport.width, 1600.0);
+        assert_eq!(scenes[0].viewport.width, 800.0);
         assert_eq!(scenes[1].viewport.width, 800.0);
         assert_eq!(scenes[1].metrics, narrow.metrics);
 
@@ -1452,7 +1663,7 @@ mod tests {
         // The window is 40 cells wide in both frames; its pixels follow the recorded cell width.
         let rect =
             |scene: &PresentationScene| scene.windows.iter().find(|w| w.grid == 2).map(|w| w.rect);
-        assert_eq!(rect(&scenes[0]).map(|r| r.width), Some(40.0 * 9.0));
+        assert_eq!(rect(&scenes[0]).map(|r| r.width), Some(40.0 * 12.0));
         assert_eq!(rect(&scenes[1]).map(|r| r.width), Some(40.0 * 12.0));
         // Without a recorded layout a capture still lays out at the default viewport.
         let mut without = run.clone();
@@ -1463,6 +1674,7 @@ mod tests {
             scene_with_tuning(
                 &run.published_frames,
                 &run.published_layout,
+                &run.tuning_transitions,
                 2,
                 run.published_frames[1].tuning
             )
@@ -1545,6 +1757,7 @@ mod tests {
                 scene_with_tuning(
                     &run.published_frames,
                     &run.published_layout,
+                    &run.tuning_transitions,
                     index + 1,
                     frame.tuning
                 )
@@ -1558,6 +1771,7 @@ mod tests {
             scene_with_tuning(
                 &run.published_frames,
                 &run.published_layout,
+                &run.tuning_transitions,
                 3,
                 Tuning::default().with_sidebar_scale(1.5)
             )
