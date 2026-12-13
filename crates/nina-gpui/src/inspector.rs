@@ -913,7 +913,6 @@ fn provenance_text(source: Provenance) -> &'static str {
         Provenance::Reported => "reported by Nvim",
         Provenance::Layout => "Nina layout",
         Provenance::Inferred => "inferred by Nina",
-        Provenance::NotPresent => "not present at this frame",
     }
 }
 
@@ -1044,6 +1043,13 @@ fn objects_panel(
                     format!("Baseline    {}", rect_text(before)),
                 ))
                 .child(label(
+                .child(label(
+                    "detail-cells",
+                    match object.cells_source {
+                        Some(source) => format!("Cells · {}", provenance_text(source)),
+                        None => "Cells · none reported".to_string(),
+                    },
+                ))
                     "detail-source",
                     format!("Geometry · {}", provenance_text(object.rect_source)),
                 ))

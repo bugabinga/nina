@@ -57,7 +57,9 @@ def run(s):
     s.step("a presented window reports its evidence against the baseline")
     window = s.resolve(role="button", name="Editor window · focused · grid 3")
     s.act("activate", role="button", name=window["name"], path=window["path"])
-    s.wait(role="label", name="Geometry · reported by Nvim")
+    # Nvim reports cells; the pixel rectangle is always Nina's layout, and an override moves it.
+    s.wait(role="label", name="Geometry · Nina layout")
+    s.wait(role="label", name="Cells · reported by Nvim")
     labels = [n["name"] for n in s.tree(role="label")]
     displayed = [
         n[len("Displayed   ") :] for n in labels if n.startswith("Displayed   x ")
@@ -65,9 +67,10 @@ def run(s):
     baseline = [
         n[len("Baseline    ") :] for n in labels if n.startswith("Baseline    x ")
     ]
+    # Exactly one pair: a label that vanished would otherwise let any comparison pass.
     s.check(
-        bool(displayed) and bool(baseline),
-        "selected object lacks a rect pair",
+        len(displayed) == 1 and len(baseline) == 1,
+        "the selected object must show exactly one displayed and one baseline rect",
         labels=labels,
     )
     s.check(

@@ -43,15 +43,16 @@ pub enum ObjectId {
 /// Where a piece of evidence came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provenance {
-    /// Nvim reported it in this flushed batch (`grid_resize`, `win_pos`, `win_float_pos`,
+    /// Nvim reported it in a flushed batch (`grid_resize`, `win_pos`, `win_float_pos`,
     /// `popupmenu_show`, `cursor_goto`, `tabline_update`).
+    ///
+    /// Nvim reports cells and handles, never pixels. A pixel rectangle is therefore never
+    /// `Reported`: it is laid out by Nina from reported cells and the current tuning.
     Reported,
     /// Nina computed it from reported geometry and the current tuning.
     Layout,
     /// Nina classified it by heuristic; Nvim did not name it.
     Inferred,
-    /// Evidence exists but belongs to a different object or an earlier frame.
-    NotPresent,
 }
 
 /// One pickable object with its resolved geometry and the evidence behind it.
@@ -71,8 +72,12 @@ pub struct Object {
     pub anchor_cell: Option<(u32, u32)>,
     /// Pixel point the object is anchored to, when Nvim or Nina placed it relative to a cell.
     pub anchor_point: Option<(f32, f32)>,
-    /// How the rectangle was obtained.
+    /// How the pixel rectangle was obtained. Always [`Provenance::Layout`]: Nvim reports
+    /// cells, and Nina turns them into pixels using the editor origin and cell metrics.
     pub rect_source: Provenance,
+    /// How the cell evidence (`grid`, `win`, `anchor_cell`) was obtained, or `None` when the
+    /// object has no cell evidence because Nvim never placed it in a grid.
+    pub cells_source: Option<Provenance>,
     /// How the role was obtained.
     pub role_source: Provenance,
     /// One line of reasoning for placement, naming the event or heuristic.
@@ -112,6 +117,7 @@ impl Inspection {
                 anchor_cell: None,
                 anchor_point: None,
                 rect_source: Provenance::Layout,
+                cells_source: None,
                 role_source: Provenance::Layout,
                 reason: format!(
                     "tabline_update epoch {} · tab {} · {}",
@@ -136,6 +142,7 @@ impl Inspection {
                 anchor_cell: None,
                 anchor_point: None,
                 rect_source: Provenance::Layout,
+                cells_source: None,
                 role_source: Provenance::Layout,
                 reason: format!(
                     "tabline_update epoch {} · buffer {} · {}",
@@ -159,7 +166,8 @@ impl Inspection {
                 win: Some(window.win),
                 anchor_cell: Some((placement.screen_row, placement.screen_col)),
                 anchor_point: None,
-                rect_source: Provenance::Reported,
+                rect_source: Provenance::Layout,
+                cells_source: Some(Provenance::Reported),
                 role_source: Provenance::Reported,
                 reason: format!(
                     "win_pos · grid {} · win {} · {}×{} at ({}, {})",
@@ -198,11 +206,8 @@ impl Inspection {
                 win: Some(float.win),
                 anchor_cell,
                 anchor_point: float.anchor_stem,
-                rect_source: if placement.anchor_grid.is_some() && float.anchor_stem.is_some() {
-                    Provenance::Reported
-                } else {
-                    Provenance::Layout
-                },
+                rect_source: Provenance::Layout,
+                cells_source: Some(Provenance::Reported),
                 role_source,
                 reason: if placement.anchor_grid.is_some() {
                     format!(
@@ -266,6 +271,7 @@ impl Inspection {
                     )
                 }),
                 rect_source: Provenance::Layout,
+                cells_source: Some(Provenance::Reported),
                 role_source: Provenance::Reported,
                 reason: if menu.flipped_above {
                     format!(
@@ -304,6 +310,7 @@ impl Inspection {
                 anchor_cell: Some((cursor.row, cursor.col)),
                 anchor_point: None,
                 rect_source: Provenance::Layout,
+                cells_source: Some(Provenance::Reported),
                 role_source: Provenance::Reported,
                 reason: format!(
                     "cursor_goto · grid {} ({}, {}) · {:?}",
@@ -463,6 +470,63 @@ mod tests {
         assert!(
             after.get(ObjectId::Popupmenu).is_some(),
             "pickable after the flush"
+        );
+    }
+
+    /// Nvim reports cells and handles, never pixels. A window's rectangle is Nina's layout of
+    /// reported cells, so a presentation override moves it while the cell evidence stays put.
+    #[test]
+    fn a_pixel_rectangle_is_never_reported_by_nvim() {
+        use crate::presentation::scene::Tuning;
+        use crate::protocol::RedrawEvent;
+
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 1000,
+                    start_row: 1,
+                    start_col: 3,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame().clone();
+        let scene_of = |tuning: Tuning| {
+            PresentationScene::build(
+                &frame,
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(1200.0, 700.0, CellMetrics::default()).with_tuning(tuning),
+            )
+        };
+        let id = ObjectId::Window { grid: 2 };
+        let baseline = Inspection::build(&frame, &scene_of(Tuning::default()));
+        let tuned = Inspection::build(&frame, &scene_of(Tuning::default().with_sidebar_scale(1.5)));
+        let (before, after) = (
+            baseline.get(id).expect("window under default tuning"),
+            tuned.get(id).expect("window under the override"),
+        );
+        assert_eq!(before.rect_source, Provenance::Layout);
+        assert_eq!(after.rect_source, Provenance::Layout);
+        assert_eq!(before.cells_source, Some(Provenance::Reported));
+        assert_eq!(after.cells_source, Some(Provenance::Reported));
+        assert_ne!(
+            before.rect, after.rect,
+            "a sidebar override moves the pixel rectangle"
+        );
+        assert_eq!(
+            (before.grid, before.win, before.anchor_cell),
+            (after.grid, after.win, after.anchor_cell),
+            "the reported cell evidence is identical"
+        );
+        assert!(
+            baseline
+                .get(ObjectId::Tab { tab: 1 })
+                .is_none_or(|tab| tab.cells_source.is_none()),
+            "an object Nvim never placed in a grid has no cell evidence"
         );
     }
 

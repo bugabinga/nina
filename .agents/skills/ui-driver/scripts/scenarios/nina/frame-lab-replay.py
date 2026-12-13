@@ -72,7 +72,9 @@ def run(s):
         n for n in s.tree(role="button") if n["name"].startswith("Editor window")
     )
     s.act("activate", role="button", name=window["name"], path=window["path"])
-    s.wait(role="label", name="Geometry · reported by Nvim")
+    # Nvim reports cells; the pixel rectangle is always Nina's layout of them.
+    s.wait(role="label", name="Geometry · Nina layout")
+    s.wait(role="label", name="Cells · reported by Nvim")
     displayed = [
         n["name"]
         for n in s.tree(role="label")
