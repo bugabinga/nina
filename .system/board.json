@@ -3,9 +3,15 @@
 	"items": {
 		"NINA-SPEC-LJZHA2XM": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-13T04:59:35.974Z",
+			"source": "agent",
 			"note": "AT-SPI + core tests verify role scale and motion constant (menu fade) with per-value and full reset, pick, overlay, replay with recorded layout, retained tuning"
+		},
+		"NINA-SPEC-RUIBTQWT": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-13T23:41:57.123Z",
+			"note": "Linux f8d8184: 94 tests, 14 tabs/60+ buffers, Weston + AT-SPI at two sizes and cmdheights, native Wayland IME commit/cancel saved bytes, scroll/focus, redraw-load replay. macOS/Windows deferred."
 		},
 		"NINA-SPEC-XA8JNXMP": {
 			"state": "done",
