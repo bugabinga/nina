@@ -88,6 +88,17 @@ def run(s):
     s.absent(role="button", name="Pick in editor")
 
 
+def advance(s):
+    """Clicks the next-step button and waits until the step label changes."""
+    before = step_label(s)
+    s.act("activate", role="button", name="▶")
+    for _ in range(40):
+        if step_label(s) != before:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def split(s):
     """Entry point for a capture whose last flush was split from its events.
 
@@ -96,48 +107,29 @@ def split(s):
     """
     run(s)
     s.step("the split step received events without publishing")
-    # The splitter makes the last two steps (events, flush). `run` left us early in the
-    # capture; scrub forward to the end first.
+    # Nvim flushes every batch, so the split is the only step that received redraw events
+    # without flushing, wherever the capture happens to end. Walk until it shows up.
     for _ in range(400):
-        before = step_label(s)
-        s.act("activate", role="button", name="▶")
-        for _ in range(20):
-            if step_label(s) != before:
-                break
-            time.sleep(0.05)
-        else:
+        if "awaiting flush" in evidence_line(s):
             break
-    end = step_label(s)
-    s.act("activate", role="button", name="◀")
-    for _ in range(20):
-        if step_label(s) != end:
+        if not advance(s):
             break
-        time.sleep(0.05)
-    else:
-        s.fail("step did not change after ◀", before=end)
     evidence = evidence_line(s)
     s.check(
         "Received" in evidence and "awaiting flush" in evidence,
         "the split step must be received evidence awaiting a flush",
-        evidence=evidence[-120:],
+        evidence=evidence[-160:],
     )
     before = step_label(s)
-    s.act("activate", role="button", name="▶")
-    for _ in range(20):
-        if step_label(s) != before:
-            break
-        time.sleep(0.05)
-    after = step_label(s)
+    s.check(advance(s), "no step follows the split step", at=before)
     evidence = evidence_line(s)
     s.check(
         "published frame" in evidence,
         "the following step must publish the frame",
         before=before,
-        after=after,
-        evidence=evidence[-120:],
+        after=step_label(s),
+        evidence=evidence[-160:],
     )
-    # Objects at the awaiting step were the previous frame's; the lab never invents one.
-    s.check(True, "")
 
 
 def retained(s):
