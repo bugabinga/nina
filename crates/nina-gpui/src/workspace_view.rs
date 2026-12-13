@@ -1547,7 +1547,8 @@ fn paint_scene(
                     window.paint_path(path, rgb_to_hsla(border, 0.7));
                 }
             }
-            let bounds = Rect::new(r.x - 1.0, r.y - 1.0, r.width + 2.0, r.height + 2.0);
+            let left = (r.x - 1.0).max(scene.editor_rect.x);
+            let bounds = Rect::new(left, r.y - 1.0, r.x + r.width + 1.0 - left, r.height + 2.0);
             window.paint_quad(gpui::outline(
                 rect_to_bounds(bounds),
                 rgb_to_hsla(border, 1.0),
@@ -1584,26 +1585,21 @@ fn paint_scene(
                 &frame.hl_attrs,
             );
         }
-    }
-
-    if let Some(pager) = scene
-        .floats
-        .iter()
-        .find(|f| f.role == FloatRole::Pager && f.focused)
-    {
-        let r = pager.rect;
-        let accent = scene.default_fg;
-        window.paint_quad(fill(
-            rect_to_bounds(Rect::new(r.x, r.y, 2.0, r.height)),
-            rgb_to_hsla(accent, 0.85),
-        ));
-        if !frame.high_contrast
-            && let Some(cursor) = scene.cursor_rect
-        {
+        if fl.role == FloatRole::Pager && fl.focused {
+            let r = fl.rect;
+            let accent = scene.default_fg;
             window.paint_quad(fill(
-                rect_to_bounds(Rect::new(r.x, cursor.y, r.width, cursor.height)),
-                rgb_to_hsla(accent, 0.08),
+                rect_to_bounds(Rect::new(r.x, r.y, 2.0, r.height)),
+                rgb_to_hsla(accent, 0.85),
             ));
+            if !frame.high_contrast
+                && let Some(cursor) = scene.cursor_rect
+            {
+                window.paint_quad(fill(
+                    rect_to_bounds(Rect::new(r.x, cursor.y, r.width, cursor.height)),
+                    rgb_to_hsla(accent, 0.08),
+                ));
+            }
         }
     }
 
@@ -1732,6 +1728,7 @@ fn paint_completion(
             fade(rgb_to_hsla(pum_surf.background, 1.0)),
         ));
         let item_font = make_font(font_family, false, false);
+        let padding = (pum_surf.rect.height - pum_surf.row_height_px).min(8.0) * 0.5;
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -1742,7 +1739,7 @@ fn paint_completion(
                 clippy::cast_precision_loss,
                 reason = "popupmenu row count <= 10 fits cleanly in f32"
             )]
-            let row_y = pum_surf.rect.y + 4.0 + (row_idx as f32) * pum_surf.row_height_px;
+            let row_y = pum_surf.rect.y + padding + (row_idx as f32) * pum_surf.row_height_px;
             if is_selected {
                 window.paint_quad(fill(
                     Bounds {

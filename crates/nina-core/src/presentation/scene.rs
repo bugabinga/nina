@@ -1077,9 +1077,8 @@ impl PresentationScene {
                 let r = &mut surface.rect;
                 match surface.role {
                     FloatRole::Pager => {
-                        let shift = (r.width * 0.24).min(96.0) * surface.entrance;
-                        r.x += shift;
-                        r.width -= shift;
+                        // Travel inside the gutter, never resize the accessible grid.
+                        r.x -= (r.x - editor_x).clamp(0.0, 12.0) * surface.entrance;
                     }
                     FloatRole::Message => r.y -= r.y * surface.entrance,
                     FloatRole::Dialog => {
@@ -1096,11 +1095,11 @@ impl PresentationScene {
                     }
                     FloatRole::PluginFloat => {
                         if let Some((x, y)) = surface.anchor_stem {
-                            let shrink = 0.14 * surface.entrance;
-                            r.x += (x - r.x) * shrink;
-                            r.y += (y - r.y) * shrink;
-                            r.width *= 1.0 - shrink;
-                            r.height *= 1.0 - shrink;
+                            let travel = 0.14 * surface.entrance;
+                            r.x += (x.min(params.viewport_width_px - r.width).max(editor_x) - r.x)
+                                * travel;
+                            r.y += (y.min(params.viewport_height_px - r.height).max(0.0) - r.y)
+                                * travel;
                         }
                     }
                     FloatRole::Command if cmdheight == 0 => {
@@ -1117,10 +1116,13 @@ impl PresentationScene {
                             );
                             if editor_rect.contains(cell.x, cell.y) {
                                 let t = surface.entrance;
-                                r.x += (cell.x - r.x) * t;
-                                r.y += (cell.y - r.y) * t;
-                                r.width += (cell.width.min(r.width) - r.width) * t;
-                                r.height += (cell.height.min(r.height) - r.height) * t;
+                                r.x +=
+                                    (cell.x.min(params.viewport_width_px - r.width).max(editor_x)
+                                        - r.x)
+                                        * t;
+                                r.y += (cell.y.min(params.viewport_height_px - r.height).max(0.0)
+                                    - r.y)
+                                    * t;
                                 active_cmd_rect = Some(*r);
                             }
                         }
@@ -1490,9 +1492,12 @@ fn layout_popupmenu(
     let above = anchor.y.clamp(0.0, editor_rect.height);
     let below = (anchor.y + anchor.height).clamp(0.0, editor_rect.height);
     let available = above.max(editor_rect.height - below);
-    // Never taller than the viewport: a window shorter than ten rows plus padding still shows
-    // the selected entry, because the row count shrinks and scrolling takes over.
-    let rows_fit = usize::try_from(px_to_index((available - 8.0).max(row_height), row_height))
+    // Sacrifice padding before text. If even one row cannot fit, keep the prompt.
+    if available < row_height {
+        return None;
+    }
+    let padding = (available - row_height).min(8.0);
+    let rows_fit = usize::try_from(px_to_index(available - padding, row_height))
         .unwrap_or(1)
         .max(1);
     let visible_rows = pum.items.len().min(MAX_PUM_ROWS).min(rows_fit);
@@ -1513,8 +1518,8 @@ fn layout_popupmenu(
     let raw_w = col_px(u32::try_from(max_item_chars).unwrap_or(80), cell_width) + 28.0;
     memory.pum_widest_px = memory.pum_widest_px.max(raw_w);
     let pw = memory.pum_widest_px.min(editor_rect.width);
-    let ph = (row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + 8.0)
-        .min(editor_rect.height);
+    let ph =
+        (row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + padding).min(available);
 
     let joined_to_command = command.is_some();
     let ax = cell.x.clamp(
@@ -2188,7 +2193,7 @@ mod tests {
         assert!(pum0.info_rect.is_none());
 
         // A compositor may offer less than one padded command row during resize.
-        for height in [1.0, 20.0, 34.0, 110.0, 240.0] {
+        for height in [1.0, 20.0, 34.0, 60.0, 75.0, 90.0, 110.0, 240.0] {
             let scene = PresentationScene::build(
                 core.presented_frame(),
                 &mut memory,
@@ -2196,7 +2201,9 @@ mod tests {
             );
             let cmd = scene.command_area.active_rect.unwrap();
             assert!(cmd.y >= 0.0 && cmd.y + cmd.height <= height);
-            if height >= 110.0 {
+            if cmd.y.max(height - cmd.y - cmd.height) < scene.metrics.line_height {
+                assert!(scene.popupmenu.is_none());
+            } else {
                 let menu = scene.popupmenu.unwrap();
                 assert!(menu.rect.y >= 0.0 && menu.rect.y + menu.rect.height <= height);
                 assert!(
@@ -2994,7 +3001,9 @@ mod tests {
         );
         core.step(CoreInput::FrameTick { delta_ms: 200 });
         let last = build(&core);
-        assert!(first.floats[0].rect.width < last.floats[0].rect.width);
+        assert_eq!(first.floats[0].rect.width, last.floats[0].rect.width);
+        assert_eq!(first.floats[0].rect.height, last.floats[0].rect.height);
+        assert!(first.floats[0].rect.x < last.floats[0].rect.x);
         assert_eq!(last.floats[0].rect.x, x + 8.0 * m.cell_width);
         assert_eq!(last.floats[0].rect.y, 6.0 * m.line_height);
 
@@ -3088,8 +3097,9 @@ mod tests {
         assert_eq!(build(&core).floats[0].rect, mid.floats[0].rect);
         core.step(CoreInput::FrameTick { delta_ms: 200 });
         let last = build(&core);
-        assert!(first.floats[0].rect.x > mid.floats[0].rect.x);
-        assert!(mid.floats[0].rect.x > last.floats[0].rect.x);
+        assert_eq!(first.floats[0].rect.width, last.floats[0].rect.width);
+        assert!(first.floats[0].rect.x < mid.floats[0].rect.x);
+        assert!(mid.floats[0].rect.x < last.floats[0].rect.x);
         assert!(!core.motion_active());
     }
 
