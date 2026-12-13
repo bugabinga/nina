@@ -20,7 +20,7 @@ use nina_core::presentation::scene::{
     CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit, SceneParams,
     Tuning,
 };
-use nina_core::presentation::sidebar::{DisambiguatedLabel, RowPalette, SidebarTarget};
+use nina_core::presentation::sidebar::{DisambiguatedLabel, Rgb, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
 use nina_core::protocol::{CursorShape, OptionValue};
 use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
@@ -58,7 +58,7 @@ pub struct NinaWorkspaceView {
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
-    _focus_subscriptions: [Subscription; 2],
+    _activation_subscription: Subscription,
     last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
     resolved_font: EffectiveFont,
@@ -165,30 +165,27 @@ impl NinaWorkspaceView {
             view.update(cx, NinaWorkspaceView::handle_window_close)
                 .unwrap_or(true)
         });
-        let focus_subscriptions = [
-            cx.on_focus_out(&focus_handle, window, |view, _, _, cx| {
+        // Take focus transitions from the platform, not the next paint: the main window
+        // may paint its focus-out after an external window has already painted focus-in.
+        let activation_subscription = cx.observe_window_activation(window, |view, window, cx| {
+            let focused = window.is_window_active();
+            if !focused {
                 view.end_pointer_gesture(cx);
                 view.wheel = WheelAccumulator::default();
-                view.session
-                    .send_user_action(UserAction::FocusChanged { focused: false });
-                cx.notify();
-            }),
-            cx.on_focus_in(&focus_handle, window, |view, window, _| {
-                if window.is_window_active()
-                    && view
-                        .session
-                        .presented_frame()
-                        .active_external_window()
-                        .is_some()
-                {
-                    view.session.send_user_action(UserAction::FocusMainWindow {
-                        previous: view.last_tile,
-                    });
-                }
-                view.session
-                    .send_user_action(UserAction::FocusChanged { focused: true });
-            }),
-        ];
+            } else if view
+                .session
+                .presented_frame()
+                .active_external_window()
+                .is_some()
+            {
+                view.session.send_user_action(UserAction::FocusMainWindow {
+                    previous: view.last_tile,
+                });
+            }
+            view.session
+                .send_user_action(UserAction::FocusChanged { focused });
+            cx.notify();
+        });
         let initial_size = (session.config().columns.value, session.config().lines.value);
         tracing::info!(
             columns = initial_size.0,
@@ -249,7 +246,7 @@ impl NinaWorkspaceView {
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
-            _focus_subscriptions: focus_subscriptions,
+            _activation_subscription: activation_subscription,
             last_tile: None,
             font_candidates: Vec::new(),
             resolved_font: EffectiveFont::default_with_scale(1.0),
@@ -1413,6 +1410,26 @@ fn paint_scene(
         size_px: font_size_px,
         face: scene.grid_face,
     };
+    let preedit = frame
+        .ime
+        .preedit
+        .as_deref()
+        .zip(frame.cursor)
+        .zip(scene.cursor_rect);
+    let mut preedit_painted = false;
+    let mut paint_preedit = |window: &mut Window, cx: &mut App, grid, clip, bg| {
+        if let Some(((text, _), cur)) = preedit.filter(|((_, cursor), _)| cursor.grid == grid) {
+            preedit_painted = paint_ime_preedit(
+                window,
+                cx,
+                text,
+                cur,
+                clip,
+                grid_font,
+                (scene.default_fg, bg),
+            );
+        }
+    };
     // 1. Editor background.
     window.paint_quad(fill(
         rect_to_bounds(scene.viewport),
@@ -1438,6 +1455,8 @@ fn paint_scene(
             &frame.hl_attrs,
         );
     }
+
+    paint_preedit(window, cx, 1, scene.editor_rect, scene.default_bg);
 
     // 3. Tiled editor windows.
     for win in &scene.windows {
@@ -1525,6 +1544,7 @@ fn paint_scene(
                     }
                 }
             }
+            paint_preedit(window, cx, win.grid, win.rect, canvas);
         }
     }
 
@@ -1636,6 +1656,13 @@ fn paint_scene(
                 ));
             }
         }
+        paint_preedit(
+            window,
+            cx,
+            fl.grid,
+            fl.content_rect(scene.command_area.cmdheight, scene.metrics),
+            fl.background,
+        );
     }
 
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
@@ -1654,8 +1681,8 @@ fn paint_scene(
         type_scale.size_px(font_size_px, ChromeRole::Popupmenu),
     );
 
-    // 6. Active cursor (hidden while busy).
-    if let Some(cur) = scene.cursor_rect {
+    // 6. Active cursor (hidden while busy or replaced by marked text).
+    if let Some(cur) = scene.cursor_rect.filter(|_| !preedit_painted) {
         window.paint_quad(fill(
             cursor_bounds(cur, scene.cursor_shape),
             rgb_to_hsla(scene.default_fg, 0.85),
@@ -1681,7 +1708,7 @@ fn paint_scene(
         let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
         window.paint_quad(fill(
             rect_to_bounds(banner),
-            rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
+            rgb_to_hsla(Rgb(0x008b_2635), 0.95),
         ));
         let _ = paint_text_line(
             window,
@@ -1739,6 +1766,71 @@ fn cursor_bounds(cur: Rect, shape: CursorShape) -> Bounds<Pixels> {
         },
         CursorShape::Block => rect_to_bounds(cur),
     }
+}
+
+/// Overlay one marked line without moving protocol cells or covering adjacent surfaces.
+/// Returns whether it replaced the ordinary cursor.
+fn paint_ime_preedit(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    cursor: Rect,
+    surface: Rect,
+    font: GridFont<'_>,
+    (fg, bg): (Rgb, Rgb),
+) -> bool {
+    // Marked text is a one-row overlay; the committed text still goes to Nvim unchanged.
+    let text = text.split(['\r', '\n']).next().unwrap_or_default();
+    let row = rect_to_bounds(Rect::new(
+        cursor.x,
+        cursor.y,
+        surface.x + surface.width - cursor.x,
+        cursor.height,
+    ));
+    let surface = rect_to_bounds(surface);
+    if text.is_empty() || row.size.width <= px(0.0) || !row.intersects(&surface) {
+        return false;
+    }
+    let fg = rgb_to_hsla(fg, 1.0);
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: make_font(font.family, font.face.bold, font.face.italic),
+        color: fg,
+        background_color: None,
+        underline: Some(gpui::UnderlineStyle {
+            color: Some(fg),
+            thickness: px(1.0),
+            wavy: false,
+        }),
+        strikethrough: None,
+    };
+    let line =
+        window
+            .text_system()
+            .shape_line(text.to_owned().into(), px(font.size_px), &[run], None);
+    window.with_content_mask(
+        Some(gpui::ContentMask {
+            bounds: row.intersect(&surface),
+        }),
+        |window| {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: row.origin,
+                    size: size(line.width(), row.size.height),
+                },
+                rgb_to_hsla(bg, 1.0),
+            ));
+            let _ = line.paint(
+                row.origin,
+                row.size.height,
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        },
+    );
+    true
 }
 
 fn paint_completion(
@@ -2205,7 +2297,7 @@ fn paint_tab_snapshot(window: &mut Window, snap: &TabSnapshot, rect: Rect) {
                     origin: point(px(sx), px(sy)),
                     size: size(px(sw.max(1.0)), px((ch * 0.5).max(1.0))),
                 },
-                rgb_to_hsla(nina_core::presentation::sidebar::Rgb(span.fg_rgb), 0.55),
+                rgb_to_hsla(Rgb(span.fg_rgb), 0.55),
             ));
         }
     }

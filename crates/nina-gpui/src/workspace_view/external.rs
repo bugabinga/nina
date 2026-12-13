@@ -91,27 +91,20 @@ impl NinaWorkspaceView {
                         })
                         .detach();
                         let focus = cx.focus_handle();
-                        cx.on_focus_in(&focus, window, move |this, window, cx| {
-                            if window.is_window_active() {
-                                let _ = this.owner.update(cx, |view, cx| {
-                                    view.session.send_user_action(UserAction::FocusChanged {
-                                        focused: true,
-                                    });
+                        cx.observe_window_activation(window, move |this, window, cx| {
+                            let focused = window.is_window_active();
+                            let _ = this.owner.update(cx, |view, cx| {
+                                view.session
+                                    .send_user_action(UserAction::FocusChanged { focused });
+                                if focused {
                                     view.session.send_user_action(
                                         UserAction::FocusExternalWindow { grid, win },
                                     );
                                     view.session.poll();
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .detach();
-                        cx.on_focus_out(&focus, window, |this, _, _, cx| {
-                            let _ = this.owner.update(cx, |view, cx| {
-                                view.end_pointer_gesture(cx);
-                                view.wheel = WheelAccumulator::default();
-                                view.session
-                                    .send_user_action(UserAction::FocusChanged { focused: false });
+                                } else {
+                                    view.end_pointer_gesture(cx);
+                                    view.wheel = WheelAccumulator::default();
+                                }
                                 cx.notify();
                             });
                         })
@@ -383,6 +376,11 @@ impl Render for External {
                             bounds.size.width.into(),
                             bounds.size.height.into(),
                         );
+                        let grid_font = super::GridFont {
+                            family: &family,
+                            size_px: font_size,
+                            face,
+                        };
                         paint_grid(
                             window,
                             &mut cache.borrow_mut(),
@@ -391,11 +389,7 @@ impl Render for External {
                             (0, 0),
                             None,
                             metrics,
-                            super::GridFont {
-                                family: &family,
-                                size_px: font_size,
-                                face,
-                            },
+                            grid_font,
                             fg,
                             bg,
                             word.map_or(
@@ -404,6 +398,34 @@ impl Render for External {
                             ),
                             &frame.hl_attrs,
                         );
+                        let cursor = frame.cursor.filter(|c| c.grid == grid).map(|c| {
+                            Rect::new(
+                                rect.x + extent(c.col, metrics.cell_width),
+                                rect.y + extent(c.row, metrics.line_height),
+                                metrics.cell_width,
+                                metrics.line_height,
+                            )
+                        });
+                        let preedit_painted = !frame.busy
+                            && cursor.zip(frame.ime.preedit.as_deref()).is_some_and(
+                                |(cur, text)| {
+                                    let content = Rect::new(
+                                        rect.x,
+                                        rect.y,
+                                        rect.width.min(extent(cells.width, metrics.cell_width)),
+                                        rect.height.min(extent(cells.height, metrics.line_height)),
+                                    );
+                                    super::paint_ime_preedit(
+                                        window,
+                                        cx,
+                                        text,
+                                        cur,
+                                        content,
+                                        grid_font,
+                                        (fg, bg),
+                                    )
+                                },
+                            );
                         if elevation && let Some(layout) = &menu {
                             super::paint_shadow(
                                 window,
@@ -420,14 +442,8 @@ impl Render for External {
                             &family,
                             menu_font,
                         );
-                        if let Some(cursor) = frame.cursor.filter(|c| c.grid == grid) {
-                            let cur = Rect::new(
-                                rect.x + extent(cursor.col, metrics.cell_width),
-                                rect.y + extent(cursor.row, metrics.line_height),
-                                metrics.cell_width,
-                                metrics.line_height,
-                            );
-                            if !frame.busy {
+                        if let Some(cur) = cursor {
+                            if !frame.busy && !preedit_painted {
                                 window.paint_quad(fill(
                                     cursor_bounds(cur, shape),
                                     rgb_to_hsla(fg, 0.85),
