@@ -683,34 +683,48 @@ impl NinaWorkspaceView {
                     .send_user_action(UserAction::SelectBuffer { buffer });
             }
             SceneHit::EditorCell(target) => {
-                if self.pointer_gesture.is_some() {
-                    return;
-                }
-                if !frame.mouse_enabled || !self.session.presented_frame().mouse_enabled {
-                    if event.button == MouseButton::Left
-                        && self
-                            .session
-                            .presented_frame()
-                            .sidebar_focus
-                            .focused
-                            .is_some()
-                    {
-                        self.session
-                            .send_user_action(UserAction::SidebarFocusToggle);
-                        self.after_sidebar_action(cx);
-                    }
-                    return;
-                }
-                let Some(button) = mouse_button_name(event.button) else {
-                    return;
-                };
-                self.send_pointer_event(button, "press", event.modifiers, &target);
-                self.pointer_gesture = Some(PointerGesture {
-                    button,
-                    last: target,
-                });
+                return self.press_cell(event, target, cx);
             }
         }
+        self.session.poll();
+        cx.notify();
+    }
+
+    fn press_cell(
+        &mut self,
+        event: &MouseDownEvent,
+        target: HitTarget,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(frame) = self.session.core().painted_frame() else {
+            return;
+        };
+        if self.pointer_gesture.is_some() {
+            return;
+        }
+        if !frame.mouse_enabled || !self.session.presented_frame().mouse_enabled {
+            if event.button == MouseButton::Left
+                && self
+                    .session
+                    .presented_frame()
+                    .sidebar_focus
+                    .focused
+                    .is_some()
+            {
+                self.session
+                    .send_user_action(UserAction::SidebarFocusToggle);
+                self.after_sidebar_action(cx);
+            }
+            return;
+        }
+        let Some(button) = mouse_button_name(event.button) else {
+            return;
+        };
+        self.send_pointer_event(button, "press", event.modifiers, &target);
+        self.pointer_gesture = Some(PointerGesture {
+            button,
+            last: target,
+        });
         self.session.poll();
         cx.notify();
     }
@@ -733,15 +747,23 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let hit = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
+        self.release_cell(event, hit, cx);
+    }
+
+    fn release_cell(
+        &mut self,
+        event: &MouseUpEvent,
+        hit: Option<HitTarget>,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.pointer_gesture.as_ref().map(|g| g.button) != mouse_button_name(event.button) {
             return;
         }
         let Some(gesture) = self.pointer_gesture.take() else {
             return;
         };
-        let target = self
-            .editor_cell_at(f32::from(event.position.x), f32::from(event.position.y))
-            .unwrap_or(gesture.last);
+        let target = hit.unwrap_or(gesture.last);
         self.send_pointer_event(gesture.button, "release", event.modifiers, &target);
         self.session.poll();
         cx.notify();
@@ -755,13 +777,19 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(pressed) = event.pressed_button else {
-            return;
-        };
-        let Some(pressed_name) = mouse_button_name(pressed) else {
-            return;
-        };
         let target = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
+        self.drag_cell(event, target, cx);
+    }
+
+    fn drag_cell(
+        &mut self,
+        event: &MouseMoveEvent,
+        target: Option<HitTarget>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(pressed_name) = event.pressed_button.and_then(mouse_button_name) else {
+            return;
+        };
         let Some(gesture) = self.pointer_gesture.as_mut() else {
             return;
         };
@@ -838,33 +866,10 @@ impl NinaWorkspaceView {
                     tracing::trace!(x, y, "wheel event outside the editor grid; ignored");
                     return;
                 };
-                if !frame.mouse_enabled || !self.session.presented_frame().mouse_enabled {
-                    return;
+                ScrollOutcome::Editor {
+                    target,
+                    metrics: scene.metrics,
                 }
-                let (dx, dy) = match event.delta {
-                    ScrollDelta::Pixels(p) => (
-                        -f32::from(p.x) / scene.metrics.cell_width,
-                        -f32::from(p.y) / scene.metrics.line_height,
-                    ),
-                    ScrollDelta::Lines(l) => (-l.x, -l.y),
-                };
-                let owner = (target.grid, target.win);
-                if self.wheel.owner != Some(owner) {
-                    self.wheel = WheelAccumulator {
-                        owner: Some(owner),
-                        ..WheelAccumulator::default()
-                    };
-                }
-                let actions = self.wheel.push(dx, dy);
-                if dy.is_finite()
-                    && dy != 0.0
-                    && let Some(win) = target.win
-                {
-                    self.session
-                        .wheel_offset(target.grid, win, self.wheel.vertical_rest);
-                    cx.notify();
-                }
-                ScrollOutcome::Editor { target, actions }
             }
         };
         match outcome {
@@ -873,24 +878,64 @@ impl NinaWorkspaceView {
                 tracing::trace!(sidebar_scroll_px = next_scroll, "scrolled sidebar");
                 cx.notify();
             }
-            ScrollOutcome::Editor { target, actions } => {
-                if actions.is_empty() {
-                    return;
-                }
-                tracing::trace!(
-                    grid = target.grid,
-                    row = target.row,
-                    col = target.col,
-                    clicks = actions.len(),
-                    "forwarding wheel input"
-                );
-                for action in actions {
-                    self.send_pointer_event("wheel", action, event.modifiers, &target);
-                }
-                self.session.poll();
-                cx.notify();
+            ScrollOutcome::Editor { target, metrics } => {
+                self.scroll_cell(event, &target, metrics, cx);
             }
         }
+    }
+
+    fn scroll_cell(
+        &mut self,
+        event: &ScrollEvent,
+        target: &HitTarget,
+        metrics: CellMetrics,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(frame) = self.session.core().painted_frame() else {
+            return;
+        };
+        if !frame.mouse_enabled || !self.session.presented_frame().mouse_enabled {
+            return;
+        }
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(p) => (
+                -f32::from(p.x) / metrics.cell_width,
+                -f32::from(p.y) / metrics.line_height,
+            ),
+            ScrollDelta::Lines(l) => (-l.x, -l.y),
+        };
+        let owner = (target.grid, target.win);
+        if self.wheel.owner != Some(owner) {
+            self.wheel = WheelAccumulator {
+                owner: Some(owner),
+                ..WheelAccumulator::default()
+            };
+        }
+        let actions = self.wheel.push(dx, dy);
+        if !frame.external_windows.contains_key(&target.grid)
+            && dy.is_finite()
+            && dy != 0.0
+            && let Some(win) = target.win
+        {
+            self.session
+                .wheel_offset(target.grid, win, self.wheel.vertical_rest);
+            cx.notify();
+        }
+        if actions.is_empty() {
+            return;
+        }
+        tracing::trace!(
+            grid = target.grid,
+            row = target.row,
+            col = target.col,
+            clicks = actions.len(),
+            "forwarding wheel input"
+        );
+        for action in actions {
+            self.send_pointer_event("wheel", action, event.modifiers, target);
+        }
+        self.session.poll();
+        cx.notify();
     }
 
     /// Scene parameters for the live viewport: what the host last reported and the frame's
@@ -2236,7 +2281,7 @@ enum ScrollOutcome {
     /// Wheel actions to forward to the editor cell under the pointer.
     Editor {
         target: HitTarget,
-        actions: Vec<&'static str>,
+        metrics: CellMetrics,
     },
 }
 
@@ -2584,9 +2629,35 @@ mod tests {
                     .wait_until(timeout, |s| s.presented_frame().active_external_window()
                         == Some(win))
             );
-            view.session
-                .send_user_action(UserAction::KeyInput { keys: "i".into() });
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: ":set mouse=a<CR>:lua vim.api.nvim_win_set_width(0,55)<CR>".into(),
+            });
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame().grids[&grid].width == 55 && s.presented_frame().mouse_enabled
+            }));
             cx.notify();
+        });
+        child.run_until_parked();
+        let metrics = cx.update(|_, cx| view.read(cx).scene.borrow().as_ref().unwrap().metrics);
+        let width = child.update(|window, _| window.bounds().size.width);
+        assert!(f32::from(width) >= 55.0 * metrics.cell_width);
+        let pos = point(
+            px(3.5 * metrics.cell_width),
+            px(30.0 + 1.5 * metrics.line_height),
+        );
+        child.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::default());
+        view.update(cx, |view, _| {
+            let hit = &view.pointer_gesture.as_ref().unwrap().last;
+            assert_eq!(
+                (hit.grid, hit.win, hit.row, hit.col),
+                (grid, Some(win), 1, 3)
+            );
+        });
+        child.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::default());
+        view.update(cx, |view, _| {
+            assert!(view.pointer_gesture.is_none());
+            view.session
+                .send_user_action(UserAction::KeyInput { keys: "ggi".into() });
         });
         child.run_until_parked();
         let mut handler = NinaInputHandler {

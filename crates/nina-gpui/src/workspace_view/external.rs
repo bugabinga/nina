@@ -1,7 +1,11 @@
 //! Nvim owns the window lifetime. A platform close is a non-forced request, not permission
 //! to destroy the view: keep it visible until Nvim publishes a hide/close or the owner goes away.
 
-use gpui::{AppContext as _, WindowBounds, WindowOptions, accesskit};
+use super::{HitTarget, WheelAccumulator};
+use gpui::{
+    AppContext as _, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
+    Size, WindowBounds, WindowOptions, accesskit,
+};
 
 use super::{
     App, Bounds, CellMetrics, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
@@ -17,10 +21,19 @@ struct External {
     grid: u64,
     win: i64,
     focus: FocusHandle,
+    metrics: CellMetrics,
+    requested: Size<Pixels>,
 }
 
 fn extent(cells: u32, length: f32) -> f32 {
     f32::from(u16::try_from(cells).unwrap_or(u16::MAX)) * length
+}
+
+fn grid_size(width: u32, height: u32, metrics: CellMetrics) -> Size<Pixels> {
+    size(
+        px(extent(width, metrics.cell_width).ceil().max(200.0)),
+        px(HEADER + extent(height, metrics.line_height).ceil()),
+    )
 }
 
 impl NinaWorkspaceView {
@@ -39,14 +52,8 @@ impl NinaWorkspaceView {
             if !self.external.insert((grid, win)) {
                 continue;
             }
-            let bounds = Bounds::centered(
-                None,
-                size(
-                    px(extent(cells.width, metrics.cell_width).max(200.0)),
-                    px(HEADER + extent(cells.height, metrics.line_height)),
-                ),
-                cx,
-            );
+            let requested = grid_size(cells.width, cells.height, metrics);
+            let bounds = Bounds::centered(None, requested, cx);
             let workspace = cx.entity();
             let opening = cx.open_window(
                 WindowOptions {
@@ -101,6 +108,8 @@ impl NinaWorkspaceView {
                         .detach();
                         cx.on_focus_out(&focus, window, |this, _, _, cx| {
                             let _ = this.owner.update(cx, |view, cx| {
+                                view.end_pointer_gesture(cx);
+                                view.wheel = WheelAccumulator::default();
                                 view.session
                                     .send_user_action(UserAction::FocusChanged { focused: false });
                                 cx.notify();
@@ -113,6 +122,8 @@ impl NinaWorkspaceView {
                             grid,
                             win,
                             focus,
+                            metrics,
+                            requested,
                         }
                     })
                 },
@@ -129,6 +140,62 @@ impl NinaWorkspaceView {
 }
 
 impl External {
+    fn hit(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<HitTarget> {
+        let frame = view.session.core().painted_frame()?;
+        let (x, y) = (f32::from(pos.x), f32::from(pos.y) - HEADER);
+        if frame.external_windows.get(&self.grid) != Some(&self.win)
+            || view
+                .session
+                .presented_frame()
+                .external_windows
+                .get(&self.grid)
+                != Some(&self.win)
+            || !(x >= 0.0 && y >= 0.0)
+        {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "nonnegative positions; grid_cell_target rejects cells beyond the grid"
+        )]
+        let (row, col) = (
+            (y / self.metrics.line_height) as u32,
+            (x / self.metrics.cell_width) as u32,
+        );
+        frame.grid_cell_target(self.grid, row, col)
+    }
+
+    fn down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        let _ = self.owner.update(cx, |view, cx| {
+            if let Some(hit) = self.hit(view, e.position) {
+                view.press_cell(e, hit, cx);
+            }
+        });
+    }
+
+    fn up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        let _ = self.owner.update(cx, |view, cx| {
+            view.release_cell(e, self.hit(view, e.position), cx);
+        });
+    }
+
+    fn drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        if e.pressed_button.is_some() {
+            let _ = self.owner.update(cx, |view, cx| {
+                view.drag_cell(e, self.hit(view, e.position), cx);
+            });
+        }
+    }
+
+    fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        let _ = self.owner.update(cx, |view, cx| {
+            if let Some(hit) = self.hit(view, e.position) {
+                view.scroll_cell(e, &hit, self.metrics, cx);
+            }
+        });
+    }
+
     fn close(owner: &WeakEntity<NinaWorkspaceView>, grid: u64, win: i64, cx: &mut App) -> bool {
         owner
             .update(cx, |view, cx| {
@@ -163,6 +230,14 @@ impl Render for External {
             return div().into_any_element();
         };
         let metrics = scene.metrics;
+        self.metrics = metrics;
+        if let Some(cells) = frame.grids.get(&grid) {
+            let requested = grid_size(cells.width, cells.height, metrics);
+            if requested != self.requested {
+                self.requested = requested;
+                window.resize(requested);
+            }
+        }
         let (fg, bg) = (scene.default_fg, scene.default_bg);
         let family = view.font_family.clone();
         let font_size = view.font_size_px;
@@ -194,6 +269,17 @@ impl Render for External {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(Self::drag))
+            .on_scroll(cx.listener(Self::scroll))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::down))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::up))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::down))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::up))
             .bg(rgb_to_hsla(bg, 1.0))
             .text_color(rgb_to_hsla(fg, 1.0))
             .on_key_down(move |event, window, cx| {
