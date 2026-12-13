@@ -344,18 +344,21 @@ fn scroll_offset_frac_px(
     pos - top_px
 }
 
+pub(super) fn ui2_candidate(frame: &PresentedFrame, placement: &GridPlacement) -> bool {
+    matches!(placement.zindex, 197..=200)
+        && frame
+            .options
+            .get("ext_messages")
+            .and_then(OptionValue::as_bool)
+            == Some(true)
+}
+
 fn classify_float_with_handles(
     role_handles: &mut BTreeMap<u32, i64>,
     frame: &PresentedFrame,
     placement: &GridPlacement,
 ) -> FloatRole {
-    let ui2_active = frame
-        .options
-        .get("ext_messages")
-        .and_then(OptionValue::as_bool)
-        == Some(true);
-
-    if ui2_active && matches!(placement.zindex, 197..=200) {
+    if ui2_candidate(frame, placement) {
         if let Some(&known_win) = role_handles.get(&placement.zindex) {
             if known_win != placement.win {
                 return FloatRole::UnknownFloat;
@@ -1023,25 +1026,13 @@ impl PresentationScene {
                         (r, false, panel_bg, None, None)
                     }
                     FloatRole::PluginFloat | FloatRole::UnknownFloat => {
-                        let w = col_px(p.width, params.metrics.cell_width).min(editor_width);
-                        let h = row_px(p.height, params.metrics.line_height)
-                            .min(params.viewport_height_px);
-                        let x = (editor_x + col_px(p.screen_col, params.metrics.cell_width))
-                            .clamp(editor_x, (params.viewport_width_px - w).max(editor_x));
-                        let y = row_px(p.screen_row, params.metrics.line_height)
-                            .clamp(0.0, (params.viewport_height_px - h).max(0.0));
+                        let bounds = plugin_bounds(p, editor_rect, params.metrics);
                         let stem = if role == FloatRole::PluginFloat {
                             anchor_stem_point(p, &out.windows, editor_rect, params.metrics)
                         } else {
                             None
                         };
-                        (
-                            Rect::new(x, y, w, h),
-                            false,
-                            float_bg,
-                            Some(float_border),
-                            stem,
-                        )
+                        (bounds, false, float_bg, Some(float_border), stem)
                     }
                 };
 
@@ -1585,6 +1576,31 @@ fn layout_popupmenu(
         foreground: fg,
         selected_foreground,
     })
+}
+
+pub(crate) fn float_colors(frame: &PresentedFrame) -> (Rgb, Rgb) {
+    let (fg, bg, _) = frame.default_colors.unwrap_or((DEFAULT_FG, DEFAULT_BG, 0));
+    (
+        Rgb(fg),
+        group_bg(frame, "NormalFloat")
+            .or_else(|| group_bg(frame, "Pmenu"))
+            .unwrap_or_else(|| Rgb(fg).mix(Rgb(bg), 0.08)),
+    )
+}
+
+impl PresentationScene {
+    /// Clip reported plugin geometry to the editor without moving its cells into the sidebar.
+    pub fn plugin_rect(&self, placement: &GridPlacement) -> Rect {
+        plugin_bounds(placement, self.editor_rect, self.metrics)
+    }
+}
+
+fn plugin_bounds(p: &GridPlacement, editor: Rect, metrics: CellMetrics) -> Rect {
+    let width = col_px(p.width, metrics.cell_width).min(editor.width);
+    let height = row_px(p.height, metrics.line_height).min(editor.height);
+    let x = editor.x + col_px(p.screen_col, metrics.cell_width).min(editor.width - width);
+    let y = row_px(p.screen_row, metrics.line_height).min(editor.height - height);
+    Rect::new(x, y, width, height)
 }
 
 // The corner is protocol data; choosing the adjacent visible cell for a stem
@@ -2981,6 +2997,44 @@ mod tests {
         assert!(first.floats[0].rect.width < last.floats[0].rect.width);
         assert_eq!(last.floats[0].rect.x, x + 8.0 * m.cell_width);
         assert_eq!(last.floats[0].rect.y, 6.0 * m.line_height);
+
+        // Only content from a painted grid may linger, never an unseen update.
+        core.step(CoreInput::FramePainted);
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridLine {
+                    grid: 5,
+                    row: 0,
+                    col_start: 0,
+                    cells: vec![GridLineCell {
+                        text: "X".into(),
+                        hl_id: Some(0),
+                        repeat: 1,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::Flush,
+                RedrawEvent::WinClose { grid: 5 },
+                RedrawEvent::Flush,
+            ],
+        });
+        let closed = build(&core);
+        assert_eq!(
+            core.presented_frame().feedback.fading[0]
+                .cells
+                .cell(0, 0)
+                .unwrap()
+                .text,
+            " "
+        );
+        assert_eq!(closed.floats, []);
+        assert!(
+            matches!(closed.hit_test_px(core.presented_frame(),last.floats[0].rect.x+1.0,
+            last.floats[0].rect.y+1.0),Some(SceneHit::EditorCell(t)) if t.grid == 3)
+        );
+        assert!(core.motion_active());
+        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        assert!(!core.motion_active());
     }
 
     #[test]

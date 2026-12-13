@@ -1,6 +1,12 @@
 //! Transient feedback uses only published editor observations and recorded elapsed time.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::sidebar::Rgb;
+use crate::protocol::HlAttr;
+use crate::state::{Grid, GridPlacement};
 
 use super::scene::{BULK_REDRAW_CELL_THRESHOLD, MotionMode};
 use crate::state::{CursorPosition, PresentedFrame};
@@ -28,6 +34,27 @@ impl Pulse {
 /// Virtual time from publishing a new floating window to its settled bounds.
 pub(crate) const FLOAT_OPEN_MS: u16 = 160;
 
+/// Visual remnant of a dismissed plugin float. Never a source of input or accessible controls.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FadingFloat {
+    /// Last painted geometry in protocol cells.
+    pub placement: GridPlacement,
+    /// Only this grid survives dismissal, never a chain of complete frames.
+    pub cells: Arc<Grid>,
+    /// Original highlight definitions, unaffected by later theme changes.
+    pub attrs: Arc<BTreeMap<u64, HlAttr>>,
+    /// Fallback foreground and panel background at the last paint.
+    pub colors: (Rgb, Rgb),
+    age_ms: u16,
+}
+
+impl FadingFloat {
+    /// Remaining opacity on the virtual clock.
+    pub fn opacity(&self) -> f32 {
+        1.0 - f32::from(self.age_ms) / f32::from(FLOAT_OPEN_MS)
+    }
+}
+
 /// A bounded set of presentation-only transients. Never changes the input cursor.
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackClock {
@@ -46,6 +73,9 @@ pub struct FeedbackClock {
     /// Grid and elapsed milliseconds for each newly published floating window.
     #[serde(default)]
     pub opening: Vec<(u64, u16)>,
+    /// Retired cells that still need a paint, ordered back to front.
+    #[serde(default)]
+    pub fading: Vec<FadingFloat>,
 }
 
 impl FeedbackClock {
@@ -58,7 +88,11 @@ impl FeedbackClock {
         }
     }
 
-    pub(crate) fn publish(previous: &PresentedFrame, frame: &mut PresentedFrame) {
+    pub(crate) fn publish(
+        previous: &PresentedFrame,
+        painted: Option<&PresentedFrame>,
+        frame: &mut PresentedFrame,
+    ) {
         let clock = &mut frame.feedback;
         let mode = frame.tuning.motion_mode;
         let effects = frame.tuning.effects;
@@ -87,6 +121,41 @@ impl FeedbackClock {
             || frame.high_contrast
         {
             return;
+        }
+        let absent = |grid: &u64| {
+            !frame.placements.contains_key(grid) && !frame.external_windows.contains_key(grid)
+        };
+        clock.fading.extend(
+            previous
+                .feedback
+                .fading
+                .iter()
+                .filter(|f| absent(&f.placement.grid))
+                .cloned(),
+        );
+        if let Some(painted) = painted.filter(|p| !p.high_contrast) {
+            for p in painted.placements.values().filter(|p| p.floating) {
+                if p.anchor_grid.is_some()
+                    && !super::scene::ui2_candidate(painted, p)
+                    && absent(&p.grid)
+                    && previous
+                        .placements
+                        .get(&p.grid)
+                        .is_some_and(|last| last.win == p.win)
+                    && let Some(cells) = painted.grids.get(&p.grid)
+                {
+                    clock.fading.push(FadingFloat {
+                        placement: p.clone(),
+                        cells: Arc::clone(cells),
+                        attrs: Arc::clone(&painted.hl_attrs),
+                        colors: super::scene::float_colors(painted),
+                        age_ms: 0,
+                    });
+                }
+            }
+            clock
+                .fading
+                .sort_by_key(|f| (f.placement.zindex, f.placement.compindex));
         }
         if previous.flush_index != 0 {
             for p in frame.placements.values().filter(|p| p.floating) {
@@ -159,6 +228,10 @@ impl FeedbackClock {
 
     pub(crate) fn tick(&mut self, delta_ms: u64, busy: bool, insert: bool) {
         let delta = u16::try_from(delta_ms).unwrap_or(u16::MAX);
+        self.fading.retain_mut(|f| {
+            f.age_ms = f.age_ms.saturating_add(delta);
+            f.age_ms < FLOAT_OPEN_MS
+        });
         self.opening.retain_mut(|(_, age)| {
             *age = age.saturating_add(delta);
             *age < FLOAT_OPEN_MS

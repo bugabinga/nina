@@ -1493,6 +1493,31 @@ fn paint_scene(
         }
     }
 
+    // Retired grids are paint only, underneath all live floats.
+    if scene.feedback.decorative_motion && !scene.feedback.effects_shed && !frame.high_contrast {
+        for old in &frame.feedback.fading {
+            let rect = scene.plugin_rect(&old.placement);
+            let alpha = old.opacity();
+            let (ink, bg) = old.colors;
+            window.paint_quad(fill(rect_to_bounds(rect), rgb_to_hsla(bg, alpha)));
+            paint_grid(
+                window,
+                glyph_cache,
+                &old.cells,
+                rect,
+                (0, 0),
+                None,
+                scene.metrics,
+                font_family,
+                font_size_px,
+                ink,
+                bg,
+                alpha,
+                &old.attrs,
+            );
+        }
+    }
+
     // 4. Floating & ui2 surfaces.
     for fl in &scene.floats {
         if fl.dim_workspace {

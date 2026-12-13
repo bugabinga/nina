@@ -1550,6 +1550,7 @@ impl SessionCore {
             && motion.backlog < crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD;
         (f.busy && f.tuning.effects.busy_shimmer && decorative && self.lifecycle.accepts_input())
             || !motion.opening.is_empty()
+            || !motion.fading.is_empty()
             || motion.jump.is_some()
             || motion.bell.is_some()
             || !motion.cells.is_empty()
@@ -2291,7 +2292,7 @@ impl SessionCore {
                 self.external_paints.retain(|grid, old| {
                     old.external_windows.get(grid) == next_frame.external_windows.get(grid)
                 });
-                FeedbackClock::publish(&self.presented, &mut next_frame);
+                FeedbackClock::publish(&self.presented, self.painted.as_deref(), &mut next_frame);
                 let next_frame = Arc::new(next_frame);
                 tracing::trace!(
                     flush = next_flush,
