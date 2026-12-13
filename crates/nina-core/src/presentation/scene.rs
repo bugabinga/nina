@@ -454,7 +454,7 @@ impl FloatingSurface {
     /// Dialog, message and pager surfaces and the zero-`'cmdheight'` command surface are drawn
     /// with padding, so painting, cursor placement and [`PresentationScene::hit_test_px`] must
     /// all derive their cell geometry from this one rectangle; every other float fills `rect`.
-    /// The content is never smaller than one cell, even if the outer rect is degenerate.
+    /// Padding yields to the last visible cell before the viewport clips it.
     pub fn content_rect(&self, cmdheight: u32, metrics: CellMetrics) -> Rect {
         let (inset_x, inset_y) = match self.role {
             FloatRole::Dialog | FloatRole::Message | FloatRole::Pager => {
@@ -467,11 +467,13 @@ impl FloatingSurface {
                 return self.rect;
             }
         };
+        let inset_x = inset_x.min(((self.rect.width - metrics.cell_width) * 0.5).max(0.0));
+        let inset_y = inset_y.min(((self.rect.height - metrics.line_height) * 0.5).max(0.0));
         Rect::new(
             self.rect.x + inset_x,
             self.rect.y + inset_y,
-            (self.rect.width - 2.0 * inset_x).max(metrics.cell_width),
-            (self.rect.height - 2.0 * inset_y).max(metrics.line_height),
+            self.rect.width - 2.0 * inset_x,
+            self.rect.height - 2.0 * inset_y,
         )
     }
 }
@@ -1302,7 +1304,8 @@ fn layout_command_box(
         .min(max_w)
         .min(editor_rect.width);
     let h = (row_px(grid_rows, metrics.line_height) + 2.0 * COMMAND_CONTENT_INSET_Y_PX)
-        .min((editor_rect.height - 16.0).max(metrics.line_height));
+        .min((editor_rect.height - 16.0).max(metrics.line_height))
+        .min(editor_rect.height);
 
     let anchor_y = frame
         .last_editor_cursor
@@ -1316,7 +1319,9 @@ fn layout_command_box(
         .unwrap_or(editor_rect.height * 0.5);
 
     let x = editor_rect.x + ((editor_rect.width - w) * 0.5).max(0.0);
-    let y = (anchor_y - 7.0).clamp(8.0, (editor_rect.height - h - 8.0).max(0.0));
+    let free = editor_rect.height - h;
+    let margin = (free * 0.5).min(8.0);
+    let y = (anchor_y - COMMAND_CONTENT_INSET_Y_PX).clamp(margin, free - margin);
     let rect = Rect::new(x, y, w, h);
 
     let inner_cols = px_to_index(
@@ -1375,14 +1380,20 @@ fn layout_popupmenu(
         memory.pum_scale = popup_scale;
     }
 
+    let command = command_area.active_rect.filter(|_| {
+        pum.grid == -1
+            || command_area
+                .active_grid
+                .is_some_and(|grid| u64::try_from(pum.grid) == Ok(grid))
+    });
+    let available = command.map_or(editor_rect.height, |r| {
+        r.y.max(editor_rect.height - r.y - r.height)
+    });
     // Never taller than the viewport: a window shorter than ten rows plus padding still shows
     // the selected entry, because the row count shrinks and scrolling takes over.
-    let rows_fit = usize::try_from(px_to_index(
-        (editor_rect.height - 8.0).max(row_height),
-        row_height,
-    ))
-    .unwrap_or(1)
-    .max(1);
+    let rows_fit = usize::try_from(px_to_index((available - 8.0).max(row_height), row_height))
+        .unwrap_or(1)
+        .max(1);
     let visible_rows = pum.items.len().min(MAX_PUM_ROWS).min(rows_fit);
     let has_scrollbar = pum.items.len() > visible_rows;
     let selected = usize::try_from(pum.selected).unwrap_or(0);
@@ -1401,45 +1412,41 @@ fn layout_popupmenu(
     let raw_w = col_px(u32::try_from(max_item_chars).unwrap_or(80), cell_width) + 28.0;
     memory.pum_widest_px = memory.pum_widest_px.max(raw_w);
     let pw = memory.pum_widest_px.min(editor_rect.width);
-    let ph = row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + 8.0;
+    let ph = (row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + 8.0)
+        .min(editor_rect.height);
 
-    let is_cmd_pum = pum.grid == -1
-        || (command_area.active_grid.is_some()
-            && u64::try_from(pum.grid).ok() == command_area.active_grid);
-
-    let (ax, ay, flipped_above, joined_to_command) =
-        if is_cmd_pum && let Some(cmd_rect) = command_area.active_rect {
-            let col_offset = u32::try_from(pum.col).unwrap_or(0);
-            let desired_x = (cmd_rect.x + col_px(col_offset, metrics.cell_width)).clamp(
-                editor_rect.x,
-                (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
-            );
-            let below_y = cmd_rect.y + cmd_rect.height;
-            if below_y + ph <= editor_rect.height {
-                (desired_x, below_y, false, true)
-            } else {
-                let above_y = (cmd_rect.y - ph).max(0.0);
-                (desired_x, above_y, true, true)
-            }
+    let (ax, ay, flipped_above, joined_to_command) = if let Some(cmd_rect) = command {
+        let col_offset = u32::try_from(pum.col).unwrap_or(0);
+        let desired_x = (cmd_rect.x + col_px(col_offset, metrics.cell_width)).clamp(
+            editor_rect.x,
+            (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
+        );
+        let below_y = cmd_rect.y + cmd_rect.height;
+        if below_y + ph <= editor_rect.height {
+            (desired_x, below_y, false, true)
         } else {
-            let (base_row, base_col) = u64::try_from(pum.grid)
-                .ok()
-                .and_then(|g| frame.placements.get(&g))
-                .map_or((0u32, 0u32), |p| (p.screen_row, p.screen_col));
-            let row = base_row.saturating_add(u32::try_from(pum.row).unwrap_or(0));
-            let col = base_col.saturating_add(u32::try_from(pum.col).unwrap_or(0));
-            let desired_x = (editor_rect.x + col_px(col, metrics.cell_width)).clamp(
-                editor_rect.x,
-                (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
-            );
-            let below_y = row_px(row.saturating_add(1), metrics.line_height);
-            if below_y + ph <= editor_rect.height {
-                (desired_x, below_y, false, false)
-            } else {
-                let above_y = (row_px(row, metrics.line_height) - ph).max(0.0);
-                (desired_x, above_y, true, false)
-            }
-        };
+            let above_y = (cmd_rect.y - ph).max(0.0);
+            (desired_x, above_y, true, true)
+        }
+    } else {
+        let (base_row, base_col) = u64::try_from(pum.grid)
+            .ok()
+            .and_then(|g| frame.placements.get(&g))
+            .map_or((0u32, 0u32), |p| (p.screen_row, p.screen_col));
+        let row = base_row.saturating_add(u32::try_from(pum.row).unwrap_or(0));
+        let col = base_col.saturating_add(u32::try_from(pum.col).unwrap_or(0));
+        let desired_x = (editor_rect.x + col_px(col, metrics.cell_width)).clamp(
+            editor_rect.x,
+            (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
+        );
+        let below_y = row_px(row.saturating_add(1), metrics.line_height);
+        if below_y + ph <= editor_rect.height {
+            (desired_x, below_y, false, false)
+        } else {
+            let above_y = (row_px(row, metrics.line_height) - ph).max(0.0);
+            (desired_x, above_y, true, false)
+        }
+    };
 
     let rect = Rect::new(ax, ay, pw, ph);
 
@@ -2046,6 +2053,25 @@ mod tests {
         assert_eq!(pum0.visible_rows, MAX_PUM_ROWS);
         assert!(pum0.has_scrollbar);
         assert!(pum0.info_rect.is_none());
+
+        // A compositor may offer less than one padded command row during resize.
+        for height in [1.0, 20.0, 34.0, 110.0, 240.0] {
+            let scene = PresentationScene::build(
+                core.presented_frame(),
+                &mut memory,
+                SceneParams::baseline(560.0, height, CellMetrics::default()),
+            );
+            let cmd = scene.command_area.active_rect.unwrap();
+            assert!(cmd.y >= 0.0 && cmd.y + cmd.height <= height);
+            if height >= 110.0 {
+                let menu = scene.popupmenu.unwrap();
+                assert!(menu.rect.y >= 0.0 && menu.rect.y + menu.rect.height <= height);
+                assert!(
+                    menu.rect.y + menu.rect.height <= cmd.y || menu.rect.y >= cmd.y + cmd.height,
+                    "completion obscures input: {menu:?}, {cmd:?}"
+                );
+            }
+        }
 
         // Switch to cmdheight = 2 -> reserves 2 rows at bottom; completion flips ABOVE to stay on screen!
         core.step(CoreInput::RedrawBatch {
