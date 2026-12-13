@@ -529,7 +529,8 @@ impl NinaWorkspaceView {
         let is_chord = ks.key == Self::SIDEBAR_FOCUS_CHORD.0
             && mods.control == Self::SIDEBAR_FOCUS_CHORD.1
             && mods.shift == Self::SIDEBAR_FOCUS_CHORD.2
-            && mods.alt == Self::SIDEBAR_FOCUS_CHORD.3;
+            && mods.alt == Self::SIDEBAR_FOCUS_CHORD.3
+            && !mods.platform;
         let sidebar_focused = self
             .session
             .presented_frame()
@@ -546,33 +547,28 @@ impl NinaWorkspaceView {
         if !sidebar_focused {
             return false;
         }
-        let consumed = match ks.key.as_str() {
+        match ks.key.as_str() {
             "escape" => {
                 self.session
                     .send_user_action(UserAction::SidebarFocusToggle);
-                true
             }
             "up" => {
                 self.session
                     .send_user_action(UserAction::SidebarMove { delta: -1 });
-                true
             }
             "down" => {
                 self.session
                     .send_user_action(UserAction::SidebarMove { delta: 1 });
-                true
             }
             "tab" => {
                 self.session.send_user_action(UserAction::SidebarMove {
                     delta: if mods.shift { -1 } else { 1 },
                 });
-                true
             }
             "home" | "end" => {
                 self.session.send_user_action(UserAction::SidebarJump {
                     to_first: ks.key == "home",
                 });
-                true
             }
             // Only Nina chrome owns this chord. Never intercept editor Ctrl+W.
             "w" if mods.control && !mods.alt && !mods.shift && !mods.platform => {
@@ -582,18 +578,15 @@ impl NinaWorkspaceView {
                     self.session
                         .send_user_action(UserAction::CloseExternalWindow { win });
                 }
-                true
             }
             "enter" => {
                 self.session.send_user_action(UserAction::SidebarActivate);
-                true
             }
-            _ => false,
-        };
-        if consumed {
-            self.after_sidebar_action(cx);
+            // Chrome owns focus: unbound keys must not edit the buffer.
+            _ => return true,
         }
-        consumed
+        self.after_sidebar_action(cx);
+        true
     }
 
     fn after_sidebar_action(&mut self, cx: &mut Context<'_, Self>) {
@@ -2282,6 +2275,9 @@ fn paint_disambiguated_label(
 fn is_paste(event: &KeyDownEvent) -> bool {
     let ks = &event.keystroke;
     let m = ks.modifiers;
+    if ks.key == "paste" {
+        return m == gpui::Modifiers::default();
+    }
     ks.key.eq_ignore_ascii_case("v")
         && !m.alt
         && !m.function
@@ -2294,6 +2290,7 @@ fn is_paste(event: &KeyDownEvent) -> bool {
 
 fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
     let ks = &event.keystroke;
+    let function;
     let special = match ks.key.as_str() {
         "enter" => Some("CR"),
         "escape" => Some("Esc"),
@@ -2310,7 +2307,10 @@ fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
         "end" => Some("End"),
         "delete" => Some("Del"),
         "insert" => Some("Insert"),
-        key => function_key(key),
+        key => {
+            function = function_key(key);
+            function.as_deref()
+        }
     };
 
     if let Some(name) = special {
@@ -2322,7 +2322,7 @@ fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
         };
     }
 
-    if ks.modifiers.control || ks.modifiers.alt {
+    if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
         let mods = format_modifiers(ks.modifiers);
         return Some(format!("<{mods}-{}>", ks.key));
     }
@@ -2343,13 +2343,11 @@ fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
     None
 }
 
-/// Function keys `f1`..`f12` in Nvim's `<F1>`..`<F12>` notation; Nvim defines no others.
-fn function_key(key: &str) -> Option<&'static str> {
-    const NAMES: [&str; 12] = [
-        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
-    ];
-    let number = key.strip_prefix('f')?.parse::<usize>().ok()?;
-    NAMES.get(number.checked_sub(1)?).copied()
+/// Nvim v0.13 accepts F1 through F63, independent of the host keyboard layout.
+fn function_key(key: &str) -> Option<String> {
+    let digits = key.strip_prefix('f')?;
+    let n = digits.parse::<u8>().ok()?;
+    ((1..=63).contains(&n) && !digits.starts_with(['+', '0'])).then(|| format!("F{n}"))
 }
 
 /// Nvim button name for a GPUI mouse button, or `None` for buttons Nina does not forward.
@@ -2378,7 +2376,10 @@ struct NinaInputHandler {
 
 impl NinaInputHandler {
     fn accepts(&self, view: &NinaWorkspaceView) -> bool {
-        view.session.presented_frame().active_external_window() == self.external.map(|(win, _)| win)
+        let frame = view.session.presented_frame();
+        view.session.core().environment().focused
+            && frame.sidebar_focus.focused.is_none()
+            && frame.active_external_window() == self.external.map(|(win, _)| win)
     }
 
     fn apply(
@@ -2489,6 +2490,9 @@ fn format_modifiers(m: gpui::Modifiers) -> String {
     if m.shift {
         out.push('S');
     }
+    if m.platform {
+        out.push('D');
+    }
     out
 }
 
@@ -2598,15 +2602,54 @@ mod tests {
 
     #[test]
     fn function_keys_map_to_nvim_notation_and_nothing_else_does() {
-        assert_eq!(function_key("f1"), Some("F1"));
-        assert_eq!(function_key("f12"), Some("F12"));
-        assert_eq!(function_key("f13"), None, "Nvim defines no <F13>");
+        assert_eq!(function_key("f1").as_deref(), Some("F1"));
+        assert_eq!(function_key("f12").as_deref(), Some("F12"));
+        assert_eq!(function_key("f63").as_deref(), Some("F63"));
+        assert_eq!(function_key("f64"), None);
         assert_eq!(function_key("f0"), None);
         assert_eq!(function_key("f"), None);
         assert_eq!(function_key("tab"), None);
     }
 
-    /// A click while picking selects the frontmost object and stops before Nvim sees it.
+    #[gpui::test]
+    fn editor_mappings_distinguish_extended_keys_and_platform_chords(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-chords-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: concat!(
+                ":inoremap <lt>F13> X<CR>:inoremap <lt>F63> Y<CR>",
+                ":inoremap <lt>D-j> Z<CR>:inoremap <lt>D-Left> L<CR>ia"
+            )
+            .into(),
+        });
+        assert!(session.wait_until(Duration::from_secs(5), |session| {
+            row_texts(session.presented_frame(), 0)
+                .iter()
+                .any(|row| row.trim() == "a")
+        }));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f13 f63 cmd-j cmd-left b escape");
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                session.presented_frame().mode == "normal"
+            }));
+            assert!(
+                row_texts(view.session.presented_frame(), 0)
+                    .iter()
+                    .any(|row| row.trim() == "aXYZLb")
+            );
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Starts a clean Nvim with the ui2 protocol enabled in an isolated HOME.
     fn ui2_session(dir: &std::path::Path) -> LiveSession {
         use nina::session::SpawnEnv;
@@ -2700,6 +2743,9 @@ mod tests {
         view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
         cx.run_until_parked();
         // GPUI's test platform has its own in-memory clipboard.
+        // GPUI reports the dedicated XF86Paste key as "paste".
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("鍵".into()));
+        cx.simulate_keystrokes("paste");
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("<Esc>界\r\nsecond".into()));
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-v"
@@ -2728,7 +2774,7 @@ mod tests {
             assert_eq!(
                 result,
                 nina::msgpack::Value::Array(vec![
-                    nina::msgpack::Value::Str("a<Esc>界".into()),
+                    nina::msgpack::Value::Str("a鍵<Esc>界".into()),
                     nina::msgpack::Value::Str("second".into()),
                 ])
             );
@@ -3033,6 +3079,53 @@ mod tests {
                     .and_then(|c| frame.placements.get(&c.grid))
                     .is_some_and(|p| !p.floating)
             }));
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn sidebar_focus_isolates_the_editor_from_keys_and_stale_ime(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-sidebar-ime-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput { keys: "ia".into() });
+        assert!(session.wait_until(Duration::from_secs(5), |s| {
+            s.presented_frame().mode == "insert" && !s.presented_frame().tabline.tabs.is_empty()
+        }));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        let mut handler = NinaInputHandler {
+            view: view.downgrade(),
+            external: None,
+        };
+        cx.update(|window, cx| {
+            handler.replace_and_mark_text_in_range(None, "に", None, window, cx);
+            assert_eq!(handler.marked_text_range(window, cx), Some(0..1));
+        });
+        cx.simulate_keystrokes("ctrl-shift-tab x");
+        cx.update(|window, cx| {
+            let frame = view.read(cx).session.presented_frame();
+            assert!(frame.sidebar_focus.focused.is_some());
+            assert!(frame.ime.preedit.is_none());
+            assert!(handler.bounds_for_range(0..0, window, cx).is_none());
+            handler.replace_text_in_range(None, "日", window, cx);
+        });
+        cx.simulate_keystrokes("escape b escape");
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(Duration::from_secs(5), |s| {
+                s.presented_frame().mode == "normal"
+            }));
+            assert!(
+                row_texts(view.session.presented_frame(), 0)
+                    .iter()
+                    .any(|row| row.trim() == "ab")
+            );
         });
         let _ = std::fs::remove_dir_all(dir);
     }
