@@ -4,7 +4,7 @@ import os
 from functools import partial
 
 from element import Element
-from jeepney import DBusAddress, MessageType, new_method_call
+from jeepney import DBusAddress, HeaderFields, MessageType, new_method_call
 from jeepney.io.blocking import open_dbus_connection
 
 ATSPI = "org.a11y.atspi."
@@ -59,6 +59,19 @@ STATES = {
     25: "showing",
     30: "visible",
 }
+ELEMENT_REQUESTS = (
+    (ATSPI + "Accessible", "GetRole", None, ()),
+    (ATSPI + "Accessible", "GetInterfaces", None, ()),
+    (ATSPI + "Accessible", "GetState", None, ()),
+    (DBUS + ".Properties", "Get", "ss", (ATSPI + "Accessible", "Name")),
+)
+TREE_REQUESTS = (*ELEMENT_REQUESTS, (ATSPI + "Accessible", "GetChildren", None, ()))
+ACTION_REQUEST = (ATSPI + "Action", "GetActions", None, ())
+BUS_REF = (DBUS, "/org/freedesktop/DBus")
+PID_METHOD = "GetConnectionUnixProcessID"
+# Nodes or owners per exchange. A larger batch can fill the sender's
+# buffer with requests while the replies it cannot read yet fill the receiver's.
+READ_CHUNK = 50
 
 
 def call(bus, ref, interface, method, signature=None, *args):
@@ -84,68 +97,102 @@ class Driver:
                     "org.a11y.Bus",
                     "GetAddress",
                 )
-        self.call = partial(call, open_dbus_connection(address))
+        self.bus = open_dbus_connection(address)
+        self.call = partial(call, self.bus)
 
     def roots(self):
         self.owners = set()
         roots = self.call(ROOT, ATSPI + "Accessible", "GetChildren")
-        for owner, _ in roots:
-            if not owner.startswith(":"):
-                raise RuntimeError("registry did not return a unique bus owner")
-            pid = self.call(
-                (DBUS, "/org/freedesktop/DBus"),
-                DBUS,
-                "GetConnectionUnixProcessID",
-                "s",
-                owner,
+        # Check each distinct connection once per snapshot, never across snapshots.
+        owners = {owner: {} for owner, _ in roots}
+        if any(not owner.startswith(":") for owner in owners):
+            raise RuntimeError("registry did not return a unique bus owner")
+        rows = list(owners.items())
+        for start in range(0, len(rows), READ_CHUNK):
+            self._exchange(
+                (BUS_REF, result, (DBUS, PID_METHOD, "s", (owner,)))
+                for owner, result in rows[start : start + READ_CHUNK]
             )
-            if pid == self.pid:
-                self.owners.add(owner)
+        self.owners = {
+            owner for owner, result in rows if result[PID_METHOD] == self.pid
+        }
         return [ref for ref in roots if ref[0] in self.owners]
 
-    def children(self, obj):
-        children = self.call(obj, ATSPI + "Accessible", "GetChildren")
-        return [
-            (owner or obj[0], path)
-            for owner, path in children
-            if not owner or owner in self.owners
-        ]
+    def read(self, objs):
+        """Read each chunk in two batches: metadata, then advertised actions only."""
+        out = []
+        for start in range(0, len(objs), READ_CHUNK):
+            rows = [(obj, {}) for obj in objs[start : start + READ_CHUNK]]
+            self._query(rows, TREE_REQUESTS)
+            for obj, result in rows:
+                children = [
+                    (owner or obj[0], path)
+                    for owner, path in result["GetChildren"]
+                    if not owner or owner in self.owners
+                ]
+                out.append((self._element(obj, result), children))
+        return out
 
-    def styles(self, obj, offset):
-        attributes, start, end = self.call(
-            obj, ATSPI + "Text", "GetAttributeRun", "ib", offset, True
+    def _refresh(self, obj):
+        """Revalidate the dispatch target without traversing its children."""
+        result = {}
+        self._query([(obj, result)], ELEMENT_REQUESTS)
+        return self._element(obj, result)
+
+    def _query(self, rows, requests):
+        self._exchange((obj, result, req) for obj, result in rows for req in requests)
+        self._exchange(
+            (obj, result, ACTION_REQUEST)
+            for obj, result in rows
+            if ATSPI + "Action" in result["GetInterfaces"]
         )
-        if not start <= offset < end:
-            raise RuntimeError("offset outside returned attribute run")
-        return {"start": start, "end": end, "attributes": attributes}
 
-    def describe(self, obj):
-        get = partial(self.call, obj, ATSPI + "Accessible")
-        role_id = get("GetRole")
+    def _exchange(self, batch):
+        """Route replies by serial into each destination's result dict, keyed by method."""
+        pending = {}
+        for (owner, path), result, request in batch:
+            interface, method, signature, args = request
+            serial = next(self.bus.outgoing_serial)
+            address = DBusAddress(path, owner, interface)
+            self.bus.send_message(
+                new_method_call(address, method, signature, args), serial=serial
+            )
+            pending[serial] = (result, interface, method)
+        # Drain the entire batch before reporting failure so retries start clean.
+        error = None
+        while pending:
+            reply = self.bus.receive(timeout=3)
+            serial = reply.header.fields.get(HeaderFields.reply_serial, -1)
+            if serial not in pending:
+                continue  # a signal, or a reply to something else on this connection
+            result, interface, method = pending.pop(serial)
+            if reply.header.message_type == MessageType.error:
+                error = error or f"AT-SPI request failed: {interface}.{method}"
+            else:
+                result[method] = reply.body[0] if len(reply.body) == 1 else reply.body
+        if error:
+            raise RuntimeError(error)
+
+    def _element(self, obj, result):
+        role_id = result["GetRole"]
         role = ROLES.get(role_id, f"atspi:{role_id}")
-        interfaces = get("GetInterfaces")
-        bits = get("GetState")[0]
+        interfaces = result["GetInterfaces"]
+        bits = result["GetState"][0]
         states = [name for bit, name in STATES.items() if bits & (1 << bit)]
         if "defunct" in states:
             raise RuntimeError("defunct accessible; inspect again")
-        name = self.call(
-            obj, DBUS + ".Properties", "Get", "ss", ATSPI + "Accessible", "Name"
-        )[1]
+        name = result["Get"][1]
         actions = {}
-        if ATSPI + "Action" in interfaces:
-            for i, (action, _, _) in enumerate(
-                self.call(obj, ATSPI + "Action", "GetActions")
-            ):
-                key = (
-                    "activate"
-                    if action.casefold() in ("click", "press", "activate")
-                    else action
-                )
-                if not key or key in actions:
-                    raise RuntimeError("ambiguous native actions")
-                actions[key] = partial(
-                    self.call, obj, ATSPI + "Action", "DoAction", "i", i
-                )
+        advertised = result.get("GetActions", ())
+        for i, (action, _, _) in enumerate(advertised):
+            key = (
+                "activate"
+                if action.casefold() in ("click", "press", "activate")
+                else action
+            )
+            if not key or key in actions:
+                raise RuntimeError("ambiguous native actions")
+            actions[key] = partial(self.call, obj, ATSPI + "Action", "DoAction", "i", i)
         if "focusable" in states and ATSPI + "Component" in interfaces:
             actions.setdefault(
                 "focus", partial(self.call, obj, ATSPI + "Component", "GrabFocus")
@@ -160,5 +207,13 @@ class Driver:
             actions,
             read,
             partial(self.styles, obj) if read else None,
-            partial(self.describe, obj),
+            partial(self._refresh, obj),
         )
+
+    def styles(self, obj, offset):
+        attributes, start, end = self.call(
+            obj, ATSPI + "Text", "GetAttributeRun", "ib", offset, True
+        )
+        if not start <= offset < end:
+            raise RuntimeError("offset outside returned attribute run")
+        return {"start": start, "end": end, "attributes": attributes}
