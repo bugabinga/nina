@@ -13,7 +13,11 @@ use bumpalo::collections::Vec as BumpVec;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::presentation::sidebar::{Rgb, SidebarLayout, SidebarTarget};
+use crate::presentation::sidebar::{
+    MIN_CONTRAST_BASE, MIN_CONTRAST_DISTINGUISHING, MIN_CONTRAST_REMAINING, Rgb, SidebarLayout,
+    SidebarTarget,
+};
+use crate::presentation::typography::{ChromeRole, TypeScale};
 use crate::protocol::{CursorShape, OptionValue};
 use crate::state::{CursorPosition, GridPlacement, HitTarget, PresentedFrame};
 
@@ -203,7 +207,7 @@ pub enum FloatRole {
     UnknownFloat,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct SidebarCacheKey {
     high_contrast: bool,
     tabline_epoch: u64,
@@ -216,6 +220,7 @@ struct SidebarCacheKey {
     viewport_height_bits: u32,
     scroll_offset_bits: u32,
     font_size_bits: u32,
+    tuning: Tuning,
 }
 
 /// Persistent cross-frame UI presentation state (bump scratch arena, cached sidebar,
@@ -225,6 +230,8 @@ pub struct PresentationMemory {
     arena: Bump,
     cached_sidebar: Option<(SidebarCacheKey, Arc<SidebarLayout>)>,
     pum_widest_px: f32,
+    /// Popup scale the remembered width was measured at; a change starts a new measurement.
+    pum_scale: f32,
     role_handles: BTreeMap<u32, i64>,
     scroll_offsets_px: BTreeMap<u64, f32>,
     last_bell_count: u64,
@@ -236,6 +243,7 @@ impl Default for PresentationMemory {
             arena: Bump::with_capacity(8 * 1024),
             cached_sidebar: None,
             pum_widest_px: 0.0,
+            pum_scale: 1.0,
             role_handles: BTreeMap::new(),
             scroll_offsets_px: BTreeMap::new(),
             last_bell_count: 0,
@@ -249,6 +257,7 @@ impl Clone for PresentationMemory {
             arena: Bump::with_capacity(8 * 1024),
             cached_sidebar: self.cached_sidebar.clone(),
             pum_widest_px: self.pum_widest_px,
+            pum_scale: self.pum_scale,
             role_handles: self.role_handles.clone(),
             scroll_offsets_px: self.scroll_offsets_px.clone(),
             last_bell_count: self.last_bell_count,
@@ -485,6 +494,10 @@ pub struct PopupmenuSurface {
     pub visible_rows: usize,
     /// Whether a scrollbar is shown (`items.len() > MAX_PUM_ROWS`).
     pub has_scrollbar: bool,
+    /// Height of one entry in logical pixels, including the popup scale.
+    pub row_height_px: f32,
+    /// Width of one character cell in logical pixels, including the popup scale.
+    pub cell_width_px: f32,
     /// Background RGB (`Pmenu`).
     pub background: Rgb,
     /// Selected row background RGB (`PmenuSel`).
@@ -517,6 +530,190 @@ pub enum SceneHit {
     EditorCell(HitTarget),
 }
 
+/// Session-local presentation overrides tried from the development inspector.
+///
+/// Each field is the effective value: the built-in baseline unless a developer overrides it.
+/// Overrides never reach Nvim options or Nina's launch settings, and every change is recorded in
+/// a development capture so replay reproduces the experiment.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tuning {
+    /// Sidebar title band scale relative to the editor font.
+    pub title_scale: f32,
+    /// Tab and buffer label scale.
+    pub label_scale: f32,
+    /// Section header and path segment scale.
+    pub header_scale: f32,
+    /// Status banner scale.
+    pub status_scale: f32,
+    /// Completion popup scale.
+    pub popupmenu_scale: f32,
+    /// Sidebar geometry scale applied on top of the editor font scale.
+    pub sidebar_scale: f32,
+    /// Minimum contrast ratio for the primary basename text.
+    pub contrast_base: f64,
+    /// Minimum contrast ratio for distinguishing directory segments.
+    pub contrast_distinguishing: f64,
+    /// Minimum contrast ratio for remaining quiet path and index text.
+    pub contrast_remaining: f64,
+    /// Mode that interactive and decorative motion resolve from.
+    pub motion_mode: MotionMode,
+    /// Duration of decorative transitions in milliseconds; zero, the built-in value, is
+    /// instant. Input and editor state never wait for it.
+    pub motion_duration_ms: u32,
+    /// Toggleable feedback effects.
+    pub effects: EffectsConfig,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        let scale = TypeScale::default();
+        Self {
+            title_scale: scale.title,
+            label_scale: scale.label,
+            header_scale: scale.header,
+            status_scale: scale.status,
+            popupmenu_scale: scale.popupmenu,
+            sidebar_scale: 1.0,
+            contrast_base: MIN_CONTRAST_BASE,
+            contrast_distinguishing: MIN_CONTRAST_DISTINGUISHING,
+            contrast_remaining: MIN_CONTRAST_REMAINING,
+            motion_mode: MotionMode::Auto,
+            motion_duration_ms: 0,
+            effects: EffectsConfig::default(),
+        }
+    }
+}
+
+impl SceneParams {
+    /// Baseline with explicit presentation overrides, overriding any recorded on the frame.
+    #[must_use]
+    pub fn with_tuning(mut self, tuning: Tuning) -> Self {
+        self.tuning = Some(tuning);
+        self
+    }
+
+    /// Baseline with a different editor font size in logical pixels.
+    #[must_use]
+    pub fn with_font_size(mut self, font_size_px: f32) -> Self {
+        self.font_size_px = font_size_px;
+        self
+    }
+
+    /// Baseline parameters for a `width × height` viewport with `metrics` cell geometry.
+    pub fn baseline(width: f32, height: f32, metrics: CellMetrics) -> Self {
+        Self {
+            viewport_width_px: width,
+            viewport_height_px: height,
+            metrics,
+            font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
+            sidebar_scroll_px: 0.0,
+            os_reduce_motion: false,
+            pending_redraw_backlog: 0,
+            font_resizing: false,
+            tuning: None,
+        }
+    }
+}
+
+impl Tuning {
+    /// Effective chrome type scale.
+    /// Baseline with one chrome role scaled by `factor`.
+    #[must_use]
+    pub fn with_role_scale(self, role: ChromeRole, factor: f32) -> Self {
+        let mut scale = self.type_scale();
+        match role {
+            ChromeRole::Title => scale.title = factor,
+            ChromeRole::Label => scale.label = factor,
+            ChromeRole::Header => scale.header = factor,
+            ChromeRole::Status => scale.status = factor,
+            ChromeRole::Popupmenu => scale.popupmenu = factor,
+        }
+        self.with_type_scale(scale)
+    }
+
+    /// Baseline with an explicit chrome type scale.
+    #[must_use]
+    pub fn with_type_scale(mut self, scale: TypeScale) -> Self {
+        self.title_scale = scale.title;
+        self.label_scale = scale.label;
+        self.header_scale = scale.header;
+        self.status_scale = scale.status;
+        self.popupmenu_scale = scale.popupmenu;
+        self
+    }
+
+    /// Baseline with a sidebar geometry scale.
+    #[must_use]
+    pub fn with_sidebar_scale(mut self, factor: f32) -> Self {
+        self.sidebar_scale = factor.clamp(0.5, 2.0);
+        self
+    }
+
+    /// Effective chrome type scale.
+    pub fn type_scale(&self) -> TypeScale {
+        TypeScale {
+            title: self.title_scale,
+            label: self.label_scale,
+            header: self.header_scale,
+            status: self.status_scale,
+            popupmenu: self.popupmenu_scale,
+        }
+    }
+}
+
+/// Layout inputs the host measures and the core does not own: viewport size, cell geometry,
+/// editor font size and sidebar scroll.
+///
+/// The live view records these whenever they change, so a replay lays every frame out exactly
+/// as it was painted instead of at a normalized viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutParams {
+    /// Viewport width in logical pixels.
+    pub viewport_width_px: f32,
+    /// Viewport height in logical pixels.
+    pub viewport_height_px: f32,
+    /// Primary monospace cell geometry.
+    pub metrics: CellMetrics,
+    /// Editor font size in logical pixels.
+    pub font_size_px: f32,
+    /// Sidebar scroll offset in logical pixels.
+    pub sidebar_scroll_px: f32,
+}
+
+impl Default for LayoutParams {
+    /// The fixed 1200 × 700 viewport with default metrics that headless replay used before
+    /// captures recorded their own.
+    fn default() -> Self {
+        Self {
+            viewport_width_px: 1200.0,
+            viewport_height_px: 700.0,
+            metrics: CellMetrics::default(),
+            font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
+            sidebar_scroll_px: 0.0,
+        }
+    }
+}
+
+impl LayoutParams {
+    /// Scene parameters for this layout. `tuning` is `None` for a frame's own recorded values.
+    #[must_use]
+    pub fn scene_params(self, tuning: Option<Tuning>) -> SceneParams {
+        SceneParams {
+            viewport_width_px: self.viewport_width_px,
+            viewport_height_px: self.viewport_height_px,
+            metrics: self.metrics,
+            font_size_px: self.font_size_px,
+            sidebar_scroll_px: self.sidebar_scroll_px,
+            tuning,
+            os_reduce_motion: false,
+            pending_redraw_backlog: 0,
+            font_resizing: false,
+        }
+    }
+}
+
 /// Inputs governing one deterministic [`PresentationScene::build`] pass.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SceneParams {
@@ -531,12 +728,11 @@ pub struct SceneParams {
     pub font_size_px: f32,
     /// Sidebar vertical scroll offset in pixels.
     pub sidebar_scroll_px: f32,
-    /// Configured motion mode.
-    pub motion_mode: MotionMode,
+    /// Session-local presentation overrides. `None` uses the values recorded on the frame, so
+    /// live painting and replay resolve identical geometry from the same input.
+    pub tuning: Option<Tuning>,
     /// OS `reduce-motion` preference.
     pub os_reduce_motion: bool,
-    /// Individual effect toggles.
-    pub effects: EffectsConfig,
     /// Pending redraw batch backlog (triggers load-shedding when `>= LOAD_SHED_BACKLOG_THRESHOLD`).
     pub pending_redraw_backlog: usize,
     /// Whether a font-driven resize is currently in progress (suppresses size animation).
@@ -572,6 +768,8 @@ pub struct PresentationScene {
     pub cursor_rect: Option<Rect>,
     /// Active cursor geometry.
     pub cursor_shape: CursorShape,
+    /// Effective chrome type scale after applying `tuning`.
+    pub type_scale: TypeScale,
     /// Effective feedback/animation flags after motion policy and load-shedding.
     pub feedback: ActiveFeedback,
     /// Whether the scene is currently editable (`false` when disconnected or refused).
@@ -614,6 +812,7 @@ impl PresentationScene {
             popupmenu: None,
             cursor_rect: None,
             cursor_shape: CursorShape::Block,
+            type_scale: TypeScale::default(),
             feedback: ActiveFeedback {
                 interactive_motion: true,
                 decorative_motion: true,
@@ -654,6 +853,7 @@ impl PresentationScene {
             params.viewport_width_px,
             params.viewport_height_px,
         );
+        let params = resolve_tuning(frame, params);
         let sidebar = resolve_cached_sidebar(frame, memory, params);
         // The sidebar widens with the editor font, so the editor starts at its resolved edge.
         let editor_x = sidebar.width_px.min(params.viewport_width_px);
@@ -838,8 +1038,11 @@ impl PresentationScene {
             frame,
             memory,
             &command_area,
-            editor_rect,
-            params.metrics,
+            PopupGeometry {
+                editor_rect,
+                metrics: params.metrics,
+                popup_scale: popup_scale(params.tuning),
+            },
             default_ink,
             default_canvas,
             panel_bg,
@@ -871,6 +1074,7 @@ impl PresentationScene {
         out.popupmenu = popupmenu;
         out.cursor_rect = cursor_rect;
         out.cursor_shape = frame.cursor_shape;
+        out.type_scale = params.tuning.unwrap_or_default().type_scale();
         out.editable = frame.editable;
     }
 
@@ -963,11 +1167,11 @@ fn resolve_feedback_into(
     params: SceneParams,
     out: &mut ActiveFeedback,
 ) {
-    let interactive_motion = match params.motion_mode {
+    let interactive_motion = match params.tuning.unwrap_or_default().motion_mode {
         MotionMode::Full | MotionMode::Auto | MotionMode::Reduced => !params.font_resizing,
         MotionMode::None => false,
     };
-    let decorative_base = match params.motion_mode {
+    let decorative_base = match params.tuning.unwrap_or_default().motion_mode {
         MotionMode::Full => true,
         MotionMode::Auto => !params.os_reduce_motion,
         MotionMode::Reduced | MotionMode::None => false,
@@ -984,7 +1188,7 @@ fn resolve_feedback_into(
 
     let busy_indicator = if !frame.busy {
         BusyIndicator::Hidden
-    } else if decorative && params.effects.busy_shimmer {
+    } else if decorative && params.tuning.unwrap_or_default().effects.busy_shimmer {
         BusyIndicator::Shimmer
     } else {
         BusyIndicator::StaticBar
@@ -993,7 +1197,7 @@ fn resolve_feedback_into(
     let is_insert = frame.mode.starts_with("insert");
     out.change_glow_cells.clear();
     if decorative
-        && params.effects.change_glow
+        && params.tuning.unwrap_or_default().effects.change_glow
         && !is_insert
         && frame.changed_cells.len() <= BULK_REDRAW_CELL_THRESHOLD
     {
@@ -1006,14 +1210,16 @@ fn resolve_feedback_into(
     out.interactive_motion = interactive_motion;
     out.decorative_motion = decorative_base;
     out.effects_shed = effects_shed;
-    out.cursor_trail = decorative && params.effects.cursor_trail;
-    out.focus_dim = params.effects.focus_dim;
-    out.mode_tint = params.effects.mode_tint;
-    out.elevation = params.effects.elevation;
-    out.scroll_fade = decorative && params.effects.scroll_fade;
+    out.cursor_trail = decorative && params.tuning.unwrap_or_default().effects.cursor_trail;
+    out.focus_dim = params.tuning.unwrap_or_default().effects.focus_dim;
+    out.mode_tint = params.tuning.unwrap_or_default().effects.mode_tint;
+    out.elevation = params.tuning.unwrap_or_default().effects.elevation;
+    out.scroll_fade = decorative && params.tuning.unwrap_or_default().effects.scroll_fade;
     out.busy_indicator = busy_indicator;
-    out.bell_ripple = decorative && params.effects.bell_ripple && bell_fired;
-    out.typing_ghost = decorative && params.effects.typing_ghost && is_insert;
+    out.bell_ripple =
+        decorative && params.tuning.unwrap_or_default().effects.bell_ripple && bell_fired;
+    out.typing_ghost =
+        decorative && params.tuning.unwrap_or_default().effects.typing_ghost && is_insert;
 }
 
 fn layout_command_box(
@@ -1067,16 +1273,25 @@ fn layout_command_box(
     (rect, scroll_start)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pure layout helper taking resolved frame theme and geometry without global state"
-)]
+/// Where a popupmenu is laid out: the editor it is anchored in and the cell geometry of its
+/// own text, which scales with the popup override while the anchor stays in editor cells.
+#[derive(Clone, Copy)]
+struct PopupGeometry {
+    editor_rect: Rect,
+    metrics: CellMetrics,
+    popup_scale: f32,
+}
+
+/// Popup scale relative to the built-in value, which the layout and the painter both use.
+fn popup_scale(tuning: Option<Tuning>) -> f32 {
+    tuning.map_or(1.0, |tuning| tuning.popupmenu_scale) / Tuning::default().popupmenu_scale
+}
+
 fn layout_popupmenu(
     frame: &PresentedFrame,
     memory: &mut PresentationMemory,
     command_area: &CommandAreaSummary,
-    editor_rect: Rect,
-    metrics: CellMetrics,
+    geometry: PopupGeometry,
     default_ink: Rgb,
     default_canvas: Rgb,
     panel_bg: Rgb,
@@ -1090,11 +1305,25 @@ fn layout_popupmenu(
         return None;
     }
 
+    let PopupGeometry {
+        editor_rect,
+        metrics,
+        popup_scale,
+    } = geometry;
+    // The popup font scales with the override, so its rows and columns scale with it too;
+    // anchoring stays in editor cells, because that is where Nvim placed the menu.
+    let row_height = metrics.line_height * popup_scale;
+    let cell_width = metrics.cell_width * popup_scale;
+    if (memory.pum_scale - popup_scale).abs() > f32::EPSILON {
+        memory.pum_widest_px = 0.0;
+        memory.pum_scale = popup_scale;
+    }
+
     // Never taller than the viewport: a window shorter than ten rows plus padding still shows
     // the selected entry, because the row count shrinks and scrolling takes over.
     let rows_fit = usize::try_from(px_to_index(
-        (editor_rect.height - 8.0).max(metrics.line_height),
-        metrics.line_height,
+        (editor_rect.height - 8.0).max(row_height),
+        row_height,
     ))
     .unwrap_or(1)
     .max(1);
@@ -1113,16 +1342,10 @@ fn layout_popupmenu(
         .map(|it| it.word.chars().count() + it.kind.chars().count() + it.menu.chars().count() + 4)
         .max()
         .unwrap_or(8);
-    let raw_w = col_px(
-        u32::try_from(max_item_chars).unwrap_or(80),
-        metrics.cell_width,
-    ) + 28.0;
+    let raw_w = col_px(u32::try_from(max_item_chars).unwrap_or(80), cell_width) + 28.0;
     memory.pum_widest_px = memory.pum_widest_px.max(raw_w);
     let pw = memory.pum_widest_px.min(editor_rect.width);
-    let ph = row_px(
-        u32::try_from(visible_rows).unwrap_or(1),
-        metrics.line_height,
-    ) + 8.0;
+    let ph = row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + 8.0;
 
     let is_cmd_pum = pum.grid == -1
         || (command_area.active_grid.is_some()
@@ -1166,8 +1389,8 @@ fn layout_popupmenu(
 
     // Fixed-size info panel attached ONLY when at least one item provides non-empty info.
     let info_rect = if pum.items.iter().any(|it| !it.info.trim().is_empty()) {
-        let info_w = (col_px(36, metrics.cell_width)).min((editor_rect.width - pw).max(0.0));
-        if info_w >= metrics.cell_width * 8.0 {
+        let info_w = (col_px(36, cell_width)).min((editor_rect.width - pw).max(0.0));
+        if info_w >= cell_width * 8.0 {
             let ix = if rect.x + rect.width + info_w <= editor_rect.x + editor_rect.width {
                 rect.x + rect.width
             } else {
@@ -1204,6 +1427,8 @@ fn layout_popupmenu(
         scroll_top,
         visible_rows,
         has_scrollbar,
+        row_height_px: row_height,
+        cell_width_px: cell_width,
         background: bg,
         selected_background,
         foreground: fg,
@@ -1285,6 +1510,14 @@ fn group_fg(frame: &PresentedFrame, name: &str) -> Option<Rgb> {
         .map(Rgb)
 }
 
+/// Resolves the frame-recorded tuning when the caller supplies none.
+fn resolve_tuning(frame: &PresentedFrame, mut params: SceneParams) -> SceneParams {
+    if params.tuning.is_none() {
+        params.tuning = Some(frame.tuning);
+    }
+    params
+}
+
 fn resolve_cached_sidebar(
     frame: &PresentedFrame,
     memory: &mut PresentationMemory,
@@ -1299,6 +1532,15 @@ fn resolve_cached_sidebar(
     let viewport_height_bits = params.viewport_height_px.to_bits();
     let scroll_offset_bits = params.sidebar_scroll_px.to_bits();
     let font_size_bits = params.font_size_px.to_bits();
+    let Some(tuning) = params.tuning else {
+        // Callers resolve the frame's recorded values before layout; never guess here.
+        return Arc::new(SidebarLayout::build(
+            frame,
+            params.viewport_height_px,
+            params.sidebar_scroll_px,
+            params.font_size_px,
+        ));
+    };
     if let Some((cached_key, cached_layout)) = &memory.cached_sidebar
         && cached_key.tabline_epoch == frame.tabline.epoch
         && cached_key.buffer_metadata_version == frame.buffer_metadata_version
@@ -1309,6 +1551,7 @@ fn resolve_cached_sidebar(
         && cached_key.viewport_height_bits == viewport_height_bits
         && cached_key.scroll_offset_bits == scroll_offset_bits
         && cached_key.font_size_bits == font_size_bits
+        && cached_key.tuning == tuning
         && cached_key.title == frame.title
     {
         return Arc::clone(cached_layout);
@@ -1325,12 +1568,14 @@ fn resolve_cached_sidebar(
         viewport_height_bits,
         scroll_offset_bits,
         font_size_bits,
+        tuning,
     };
-    let built = Arc::new(SidebarLayout::build(
+    let built = Arc::new(SidebarLayout::build_tuned(
         frame,
         params.viewport_height_px,
         params.sidebar_scroll_px,
         params.font_size_px,
+        &tuning,
     ));
     memory.cached_sidebar = Some((key, Arc::clone(&built)));
     built
@@ -1418,18 +1663,46 @@ mod tests {
     }
 
     fn default_params() -> SceneParams {
-        SceneParams {
-            viewport_width_px: 1200.0,
-            viewport_height_px: 700.0,
-            metrics: CellMetrics::default(),
-            font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
-            sidebar_scroll_px: 0.0,
-            motion_mode: MotionMode::Auto,
-            os_reduce_motion: false,
-            effects: EffectsConfig::default(),
-            pending_redraw_backlog: 0,
-            font_resizing: false,
-        }
+        SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
+    }
+
+    #[test]
+    fn tuning_changes_only_what_it_names_and_reset_restores_baseline() {
+        let frame = active_core().presented_frame().clone();
+        let base =
+            PresentationScene::build(&frame, &mut PresentationMemory::new(), default_params());
+        let tuned = Tuning::default().with_role_scale(ChromeRole::Header, 1.4);
+        let motion = Tuning {
+            motion_mode: MotionMode::None,
+            ..Tuning::default()
+        };
+        let header = PresentationScene::build(
+            &frame,
+            &mut PresentationMemory::new(),
+            default_params().with_tuning(tuned),
+        );
+        let still = PresentationScene::build(
+            &frame,
+            &mut PresentationMemory::new(),
+            default_params().with_tuning(motion),
+        );
+
+        assert_eq!(header.type_scale.header, 1.4);
+        assert_eq!(header.type_scale.label, base.type_scale.label);
+        assert_eq!(
+            header.sidebar, base.sidebar,
+            "a font scale must not touch sidebar colors"
+        );
+        assert_eq!(
+            still.type_scale, base.type_scale,
+            "a motion change must not touch the type scale"
+        );
+        assert!(!still.feedback.interactive_motion);
+        assert!(base.feedback.interactive_motion);
+
+        let reset =
+            PresentationScene::build(&frame, &mut PresentationMemory::new(), default_params());
+        assert_eq!(reset, base, "baseline values must return after reset");
     }
 
     #[test]
@@ -1881,6 +2154,98 @@ mod tests {
         );
     }
 
+    /// The popup override scales the font the painter uses; rows and columns have to scale
+    /// with it, or a larger popup draws clipped and overlapping text.
+    #[test]
+    fn popupmenu_rows_and_columns_scale_with_the_override() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuShow {
+                    items: (0..15)
+                        .map(|i| PopupmenuItem {
+                            word: format!("cmd_{i}"),
+                            kind: "f".into(),
+                            menu: String::new(),
+                            info: String::new(),
+                        })
+                        .collect(),
+                    selected: 0,
+                    row: 1,
+                    col: 1,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let params = default_params();
+        let built = |scale: f32| {
+            let mut memory = PresentationMemory::new();
+            let scene = PresentationScene::build(
+                frame,
+                &mut memory,
+                params.with_tuning(Tuning {
+                    popupmenu_scale: scale,
+                    ..Tuning::default()
+                }),
+            );
+            scene.popupmenu.expect("popupmenu")
+        };
+        let baseline_scale = Tuning::default().popupmenu_scale;
+        let plain = built(baseline_scale);
+        let doubled = built(baseline_scale * 2.0);
+        assert!((plain.row_height_px - params.metrics.line_height).abs() < f32::EPSILON);
+        assert!(
+            (doubled.row_height_px - params.metrics.line_height * 2.0).abs() < f32::EPSILON,
+            "row height follows the override"
+        );
+        assert!(
+            (doubled.cell_width_px - params.metrics.cell_width * 2.0).abs() < f32::EPSILON,
+            "column width follows the override"
+        );
+        assert!(
+            doubled.rect.width > plain.rect.width && doubled.rect.height > plain.rect.height,
+            "the menu grows with its text: {:?} vs {:?}",
+            doubled.rect,
+            plain.rect
+        );
+        // The painter clips each entry to `row_height_px`, so the menu height must be the
+        // rows it shows at that height.
+        #[expect(clippy::cast_precision_loss, reason = "row counts are tiny")]
+        let rows = doubled.visible_rows as f32;
+        assert!((doubled.rect.height - (rows * doubled.row_height_px + 8.0)).abs() < f32::EPSILON);
+        // Fewer rows fit at double height, and the remembered width is measured again.
+        assert!(doubled.visible_rows <= plain.visible_rows);
+        let mut memory = PresentationMemory::new();
+        let wide = PresentationScene::build(
+            frame,
+            &mut memory,
+            params.with_tuning(Tuning {
+                popupmenu_scale: baseline_scale * 2.0,
+                ..Tuning::default()
+            }),
+        )
+        .popupmenu
+        .expect("popupmenu");
+        let narrow = PresentationScene::build(
+            frame,
+            &mut memory,
+            params.with_tuning(Tuning {
+                popupmenu_scale: baseline_scale,
+                ..Tuning::default()
+            }),
+        )
+        .popupmenu
+        .expect("popupmenu");
+        assert!(
+            narrow.rect.width <= plain.rect.width + f32::EPSILON,
+            "a smaller override must not keep the wider measurement: {:?} vs {:?}",
+            narrow.rect,
+            wide.rect
+        );
+    }
+
     #[test]
     fn popupmenu_shrinks_to_the_viewport_and_keeps_the_selected_entry_visible() {
         let mut core = active_core();
@@ -2070,7 +2435,10 @@ mod tests {
 
         let mut memory = PresentationMemory::new();
         let mut reduced = default_params();
-        reduced.motion_mode = MotionMode::Reduced;
+        reduced.tuning = Some(Tuning {
+            motion_mode: MotionMode::Reduced,
+            ..Tuning::default()
+        });
         let scene = PresentationScene::build(core.presented_frame(), &mut memory, reduced);
         assert!(scene.feedback.interactive_motion);
         assert!(!scene.feedback.decorative_motion);
@@ -2080,7 +2448,10 @@ mod tests {
 
         // Under redraw load backlog -> sheds nonessential decorative effects first!
         let mut overloaded = default_params();
-        overloaded.motion_mode = MotionMode::Full;
+        overloaded.tuning = Some(Tuning {
+            motion_mode: MotionMode::Full,
+            ..Tuning::default()
+        });
         overloaded.pending_redraw_backlog = LOAD_SHED_BACKLOG_THRESHOLD + 2;
         let shed_scene = PresentationScene::build(core.presented_frame(), &mut memory, overloaded);
         assert!(shed_scene.feedback.effects_shed);

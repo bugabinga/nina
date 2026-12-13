@@ -7,7 +7,7 @@
 
 use nina_core::config::LaunchMode;
 use nina_core::presentation::scene::{
-    CellMetrics, EffectsConfig, MotionMode, PresentationMemory, PresentationScene, SceneParams,
+    CellMetrics, PresentationMemory, PresentationScene, SceneParams,
 };
 use nina_core::protocol::{
     BufferEntry, GridLineCell, NvimVersion, RedrawEvent, TabEntry, Ui2ProbeStatus,
@@ -172,18 +172,7 @@ fn flush_single_line_edit_on_200x60_split(bencher: divan::Bencher<'_, '_>) {
 fn scene_build_and_hit_test_14tabs_60bufs(bencher: divan::Bencher<'_, '_>) {
     let core = setup_200x60_core();
     let frame = core.presented_frame();
-    let params = SceneParams {
-        viewport_width_px: 1920.0,
-        viewport_height_px: 1080.0,
-        metrics: CellMetrics::default(),
-        font_size_px: nina_core::font::DEFAULT_FONT_SIZE_PX,
-        sidebar_scroll_px: 0.0,
-        motion_mode: MotionMode::Auto,
-        os_reduce_motion: false,
-        effects: EffectsConfig::default(),
-        pending_redraw_backlog: 0,
-        font_resizing: false,
-    };
+    let params = SceneParams::baseline(1920.0, 1080.0, CellMetrics::default());
     let mut memory = PresentationMemory::new();
     let mut scene = PresentationScene::build(frame, &mut memory, params);
 

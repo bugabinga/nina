@@ -160,6 +160,35 @@ impl LiveSession {
         self.feed_core_input(CoreInput::HighContrast { enabled });
     }
 
+    /// Applies session-local presentation overrides from the development inspector.
+    ///
+    /// Recorded in a development capture so replay reproduces the experiment; never sent to Nvim.
+    pub fn set_tuning(&mut self, value: nina_core::presentation::scene::Tuning) {
+        self.feed_core_input(CoreInput::Tuning { value });
+    }
+
+    /// Whether a decorative transition is still running and needs another frame tick.
+    pub fn motion_active(&self) -> bool {
+        self.core.motion_active()
+    }
+
+    /// Advances the deterministic virtual clock by `delta_ms`; recorded so a replay reproduces
+    /// any decorative transition that was running.
+    pub fn frame_tick(&mut self, delta_ms: u64) {
+        self.feed_core_input(CoreInput::FrameTick { delta_ms });
+    }
+
+    /// Reports the layout inputs the host measured; recorded so a replay lays frames out as
+    /// they were painted.
+    pub fn set_layout(&mut self, layout: nina_core::presentation::scene::LayoutParams) {
+        self.feed_core_input(CoreInput::Presentation { layout });
+    }
+
+    /// Returns the layout inputs the host last reported.
+    pub fn layout(&self) -> nina_core::presentation::scene::LayoutParams {
+        self.core.layout()
+    }
+
     /// Registers an event-driven waker invoked by the RPC reader thread whenever Neovim
     /// sends redraws, async replies, or disconnects (eliminating polling timers).
     pub fn set_waker(&mut self, waker: RpcWaker) {

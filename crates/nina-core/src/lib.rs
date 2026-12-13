@@ -13,6 +13,7 @@
 pub mod accessibility;
 pub mod config;
 pub mod font;
+pub mod inspection;
 pub mod presentation;
 pub mod protocol;
 pub mod replay;

@@ -26,6 +26,46 @@ fn main() -> ExitCode {
     #[cfg(feature = "dhat-heap")]
     let _dhat = dhat::Profiler::new_heap();
 
+    // Development-only: scrub a recorded capture in the Frame lab without Nvim or a session.
+    let mut args = std::env::args().skip(1);
+    if let Some(flag) = args.next()
+        && flag == "--inspect"
+    {
+        let Some(path) = args.next() else {
+            eprintln!("--inspect requires a capture path");
+            return ExitCode::from(2);
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!(
+                    "cannot read {}: {err}",
+                    std::path::Path::new(&path).display()
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let capture: nina_core::replay::Capture = match serde_json::from_str(&text) {
+            Ok(capture) => capture,
+            Err(err) => {
+                eprintln!(
+                    "invalid capture {}: {err}",
+                    std::path::Path::new(&path).display()
+                );
+                return ExitCode::from(2);
+            }
+        };
+        gpui_platform::application()
+            .with_quit_mode(QuitMode::LastWindowClosed)
+            .run(move |cx| {
+                if let Err(err) = nina_gpui::inspector::open_replay(&capture, cx) {
+                    eprintln!("{err}");
+                    cx.quit();
+                }
+            });
+        return ExitCode::SUCCESS;
+    }
+
     let command = match parse_args(std::env::args().skip(1)) {
         Ok(cmd) => cmd,
         Err(err) => {

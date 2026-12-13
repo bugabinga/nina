@@ -1,0 +1,19 @@
+#!/usr/bin/env -S nu --no-config-file
+# MISE description="Run every persisted ui-driver scenario against Nina on an isolated Linux accessibility bus"
+# USAGE flag "--high-contrast" help="Also run the high-contrast entry points"
+# USAGE flag "--screenshots" help="Keep Weston PNGs of each scenario in a private temporary directory"
+# USAGE flag "--scenario <name>" help="Run one scenario (name or .py file) instead of all"
+
+def main [
+    --high-contrast
+    --screenshots
+    --scenario: string
+] {
+    let args = [
+        --scenarios
+        ...(if $high_contrast { ["--high-contrast"] } else { [] })
+        ...(if $screenshots { ["--screenshots"] } else { [] })
+        ...(if $scenario != null { ["--scenario", $scenario] } else { [] })
+    ]
+    ^mise run verify:ui-driver ...$args
+}

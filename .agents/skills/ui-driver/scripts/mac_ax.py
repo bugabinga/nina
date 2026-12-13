@@ -66,4 +66,6 @@ class Driver:
         read = None
         if subrole != "AXSecureTextField" and role in ("entry", "label"):
             read = lambda: attribute(obj, "AXValue")
-        return Element(role, str(name), states, actions, read)
+        return Element(
+            role, str(name), states, actions, read, None, lambda: self.describe(obj)
+        )

@@ -12,6 +12,9 @@ class Element:
     actions: dict[str, Callable[[], bool]]
     read: Callable[[], str] | None = None
     styles: Callable[[int], dict] | None = None
+    # Reads role, name, states and actions again on the same native handle. An action is
+    # dispatched on a re-read, so a node that changed since it was observed is not acted on.
+    refresh: Callable[[], "Element"] | None = None
 
     def describe(self, path):
         return {
@@ -21,4 +24,5 @@ class Element:
             "states": self.states,
             "actions": list(self.actions),
             "readable": self.read is not None,
+            "refreshable": self.refresh is not None,
         }

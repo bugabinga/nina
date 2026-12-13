@@ -1,11 +1,17 @@
 {
 	"schemaVersion": 0,
 	"items": {
-		"NINA-SPEC-XA8JNXMP": {
-			"state": "todo",
+		"NINA-SPEC-LJZHA2XM": {
+			"state": "done",
 			"source": "agent",
-			"updatedAt": "2026-12-12T22:48:19.714Z",
-			"note": "51 tests pass incl. live split → tree replay, divergence, speech coalescing, contrast. Weston inspected. Mixed native styles, inspector UI outstanding; screen reader unverified."
+			"updatedAt": "2026-12-13T04:59:35.974Z",
+			"note": "AT-SPI + core tests verify role scale and motion constant (menu fade) with per-value and full reset, pick, overlay, replay with recorded layout, retained tuning"
+		},
+		"NINA-SPEC-XA8JNXMP": {
+			"state": "done",
+			"updatedAt": "2026-12-13T02:01:18.706Z",
+			"source": "agent",
+			"note": "Native AT-SPI (mise qa:ui) verifies tab/buffer activation, cursor, visible text, style ranges across a wide glyph, high contrast, and Frame lab live+replay; 56 tests green"
 		}
 	}
 }

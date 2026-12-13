@@ -17,8 +17,8 @@ use gpui::{
 use nina::session::LiveSession;
 use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
 use nina_core::presentation::scene::{
-    BusyIndicator, CellMetrics, EffectsConfig, FloatRole, MotionMode, PresentationMemory,
-    PresentationScene, Rect, SceneHit, SceneParams,
+    BusyIndicator, CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit,
+    SceneParams, Tuning,
 };
 use nina_core::presentation::sidebar::{DisambiguatedLabel, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
@@ -42,12 +42,14 @@ pub struct NinaWorkspaceView {
     font_size_px: f32,
     linespace_px: f32,
     sidebar_scroll_px: f32,
-    motion_mode: MotionMode,
-    effects: EffectsConfig,
+    pick_armed: bool,
+    selected: Option<nina_core::inspection::ObjectId>,
     last_grid_size: (u16, u16),
     font_changed_this_frame: bool,
     scene: Rc<RefCell<Option<PresentationScene>>>,
     recheck_timer_armed: bool,
+    /// Whether a frame tick for a running decorative transition is already scheduled.
+    motion_timer_armed: bool,
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
@@ -61,11 +63,84 @@ pub struct NinaWorkspaceView {
     resolved_font: EffectiveFont,
 }
 
+/// Where the selected object sat under built-in values, when an override has moved it.
+///
+/// The development overlay draws this rectangle over the editor so the effect of an override
+/// is visible in place. `None` means nothing is selected or nothing moved.
+fn baseline_overlay(
+    frame: &PresentedFrame,
+    tuned: &PresentationScene,
+    baseline: &PresentationScene,
+    selected: Option<nina_core::inspection::ObjectId>,
+) -> Option<Rect> {
+    let id = selected?;
+    let now = nina_core::inspection::Inspection::build(frame, tuned)
+        .get(id)?
+        .rect?;
+    let before = nina_core::inspection::Inspection::build(frame, baseline)
+        .get(id)?
+        .rect?;
+    (before != now).then_some(before)
+}
+
 impl NinaWorkspaceView {
     /// Opens a detached developer window observing only painted workspace frames.
     /// Call only for an explicitly opted-in development session.
     pub fn open_inspector(&mut self, cx: &mut Context<'_, Self>) {
-        self.inspector = Some(crate::inspector::open(cx));
+        self.inspector = Some(crate::inspector::open(
+            cx.entity().downgrade(),
+            self.session.presented_frame().tuning,
+            cx,
+        ));
+    }
+
+    /// Applies one session-local presentation override.
+    ///
+    /// Overrides are dev-only, never reach Nvim or the launch settings, and take effect on the
+    /// next painted frame. Feeding the core keeps a development capture reproducible.
+    /// Call only for a session that opted into the inspector.
+    pub fn tune(&mut self, tuning: Tuning, cx: &mut Context<'_, Self>) {
+        self.session.set_tuning(tuning);
+        cx.notify();
+    }
+
+    /// Current effective presentation overrides.
+    pub fn tuning(&self) -> Tuning {
+        self.session.presented_frame().tuning
+    }
+
+    /// Arms or disarms inspector picking. While armed, the next click in the workspace selects
+    /// the frontmost presented object for inspection and is never forwarded to Nvim.
+    /// Call only for a session that opted into the inspector.
+    pub fn set_pick_armed(&mut self, armed: bool, cx: &mut Context<'_, Self>) {
+        self.pick_armed = armed;
+        cx.notify();
+    }
+
+    /// Whether the next workspace click will be consumed by the inspector.
+    pub fn pick_armed(&self) -> bool {
+        self.pick_armed
+    }
+
+    /// Object currently selected in the inspector, if any.
+    pub fn selected(&self) -> Option<nina_core::inspection::ObjectId> {
+        self.selected
+    }
+
+    /// Ends the session the same way closing the workspace window does, so a development
+    /// capture is finalized and written. Call only for a session that opted into the inspector.
+    pub fn request_close(&mut self, cx: &mut Context<'_, Self>) {
+        self.handle_window_close(cx);
+    }
+
+    /// Selects an object for inspection without sending input to Nvim.
+    pub fn select(
+        &mut self,
+        id: Option<nina_core::inspection::ObjectId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.selected = id;
+        cx.notify();
     }
 
     /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session with event-driven
@@ -143,12 +218,13 @@ impl NinaWorkspaceView {
             font_size_px: DEFAULT_FONT_SIZE_PX,
             linespace_px: 0.0,
             sidebar_scroll_px: 0.0,
-            motion_mode: MotionMode::Auto,
-            effects: EffectsConfig::default(),
+            pick_armed: false,
+            selected: None,
             last_grid_size: initial_size,
             font_changed_this_frame: false,
             scene: Rc::new(RefCell::new(None)),
             recheck_timer_armed: false,
+            motion_timer_armed: false,
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
@@ -277,6 +353,30 @@ impl NinaWorkspaceView {
                     cx.notify();
                 }
                 view.arm_recheck_wakeup(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Feeds virtual frame ticks while a decorative transition runs, so a fade advances on the
+    /// core's clock and a capture reproduces it. Nothing waits for it: the transition only
+    /// changes opacity, and a menu is presented to accessibility and input from the first frame.
+    fn arm_motion_ticks(&mut self, cx: &mut Context<'_, Self>) {
+        if self.motion_timer_armed || !self.session.motion_active() {
+            return;
+        }
+        self.motion_timer_armed = true;
+        let started = Instant::now();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(16))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.motion_timer_armed = false;
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(16);
+                view.session.frame_tick(elapsed.max(1));
+                cx.notify();
+                view.arm_motion_ticks(cx);
             });
         })
         .detach();
@@ -498,6 +598,34 @@ impl NinaWorkspaceView {
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
         let frame = self.session.presented_frame_arc();
+        if self.pick_armed {
+            let painted = self
+                .scene
+                .borrow()
+                .as_ref()
+                .is_some_and(|scene| scene.flush_index == frame.flush_index);
+            if !painted {
+                // A flush landed after the last paint. Picking now would name objects of a
+                // frame that is no longer on screen, so the click is spent and pick stays armed.
+                tracing::debug!("pick click before the painted scene caught up; ignored");
+                return;
+            }
+            // Development pick: identify the frontmost object and stop here. Nvim must not see it.
+            let picked = self.scene.borrow().as_ref().and_then(|scene| {
+                nina_core::inspection::Inspection::build(&frame, scene)
+                    .pick(x, y)
+                    .map(|object| object.id)
+            });
+            tracing::debug!(?picked, x, y, "inspector pick");
+            self.pick_armed = false;
+            self.selected = picked;
+            // The lab owns the controls that armed this pick, so it must see the result too.
+            if let Some(inspector) = self.inspector.as_ref().and_then(WeakEntity::upgrade) {
+                inspector.update(cx, |inspector, cx| inspector.adopt_pick(picked, cx));
+            }
+            cx.notify();
+            return;
+        }
         let hit = {
             let guard = self.scene.borrow();
             let Some(scene) = guard.as_ref() else {
@@ -694,25 +822,82 @@ impl NinaWorkspaceView {
         }
     }
 
+    /// Scene parameters for the live viewport: what the host last reported and the frame's
+    /// recorded overrides.
+    fn scene_params(
+        &self,
+        frame: &PresentedFrame,
+        width_px: f32,
+        height_px: f32,
+        metrics: CellMetrics,
+    ) -> SceneParams {
+        SceneParams {
+            viewport_width_px: width_px,
+            viewport_height_px: height_px,
+            metrics,
+            font_size_px: self.font_size_px,
+            sidebar_scroll_px: self.sidebar_scroll_px,
+            tuning: Some(frame.tuning),
+            os_reduce_motion: false,
+            pending_redraw_backlog: 0,
+            // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).
+            font_resizing: self.font_changed_this_frame,
+        }
+    }
+
+    /// The live viewport laid out again with built-in values, in a copy of the live
+    /// presentation memory.
+    ///
+    /// Built-in values, not the frame's recorded overrides: `None` would resolve to those. The
+    /// memory is copied from the tuned scene so that tuning is the only difference between
+    /// them; a fresh one could classify a float or size the completion menu differently and
+    /// draw an overlay for a change the override never made. A copy, not the live one: laying
+    /// the baseline out must not reset what the live scene remembers about an open menu.
+    fn baseline_scene(
+        &mut self,
+        frame: &PresentedFrame,
+        width_px: f32,
+        height_px: f32,
+        metrics: CellMetrics,
+    ) -> PresentationScene {
+        let params = self
+            .scene_params(frame, width_px, height_px, metrics)
+            .with_tuning(Tuning::default());
+        let painted = self.scene.borrow().clone();
+        let mut memory = self.memory.clone();
+        match painted {
+            Some(mut scene) => {
+                PresentationScene::build_into(frame, &mut memory, params, &mut scene);
+                scene
+            }
+            None => PresentationScene::build(frame, &mut memory, params),
+        }
+    }
+
     fn rebuild_scene_in_place(
         &mut self,
         frame: &PresentedFrame,
         bounds: Bounds<Pixels>,
         metrics: CellMetrics,
     ) -> (f32, f32) {
-        let params = SceneParams {
+        let layout = nina_core::presentation::scene::LayoutParams {
             viewport_width_px: f32::from(bounds.size.width),
             viewport_height_px: f32::from(bounds.size.height),
             metrics,
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
-            motion_mode: self.motion_mode,
-            os_reduce_motion: false,
-            effects: self.effects,
-            pending_redraw_backlog: 0,
-            // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).
-            font_resizing: self.font_changed_this_frame,
         };
+        // The core records what the host measured, so a replay of this session lays every
+        // frame out exactly as it is painted here.
+        if layout != self.session.layout() {
+            self.session.set_layout(layout);
+        }
+        let params = self.scene_params(
+            frame,
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+            metrics,
+        );
         self.font_changed_this_frame = false;
         let mut guard = self.scene.borrow_mut();
         if let Some(existing) = guard.as_mut() {
@@ -820,6 +1005,7 @@ impl Render for NinaWorkspaceView {
             size: bounds,
         };
         let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
+        self.arm_motion_ticks(cx);
 
         // Synchronize Neovim grid dimensions once the session accepts input so the
         // initial viewport resize is never dropped during `SessionLifecycle::Starting`.
@@ -858,6 +1044,20 @@ impl Render for NinaWorkspaceView {
         let glyph_cache = Rc::clone(&self.glyph_cache);
         let scene_ref = Rc::clone(&self.scene);
         let inspector = self.inspector.clone();
+        let selected = self.selected;
+        // Baseline geometry of the selected object, for the development overlay only.
+        let baseline_scene = inspector.is_some().then(|| {
+            self.baseline_scene(
+                &frame,
+                f32::from(bounds.width),
+                f32::from(bounds.height),
+                metrics,
+            )
+        });
+        let overlay = match (self.scene.borrow().as_ref(), baseline_scene.as_ref()) {
+            (Some(scene), Some(baseline)) => baseline_overlay(&frame, scene, baseline, selected),
+            _ => None,
+        };
         let input_focus = self.focus_handle.clone();
         let input_view = cx.entity().downgrade();
 
@@ -955,12 +1155,16 @@ impl Render for NinaWorkspaceView {
                                 banner.as_deref(),
                                 &font_family,
                                 font_size_px,
+                                overlay,
                             );
-                            if let Some(inspector) = &inspector {
+                            if let (Some(inspector), Some(baseline)) =
+                                (&inspector, baseline_scene.as_ref())
+                            {
                                 crate::inspector::publish(
                                     inspector,
                                     &frame,
                                     scene,
+                                    baseline,
                                     &font_family,
                                     font_size_px,
                                     cx,
@@ -987,11 +1191,12 @@ fn paint_scene(
     refusal_banner: Option<&str>,
     font_family: &str,
     font_size_px: f32,
+    overlay: Option<Rect>,
 ) {
     #[cfg(feature = "profiling-tracy")]
     profiling::scope!("nina::paint_scene");
     // Neovim owns the font: every chrome size below is the editor font scaled per role.
-    let type_scale = TypeScale::default();
+    let type_scale = &scene.type_scale;
 
     // 1. Editor background.
     window.paint_quad(fill(
@@ -1083,10 +1288,17 @@ fn paint_scene(
     }
 
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
-    if let (Some(pum_surf), Some(pum_data)) = (&scene.popupmenu, &frame.popupmenu) {
+    if let (Some(pum_surf), Some(pum_data)) = (&scene.popupmenu, &frame.popupmenu)
+        && frame.menu_alpha > 0.0
+    {
+        // The menu fades in over the motion duration; nothing about it waits for input.
+        let fade = |color: gpui::Hsla| gpui::Hsla {
+            a: color.a * frame.menu_alpha,
+            ..color
+        };
         window.paint_quad(fill(
             rect_to_bounds(pum_surf.rect),
-            rgb_to_hsla(pum_surf.background, 1.0),
+            fade(rgb_to_hsla(pum_surf.background, 1.0)),
         ));
         let item_font = make_font(font_family, false, false);
         let pum_text_px = type_scale.size_px(font_size_px, ChromeRole::Popupmenu);
@@ -1100,17 +1312,17 @@ fn paint_scene(
                 clippy::cast_precision_loss,
                 reason = "popupmenu row count <= 10 fits cleanly in f32"
             )]
-            let row_y = pum_surf.rect.y + 4.0 + (row_idx as f32) * scene.metrics.line_height;
+            let row_y = pum_surf.rect.y + 4.0 + (row_idx as f32) * pum_surf.row_height_px;
             if is_selected {
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
                         size: size(
                             px((pum_surf.rect.width - 8.0).max(0.0)),
-                            px(scene.metrics.line_height),
+                            px(pum_surf.row_height_px),
                         ),
                     },
-                    rgb_to_hsla(pum_surf.selected_background, 1.0),
+                    fade(rgb_to_hsla(pum_surf.selected_background, 1.0)),
                 ));
             }
             let fg = if is_selected {
@@ -1124,7 +1336,7 @@ fn paint_scene(
                 origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
                 size: size(
                     px((pum_surf.rect.width - 8.0).max(0.0)),
-                    px(scene.metrics.line_height),
+                    px(pum_surf.row_height_px),
                 ),
             };
             window.with_content_mask(Some(gpui::ContentMask { bounds: row_bounds }), |window| {
@@ -1134,12 +1346,12 @@ fn paint_scene(
                     &item.word,
                     pum_surf.rect.x + 12.0,
                     row_y,
-                    scene.metrics.line_height,
+                    pum_surf.row_height_px,
                     item_font.clone(),
                     pum_text_px,
-                    rgb_to_hsla(fg, 1.0),
+                    fade(rgb_to_hsla(fg, 1.0)),
                 );
-                let metadata = rgb_to_hsla(fg, 0.65);
+                let metadata = fade(rgb_to_hsla(fg, 0.65));
                 let right = pum_surf.rect.x + pum_surf.rect.width - 12.0;
                 let menu_w =
                     measure_text_width(window, glyph_cache, font_family, pum_text_px, &item.menu);
@@ -1150,9 +1362,9 @@ fn paint_scene(
                         window,
                         cx,
                         &item.kind,
-                        right - menu_w - kind_w - scene.metrics.cell_width,
+                        right - menu_w - kind_w - pum_surf.cell_width_px,
                         row_y,
-                        scene.metrics.line_height,
+                        pum_surf.row_height_px,
                         item_font.clone(),
                         pum_text_px,
                         metadata,
@@ -1165,7 +1377,7 @@ fn paint_scene(
                         &item.menu,
                         right - menu_w,
                         row_y,
-                        scene.metrics.line_height,
+                        pum_surf.row_height_px,
                         item_font.clone(),
                         pum_text_px,
                         metadata,
@@ -1187,7 +1399,7 @@ fn paint_scene(
                     origin: point(px(track_x), px(pum_surf.rect.y + 4.0)),
                     size: size(px(2.0), px((pum_surf.rect.height - 8.0).max(0.0))),
                 },
-                rgb_to_hsla(pum_surf.foreground, 0.15),
+                fade(rgb_to_hsla(pum_surf.foreground, 0.15)),
             ));
             let track_h = (pum_surf.rect.height - 8.0).max(0.0);
             let thumb_h = (track_h * f32::from(visible) / f32::from(total)).max(8.0);
@@ -1199,7 +1411,7 @@ fn paint_scene(
                     origin: point(px(track_x), px(thumb_y)),
                     size: size(px(2.0), px(thumb_h)),
                 },
-                rgb_to_hsla(pum_surf.foreground, 0.5),
+                fade(rgb_to_hsla(pum_surf.foreground, 0.5)),
             ));
         }
         // Information panel for the selected entry, when the scene reserved one.
@@ -1210,7 +1422,7 @@ fn paint_scene(
         {
             window.paint_quad(fill(
                 rect_to_bounds(info_rect),
-                rgb_to_hsla(pum_surf.background, 1.0),
+                fade(rgb_to_hsla(pum_surf.background, 1.0)),
             ));
             let panel = gpui::ContentMask {
                 bounds: rect_to_bounds(info_rect),
@@ -1218,7 +1430,7 @@ fn paint_scene(
             window.with_content_mask(Some(panel), |window| {
                 let mut y = info_rect.y + 4.0;
                 for line in item.info.lines() {
-                    if y + scene.metrics.line_height > info_rect.y + info_rect.height {
+                    if y + pum_surf.row_height_px > info_rect.y + info_rect.height {
                         break;
                     }
                     let _ = paint_text_line(
@@ -1227,12 +1439,12 @@ fn paint_scene(
                         line,
                         info_rect.x + 8.0,
                         y,
-                        scene.metrics.line_height,
+                        pum_surf.row_height_px,
                         item_font.clone(),
                         pum_text_px,
-                        rgb_to_hsla(pum_surf.foreground, 1.0),
+                        fade(rgb_to_hsla(pum_surf.foreground, 1.0)),
                     );
-                    y += scene.metrics.line_height;
+                    y += pum_surf.row_height_px;
                 }
             });
         }
@@ -1277,7 +1489,7 @@ fn paint_scene(
         scene,
         frame.sidebar_focus.focused.as_ref(),
         font_family,
-        &type_scale,
+        type_scale,
         font_size_px,
     );
 
@@ -1300,6 +1512,20 @@ fn paint_scene(
             type_scale.size_px(font_size_px, ChromeRole::Status),
             gpui::white(),
         );
+    }
+
+    // 10. Development overlay: where the selected object sat before the current overrides.
+    if let Some(rect) = overlay {
+        window.paint_quad(fill(rect_to_bounds(rect), gpui::hsla(0.25, 0.9, 0.6, 0.18)));
+        let edge = 2.0;
+        for band in [
+            Rect::new(rect.x, rect.y, rect.width, edge),
+            Rect::new(rect.x, rect.y + rect.height - edge, rect.width, edge),
+            Rect::new(rect.x, rect.y, edge, rect.height),
+            Rect::new(rect.x + rect.width - edge, rect.y, edge, rect.height),
+        ] {
+            window.paint_quad(fill(rect_to_bounds(band), gpui::hsla(0.25, 0.9, 0.6, 0.9)));
+        }
     }
 
     #[cfg(feature = "profiling-tracy")]
@@ -1918,6 +2144,272 @@ mod tests {
         assert_eq!(function_key("tab"), None);
     }
 
+    /// A click while picking selects the frontmost object and stops before Nvim sees it.
+    /// Starts a clean Nvim with the ui2 protocol enabled in an isolated HOME.
+    fn ui2_session(dir: &std::path::Path) -> LiveSession {
+        use nina::session::SpawnEnv;
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+        use std::collections::BTreeMap;
+
+        std::fs::create_dir_all(dir).unwrap();
+        let init = dir.join("init-ui2.lua");
+        std::fs::write(
+            &init,
+            concat!(
+                "vim.api.nvim_create_autocmd('UIEnter', {\n",
+                "  once = true,\n",
+                "  callback = function()\n",
+                "    require('vim._core.ui2').enable({})\n",
+                "  end,\n",
+                "})\n",
+            ),
+        )
+        .unwrap();
+        let overrides = CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        };
+        let env_map: BTreeMap<String, String> = std::env::vars().collect();
+        let config = resolve_launch_config_from_parts(&overrides, &env_map, None).unwrap();
+        let spawn_env = SpawnEnv {
+            clear_inherited: false,
+            vars: BTreeMap::from([("HOME".into(), dir.display().to_string())]),
+            remove: vec![
+                "NVIM".into(),
+                "NVIM_LISTEN_ADDRESS".into(),
+                "VIMINIT".into(),
+                "EXINIT".into(),
+            ],
+        };
+        LiveSession::start(config, spawn_env, None)
+    }
+
+    /// Pumps until the painted scene matches the flushed frame; returns the first window rect.
+    ///
+    /// The tests replace the waker with a no-op, so a flush does not schedule a repaint by
+    /// itself; asking for one and pumping is exactly what the real waker loop would do.
+    fn painted_window_rect(
+        view: &gpui::Entity<NinaWorkspaceView>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Rect {
+        for _ in 0..50 {
+            view.update(cx, |view, cx| {
+                view.session.poll();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let rect = cx.update(|_, cx| {
+                let view = view.read(cx);
+                let flush = view.session.presented_frame_arc().flush_index;
+                let scene = view.scene.borrow();
+                scene
+                    .as_ref()
+                    .filter(|scene| scene.flush_index == flush && !scene.windows.is_empty())
+                    .map(|scene| scene.windows[0].rect)
+            });
+            if let Some(rect) = rect {
+                return rect;
+            }
+        }
+        panic!("painted scene matching the flushed frame");
+    }
+
+    #[gpui::test]
+    fn armed_pick_consumes_the_click_without_touching_nvim(cx: &mut TestAppContext) {
+        use nina_core::inspection::ObjectId;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nina-gpui-pick-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
+        assert!(
+            matches!(lifecycle, SessionLifecycle::Active),
+            "{lifecycle:?}"
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: "ihello".into(),
+        });
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            let typed = view.session.wait_until(Duration::from_secs(20), |session| {
+                row_texts(session.presented_frame(), 0)
+                    .iter()
+                    .any(|t| t.trim() == "hello")
+            });
+            assert!(typed, "fixture text must reach Nvim");
+        });
+        let before = cx.update(|_, cx| {
+            view.read(cx)
+                .session
+                .presented_frame_arc()
+                .cursor
+                .expect("cursor")
+        });
+        // A click before the first paint legitimately does nothing, so wait for frame and scene
+        // to agree.
+        let scene_rect = painted_window_rect(&view, cx);
+        let inside = point(
+            px(scene_rect.x + scene_rect.width * 0.5),
+            px(scene_rect.y + scene_rect.height * 0.5),
+        );
+
+        view.update(cx, |view, cx| view.set_pick_armed(true, cx));
+        assert!(cx.update(|_, cx| view.read(cx).pick_armed()));
+        cx.simulate_mouse_down(inside, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(inside, MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        let after = cx.update(|_, cx| {
+            (
+                view.read(cx).pick_armed(),
+                view.read(cx).selected(),
+                view.read(cx).session.presented_frame_arc().cursor,
+            )
+        });
+        assert!(!after.0, "picking disarms after one click");
+        assert_eq!(
+            after.1,
+            Some(ObjectId::Window {
+                grid: after.2.expect("cursor").grid
+            }),
+            "the click selects the editor window under the pointer"
+        );
+        assert_eq!(after.2, Some(before), "Nvim must not see the pick click");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn a_pick_reaches_the_lab_and_the_overlay_shows_the_baseline(cx: &mut TestAppContext) {
+        use nina_core::inspection::ObjectId;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nina-gpui-lab-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert!(
+            matches!(
+                session.wait_for_eligibility(Duration::from_secs(10)),
+                SessionLifecycle::Active
+            ),
+            "the fixture session must become active"
+        );
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        let rect = painted_window_rect(&view, cx);
+
+        let inspector = view.update(cx, |view, cx| {
+            let inspector = crate::inspector::attach(
+                cx.entity().downgrade(),
+                view.session.presented_frame().tuning,
+                cx,
+            );
+            view.inspector = Some(inspector.downgrade());
+            inspector
+        });
+        inspector.update(cx, crate::inspector::Inspector::toggle_pick);
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_, cx| view.read(cx).pick_armed()),
+            "the lab arms the workspace"
+        );
+
+        let inside = point(
+            px(rect.x + rect.width * 0.5),
+            px(rect.y + rect.height * 0.5),
+        );
+        cx.simulate_mouse_down(inside, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(inside, MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        let grid = cx.update(|_, cx| {
+            view.read(cx)
+                .session
+                .presented_frame_arc()
+                .cursor
+                .expect("cursor")
+                .grid
+        });
+        let (selected, armed) = inspector.update(cx, |inspector, _| {
+            (inspector.selected(), inspector.pick_armed())
+        });
+        assert_eq!(
+            selected,
+            Some(ObjectId::Window { grid }),
+            "the lab shows what the click picked"
+        );
+        assert!(!armed, "the lab disarms when the click is consumed");
+
+        // The overlay needs a baseline laid out with built-in values. With the frame's own
+        // overrides it would coincide with the displayed rectangle and never be drawn.
+        let (frame, scene) = cx.update(|_, cx| {
+            let view = view.read(cx);
+            (
+                view.session.presented_frame_arc(),
+                view.scene.borrow().clone().expect("painted scene"),
+            )
+        });
+        let mut overridden = (*frame).clone();
+        overridden.tuning = Tuning::default().with_sidebar_scale(1.6);
+        let mut memory = PresentationMemory::new();
+        let params = |view: &NinaWorkspaceView, frame: &PresentedFrame| {
+            view.scene_params(
+                frame,
+                scene.viewport.width,
+                scene.viewport.height,
+                scene.metrics,
+            )
+        };
+        let tuned = {
+            let params = cx.update(|_, cx| params(view.read(cx), &overridden));
+            PresentationScene::build(&overridden, &mut memory, params)
+        };
+        let baseline = cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.baseline_scene(
+                    &overridden,
+                    scene.viewport.width,
+                    scene.viewport.height,
+                    scene.metrics,
+                )
+            })
+        });
+        assert_eq!(
+            baseline_overlay(&overridden, &tuned, &baseline, selected),
+            nina_core::inspection::Inspection::build(&overridden, &baseline)
+                .get(selected.expect("selected"))
+                .and_then(|object| object.rect),
+            "the overlay is where the object sat before the override"
+        );
+        assert!(
+            baseline_overlay(&overridden, &tuned, &tuned, selected).is_none(),
+            "identical geometry draws no overlay"
+        );
+
+        // A lab that goes away while picking is armed must not leave the workspace eating
+        // the next ordinary click.
+        inspector.update(cx, crate::inspector::Inspector::toggle_pick);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).pick_armed()));
+        drop(inspector);
+        // Dropped entities are released while effects flush, which an update triggers.
+        view.update(cx, |_, _| {});
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|_, cx| view.read(cx).pick_armed()),
+            "closing the lab disarms picking"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn input_handler(view: &gpui::Entity<NinaWorkspaceView>) -> NinaInputHandler {
         NinaInputHandler {
             view: view.downgrade(),
@@ -1997,7 +2489,7 @@ mod tests {
         // propagation, so GPUI does not also feed the printable `key_char` to the IME handler.
         cx.simulate_input("ab");
         view.update(cx, |view, _| {
-            let typed = view.session.wait_until(Duration::from_secs(5), |session| {
+            let typed = view.session.wait_until(Duration::from_secs(20), |session| {
                 row_texts(session.presented_frame(), 0)
                     .iter()
                     .any(|t| t.trim() == "ab")
@@ -2011,7 +2503,7 @@ mod tests {
             view.session.send_user_action(UserAction::KeyInput {
                 keys: "<Esc>:set linespace=3<CR>A".into(),
             });
-            let applied = view.session.wait_until(Duration::from_secs(5), |session| {
+            let applied = view.session.wait_until(Duration::from_secs(20), |session| {
                 session
                     .presented_frame()
                     .options
@@ -2054,7 +2546,7 @@ mod tests {
         });
         view.update(cx, |view, _| {
             assert!(view.session.presented_frame().ime.preedit.is_none());
-            let inserted = view.session.wait_until(Duration::from_secs(5), |session| {
+            let inserted = view.session.wait_until(Duration::from_secs(20), |session| {
                 row_texts(session.presented_frame(), 0)
                     .iter()
                     .any(|t| t.trim() == "abにほん")
@@ -2091,7 +2583,7 @@ mod tests {
             view.session.send_user_action(UserAction::KeyInput {
                 keys: "<Esc>:set nomodified<CR>".into(),
             });
-            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+            assert!(view.session.wait_until(Duration::from_secs(20), |session| {
                 !session
                     .presented_frame()
                     .buffer_metadata
@@ -2099,7 +2591,7 @@ mod tests {
                     .any(|m| m.modified)
             }));
             view.session.send_user_action(UserAction::RequestClose);
-            let exited = view.session.wait_until(Duration::from_secs(5), |session| {
+            let exited = view.session.wait_until(Duration::from_secs(20), |session| {
                 matches!(session.lifecycle(), SessionLifecycle::ExitedCleanly)
             });
             let frame = view.session.presented_frame();

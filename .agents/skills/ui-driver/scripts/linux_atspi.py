@@ -160,4 +160,5 @@ class Driver:
             actions,
             read,
             partial(self.styles, obj) if read else None,
+            partial(self.describe, obj),
         )

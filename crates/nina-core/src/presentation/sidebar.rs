@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::font::DEFAULT_FONT_SIZE_PX;
-use crate::presentation::scene::Rect;
+use crate::presentation::scene::{Rect, Tuning};
 use crate::state::{PresentedFrame, TabSnapshot};
 
 /// Fixed sidebar width in logical pixels (outside the editor grid).
@@ -200,7 +200,13 @@ pub struct SidebarTheme {
 impl SidebarTheme {
     /// Resolves sidebar colors from `frame`'s `TabLineFill`, `TabLine`, and `TabLineSel`
     /// highlight groups while guaranteeing all contrast floors (`4.5:1`, `3.0:1`, `1.8:1`).
+    /// Resolves sidebar colors with the built-in contrast floors.
     pub fn resolve(frame: &PresentedFrame) -> Self {
+        Self::resolve_with(frame, &Tuning::default())
+    }
+
+    /// Resolves sidebar colors against the contrast floors in `tuning`.
+    pub fn resolve_with(frame: &PresentedFrame, tuning: &Tuning) -> Self {
         if frame.high_contrast {
             let inactive = RowPalette {
                 background: Rgb(0),
@@ -250,9 +256,25 @@ impl SidebarTheme {
         let active_text = sel_attr.and_then(|a| a.foreground).map_or(default_ink, Rgb);
 
         let mut substitutions = Vec::new();
-        let inactive =
-            resolve_row_palette(inactive_text, inactive_surface, false, &mut substitutions);
-        let active = resolve_row_palette(active_text, active_surface, true, &mut substitutions);
+        let floors = [
+            tuning.contrast_base,
+            tuning.contrast_distinguishing,
+            tuning.contrast_remaining,
+        ];
+        let inactive = resolve_row_palette(
+            inactive_text,
+            inactive_surface,
+            false,
+            floors,
+            &mut substitutions,
+        );
+        let active = resolve_row_palette(
+            active_text,
+            active_surface,
+            true,
+            floors,
+            &mut substitutions,
+        );
 
         Self {
             high_contrast: false,
@@ -269,13 +291,22 @@ fn resolve_row_palette(
     theme_fg: Rgb,
     bg: Rgb,
     active: bool,
+    floors: [f64; 3],
     substitutions: &mut Vec<ContrastSubstitution>,
 ) -> RowPalette {
-    let base = resolve_emphasis(theme_fg, bg, EmphasisLevel::Base, active, substitutions);
+    let base = resolve_emphasis(
+        theme_fg,
+        bg,
+        EmphasisLevel::Base,
+        floors[0],
+        active,
+        substitutions,
+    );
     let distinguishing = resolve_emphasis(
         theme_fg,
         bg,
         EmphasisLevel::Distinguishing,
+        floors[1],
         active,
         substitutions,
     );
@@ -283,6 +314,7 @@ fn resolve_row_palette(
         theme_fg,
         bg,
         EmphasisLevel::Remaining,
+        floors[2],
         active,
         substitutions,
     );
@@ -298,10 +330,10 @@ fn resolve_emphasis(
     theme_fg: Rgb,
     bg: Rgb,
     level: EmphasisLevel,
+    required: f64,
     active: bool,
     substitutions: &mut Vec<ContrastSubstitution>,
 ) -> Rgb {
-    let required = level.min_contrast();
     let mut alpha = level.reference_alpha(active);
     let mut candidate = theme_fg.mix(bg, alpha);
 
@@ -632,13 +664,33 @@ impl SidebarLayout {
         scroll_offset_px: f32,
         font_size_px: f32,
     ) -> Self {
-        let font_scale = (font_size_px.max(1.0) / DEFAULT_FONT_SIZE_PX).max(f32::MIN_POSITIVE);
+        Self::build_tuned(
+            frame,
+            viewport_height_px,
+            scroll_offset_px,
+            font_size_px,
+            &Tuning::default(),
+        )
+    }
+
+    /// Builds the sidebar layout with session-local contrast floors from `tuning`.
+    ///
+    /// Chrome text scale is applied by the renderer; this layout only scales with the editor font.
+    pub fn build_tuned(
+        frame: &PresentedFrame,
+        viewport_height_px: f32,
+        scroll_offset_px: f32,
+        font_size_px: f32,
+        tuning: &Tuning,
+    ) -> Self {
+        let theme = SidebarTheme::resolve_with(frame, tuning);
+        let font_scale = (font_size_px.max(1.0) / DEFAULT_FONT_SIZE_PX).max(f32::MIN_POSITIVE)
+            * tuning.sidebar_scale;
         let padding = SIDEBAR_PADDING_PX * font_scale;
         let title_band = TITLE_BAND_HEIGHT_PX * font_scale;
         let card_height = TAB_CARD_HEIGHT_PX * font_scale;
         let card_gap = TAB_CARD_GAP_PX * font_scale;
         let row_height = BUFFER_ROW_HEIGHT_PX * font_scale;
-        let theme = SidebarTheme::resolve(frame);
         let mut all_names: Vec<String> = Vec::new();
         let mut seen = BTreeSet::new();
         for b in &frame.tabline.buffers {

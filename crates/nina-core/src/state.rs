@@ -419,11 +419,17 @@ pub struct PopupmenuState {
 }
 
 /// Presentation environment inputs supplied explicitly for deterministic replay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnvironmentState {
     /// Explicit high-contrast palette preference.
     #[serde(default)]
     pub high_contrast: bool,
+    /// Session-local presentation overrides from the development inspector.
+    #[serde(default)]
+    pub tuning: crate::presentation::scene::Tuning,
+    /// Layout inputs the host last measured.
+    #[serde(default)]
+    pub layout: crate::presentation::scene::LayoutParams,
     /// Display scale factor in thousandths (e.g., `1000` = 1.0x, `2000` = 2.0x).
     pub scale_factor_milli: u32,
     /// Whether the native window currently has focus.
@@ -539,10 +545,16 @@ pub struct SourcePalette {
     pub attrs: Arc<BTreeMap<u64, HlAttr>>,
 }
 
+/// Serde default for [`PresentedFrame::menu_alpha`]: a capture that predates the field shows
+/// its menu fully.
+fn fully_visible() -> f32 {
+    1.0
+}
+
 /// Atomic presented frame published on `RedrawEvent::Flush` (and disconnect/refusal transitions).
 ///
 /// Unflushed redraw updates remain in pending workspace state and never leak here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresentedFrame {
     /// Original palette when overridden; otherwise the frame colors are already original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,6 +562,9 @@ pub struct PresentedFrame {
     /// True when Nina substituted the high-contrast palette at publication.
     #[serde(default)]
     pub high_contrast: bool,
+    /// Session-local presentation values in effect at this flush.
+    #[serde(default)]
+    pub tuning: crate::presentation::scene::Tuning,
     /// Sequential flush number (`0` before the first flush).
     pub flush_index: usize,
     /// Deterministic map of copy-on-write live grids by handle (`Arc` avoids cloning unchanged grids).
@@ -581,6 +596,10 @@ pub struct PresentedFrame {
     pub tab_snapshots: Arc<BTreeMap<i64, Arc<TabSnapshot>>>,
     /// External completion popupmenu if visible.
     pub popupmenu: Option<Arc<PopupmenuState>>,
+    /// Opacity of the completion menu in this frame. It fades in over the motion duration
+    /// after it appears; `1.0` is fully visible.
+    #[serde(default = "fully_visible")]
+    pub menu_alpha: f32,
     /// Observed UI options from `option_set`.
     pub options: Arc<BTreeMap<String, OptionValue>>,
     /// Default RGB colors `(fg, bg, sp)` if received.
@@ -930,6 +949,20 @@ pub enum CoreInput {
         /// False restores the original editor palette.
         enabled: bool,
     },
+    /// Session-local presentation override tried from the development inspector.
+    ///
+    /// Recorded in development captures so replay reproduces the experiment.
+    Tuning {
+        /// Effective presentation values.
+        value: crate::presentation::scene::Tuning,
+    },
+    /// Layout inputs the host measured (viewport, cell geometry, font size, sidebar scroll).
+    ///
+    /// Recorded so a replay lays every frame out as it was painted. Changes nothing Nvim owns.
+    Presentation {
+        /// Effective layout inputs.
+        layout: crate::presentation::scene::LayoutParams,
+    },
     /// Explicit host environment update.
     EnvironmentChange {
         /// Scale factor in thousandths (`1000` = 1.0x).
@@ -1247,6 +1280,10 @@ pub struct SessionCore {
     environment: EnvironmentState,
     contrast_attrs: Option<Arc<BTreeMap<u64, HlAttr>>>,
     virtual_time_ms: u64,
+    /// Virtual time at which the completion menu last opened, while it fades in.
+    menu_shown_at_ms: Option<u64>,
+    /// Whether a `popupmenu_show` arrived that no flush has published yet.
+    menu_opened_pending: bool,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
@@ -1270,6 +1307,8 @@ impl SessionCore {
     pub fn new(launch_mode: LaunchMode, initial_columns: u16, initial_lines: u16) -> Self {
         let environment = EnvironmentState {
             high_contrast: false,
+            tuning: crate::presentation::scene::Tuning::default(),
+            layout: crate::presentation::scene::LayoutParams::default(),
             scale_factor_milli: 1000,
             focused: true,
             reduce_motion: false,
@@ -1279,8 +1318,10 @@ impl SessionCore {
         let pending = PendingWorkspace::new();
         let buffer_metadata = Arc::new(BTreeMap::new());
         let presented = Arc::new(PresentedFrame {
+            menu_alpha: 1.0,
             source_palette: None,
             high_contrast: false,
+            tuning: crate::presentation::scene::Tuning::default(),
             flush_index: 0,
             grids: Arc::clone(&pending.grids),
             placements: Arc::clone(&pending.placements),
@@ -1318,6 +1359,8 @@ impl SessionCore {
             environment,
             contrast_attrs: None,
             virtual_time_ms: 0,
+            menu_shown_at_ms: None,
+            menu_opened_pending: false,
             resources: BTreeMap::new(),
             pending,
             presented,
@@ -1390,6 +1433,56 @@ impl SessionCore {
     }
 
     /// Returns the deterministic virtual elapsed time in milliseconds.
+    /// Duration of decorative transitions in milliseconds; zero is instant.
+    ///
+    /// Reduced motion, whether the host asked for it or the tuning selects it, makes every
+    /// transition instant.
+    fn motion_duration_ms(&self) -> u64 {
+        use crate::presentation::scene::MotionMode;
+        let tuning = self.environment.tuning;
+        if self.environment.reduce_motion
+            || matches!(tuning.motion_mode, MotionMode::Reduced | MotionMode::None)
+        {
+            return 0;
+        }
+        u64::from(tuning.motion_duration_ms)
+    }
+
+    /// Opacity of the completion menu: it fades in over the motion duration after it appears.
+    ///
+    /// Time is the virtual clock, so a capture with its frame ticks reproduces the fade.
+    pub fn menu_alpha(&self) -> f32 {
+        let duration = self.motion_duration_ms();
+        let Some(shown_at) = self.menu_shown_at_ms else {
+            return 1.0;
+        };
+        if duration == 0 {
+            return 1.0;
+        }
+        let elapsed = self.virtual_time_ms.saturating_sub(shown_at).min(duration);
+        let permille = u16::try_from(elapsed * 1000 / duration).unwrap_or(1000);
+        f32::from(permille) / 1000.0
+    }
+
+    /// Whether a decorative transition is still running and needs another frame tick.
+    pub fn motion_active(&self) -> bool {
+        self.menu_shown_at_ms.is_some() && self.menu_alpha() < 1.0
+    }
+
+    /// Applies the current opacity to the retained frame and ends a finished transition.
+    fn refresh_motion(&mut self) {
+        if self.menu_alpha() >= 1.0 {
+            self.menu_shown_at_ms = None;
+        }
+        Arc::make_mut(&mut self.presented).menu_alpha = self.menu_alpha();
+    }
+
+    /// Returns the layout inputs the host last reported.
+    pub fn layout(&self) -> crate::presentation::scene::LayoutParams {
+        self.environment.layout
+    }
+
+    /// Returns the deterministic virtual elapsed time in milliseconds.
     pub fn virtual_time_ms(&self) -> u64 {
         self.virtual_time_ms
     }
@@ -1449,9 +1542,20 @@ impl SessionCore {
             }
             CoreInput::FrameTick { delta_ms } => {
                 self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
+                self.refresh_motion();
+            }
+            CoreInput::Presentation { layout } => {
+                self.environment.layout = layout;
             }
             CoreInput::HighContrast { enabled } => {
                 self.environment.high_contrast = enabled;
+            }
+            CoreInput::Tuning { value } => {
+                self.environment.tuning = value;
+                // Presentation overrides change nothing Nvim owns, so they take effect on the
+                // retained frame at once instead of waiting for a redraw that may never come.
+                Arc::make_mut(&mut self.presented).tuning = value;
+                self.refresh_motion();
             }
             CoreInput::EnvironmentChange {
                 scale_factor_milli,
@@ -1915,6 +2019,10 @@ impl SessionCore {
                     col,
                     grid,
                 }));
+                // Every show is an opening, so the fade starts when it is published, even when
+                // the previous menu was hidden in the same batch. Until then the presented
+                // menu keeps its opacity: an unflushed event must not change what is painted.
+                self.menu_opened_pending = true;
             }
             RedrawEvent::PopupmenuSelect { selected } => {
                 if let Some(pum) = &mut self.pending.popupmenu {
@@ -1977,7 +2085,16 @@ impl SessionCore {
                         Arc::clone(&self.pending.hl_attrs),
                     )
                 };
+                // A transition belongs to the frame that publishes it, so it starts here.
+                if self.menu_opened_pending {
+                    self.menu_shown_at_ms = Some(self.virtual_time_ms);
+                    self.menu_opened_pending = false;
+                } else if self.pending.popupmenu.is_none() {
+                    self.menu_shown_at_ms = None;
+                }
                 let next_frame = Arc::new(PresentedFrame {
+                    menu_alpha: self.menu_alpha(),
+                    tuning: self.environment.tuning,
                     source_palette: high_contrast.then(|| SourcePalette {
                         defaults: self.pending.default_colors,
                         attrs: Arc::clone(&self.pending.hl_attrs),

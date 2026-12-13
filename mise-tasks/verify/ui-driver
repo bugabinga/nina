@@ -3,6 +3,8 @@
 # USAGE flag "--screenshots" help="Keep four Weston PNGs in a new private temporary directory"
 # USAGE flag "--inspector" help="Check the separate developer inspector window"
 # USAGE flag "--high-contrast" help="Verify the explicit palette override"
+# USAGE flag "--scenarios" help="Run persisted ui-driver scenarios instead of the inline checks"
+# USAGE flag "--scenario <name>" help="With --scenarios: one scenario name or .py file instead of all"
 # /// script
 # requires-python = ">=3.11"
 # dependencies = []
@@ -35,163 +37,144 @@ def stop(process):
 
 
 def verify(pid, capture, inspector, high_contrast):
-    def drive(*args, reject=None):
-        run = sp.run(
-            ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if reject:
-            if not run.returncode or reject not in run.stderr:
-                raise RuntimeError(f"expected driver rejection: {reject}")
-            return None
-        if run.returncode:
-            raise RuntimeError(run.stderr.strip())
-        return json.loads(run.stdout)
-
-    def selected(role, name, path=None):
-        drive(
-            "wait",
-            "--role",
-            role,
-            "--name",
-            name,
-            *(["--path", path] if path else []),
-            "--state",
-            "selected",
-            "--timeout",
-            "8",
-        )
-        rows = drive("tree", "--role", role)
-        if [row["name"] for row in rows if "selected" in row["states"]] != [name]:
-            raise RuntimeError(f"expected one selected {role}")
-
-    selected("tab", "beta.txt")
-    if inspector:
-        drive("wait", "--role", "window", "--name", "Nina · Frame lab")
-    else:
-        drive("tree", "--name", "Frame lab", reject="no matching node")
-    drive("act", "activate", "--role", "tab", reject="ambiguous selector")
-    drive(
-        "act",
-        "activate",
-        "--role",
-        "tab",
-        "--name",
-        "missing",
-        reject="no matching node",
-    )
-    selected("tab", "beta.txt")
+    """Runs the persisted scenarios against the live fixture; the harness only stages."""
+    failures = 0
+    entry = "high_contrast" if high_contrast else "run"
     capture("01-initial")
-    drive("act", "activate", "--role", "tab", "--name", "alpha.txt")
-    selected("tab", "alpha.txt")
-    selected("item", "alpha.txt")
-    drive(
-        "act",
-        "activate",
-        "--role",
-        "entry",
-        "--name",
-        "alpha.txt",
-        reject="unsupported action",
-    )
-    drive("wait", "--role", "dialog", "--name", "Command")
-    command = ["--role", "entry", "--name", "Command contents"]
-    if not drive("text", *command)["text"]:
-        raise RuntimeError("command grid missing native text")
-    drive("styles", *command, "--offset", "0")
-    # A virtual seat does not guarantee keyboard focus.
-    tree = drive("tree")
-    (cursor,) = [
-        n for n in tree if n["role"] == "label" and n["name"] == "Row 1, column 1"
-    ]
-    active = any(
-        n["role"] == "window" and n["name"] == "Nina" and "active" in n["states"]
-        for n in tree
-    )
-    if ("focused" in cursor["states"]) != active:
-        raise RuntimeError("cursor focus disagrees with desktop window activation")
-    content = drive("text", "--role", "entry", "--name", "alpha.txt")["text"]
-    if [row.rstrip() for row in content.splitlines()[:2]] != ["A界Z", "second"]:
-        raise RuntimeError(
-            "visible rows or wide character did not survive native text access"
-        )
-    for offset, expected in [
-        (
-            1,
-            {
-                "fg-color": "18,171,52",
-                "bg-color": "18,35,52",
-                "weight": "700",
-                "style": "italic",
-            },
-        ),
-        (
-            2,
-            {
-                "fg-color": "171,205,239",
-                "bg-color": "33,50,67",
-                "underline": "single",
-                "strikethrough": "true",
-            },
-        ),
-    ]:
-        if high_contrast:
-            expected.update({"fg-color": "0,255,255", "bg-color": "0,32,80"})
-        run = drive(
-            "styles", "--role", "entry", "--name", "alpha.txt", "--offset", str(offset)
-        )
-        if (run["start"], run["end"]) != (
-            offset,
-            offset + 1,
-        ) or not expected.items() <= run["attributes"].items():
-            raise RuntimeError(f"wrong native style at {offset}: {run}")
+    failures += run_one(pid, "generic/actionable-controls")
+    failures += run_one(pid, "nina/accessibility", entry)
+    capture("02-workspace")
     if inspector:
-        palette = (
-            "High contrast · override"
-            if high_contrast
-            else "Editor palette · no override"
-        )
-        drive("wait", "--role", "label", "--name", palette)
-        drive("act", "activate", "--role", "button", "--name", "Next style")
-        drive("wait", "--role", "label", "--name", "Bold · Italic")
-        labels = [n["name"] for n in drive("tree", "--role", "label")]
-        shown = "#00FFFF / #002050" if high_contrast else "#12AB34 / #122334"
-        for prefix in ("Requested   #12AB34 / #122334", f"Displayed   {shown}"):
-            if not any(name.startswith(prefix) for name in labels):
-                raise RuntimeError(f"inspector missing {prefix}")
-        if drive("text", "--role", "entry", "--name", "alpha.txt")["text"] != content:
-            raise RuntimeError("inspection changed the editor rows")
-    capture("02-tab-activated")
-    drive("act", "activate", "--role", "item", "--name", "beta.txt")
-    selected("item", "beta.txt")
-    content = drive("text", "--role", "entry", "--name", "beta.txt")["text"]
-    if content.splitlines()[0].rstrip() != "Beta":
-        raise RuntimeError("buffer switch left stale accessible text")
-    if inspector:
-        drive("wait", "--role", "label", "--name", "Regular")
-    capture("03-buffer-activated")
-    if inspector:
-        drive("act", "activate", "--role", "button", "--name", "Close inspector")
-        drive("tree", "--name", "Frame lab", reject="no matching node")
-        if drive("text", "--role", "entry", "--name", "beta.txt")["text"] != content:
-            raise RuntimeError("closing inspector changed the editor rows")
+        failures += run_one(pid, "nina/frame-lab")
+        capture("03-frame-lab")
+        if failures == 0:
+            run_one(pid, "nina/frame-lab", "end_session")
+    if failures:
+        raise RuntimeError(f"{failures} scenario(s) failed")
+    print("AT-SPI: scenarios verified against the live workspace.")
 
-    # Both tabs now show the same buffer. A name alone cannot identify either.
-    tabs = drive("tree", "--role", "tab", "--name", "beta.txt")
-    if len(tabs) != 2 or "selected" not in tabs[0]["states"]:
-        raise RuntimeError("expected two same-name tabs with the first selected")
-    target = tabs[1]["path"]
-    selector = ["--role", "tab", "--name", "beta.txt"]
-    drive("act", "activate", *selector, reject="ambiguous selector")
-    drive("act", "activate", *selector, "--path", target)
-    selected("tab", "beta.txt", target)
-    capture("04-same-name-tab")
-    print(
-        "AT-SPI: verified target guards, tab and buffer activation, cursor, visible text and style runs."
+
+def drive_ok(pid, *args):
+    run = sp.run(
+        ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20,
     )
+    return not run.returncode
+
+
+def split_capture(source, target):
+    """Rewrites the last batch that carries both events and a flush into two steps."""
+    capture = json.loads(source.read_text())
+    for index in range(len(capture["inputs"]) - 1, -1, -1):
+        step = capture["inputs"][index]
+        events = step.get("events")
+        if not events or events[-1]["event"] != "Flush" or len(events) < 2:
+            continue
+        capture["inputs"][index : index + 1] = [
+            {"input": "RedrawBatch", "events": events[:-1]},
+            {"input": "RedrawBatch", "events": events[-1:]},
+        ]
+        target.write_text(json.dumps(capture))
+        print(
+            f"Split capture: {len(capture['inputs'])} steps, split at {index}",
+            flush=True,
+        )
+        return
+    raise RuntimeError("no batch carries events and a flush together")
+
+
+def retained_capture(source, target):
+    """Adds one tuning change after the last flush, so no flush ever publishes it."""
+    capture = json.loads(source.read_text())
+    inputs = capture["inputs"]
+    # A closed session ignores input, so the override goes before a trailing user action.
+    at = (
+        len(inputs) - 1
+        if inputs and inputs[-1].get("input") == "UserAction"
+        else len(inputs)
+    )
+    inputs.insert(at, {"input": "Tuning", "value": {"sidebar_scale": 1.37}})
+    target.write_text(json.dumps(capture))
+    print(f"Retained capture: tuning change at step {at + 1}", flush=True)
+
+
+def run_one(pid, name, entry="run"):
+    """Runs one scenario through the runner and prints its step verdicts; returns 1 on failure."""
+    skill = ROOT / ".agents/skills/ui-driver/scripts/scenario.py"
+    print(f"[scenario] {name} ({entry})", flush=True)
+    run = sp.run(
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "--script",
+            skill,
+            "--pid",
+            str(pid),
+            name,
+            "--entry",
+            entry,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    try:
+        report = json.loads(run.stdout)
+    except json.JSONDecodeError:
+        print(run.stdout, run.stderr)
+        return 1
+    if "error" in report:
+        print(f"  error {report['error']}")
+        return 1
+    for step in report.get("steps", []):
+        mark = "ok  " if step["ok"] else "FAIL"
+        print(
+            f"  {mark} {step['name']}" + (f"  {step['error']}" if step["error"] else "")
+        )
+        if not step["ok"]:
+            print(f"       {json.dumps(step['detail'], ensure_ascii=False)[:400]}")
+        for warning in step.get("warnings", []):
+            print(f"  warn {step['name']}: {warning}")
+    return 0 if report.get("ok") else 1
+
+
+def run_scenarios(pid, scenario, high_contrast, inspector):
+    """Runs every persisted scenario plus any ad-hoc files against the live fixture."""
+    skill = ROOT / ".agents/skills/ui-driver/scripts/scenario.py"
+    listed = sp.run(
+        ["uv", "run", "--no-project", "--script", skill, "--list"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    names = json.loads(listed.stdout)
+    # Lab scenarios need `NINA_DEV`; the replay scenario needs `nina-gpui --inspect`.
+    live = [n for n in names if n not in ("nina/frame-lab-replay", "nina/frame-lab")]
+    requested = (
+        [scenario] if scenario else (live + ["nina/frame-lab"] if inspector else live)
+    )
+    failures = 0
+    for name in requested:
+        failures += run_one(
+            pid,
+            name,
+            # The accessibility scenario asserts that no developer lab exists, which is only
+            # true outside dev mode; the lab scenario covers the dev session itself.
+            "high_contrast"
+            if high_contrast and name == "nina/accessibility"
+            else "dev"
+            if inspector and name == "nina/accessibility"
+            else "run",
+        )
+    if failures:
+        raise RuntimeError(f"{failures} scenario(s) failed")
+    print(f"Scenarios: {len(requested)} passed.")
 
 
 def main():
@@ -209,10 +192,17 @@ def main():
     inspector = os.environ.get("usage_inspector") == "true"
     high_contrast = os.environ.get("usage_high_contrast") == "true"
     screenshots = os.environ.get("usage_screenshots") == "true"
+    scenarios = os.environ.get("usage_scenarios") == "true"
+    scenario = os.environ.get("usage_scenario") or None
     if screenshots and not shutil.which("weston-screenshooter"):
         raise SystemExit("--screenshots requires weston-screenshooter")
     sp.run(["mise", "run", "build", "nina-gpui"], check=True)
-    with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
+    # Every check has reported by the time cleanup runs; a sandbox that unmounts something
+    # under the work directory early must not turn a passing run into a failure.
+    with (
+        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp,
+        ExitStack() as cleanup,
+    ):
         work = Path(temp)
         env = {
             k: v
@@ -323,6 +313,7 @@ end})
             env["NINA_HIGH_CONTRAST"] = "1"
         app = start(
             ROOT / "target/debug/nina-gpui",
+            *(["--capture", str(work / "capture.json")] if inspector else []),
             "--nvim-arg=--clean",
             "--nvim-arg=-u",
             f"--nvim-arg={init}",
@@ -341,7 +332,100 @@ end})
             (png,) = work.glob("wayland-screenshot*.png")
             png.rename(output / f"{stage}.png")
 
+        if scenarios:
+            run_scenarios(app.pid, scenario, high_contrast, inspector)
+            stop(app)
+            return
         verify(app.pid, capture, inspector, high_contrast)
+        if inspector:
+            # The lab scenario ended the session; SIGTERM would skip capture finalization.
+            app.wait(15)
+            for _ in range(100):
+                if (work / "capture.json").is_file():
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("ending the session wrote no capture")
+            replay = start(
+                ROOT / "target/debug/nina-gpui", "--inspect", work / "capture.json"
+            )
+            for _ in range(100):
+                if drive_ok(
+                    replay.pid,
+                    "tree",
+                    "--role",
+                    "window",
+                    "--name",
+                    "Nina · Frame lab · replay",
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("replay lab did not register with AT-SPI")
+            capture("replay")
+            if run_one(replay.pid, "nina/frame-lab-replay"):
+                raise RuntimeError("replay scenario failed")
+            stop(replay)
+            print("Replay: scrubbed the recorded capture without Nvim.")
+
+            # Nvim flushes every batch, so a live capture never shows an event that was
+            # received but not yet published. Split one real batch into its events and its
+            # flush; the data stays Nvim's, only the batching changes, which is the variable.
+            split_capture(work / "capture.json", work / "capture-split.json")
+            split = start(
+                ROOT / "target/debug/nina-gpui",
+                "--inspect",
+                work / "capture-split.json",
+            )
+            for _ in range(100):
+                if drive_ok(
+                    split.pid,
+                    "tree",
+                    "--role",
+                    "window",
+                    "--name",
+                    "Nina · Frame lab · replay",
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("split replay lab did not register with AT-SPI")
+            capture("replay-split")
+            if run_one(split.pid, "nina/frame-lab-replay", "split"):
+                raise RuntimeError("split replay scenario failed")
+            print("Replay: a received event is shown as evidence until its flush.")
+            stop(split)
+
+            # Nvim flushes every batch and the lab ends the session at once, so a live capture
+            # never ends on an override that no flush published. Add one; only the batching
+            # changes, the data stays Nvim's.
+            retained_capture(work / "capture.json", work / "capture-retained.json")
+            retained = start(
+                ROOT / "target/debug/nina-gpui",
+                "--inspect",
+                work / "capture-retained.json",
+            )
+            for _ in range(100):
+                if drive_ok(
+                    retained.pid,
+                    "tree",
+                    "--role",
+                    "window",
+                    "--name",
+                    "Nina · Frame lab · replay",
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("retained replay lab did not register with AT-SPI")
+            capture("replay-retained")
+            if run_one(retained.pid, "nina/frame-lab-replay", "retained"):
+                raise RuntimeError("retained replay scenario failed")
+            print("Replay: an override no flush published is shown from its step.")
+            stop(retained)
+
+    if Path(temp).exists():
+        print(f"Work directory left behind: {temp}", flush=True)
 
 
 if __name__ == "__main__":
