@@ -48,7 +48,9 @@ def run(s):
     s.step("the lab opens beside the workspace without resizing it")
     s.wait(role="window", name=WINDOW)
     # The active buffer's text is the control: nothing in the lab may change it.
-    active = s.resolve(role="entry", action="focus", timeout=8)
+    # The command surface can also expose a focusable entry.
+    active = s.wait(role="item", name="beta.txt", state="selected")
+    s.resolve(role="entry", name=active["name"], action="focus", timeout=8)
     before = s.text(role="entry", name=active["name"])
 
     s.step("palette verdict is shown")

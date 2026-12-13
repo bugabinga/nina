@@ -2261,6 +2261,22 @@ impl SessionCore {
     }
 
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
+        // Clicking an editor or opening a sidebar item directly returns key handling
+        // to the editor. Merely focusing a sidebar item must not activate it.
+        if self.pending.sidebar_focus.focused.is_some()
+            && self.lifecycle.accepts_input()
+            && match &action {
+                UserAction::SelectBuffer { .. } | UserAction::SelectTab { .. } => true,
+                UserAction::PointerClick { action, .. }
+                | UserAction::PointerCellClick { action, .. } => {
+                    action == "press" && self.presented.mouse_enabled
+                }
+                _ => false,
+            }
+        {
+            self.pending.sidebar_focus.focused = None;
+            Arc::make_mut(&mut self.presented).sidebar_focus.focused = None;
+        }
         match action {
             // Finish a gesture even if the press changed Nvim's mode and disabled the mouse.
             UserAction::PointerClick { ref action, .. }
