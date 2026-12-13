@@ -21,7 +21,7 @@ from session import Stale, act, adapter, observe, read_styles, read_text, snapsh
 def execute(driver, args):
     """One observation: waits up to `args.timeout` for the selector, then acts at most once."""
     try:
-        _, matches = observe(
+        nodes, matches = observe(
             driver,
             role=args.role,
             name=args.name,
@@ -29,15 +29,17 @@ def execute(driver, args):
             state=args.state if args.command == "wait" else None,
             timeout=args.timeout if args.command == "wait" else 0.0,
         )
+    except Stale:
+        raise
     except RuntimeError as exc:
-        # `observe` reports a bare outcome; add what was there so the error teaches.
-        raise missing(driver, args, cause=str(exc)) from exc
+        # `observe` reports a bare outcome; one more snapshot tells the reader what exists.
+        raise missing(snapshot(driver), args, cause=str(exc)) from exc
     if args.command == "tree":
         return [n.describe(p) for p, n in matches]
     if len(matches) > 1:
         raise ambiguous(matches)
     if not matches:
-        raise missing(driver, args)
+        raise missing(nodes, args)
     path, node = matches[0]
     result = node.describe(path)
     if args.command == "act":
@@ -61,14 +63,8 @@ def ambiguous(matches):
     return RuntimeError(f"ambiguous selector: {len(matches)} matches: {listed}{more}")
 
 
-def missing(driver, args, cause=None):
-    """Says what shared the role or the name, so the reader learns the actual shape."""
-    try:
-        nodes = snapshot(driver)
-    except Stale:
-        return RuntimeError(
-            "no matching node; the tree changed while reading, try again"
-        )
+def missing(nodes, args, cause=None):
+    """Says what shared the role or the name in the same snapshot, so the error teaches."""
     near = [
         (p, n.role, n.name, list(n.actions))
         for p, n in nodes

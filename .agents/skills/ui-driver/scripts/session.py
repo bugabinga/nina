@@ -115,26 +115,10 @@ def read_styles(node, offset):
 
 
 def act(node, action):
+    """Dispatches one advertised action; returns whether the application accepted it."""
     if action not in node.actions:
         raise RuntimeError(f"unsupported action: {action}")
-    if not node.actions[action]():
+    accepted = bool(node.actions[action]())
+    if not accepted:
         raise RuntimeError("native action rejected; inspect again before retrying")
-
-
-def dispatch(driver, handle, action: str) -> bool:
-    """Runs one advertised action on a node observed in the current snapshot."""
-    if action not in handle.actions:
-        raise RuntimeError(f"unsupported action: {action}")
-    return bool(handle.actions[action]())
-
-
-def read(driver, handle) -> str:
-    if handle.read is None:
-        raise RuntimeError("text unavailable or protected")
-    return handle.read()
-
-
-def style(driver, handle, offset: int) -> dict:
-    if handle.styles is None:
-        raise RuntimeError("native text attributes unavailable or protected")
-    return handle.styles(offset)
+    return accepted

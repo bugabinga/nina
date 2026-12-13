@@ -122,4 +122,4 @@ def end_session(s):
     run(s)
     s.step("ending the session from the lab finalizes the capture")
     s.act("activate", role="button", name="End session")
-    s.absent(name="Frame lab", timeout=10)
+    s.exited()

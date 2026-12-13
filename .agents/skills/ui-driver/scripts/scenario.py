@@ -133,16 +133,13 @@ class Scenario:
         deadline = time.monotonic() + timeout
         prefix = (within["path"] + ".") if within else ""
         while True:
-            matches = [
-                n
-                for n in self._find(role, name, None, action, None)
-                if n["path"].startswith(prefix)
-            ]
+            found, nodes = self._find(role, name, None, action, None)
+            matches = [n for n in found if n["path"].startswith(prefix)]
             if len(matches) == 1:
                 return matches[0]
             if time.monotonic() >= deadline:
                 self._selector_error(
-                    role, name, prefix.rstrip(".") or None, action, None, matches
+                    role, name, prefix.rstrip(".") or None, action, None, matches, nodes
                 )
             time.sleep(0.1)
 
@@ -154,12 +151,12 @@ class Scenario:
         """
         deadline = time.monotonic() + timeout
         while True:
-            matches = self._find(role, name, path, None, state)
-            if len(matches) == 1:
+            matches, nodes = self._find(role, name, path, None, None)
+            if len(matches) == 1 and (state is None or state in matches[0]["states"]):
                 self._current.detail["observed"] = matches[0]
                 return matches[0]
             if time.monotonic() >= deadline:
-                self._selector_error(role, name, path, None, state, matches)
+                self._selector_error(role, name, path, None, state, matches, nodes)
             time.sleep(0.1)
 
     def control(self, container: dict, role=None, name=None, action=None) -> dict:
@@ -179,6 +176,10 @@ class Scenario:
         deadline = time.monotonic() + timeout
         while True:
             nodes = self._all()
+            # Absence is only meaningful in a tree that still exists; an empty or unreadable
+            # tree proves nothing and must never pass as absence.
+            if not nodes:
+                self.fail("cannot prove absence: the tree is empty")
             hits = [
                 n
                 for n in nodes
@@ -208,9 +209,9 @@ class Scenario:
         carries the `path` to confirm against. An unadvertised action is reported with the
         actions the node does offer, so the reader learns what is possible.
         """
-        matches = self._find(role, name, path, None, None)
+        matches, nodes = self._find(role, name, path, None, None)
         if len(matches) != 1:
-            self._selector_error(role, name, path, action, None, matches)
+            self._selector_error(role, name, path, action, None, matches, nodes)
         node = matches[0]
         if action not in node["actions"]:
             self.fail(
@@ -229,9 +230,9 @@ class Scenario:
         return node
 
     def text(self, role=None, name=None, path=None) -> str:
-        matches = self._find(role, name, path, None, None)
+        matches, nodes = self._find(role, name, path, None, None)
         if len(matches) != 1:
-            self._selector_error(role, name, path, None, None, matches)
+            self._selector_error(role, name, path, None, None, matches, nodes)
         node = matches[0]
         if not node["readable"]:
             self.fail("text unavailable or protected", node=node)
@@ -240,9 +241,9 @@ class Scenario:
         return value
 
     def styles(self, offset: int, role=None, name=None, path=None) -> dict:
-        matches = self._find(role, name, path, None, None)
+        matches, nodes = self._find(role, name, path, None, None)
         if len(matches) != 1:
-            self._selector_error(role, name, path, None, None, matches)
+            self._selector_error(role, name, path, None, None, matches, nodes)
         node = matches[0]
         if not node["readable"]:
             self.fail("native text attributes unavailable or protected", node=node)
@@ -260,14 +261,20 @@ class Scenario:
 
         return [n.describe(p) for p, n in session.settled(self.driver)]
 
-    def _find(self, role, name, path, action, state) -> list[dict]:
-        """One fresh snapshot; each match keeps its native handle for an immediate action."""
+    def _find(self, role, name, path, action, state) -> tuple[list[dict], list[dict]]:
+        """One fresh snapshot. Returns the matches and the whole tree they came from.
+
+        Each match keeps its native handle so an action can be dispatched on the very node
+        that was observed; the whole tree is what an error lists, never a later snapshot.
+        """
         import session
 
         self._handles = {}
+        nodes = []
         out = []
         for p, n in session.settled(self.driver):
             d = n.describe(p)
+            nodes.append(d)
             if (
                 (role is None or d["role"] == role)
                 and (name is None or d["name"] == name)
@@ -277,7 +284,7 @@ class Scenario:
             ):
                 self._handles[p] = n
                 out.append(d)
-        return out
+        return out, nodes
 
     def _handle(self, node: dict):
         """The native handle of a node found by the last `_find`, valid for this snapshot only."""
@@ -289,31 +296,29 @@ class Scenario:
     def _dispatch(self, handle, action: str) -> bool:
         import session
 
-        return session.dispatch(self.driver, handle, action)
+        return session.act(handle, action)
 
     def _read(self, handle) -> str:
         import session
 
-        return session.read(self.driver, handle)
+        return session.read_text(handle)
 
     def _style(self, handle, offset: int) -> dict:
         import session
 
-        return session.style(self.driver, handle, offset)
+        return session.read_styles(handle, offset)
 
-    def _selector_error(self, role, name, path, action, state, matches):
-        """Fails with what was there instead, so the report teaches the UI's actual shape."""
-        if matches:
-            problem = (
-                f"{len(matches)} matches"
-                if len(matches) > 1
-                else "match lacked " + ("action" if action else "state")
-            )
+    def _selector_error(self, role, name, path, action, state, matches, nodes):
+        """Fails with what was there in the same snapshot, so the report teaches the truth."""
+        if len(matches) > 1:
+            problem = f"{len(matches)} matches"
+        elif matches:
+            problem = "match lacked " + ("action" if action else "state")
         else:
             problem = "no matching node"
         near = [
             (n["path"], n["role"], n["name"], n["actions"], n["states"])
-            for n in self._all()
+            for n in nodes
             if (role is not None and n["role"] == role)
             or (name is not None and n["name"] == name)
         ]
@@ -328,6 +333,28 @@ class Scenario:
         )
 
     # -- assertions ------------------------------------------------------------
+
+    def exited(self, timeout=10.0):
+        """Asserts the process is gone: no accessible root at all.
+
+        This is the only legitimate way a failure to read the tree counts as evidence.
+        Use it after an action that should end the process; never use it to prove a node
+        disappeared from a living application.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                nodes = self._all()
+            except (RuntimeError, ConnectionError):
+                return
+            if not nodes:
+                return
+            if time.monotonic() >= deadline:
+                self.fail(
+                    "process still exposes an accessible tree",
+                    nodes=[(n["path"], n["role"], n["name"]) for n in nodes[:8]],
+                )
+            time.sleep(0.1)
 
     def check(self, condition: bool, message: str, **detail) -> bool:
         if not condition:
