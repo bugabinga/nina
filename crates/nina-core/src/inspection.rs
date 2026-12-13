@@ -89,6 +89,8 @@ pub struct Object {
 pub struct Inspection {
     /// Flush index of the inspected frame.
     pub flush_index: usize,
+    /// Viewport rectangle in logical pixels; nothing outside it is painted.
+    pub viewport: Rect,
     /// Objects in paint order.
     pub objects: Vec<Object>,
 }
@@ -102,13 +104,17 @@ impl Inspection {
     /// Builds the inspection for `frame` laid out as `scene`.
     pub fn build(frame: &PresentedFrame, scene: &PresentationScene) -> Self {
         let mut objects = Vec::new();
+        // Sidebar rows are laid out in content space; painting subtracts the scroll offset,
+        // so the pickable rectangle does too. A row scrolled out of the sidebar viewport then
+        // has no point in common with the visible area and cannot be picked.
+        let scroll = scene.sidebar.scroll_offset_px;
         for tab in &scene.sidebar.tabs {
             objects.push(Object {
                 id: ObjectId::Tab { tab: tab.tab },
                 role: "Tab card".into(),
                 rect: Some(Rect::new(
                     scene.sidebar.padding_px(),
-                    tab.y,
+                    tab.y - scroll,
                     scene.sidebar.width_px - 2.0 * scene.sidebar.padding_px(),
                     tab.height,
                 )),
@@ -133,7 +139,7 @@ impl Inspection {
                 role: "Buffer row".into(),
                 rect: Some(Rect::new(
                     scene.sidebar.padding_px(),
-                    buffer.y,
+                    buffer.y - scroll,
                     scene.sidebar.width_px - 2.0 * scene.sidebar.padding_px(),
                     buffer.height,
                 )),
@@ -320,12 +326,20 @@ impl Inspection {
         }
         Self {
             flush_index: frame.flush_index,
+            viewport: scene.viewport,
             objects,
         }
     }
 
     /// Object under viewport pixel `(x, y)`, front to back, without sending any input.
+    ///
+    /// Nothing outside the viewport is painted, so a point there picks nothing. Inside it,
+    /// every rectangle is where the object is painted: scrolled sidebar rows carry their
+    /// scroll offset, and a row that has left the visible band has no point in common with it.
     pub fn pick(&self, x: f32, y: f32) -> Option<&Object> {
+        if !self.viewport.contains(x, y) {
+            return None;
+        }
         self.objects
             .iter()
             .rev()
@@ -475,6 +489,113 @@ mod tests {
 
     /// Nvim reports cells and handles, never pixels. A window's rectangle is Nina's layout of
     /// reported cells, so a presentation override moves it while the cell evidence stays put.
+    /// Sidebar rows are painted at `y - scroll_offset_px`; the pickable rectangle has to be
+    /// where the row is painted, or a click lands on a different row than the lab reports.
+    #[test]
+    fn sidebar_rectangles_follow_the_scroll_offset() {
+        use crate::protocol::{BufferEntry, RedrawEvent, TabEntry};
+
+        let mut core = active_core();
+        let tabs: Vec<TabEntry> = (1..=6)
+            .map(|i| TabEntry {
+                tab: i * 10,
+                name: format!("dir{i}/init.lua"),
+            })
+            .collect();
+        let buffers: Vec<BufferEntry> = (1..=20)
+            .map(|i| BufferEntry {
+                buffer: i,
+                name: format!("pkg{i}/mod.rs"),
+            })
+            .collect();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 10,
+                    tabs,
+                    current_buffer: 1,
+                    buffers,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame().clone();
+        let scene_of = |scroll: f32| {
+            PresentationScene::build(
+                &frame,
+                &mut PresentationMemory::new(),
+                SceneParams {
+                    sidebar_scroll_px: scroll,
+                    ..SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
+                },
+            )
+        };
+        let unscrolled = Inspection::build(&frame, &scene_of(0.0));
+        assert!(scene_of(0.0).sidebar.overflows(), "the fixture must scroll");
+        let first = ObjectId::Tab { tab: 10 };
+        let second = ObjectId::Tab { tab: 20 };
+        let second_top = unscrolled
+            .get(second)
+            .expect("second tab card")
+            .rect
+            .expect("rectangle")
+            .y;
+        // Far enough to push the first card out of sight and cut the second one.
+        let scroll = second_top + 10.0;
+        let scrolled = Inspection::build(&frame, &scene_of(scroll));
+
+        for object in &scrolled.objects {
+            let before = unscrolled
+                .get(object.id)
+                .expect("same object without scroll")
+                .rect;
+            assert_eq!(
+                object.rect,
+                before.map(|rect| Rect::new(rect.x, rect.y - scroll, rect.width, rect.height)),
+                "{:?} moves with the painted row",
+                object.id
+            );
+        }
+        // A point where a row is painted picks that row, not its neighbour.
+        let visible = scrolled
+            .objects
+            .iter()
+            .find(|object| {
+                object
+                    .rect
+                    .is_some_and(|rect| rect.y >= 0.0 && rect.y + rect.height <= 700.0)
+            })
+            .expect("a fully visible row");
+        let rect = visible.rect.expect("rectangle");
+        assert_eq!(
+            scrolled
+                .pick(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5)
+                .map(|object| object.id),
+            Some(visible.id)
+        );
+        // A row scrolled above the sidebar viewport is no longer under any visible point.
+        let gone = scrolled.get(first).expect("first tab card").rect;
+        let gone = gone.expect("rectangle");
+        assert!(gone.y + gone.height < 0.0, "{gone:?}");
+        assert!(
+            scrolled
+                .pick(gone.x + gone.width * 0.5, gone.y + gone.height * 0.5)
+                .is_none(),
+            "a row outside the visible area cannot be picked"
+        );
+        // The next card is cut by the top edge; its painted part still picks it.
+        let cut = scrolled.get(second).expect("second tab card").rect;
+        let cut = cut.expect("rectangle");
+        assert!(cut.y < 0.0 && cut.y + cut.height > 0.0, "{cut:?}");
+        assert_eq!(
+            scrolled
+                .pick(cut.x + cut.width * 0.5, 1.0)
+                .map(|object| object.id),
+            Some(second),
+            "the painted part of a cut card is pickable"
+        );
+    }
+
     #[test]
     fn a_pixel_rectangle_is_never_reported_by_nvim() {
         use crate::presentation::scene::Tuning;
