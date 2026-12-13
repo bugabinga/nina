@@ -704,7 +704,7 @@ impl LiveSession {
                         staged.push(encode_request(
                             msgid,
                             "nvim_command",
-                            vec![Value::Str("quit".into())],
+                            vec![Value::Str("qall".into())],
                         ));
                     }
                 }
@@ -892,7 +892,7 @@ impl LiveSession {
             }
             RpcEvent::TransportClosed { detail } => {
                 // If an owned quit was pending and the process exited cleanly (status 0),
-                // Nvim closed stdio while executing `:quit` -> treat as clean exit!
+                // Nvim closed stdio while executing `:qall` -> treat as clean exit!
                 if matches!(self.core.lifecycle(), SessionLifecycle::QuitPending)
                     && let TransportHandle::Owned { child, .. } = &mut self.transport
                 {

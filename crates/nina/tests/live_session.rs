@@ -679,7 +679,7 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
             == Some(true)
     }));
 
-    // Request close -> `:quit` fails with E37 -> returns to Active so editing continues!
+    // Request close -> `:qall` fails with E37 -> returns to Active so editing continues!
     session.send_user_action(UserAction::RequestClose);
     assert!(session.wait_until(Duration::from_secs(5), |s| {
         *s.lifecycle() == SessionLifecycle::Active && s.core().last_quit_error().is_some()
@@ -688,6 +688,28 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
         session.core().last_quit_error().unwrap().contains("E37"),
         "expected E37 refusal, got {:?}",
         session.core().last_quit_error()
+    );
+
+    // Closing one split can succeed with unsaved edits still visible in another.
+    // The host window owns the entire editor, not just its current split.
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":vsplit<CR>".into(),
+    });
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.presented_frame()
+            .placements
+            .values()
+            .filter(|p| !p.floating)
+            .count()
+            == 2
+    }));
+    session.send_user_action(UserAction::RequestClose);
+    assert!(
+        session.wait_until(Duration::from_secs(5), |s| {
+            *s.lifecycle() == SessionLifecycle::Active && s.core().last_quit_error().is_some()
+        }),
+        "a successful split close must not end the session: {:?}",
+        session.lifecycle()
     );
 
     // Continue editing and save cleanly, then close cleanly.

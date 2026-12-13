@@ -86,7 +86,7 @@ pub enum SessionLifecycle {
     StartupPrompting,
     /// Session verified eligible (`Nvim >= 0.13` with `ui2` active); editing active.
     Active,
-    /// Owned session requested `:quit` and is waiting for Nvim to accept or refuse (e.g. E37).
+    /// Owned session requested `:qall` and is waiting for Nvim to accept or refuse (e.g. E37).
     QuitPending,
     /// Attached view detached cleanly; server was left untouched.
     Detached,
@@ -911,11 +911,11 @@ pub enum AsyncCompletion {
         /// Clipboard text or error string.
         result: Result<String, String>,
     },
-    /// Owned `:quit` request completed (either exited or refused, e.g., E37).
+    /// Owned `:qall` request completed (either exited or refused, e.g., E37).
     QuitResult {
         /// `true` when Nvim accepted quit.
         ok: bool,
-        /// Error string when Nvim refused quit (e.g., `"Vim(quit):E37: No write since last change"`).
+        /// Error string when Nvim refused quit (e.g., `"Vim(qall):E37: No write since last change"`).
         error: Option<String>,
     },
     /// Transport ended unexpectedly.
@@ -1067,7 +1067,7 @@ pub enum CoreEffect {
     },
     /// Detach the attached UI cleanly (`nvim_ui_detach`), leaving the server untouched.
     DetachUi,
-    /// Ask an owned Nvim session to quit (`:quit`), respecting unsaved edits.
+    /// Ask an owned Nvim session to quit (`:qall`), respecting unsaved edits.
     RequestQuit,
     /// Refuse an ineligible session and close transport (detaching only in attach mode).
     RefuseAndClose {
@@ -2429,7 +2429,9 @@ impl SessionCore {
                 }
             }
             UserAction::RequestClose => {
-                if !self.lifecycle.accepts_input() {
+                if !self.lifecycle.accepts_input()
+                    || self.lifecycle == SessionLifecycle::QuitPending
+                {
                     return;
                 }
                 match &self.launch_mode {
