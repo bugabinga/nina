@@ -4,8 +4,8 @@
 		"NINA-SPEC-LJZHA2XM": {
 			"state": "todo",
 			"source": "agent",
-			"updatedAt": "2026-12-13T02:43:11.146Z",
-			"note": "AT-SPI verifies objects+provenance, pick before Nvim, requested vs displayed, overlay, reset one/all, replay received vs published. Left: no effect animates, no motion constant"
+			"updatedAt": "2026-12-13T03:31:14.673Z",
+			"note": "AT-SPI verifies objects, cells-vs-pixel provenance, pick before Nvim, overlay, reset one/all, replay received vs published vs unpublished override. Left: no effect animates, no motion constant"
 		},
 		"NINA-SPEC-XA8JNXMP": {
 			"state": "done",
