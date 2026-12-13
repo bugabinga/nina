@@ -377,9 +377,7 @@ impl NinaWorkspaceView {
         .detach();
     }
 
-    /// Feeds virtual frame ticks while a decorative transition runs, so a fade advances on the
-    /// core's clock and a capture reproduces it. Nothing waits for it: the transition only
-    /// changes opacity, and a menu is presented to accessibility and input from the first frame.
+    /// Advance transitions on the recorded clock. Input never waits for a tick.
     fn arm_motion_ticks(&mut self, cx: &mut Context<'_, Self>) {
         if self.motion_timer_armed || !self.session.motion_active() {
             return;
@@ -1140,7 +1138,9 @@ impl Render for NinaWorkspaceView {
         {
             self.last_tile = Some(tile.win);
         }
-        self.session.mark_frame_painted();
+        if let Some(scene) = self.scene.borrow().as_ref() {
+            self.session.mark_frame_painted(&scene.floats);
+        }
         self.sync_external_windows(&frame, metrics, cx);
         self.arm_motion_ticks(cx);
 
@@ -1398,7 +1398,7 @@ fn paint_scene(
             glyph_cache,
             grid1,
             scene.editor_rect,
-            0,
+            (0, 0),
             None,
             scene.metrics,
             font_family,
@@ -1448,7 +1448,7 @@ fn paint_scene(
                             glyph_cache,
                             old,
                             previous,
-                            0,
+                            (0, 0),
                             None,
                             scene.metrics,
                             font_family,
@@ -1466,7 +1466,7 @@ fn paint_scene(
                 glyph_cache,
                 grid,
                 win.rect,
-                0,
+                (0, 0),
                 Some(win),
                 scene.metrics,
                 font_family,
@@ -1495,6 +1495,31 @@ fn paint_scene(
         }
     }
 
+    // Retired grids are paint only, underneath all live floats.
+    if scene.feedback.decorative_motion && !scene.feedback.effects_shed && !frame.high_contrast {
+        for old in &frame.feedback.fading {
+            let rect = scene.plugin_rect(&old.placement);
+            let alpha = old.opacity();
+            let (ink, bg) = old.colors;
+            window.paint_quad(fill(rect_to_bounds(rect), rgb_to_hsla(bg, alpha)));
+            paint_grid(
+                window,
+                glyph_cache,
+                &old.cells,
+                rect,
+                old.start,
+                None,
+                scene.metrics,
+                font_family,
+                font_size_px,
+                ink,
+                bg,
+                alpha,
+                &old.attrs,
+            );
+        }
+    }
+
     // 4. Floating & ui2 surfaces.
     for fl in &scene.floats {
         if fl.dim_workspace {
@@ -1503,7 +1528,38 @@ fn paint_scene(
                 gpui::hsla(0.0, 0.0, 0.0, 0.25),
             ));
         }
-        let panel_alpha = if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
+        if scene.feedback.elevation
+            && !(fl.role == FloatRole::Command && scene.command_area.cmdheight > 0)
+        {
+            paint_shadow(window, fl.rect, 1.0 - fl.entrance);
+        }
+        // The frame sits outside the cell mask. Nvim may have drawn its own
+        // border as text; no margin or highlight authorizes dropping cells.
+        if let Some(border) = fl.border {
+            let r = fl.rect;
+            if let Some((x, y)) = fl.anchor_stem {
+                let edge = point(
+                    px(x.clamp(r.x, r.x + r.width)),
+                    px(y.clamp(r.y, r.y + r.height)),
+                );
+                let mut stem = gpui::PathBuilder::stroke(px(2.0));
+                stem.move_to(point(px(x), px(y)));
+                stem.line_to(edge);
+                if let Ok(path) = stem.build() {
+                    window.paint_path(path, rgb_to_hsla(border, 0.7));
+                }
+            }
+            let left = (r.x - 1.0).max(scene.editor_rect.x);
+            let bounds = Rect::new(left, r.y - 1.0, r.x + r.width + 1.0 - left, r.height + 2.0);
+            window.paint_quad(gpui::outline(
+                rect_to_bounds(bounds),
+                rgb_to_hsla(border, 1.0),
+                gpui::BorderStyle::default(),
+            ));
+        }
+        let panel_alpha = if fl.role == FloatRole::Message {
+            1.0 - fl.entrance
+        } else if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
             0.85
         } else {
             1.0
@@ -1520,7 +1576,7 @@ fn paint_scene(
                 glyph_cache,
                 grid,
                 inset_rect,
-                fl.scroll_col_start,
+                (fl.scroll_row_start, fl.scroll_col_start),
                 None,
                 scene.metrics,
                 font_family,
@@ -1531,9 +1587,30 @@ fn paint_scene(
                 &frame.hl_attrs,
             );
         }
+        if fl.role == FloatRole::Pager && fl.focused {
+            let r = fl.rect;
+            let accent = scene.default_fg;
+            window.paint_quad(fill(
+                rect_to_bounds(Rect::new(r.x, r.y, 2.0, r.height)),
+                rgb_to_hsla(accent, 0.85),
+            ));
+            if !frame.high_contrast
+                && let Some(cursor) = scene.cursor_rect
+            {
+                window.paint_quad(fill(
+                    rect_to_bounds(Rect::new(r.x, cursor.y, r.width, cursor.height)),
+                    rgb_to_hsla(accent, 0.08),
+                ));
+            }
+        }
     }
 
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
+    if scene.feedback.elevation
+        && let Some(menu) = &scene.popupmenu
+    {
+        paint_shadow(window, menu.rect, frame.menu_alpha);
+    }
     paint_completion(
         window,
         cx,
@@ -1604,6 +1681,19 @@ fn paint_scene(
     profiling::finish_frame!();
 }
 
+fn paint_shadow(window: &mut Window, rect: Rect, opacity: f32) {
+    if opacity > 0.0 && rect.width > 0.0 && rect.height > 0.0 {
+        window.paint_drop_shadows(
+            rect_to_bounds(rect),
+            gpui::Corners::default(),
+            &[
+                gpui::BoxShadow::new(px(2.0), px(5.0), gpui::hsla(0.0, 0.0, 0.0, 0.35 * opacity))
+                    .blur_radius(px(8.0)),
+            ],
+        );
+    }
+}
+
 fn cursor_bounds(cur: Rect, shape: CursorShape) -> Bounds<Pixels> {
     match shape {
         CursorShape::Vertical => Bounds {
@@ -1640,6 +1730,7 @@ fn paint_completion(
             fade(rgb_to_hsla(pum_surf.background, 1.0)),
         ));
         let item_font = make_font(font_family, false, false);
+        let padding = (pum_surf.rect.height - pum_surf.row_height_px).min(8.0) * 0.5;
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -1650,7 +1741,7 @@ fn paint_completion(
                 clippy::cast_precision_loss,
                 reason = "popupmenu row count <= 10 fits cleanly in f32"
             )]
-            let row_y = pum_surf.rect.y + 4.0 + (row_idx as f32) * pum_surf.row_height_px;
+            let row_y = pum_surf.rect.y + padding + (row_idx as f32) * pum_surf.row_height_px;
             if is_selected {
                 window.paint_quad(fill(
                     Bounds {

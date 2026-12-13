@@ -978,6 +978,11 @@ pub enum CoreInput {
     /// The host used the current flush for its scene. Pin its cells for pointer input
     /// until the next scene, even if several new redraws arrive in between.
     FramePainted,
+    /// Main frame painted with scrolled floating grids.
+    ScrolledFramePainted {
+        /// First visible cell for each grid with a nonzero offset.
+        origins: Vec<CursorPosition>,
+    },
     /// An independent native surface painted the current flush.
     ExternalFramePainted {
         /// Grid owned by that surface.
@@ -1549,6 +1554,8 @@ impl SessionCore {
             && !f.high_contrast
             && motion.backlog < crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD;
         (f.busy && f.tuning.effects.busy_shimmer && decorative && self.lifecycle.accepts_input())
+            || !motion.opening.is_empty()
+            || !motion.fading.is_empty()
             || motion.jump.is_some()
             || motion.bell.is_some()
             || !motion.cells.is_empty()
@@ -1627,8 +1634,16 @@ impl SessionCore {
             CoreInput::UserAction { action } => {
                 self.apply_user_action(action, &mut effects);
             }
-            CoreInput::FramePainted => {
-                self.painted = Some(self.presented_frame_arc());
+            CoreInput::FramePainted | CoreInput::ScrolledFramePainted { .. } => {
+                let mut painted = self.presented_frame_arc();
+                let origins = match input {
+                    CoreInput::ScrolledFramePainted { origins } => origins,
+                    _ => Vec::new(),
+                };
+                if painted.feedback.origins != origins {
+                    Arc::make_mut(&mut painted).feedback.origins = origins;
+                }
+                self.painted = Some(painted);
             }
             CoreInput::ExternalFramePainted { grid } => {
                 if self.presented.external_windows.contains_key(&grid) {
@@ -2290,7 +2305,7 @@ impl SessionCore {
                 self.external_paints.retain(|grid, old| {
                     old.external_windows.get(grid) == next_frame.external_windows.get(grid)
                 });
-                FeedbackClock::publish(&self.presented, &mut next_frame);
+                FeedbackClock::publish(&self.presented, self.painted.as_deref(), &mut next_frame);
                 let next_frame = Arc::new(next_frame);
                 tracing::trace!(
                     flush = next_flush,
