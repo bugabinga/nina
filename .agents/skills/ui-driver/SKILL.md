@@ -13,3 +13,5 @@ description: Inspect, operate, or verify desktop applications through native acc
 - Verify each action through fresh observable state, not its return value.
 - Report absent nodes, unsupported actions and ambiguous targets explicitly.
 - Never compensate with app-specific APIs, inferred controls or coordinate clicks.
+- For multi-step checks, write a scenario instead of chaining CLI calls; see [scenarios](references/scenarios.md).
+- Keep one-off scenarios in OS temp space; commit the ones worth rerunning under `scripts/scenarios/`.

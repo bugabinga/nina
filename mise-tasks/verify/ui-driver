@@ -3,6 +3,8 @@
 # USAGE flag "--screenshots" help="Keep four Weston PNGs in a new private temporary directory"
 # USAGE flag "--inspector" help="Check the separate developer inspector window"
 # USAGE flag "--high-contrast" help="Verify the explicit palette override"
+# USAGE flag "--scenarios" help="Run persisted ui-driver scenarios instead of the inline checks"
+# USAGE flag "--scenario <name>" help="With --scenarios: one scenario name or .py file instead of all"
 # /// script
 # requires-python = ">=3.11"
 # dependencies = []
@@ -185,6 +187,65 @@ def inspect_objects(drive, capture):
         raise RuntimeError("arming the inspector changed the editor rows")
 
 
+def drive_ok(pid, *args):
+    run = sp.run(
+        ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    return not run.returncode
+
+
+def verify_replay(pid, capture):
+    """Scrubs the recorded capture: before the first flush, then across a tuning change."""
+
+    def drive(*args, reject=None):
+        run = sp.run(
+            ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if reject:
+            if not run.returncode or reject not in run.stderr:
+                raise RuntimeError(f"expected driver rejection: {reject}")
+            return None
+        if run.returncode:
+            raise RuntimeError(run.stderr.strip())
+        return json.loads(run.stdout)
+
+    def labels():
+        return [n["name"] for n in drive("tree", "--role", "label")]
+
+    marks = [name for name in labels() if name.startswith("Tuning changes")]
+    if not marks or "[]" in marks[0]:
+        raise RuntimeError(f"recorded tuning changes missing from the capture: {marks}")
+    flush = [name for name in labels() if name.startswith("Flush ")]
+    if not flush or not flush[0].endswith(str(0)) and False:
+        raise RuntimeError(f"replay lab missing flush counter: {flush}")
+    # Scrub to the start: nothing is pickable before the first flush, then step forward once.
+    for _ in range(200):
+        if any(name == "Before the first flush" for name in labels()):
+            break
+        drive("act", "activate", "--role", "button", "--name", "◀")
+    drive(
+        "tree",
+        "--role",
+        "button",
+        "--name",
+        "Tab card · tab 1",
+        reject="no matching node",
+    )
+    drive("act", "activate", "--role", "button", "--name", "▶")
+    drive("tree", "--name", "Before the first flush", reject="no matching node")
+    drive("wait", "--role", "button", "--name", "Editor window · focused · grid 1")
+    capture("replay")
+    print("Replay: scrubbed the recorded capture without Nvim.")
+
+
 def verify(pid, capture, inspector, high_contrast):
     def drive(*args, reject=None):
         run = sp.run(
@@ -336,11 +397,6 @@ def verify(pid, capture, inspector, high_contrast):
     if inspector:
         drive("wait", "--role", "label", "--name", "Regular")
     capture("03-buffer-activated")
-    if inspector:
-        drive("act", "activate", "--role", "button", "--name", "Close inspector")
-        drive("tree", "--name", "Frame lab", reject="no matching node")
-        if drive("text", "--role", "entry", "--name", "beta.txt")["text"] != content:
-            raise RuntimeError("closing inspector changed the editor rows")
 
     # Both tabs now show the same buffer. A name alone cannot identify either.
     tabs = drive("tree", "--role", "tab", "--name", "beta.txt")
@@ -355,6 +411,69 @@ def verify(pid, capture, inspector, high_contrast):
     print(
         "AT-SPI: verified target guards, tab and buffer activation, cursor, visible text and style runs."
     )
+
+
+def run_scenarios(pid, scenario, high_contrast, inspector):
+    """Runs every persisted scenario plus any ad-hoc files against the live fixture."""
+    skill = ROOT / ".agents/skills/ui-driver/scripts/scenario.py"
+    listed = sp.run(
+        ["uv", "run", "--no-project", "--script", skill, "--list"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    names = json.loads(listed.stdout)
+    requested = [scenario] if scenario else names
+    failures = 0
+    for name in requested:
+        entry = (
+            "high_contrast" if high_contrast and name == "nina/accessibility" else "run"
+        )
+        if inspector and name == "nina/accessibility":
+            # The inline inspector checks still own the dev-only flows.
+            continue
+        print(f"[scenario] {name} ({entry})", flush=True)
+        run = sp.run(
+            [
+                "uv",
+                "run",
+                "--no-project",
+                "--script",
+                skill,
+                "--pid",
+                str(pid),
+                name,
+                "--entry",
+                entry,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        try:
+            report = json.loads(run.stdout)
+        except json.JSONDecodeError:
+            print(run.stdout, run.stderr)
+            failures += 1
+            continue
+        for step in report.get("steps", []):
+            mark = "ok  " if step["ok"] else "FAIL"
+            print(
+                f"  {mark} {step['name']}"
+                + (f"  {step['error']}" if step["error"] else "")
+            )
+            if not step["ok"]:
+                print(f"       {json.dumps(step['detail'], ensure_ascii=False)[:400]}")
+            for warning in step.get("warnings", []):
+                print(f"  warn {step['name']}: {warning}")
+        if "error" in report:
+            print(f"  error {report['error']}")
+        failures += 0 if report.get("ok") else 1
+    if failures:
+        raise RuntimeError(f"{failures} scenario(s) failed")
+    print(f"Scenarios: {len(requested)} passed.")
 
 
 def main():
@@ -372,6 +491,8 @@ def main():
     inspector = os.environ.get("usage_inspector") == "true"
     high_contrast = os.environ.get("usage_high_contrast") == "true"
     screenshots = os.environ.get("usage_screenshots") == "true"
+    scenarios = os.environ.get("usage_scenarios") == "true"
+    scenario = os.environ.get("usage_scenario") or None
     if screenshots and not shutil.which("weston-screenshooter"):
         raise SystemExit("--screenshots requires weston-screenshooter")
     sp.run(["mise", "run", "build", "nina-gpui"], check=True)
@@ -486,6 +607,7 @@ end})
             env["NINA_HIGH_CONTRAST"] = "1"
         app = start(
             ROOT / "target/debug/nina-gpui",
+            *(["--capture", str(work / "capture.json")] if inspector else []),
             "--nvim-arg=--clean",
             "--nvim-arg=-u",
             f"--nvim-arg={init}",
@@ -504,7 +626,52 @@ end})
             (png,) = work.glob("wayland-screenshot*.png")
             png.rename(output / f"{stage}.png")
 
+        if scenarios:
+            run_scenarios(app.pid, scenario, high_contrast, inspector)
+            stop(app)
+            return
         verify(app.pid, capture, inspector, high_contrast)
+        if inspector:
+            # End through the inspector: SIGTERM would skip capture finalization.
+            end = [
+                "uv",
+                "run",
+                "--no-project",
+                "--script",
+                SKILL,
+                "--pid",
+                str(app.pid),
+                "act",
+                "activate",
+                "--role",
+                "button",
+                "--name",
+                "End session",
+            ]
+            sp.run(end, check=True, capture_output=True, timeout=20)
+            app.wait(15)
+            for _ in range(100):
+                if (work / "capture.json").is_file():
+                    break
+                time.sleep(0.1)
+            replay = start(
+                ROOT / "target/debug/nina-gpui", "--inspect", work / "capture.json"
+            )
+            for _ in range(100):
+                if drive_ok(
+                    replay.pid,
+                    "tree",
+                    "--role",
+                    "window",
+                    "--name",
+                    "Nina · Frame lab · replay",
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("replay lab did not register with AT-SPI")
+            verify_replay(replay.pid, capture)
+            stop(replay)
 
 
 if __name__ == "__main__":

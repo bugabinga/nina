@@ -14,3 +14,9 @@ taplo = "0.10.0"
 [tasks.test]
 description = "Run all project tests"
 depends = ["test:*"]
+
+[env]
+# Python bytecode: the ui-driver scripts are small enough that caching buys nothing,
+# and `.pyc` files beside sources are litter. Scripts also set this in-process so a
+# direct `uv run` outside mise behaves the same.
+PYTHONDONTWRITEBYTECODE = "1"
