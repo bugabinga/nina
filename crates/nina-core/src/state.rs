@@ -840,6 +840,11 @@ pub enum UserAction {
         /// Buffer handle.
         buffer: i64,
     },
+    /// The main surface regained focus. Prefer its last tiled window if still present.
+    FocusMainWindow {
+        /// Last painted tiled window, if observed before switching away.
+        previous: Option<i64>,
+    },
     /// A native external window gained focus. Select only its still-published grid.
     FocusExternalWindow {
         /// External grid id.
@@ -1108,7 +1113,7 @@ pub enum CoreEffect {
         /// Buffer handle.
         buffer: i64,
     },
-    /// Select the reactivated external window (`nvim_set_current_win`).
+    /// Select the reactivated editor window (`nvim_set_current_win`).
     SetCurrentWindow {
         /// Window handle.
         win: i64,
@@ -2453,6 +2458,19 @@ impl SessionCore {
                 } else {
                     let lifecycle = self.lifecycle.kind();
                     tracing::warn!(buffer, ?lifecycle, "dropped buffer selection");
+                }
+            }
+            UserAction::FocusMainWindow { previous } => {
+                if self.lifecycle.accepts_input()
+                    && self.presented.active_external_window().is_some()
+                    && let Some(tile) = self
+                        .presented
+                        .placements
+                        .values()
+                        .filter(|p| !p.floating && p.focusable)
+                        .min_by_key(|p| (Some(p.win) != previous, p.screen_row, p.screen_col))
+                {
+                    effects.push(CoreEffect::SetCurrentWindow { win: tile.win });
                 }
             }
             UserAction::FocusExternalWindow { grid, win } => {

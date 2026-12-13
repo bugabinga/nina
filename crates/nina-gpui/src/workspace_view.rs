@@ -57,6 +57,7 @@ pub struct NinaWorkspaceView {
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
     _focus_subscriptions: [Subscription; 2],
+    last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
     resolved_font: EffectiveFont,
 }
@@ -170,7 +171,18 @@ impl NinaWorkspaceView {
                     .send_user_action(UserAction::FocusChanged { focused: false });
                 cx.notify();
             }),
-            cx.on_focus_in(&focus_handle, window, |view, _, _| {
+            cx.on_focus_in(&focus_handle, window, |view, window, _| {
+                if window.is_window_active()
+                    && view
+                        .session
+                        .presented_frame()
+                        .active_external_window()
+                        .is_some()
+                {
+                    view.session.send_user_action(UserAction::FocusMainWindow {
+                        previous: view.last_tile,
+                    });
+                }
                 view.session
                     .send_user_action(UserAction::FocusChanged { focused: true });
             }),
@@ -235,6 +247,7 @@ impl NinaWorkspaceView {
             capture_path,
             pointer_gesture: None,
             _focus_subscriptions: focus_subscriptions,
+            last_tile: None,
             font_candidates: Vec::new(),
             resolved_font: EffectiveFont::default_with_scale(1.0),
         };
@@ -1122,6 +1135,11 @@ impl Render for NinaWorkspaceView {
             size: bounds,
         };
         let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
+        if let Some(tile) = frame.cursor.and_then(|c| frame.placements.get(&c.grid))
+            && !tile.floating
+        {
+            self.last_tile = Some(tile.win);
+        }
         self.session.mark_frame_painted();
         self.sync_external_windows(&frame, metrics, cx);
         self.arm_motion_ticks(cx);
@@ -1273,7 +1291,20 @@ impl Render for NinaWorkspaceView {
         workspace
             .size_full()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_down(cx.listener(|view, event, window, cx| {
+                // Nvim may still be switching windows or may have refused the switch.
+                if view.session.lifecycle().accepts_input()
+                    && view
+                        .session
+                        .presented_frame()
+                        .active_external_window()
+                        .is_some()
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                view.handle_key_down(event, window, cx);
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
@@ -2682,6 +2713,17 @@ mod tests {
         });
         child.deactivate_window();
         assert_eq!(cx.update(|_, cx| view.read(cx).marked_text_len()), None);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(timeout, |s| {
+                let frame = s.presented_frame();
+                frame
+                    .cursor
+                    .and_then(|c| frame.placements.get(&c.grid))
+                    .is_some_and(|p| !p.floating)
+            }));
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 
