@@ -76,6 +76,115 @@ def tune_experiment(drive, capture):
     drive("wait", "--role", "label", "--name", "Baseline")
 
 
+def overlay_comparison(drive, capture):
+    """A geometric override moves the selected object away from its baseline rect."""
+    tree = drive("tree", "--role", "button")
+    (tab,) = [n for n in tree if n["name"] == "Tab card · tab 1"]
+    drive(
+        "act",
+        "activate",
+        "--role",
+        "button",
+        "--name",
+        tab["name"],
+        "--path",
+        tab["path"],
+    )
+    displayed = [
+        n["name"]
+        for n in drive("tree", "--role", "label")
+        if n["name"].startswith("Displayed   x ")
+    ]
+    baseline = [
+        n["name"]
+        for n in drive("tree", "--role", "label")
+        if n["name"].startswith("Baseline    x ")
+    ]
+    if (
+        not displayed
+        or displayed[0][len("Displayed   ") :] != baseline[0][len("Baseline    ") :]
+    ):
+        raise RuntimeError(
+            f"untuned object must match its baseline: {displayed} vs {baseline}"
+        )
+    tree = drive("tree")
+    (row,) = [n for n in tree if n["role"] == "panel" and n["name"] == "Sidebar scale"]
+    (plus,) = [
+        n
+        for n in tree
+        if n["role"] == "button"
+        and n["path"].startswith(row["path"] + ".")
+        and n["name"] == "+"
+    ]
+    for _ in range(4):
+        drive(
+            "act", "activate", "--role", "button", "--name", "+", "--path", plus["path"]
+        )
+    drive("wait", "--role", "label", "--name", "1.20 · baseline 1.00")
+    capture("overlay")
+    moved = [
+        n["name"]
+        for n in drive("tree", "--role", "label")
+        if n["name"].startswith("Displayed   x ")
+    ]
+    if moved == displayed:
+        raise RuntimeError("sidebar scale must move the selected tab card")
+    drive("act", "activate", "--role", "button", "--name", "Reset experiment")
+    drive(
+        "wait",
+        "--role",
+        "label",
+        "--name",
+        "Overrides active",
+        reject="no matching node",
+    )
+    tree = drive("tree")
+    (row,) = [n for n in tree if n["role"] == "panel" and n["name"] == "Sidebar scale"]
+    if not any(
+        n["path"].startswith(row["path"] + ".") and n["name"] == "1.00 · baseline 1.00"
+        for n in tree
+    ):
+        raise RuntimeError("reset experiment must restore the sidebar scale")
+
+
+def inspect_objects(drive, capture):
+    """Selects a presented object, checks its evidence, and arms picking without input."""
+    window = "Editor window · focused · grid"
+    tree = drive("tree", "--role", "button")
+    (row,) = [n for n in tree if n["name"].startswith(window)]
+    drive(
+        "act",
+        "activate",
+        "--role",
+        "button",
+        "--name",
+        row["name"],
+        "--path",
+        row["path"],
+    )
+    drive("wait", "--role", "label", "--name", "Geometry · reported by Nvim")
+    labels = [n["name"] for n in drive("tree", "--role", "label")]
+    if not any(name.startswith("Displayed   x ") for name in labels):
+        raise RuntimeError(f"selected object missing displayed rect: {labels}")
+    if not any(name.startswith("Baseline    x ") for name in labels):
+        raise RuntimeError("selected object missing baseline rect")
+    capture("object-selected")
+    overlay_comparison(drive, capture)
+    drive("act", "activate", "--role", "button", "--name", "Pick in editor")
+    drive(
+        "wait",
+        "--role",
+        "label",
+        "--name",
+        "armed · next click selects, nothing reaches Nvim",
+    )
+    before = drive("text", "--role", "entry", "--name", "alpha.txt")["text"]
+    drive("act", "activate", "--role", "button", "--name", "Cancel pick")
+    drive("wait", "--role", "label", "--name", "idle")
+    if drive("text", "--role", "entry", "--name", "alpha.txt")["text"] != before:
+        raise RuntimeError("arming the inspector changed the editor rows")
+
+
 def verify(pid, capture, inspector, high_contrast):
     def drive(*args, reject=None):
         run = sp.run(
@@ -217,6 +326,7 @@ def verify(pid, capture, inspector, high_contrast):
             raise RuntimeError("inspection changed the editor rows")
     if inspector:
         tune_experiment(drive, capture)
+        inspect_objects(drive, capture)
     capture("02-tab-activated")
     drive("act", "activate", "--role", "item", "--name", "beta.txt")
     selected("item", "beta.txt")

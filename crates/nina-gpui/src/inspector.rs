@@ -6,6 +6,7 @@ use gpui::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, accesskit, div, px, rgb,
     size,
 };
+use nina_core::inspection::{Inspection, Object, ObjectId, Provenance};
 use nina_core::presentation::ChromeRole;
 use nina_core::presentation::scene::{MotionMode, PresentationScene, Tuning};
 use nina_core::presentation::sidebar::Rgb;
@@ -24,6 +25,7 @@ const PANEL: u32 = 0x001c_211f;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
     Scale(ChromeRole),
+    SidebarScale,
     ContrastBase,
     ContrastDistinguishing,
     ContrastRemaining,
@@ -134,6 +136,7 @@ impl Value {
             Self::Scale(ChromeRole::Header) => "header-scale",
             Self::Scale(ChromeRole::Status) => "status-scale",
             Self::Scale(ChromeRole::Popupmenu) => "popupmenu-scale",
+            Self::SidebarScale => "sidebar-scale",
             Self::ContrastBase => "contrast-base",
             Self::ContrastDistinguishing => "contrast-distinguishing",
             Self::ContrastRemaining => "contrast-remaining",
@@ -149,6 +152,7 @@ impl Value {
             Self::Scale(ChromeRole::Header) => "Header scale",
             Self::Scale(ChromeRole::Status) => "Status scale",
             Self::Scale(ChromeRole::Popupmenu) => "Popup scale",
+            Self::SidebarScale => "Sidebar scale",
             Self::ContrastBase => "Contrast floor · base",
             Self::ContrastDistinguishing => "Contrast floor · distinguishing",
             Self::ContrastRemaining => "Contrast floor · remaining",
@@ -164,6 +168,11 @@ impl Value {
             Self::Scale(role) => differs(
                 f64::from(tuning.type_scale().factor(role)),
                 f64::from(base.type_scale().factor(role)),
+                0.05,
+            ),
+            Self::SidebarScale => differs(
+                f64::from(tuning.sidebar_scale),
+                f64::from(base.sidebar_scale),
                 0.05,
             ),
             Self::ContrastBase | Self::ContrastDistinguishing | Self::ContrastRemaining => {
@@ -182,6 +191,10 @@ impl Value {
                 "{:.2} · baseline {:.2}",
                 tuning.type_scale().factor(role),
                 base.type_scale().factor(role)
+            ),
+            Self::SidebarScale => format!(
+                "{:.2} · baseline {:.2}",
+                tuning.sidebar_scale, base.sidebar_scale
             ),
             Self::ContrastBase | Self::ContrastDistinguishing | Self::ContrastRemaining => {
                 format!(
@@ -219,6 +232,7 @@ impl Value {
     fn reset(self, tuning: &mut Tuning) {
         let base = Tuning::default();
         match self {
+            Self::SidebarScale => tuning.sidebar_scale = base.sidebar_scale,
             Self::Scale(role) => {
                 let mut scale = tuning.type_scale();
                 let factor = base.type_scale().factor(role);
@@ -243,6 +257,12 @@ impl Value {
     /// One step of the experiment: `delta` is `-1`, `0` or `1`.
     fn step(self, tuning: &mut Tuning, delta: i32) {
         match self {
+            Self::SidebarScale => {
+                let current = tuning.sidebar_scale;
+                let next =
+                    (current + f32::from(i16::try_from(delta).unwrap_or(0)) * 0.05).clamp(0.5, 2.0);
+                tuning.sidebar_scale = next;
+            }
             Self::Scale(role) => {
                 let current = tuning.type_scale().factor(role);
                 let next =
@@ -422,6 +442,10 @@ pub(crate) struct Inspector {
     sample: Option<Sample>,
     index: usize,
     tuning: Tuning,
+    objects: Option<Inspection>,
+    baseline_objects: Option<Inspection>,
+    selected: Option<ObjectId>,
+    pick_armed: bool,
     owner: WeakEntity<NinaWorkspaceView>,
 }
 
@@ -436,6 +460,10 @@ pub(crate) fn open(
         sample: None,
         index: 0,
         tuning,
+        objects: None,
+        baseline_objects: None,
+        selected: None,
+        pick_armed: false,
         owner,
     });
     let weak = inspector.downgrade();
@@ -470,12 +498,15 @@ pub(crate) fn publish(
     view: &WeakEntity<Inspector>,
     frame: &PresentedFrame,
     scene: &PresentationScene,
+    baseline: &PresentationScene,
     family: &str,
     size: f32,
     cx: &mut App,
 ) {
     let Some(view) = view.upgrade() else { return };
     let sample = Sample::painted(frame, scene, family, size);
+    let objects = Inspection::build(frame, scene);
+    let baseline_objects = Inspection::build(frame, baseline);
     cx.defer(move |cx| {
         view.update(cx, |view, cx| {
             if view.sample.as_ref() == Some(&sample) {
@@ -493,6 +524,8 @@ pub(crate) fn publish(
                     })
                     .unwrap_or(0);
             }
+            view.objects = Some(objects);
+            view.baseline_objects = Some(baseline_objects);
             view.sample = Some(sample);
             cx.notify();
         });
@@ -564,6 +597,27 @@ impl Inspector {
         });
     }
 
+    /// Selects an object for inspection; the workspace only repaints its overlay.
+    fn select_object(&mut self, id: Option<ObjectId>, cx: &mut Context<'_, Self>) {
+        self.selected = id;
+        let owner = self.owner.clone();
+        cx.notify();
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |view, cx| view.select(id, cx));
+        });
+    }
+
+    /// Arms or disarms picking in the editor window.
+    fn toggle_pick(&mut self, cx: &mut Context<'_, Self>) {
+        self.pick_armed = !self.pick_armed;
+        let armed = self.pick_armed;
+        let owner = self.owner.clone();
+        cx.notify();
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |view, cx| view.set_pick_armed(armed, cx));
+        });
+    }
+
     fn step_row(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
         if let Some(sample) = &self.sample
             && !sample.runs.is_empty()
@@ -606,6 +660,7 @@ fn experiment_row_inner(
     let controls = div().flex().items_center().gap_1();
     let controls = match value {
         Value::Scale(_)
+        | Value::SidebarScale
         | Value::ContrastBase
         | Value::ContrastDistinguishing
         | Value::ContrastRemaining => controls
@@ -653,6 +708,165 @@ fn experiment_row_inner(
         .child(div().pl(px(140.)).child(controls))
 }
 
+fn provenance_text(source: Provenance) -> &'static str {
+    match source {
+        Provenance::Reported => "reported by Nvim",
+        Provenance::Layout => "Nina layout",
+        Provenance::Inferred => "inferred by Nina",
+        Provenance::NotPresent => "not present at this frame",
+    }
+}
+
+fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) -> AnyElement {
+    let id = object.id;
+    let name = format!(
+        "{} · {}",
+        object.role,
+        match object.id {
+            ObjectId::Window { grid } | ObjectId::Float { grid } => format!("grid {grid}"),
+            ObjectId::Tab { tab } => format!("tab {tab}"),
+            ObjectId::Buffer { buffer } => format!("buffer {buffer}"),
+            ObjectId::Popupmenu => "popupmenu".into(),
+            ObjectId::Cursor => "cursor".into(),
+        }
+    );
+    let weak = cx.entity().downgrade();
+    div()
+        .id(SharedString::from(format!("object-{name}")))
+        .role(Role::Button)
+        .aria_label(name.clone())
+        .aria_selected(selected)
+        .px_2()
+        .py_1()
+        .cursor_pointer()
+        .bg(rgb(if selected { 0x0037_423d } else { PANEL }))
+        .hover(|s| s.bg(rgb(0x0045_514c)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.select_object(Some(id), cx);
+        }))
+        .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+            let _ = weak.update(cx, |this, cx| this.select_object(Some(id), cx));
+        })
+        .child(name)
+        .into_any_element()
+}
+
+fn rect_text(rect: Option<nina_core::presentation::scene::Rect>) -> String {
+    rect.map_or("no geometry".into(), |r| {
+        format!(
+            "x {:.0} · y {:.0} · {:.0}×{:.0} px",
+            r.x, r.y, r.width, r.height
+        )
+    })
+}
+
+fn objects_panel(
+    objects: Option<&Inspection>,
+    baseline: Option<&Inspection>,
+    selected: Option<ObjectId>,
+    pick_armed: bool,
+    cx: &mut Context<'_, Inspector>,
+) -> AnyElement {
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_4()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(0x0037_423d))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().text_base().child("Objects"))
+                .child(button(
+                    if pick_armed {
+                        "Cancel pick"
+                    } else {
+                        "Pick in editor"
+                    },
+                    "pick",
+                    cx,
+                    Inspector::toggle_pick,
+                ))
+                .child(label(
+                    "pick-state",
+                    if pick_armed {
+                        "armed · next click selects, nothing reaches Nvim"
+                    } else {
+                        "idle"
+                    },
+                )),
+        );
+    let Some(objects) = objects else {
+        return panel
+            .child("Waiting for a painted frame")
+            .into_any_element();
+    };
+    let mut rows = Vec::new();
+    for object in &objects.objects {
+        rows.push(object_row(object, selected == Some(object.id), cx));
+    }
+    panel = panel.child(
+        div()
+            .id("object-rows")
+            .role(Role::Group)
+            .aria_label("Presented objects")
+            .max_h(px(150.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .children(rows),
+    );
+    match selected.and_then(|id| objects.get(id)) {
+        Some(object) => {
+            let before = baseline.and_then(|b| b.get(object.id)).and_then(|o| o.rect);
+            panel = panel
+                .child(label(
+                    "detail-role",
+                    format!("{} · {}", object.role, provenance_text(object.role_source)),
+                ))
+                .child(label(
+                    "detail-rect",
+                    format!("Displayed   {}", rect_text(object.rect)),
+                ))
+                .child(label(
+                    "detail-baseline",
+                    format!("Baseline    {}", rect_text(before)),
+                ))
+                .child(label(
+                    "detail-source",
+                    format!("Geometry · {}", provenance_text(object.rect_source)),
+                ))
+                .child(label(
+                    "detail-grid",
+                    match (object.grid, object.win) {
+                        (Some(grid), Some(win)) => format!("Grid {grid} · window {win}"),
+                        (Some(grid), None) => format!("Grid {grid}"),
+                        _ => "No grid".into(),
+                    },
+                ))
+                .child(label(
+                    "detail-anchor",
+                    match object.anchor_cell {
+                        Some((row, col)) => format!("Anchor cell row {row} · column {col}"),
+                        None => "No anchor reported".into(),
+                    },
+                ))
+                .child(label("detail-reason", object.reason.clone()));
+        }
+        None => {
+            panel = panel.child(label(
+                "detail-role",
+                "Select an object or pick one in the editor",
+            ));
+        }
+    }
+    panel.into_any_element()
+}
+
 impl Render for Inspector {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let tuning = self.tuning;
@@ -661,6 +875,7 @@ impl Render for Inspector {
             .into_iter()
             .map(Value::Scale)
             .chain([
+                Value::SidebarScale,
                 Value::ContrastBase,
                 Value::ContrastDistinguishing,
                 Value::ContrastRemaining,
@@ -759,6 +974,7 @@ impl Render for Inspector {
             .into_iter()
             .map(Value::Scale)
             .chain([
+                Value::SidebarScale,
                 Value::ContrastBase,
                 Value::ContrastDistinguishing,
                 Value::ContrastRemaining,
@@ -831,6 +1047,13 @@ impl Render for Inspector {
             ),
         ))
         .child(panel)
+        .child(objects_panel(
+            self.objects.as_ref(),
+            self.baseline_objects.as_ref(),
+            self.selected,
+            self.pick_armed,
+            cx,
+        ))
         .child(experiment)
         .child(
             div()

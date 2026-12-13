@@ -540,6 +540,8 @@ pub struct Tuning {
     pub status_scale: f32,
     /// Completion popup scale.
     pub popupmenu_scale: f32,
+    /// Sidebar geometry scale applied on top of the editor font scale.
+    pub sidebar_scale: f32,
     /// Minimum contrast ratio for the primary basename text.
     pub contrast_base: f64,
     /// Minimum contrast ratio for distinguishing directory segments.
@@ -561,6 +563,7 @@ impl Default for Tuning {
             header_scale: scale.header,
             status_scale: scale.status,
             popupmenu_scale: scale.popupmenu,
+            sidebar_scale: 1.0,
             contrast_base: MIN_CONTRAST_BASE,
             contrast_distinguishing: MIN_CONTRAST_DISTINGUISHING,
             contrast_remaining: MIN_CONTRAST_REMAINING,
@@ -618,6 +621,13 @@ impl Tuning {
         self.header_scale = scale.header;
         self.status_scale = scale.status;
         self.popupmenu_scale = scale.popupmenu;
+        self
+    }
+
+    /// Baseline with a sidebar geometry scale.
+    #[must_use]
+    pub fn with_sidebar_scale(mut self, factor: f32) -> Self {
+        self.sidebar_scale = factor.clamp(0.5, 2.0);
         self
     }
 

@@ -684,7 +684,8 @@ impl SidebarLayout {
         tuning: &Tuning,
     ) -> Self {
         let theme = SidebarTheme::resolve_with(frame, tuning);
-        let font_scale = (font_size_px.max(1.0) / DEFAULT_FONT_SIZE_PX).max(f32::MIN_POSITIVE);
+        let font_scale = (font_size_px.max(1.0) / DEFAULT_FONT_SIZE_PX).max(f32::MIN_POSITIVE)
+            * tuning.sidebar_scale;
         let padding = SIDEBAR_PADDING_PX * font_scale;
         let title_band = TITLE_BAND_HEIGHT_PX * font_scale;
         let card_height = TAB_CARD_HEIGHT_PX * font_scale;
