@@ -299,6 +299,10 @@ def main():
         init.write_text("""vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
   require('vim._core.ui2').enable({})
   vim.cmd('edit alpha.txt')
+  -- Make inactive rows unreadable if the renderer paints TabLineFill behind TabLine text.
+  vim.api.nvim_set_hl(0, 'TabLineFill', {bg='#16181d'})
+  vim.api.nvim_set_hl(0, 'TabLine', {fg='#16181d',bg='#bad6d3'})
+  vim.api.nvim_set_hl(0, 'TabLineSel', {fg='#ffffff',bg='#34465f'})
   local ns = vim.api.nvim_create_namespace('style-test')
   vim.api.nvim_set_hl(0, 'FixtureWide', {fg='#12ab34',bg='#122334',bold=true,italic=true})
   vim.api.nvim_set_hl(0, 'FixtureEnd', {fg='#abcdef',bg='#213243',underline=true,strikethrough=true})

@@ -187,6 +187,8 @@ pub struct SidebarTheme {
     pub high_contrast: bool,
     /// Sidebar fill background (`TabLineFill`).
     pub fill_bg: Rgb,
+    /// Title and section labels sit directly on the fill, not on a tab row.
+    pub fill_fg: Rgb,
     /// Hairline border separating sidebar from editor area.
     pub border: Rgb,
     /// Inactive tab/buffer row palette (`TabLine`).
@@ -221,6 +223,7 @@ impl SidebarTheme {
             return Self {
                 high_contrast: true,
                 fill_bg: Rgb(0),
+                fill_fg: inactive.base,
                 border: Rgb(0x00b0_b0b0),
                 inactive,
                 active,
@@ -276,9 +279,20 @@ impl SidebarTheme {
             &mut substitutions,
         );
 
+        let fill_fg = resolve_emphasis(
+            group_attr("TabLineFill")
+                .and_then(|a| a.foreground)
+                .map_or(default_ink, Rgb),
+            fill_bg,
+            EmphasisLevel::Base,
+            floors[0],
+            false,
+            &mut substitutions,
+        );
         Self {
             high_contrast: false,
             fill_bg,
+            fill_fg,
             border,
             inactive,
             active,

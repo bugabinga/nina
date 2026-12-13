@@ -1608,7 +1608,7 @@ fn paint_sidebar(
                 sb.title_band_height_px(),
                 make_font(font_family, true, false),
                 role_px(ChromeRole::Title),
-                rgb_to_hsla(sb.theme.inactive.base, 1.0),
+                rgb_to_hsla(sb.theme.fill_fg, 1.0),
             );
         }
 
@@ -1624,7 +1624,7 @@ fn paint_sidebar(
             } else {
                 sb.theme.inactive
             };
-            if card.active {
+            if pal.background != sb.theme.fill_bg {
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(px(padding - 4.0 * s), px(y - 4.0 * s)),
@@ -1683,7 +1683,7 @@ fn paint_sidebar(
                     line_h(header_px),
                     make_font(font_family, false, false),
                     header_px,
-                    rgb_to_hsla(sb.theme.inactive.remaining, 1.0),
+                    rgb_to_hsla(sb.theme.fill_fg, 1.0),
                 );
             }
         }
@@ -1698,7 +1698,7 @@ fn paint_sidebar(
             } else {
                 sb.theme.inactive
             };
-            if row.active {
+            if pal.background != sb.theme.fill_bg {
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(px(padding - 4.0 * s), px(y)),
