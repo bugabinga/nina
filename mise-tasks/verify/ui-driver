@@ -198,54 +198,6 @@ def drive_ok(pid, *args):
     return not run.returncode
 
 
-def verify_replay(pid, capture):
-    """Scrubs the recorded capture: before the first flush, then across a tuning change."""
-
-    def drive(*args, reject=None):
-        run = sp.run(
-            ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if reject:
-            if not run.returncode or reject not in run.stderr:
-                raise RuntimeError(f"expected driver rejection: {reject}")
-            return None
-        if run.returncode:
-            raise RuntimeError(run.stderr.strip())
-        return json.loads(run.stdout)
-
-    def labels():
-        return [n["name"] for n in drive("tree", "--role", "label")]
-
-    marks = [name for name in labels() if name.startswith("Tuning changes")]
-    if not marks or "[]" in marks[0]:
-        raise RuntimeError(f"recorded tuning changes missing from the capture: {marks}")
-    flush = [name for name in labels() if name.startswith("Flush ")]
-    if not flush or not flush[0].endswith(str(0)) and False:
-        raise RuntimeError(f"replay lab missing flush counter: {flush}")
-    # Scrub to the start: nothing is pickable before the first flush, then step forward once.
-    for _ in range(200):
-        if any(name == "Before the first flush" for name in labels()):
-            break
-        drive("act", "activate", "--role", "button", "--name", "◀")
-    drive(
-        "tree",
-        "--role",
-        "button",
-        "--name",
-        "Tab card · tab 1",
-        reject="no matching node",
-    )
-    drive("act", "activate", "--role", "button", "--name", "▶")
-    drive("tree", "--name", "Before the first flush", reject="no matching node")
-    drive("wait", "--role", "button", "--name", "Editor window · focused · grid 1")
-    capture("replay")
-    print("Replay: scrubbed the recorded capture without Nvim.")
-
-
 def verify(pid, capture, inspector, high_contrast):
     def drive(*args, reject=None):
         run = sp.run(
@@ -413,6 +365,48 @@ def verify(pid, capture, inspector, high_contrast):
     )
 
 
+def run_one(pid, name, entry="run"):
+    """Runs one scenario through the runner and prints its step verdicts; returns 1 on failure."""
+    skill = ROOT / ".agents/skills/ui-driver/scripts/scenario.py"
+    print(f"[scenario] {name} ({entry})", flush=True)
+    run = sp.run(
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "--script",
+            skill,
+            "--pid",
+            str(pid),
+            name,
+            "--entry",
+            entry,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    try:
+        report = json.loads(run.stdout)
+    except json.JSONDecodeError:
+        print(run.stdout, run.stderr)
+        return 1
+    if "error" in report:
+        print(f"  error {report['error']}")
+        return 1
+    for step in report.get("steps", []):
+        mark = "ok  " if step["ok"] else "FAIL"
+        print(
+            f"  {mark} {step['name']}" + (f"  {step['error']}" if step["error"] else "")
+        )
+        if not step["ok"]:
+            print(f"       {json.dumps(step['detail'], ensure_ascii=False)[:400]}")
+        for warning in step.get("warnings", []):
+            print(f"  warn {step['name']}: {warning}")
+    return 0 if report.get("ok") else 1
+
+
 def run_scenarios(pid, scenario, high_contrast, inspector):
     """Runs every persisted scenario plus any ad-hoc files against the live fixture."""
     skill = ROOT / ".agents/skills/ui-driver/scripts/scenario.py"
@@ -424,53 +418,19 @@ def run_scenarios(pid, scenario, high_contrast, inspector):
         timeout=120,
     )
     names = json.loads(listed.stdout)
-    requested = [scenario] if scenario else names
+    # The replay scenario needs `nina-gpui --inspect`, which the harness drives separately.
+    requested = (
+        [scenario] if scenario else [n for n in names if n != "nina/frame-lab-replay"]
+    )
     failures = 0
     for name in requested:
-        entry = (
-            "high_contrast" if high_contrast and name == "nina/accessibility" else "run"
+        failures += run_one(
+            pid,
+            name,
+            "high_contrast"
+            if high_contrast and name == "nina/accessibility"
+            else "run",
         )
-        if inspector and name == "nina/accessibility":
-            # The inline inspector checks still own the dev-only flows.
-            continue
-        print(f"[scenario] {name} ({entry})", flush=True)
-        run = sp.run(
-            [
-                "uv",
-                "run",
-                "--no-project",
-                "--script",
-                skill,
-                "--pid",
-                str(pid),
-                name,
-                "--entry",
-                entry,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        try:
-            report = json.loads(run.stdout)
-        except json.JSONDecodeError:
-            print(run.stdout, run.stderr)
-            failures += 1
-            continue
-        for step in report.get("steps", []):
-            mark = "ok  " if step["ok"] else "FAIL"
-            print(
-                f"  {mark} {step['name']}"
-                + (f"  {step['error']}" if step["error"] else "")
-            )
-            if not step["ok"]:
-                print(f"       {json.dumps(step['detail'], ensure_ascii=False)[:400]}")
-            for warning in step.get("warnings", []):
-                print(f"  warn {step['name']}: {warning}")
-        if "error" in report:
-            print(f"  error {report['error']}")
-        failures += 0 if report.get("ok") else 1
     if failures:
         raise RuntimeError(f"{failures} scenario(s) failed")
     print(f"Scenarios: {len(requested)} passed.")
@@ -670,7 +630,10 @@ end})
                 time.sleep(0.1)
             else:
                 raise RuntimeError("replay lab did not register with AT-SPI")
-            verify_replay(replay.pid, capture)
+            capture("replay")
+            if run_one(replay.pid, "nina/frame-lab-replay"):
+                raise RuntimeError("replay scenario failed")
+            print("Replay: scrubbed the recorded capture without Nvim.")
             stop(replay)
 
 

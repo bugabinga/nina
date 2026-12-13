@@ -26,14 +26,6 @@ fn main() -> ExitCode {
     #[cfg(feature = "dhat-heap")]
     let _dhat = dhat::Profiler::new_heap();
 
-    let command = match parse_args(std::env::args().skip(1)) {
-        Ok(cmd) => cmd,
-        Err(err) => {
-            eprintln!("{:?}", Report::new(err));
-            return ExitCode::from(2);
-        }
-    };
-
     // Development-only: scrub a recorded capture in the Frame lab without Nvim or a session.
     let mut args = std::env::args().skip(1);
     if let Some(flag) = args.next()
@@ -73,6 +65,14 @@ fn main() -> ExitCode {
             });
         return ExitCode::SUCCESS;
     }
+
+    let command = match parse_args(std::env::args().skip(1)) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            eprintln!("{:?}", Report::new(err));
+            return ExitCode::from(2);
+        }
+    };
 
     match command {
         Command::Version => {

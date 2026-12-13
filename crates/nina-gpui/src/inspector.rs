@@ -515,7 +515,7 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
     let frames = run.published_frames.clone();
     let scenes = nina_core::replay::scenes_for(&run);
     // Flush at which each recorded tuning change became visible, to mark it on the timeline.
-    let tuning_inputs = run
+    let mut tuning_inputs: Vec<usize> = run
         .steps
         .iter()
         .filter(|step| {
@@ -526,6 +526,9 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
         })
         .map(|step| step.flush_index)
         .collect();
+    // Every experiment step is its own recorded input; the timeline marks each flush once.
+    tuning_inputs.sort_unstable();
+    tuning_inputs.dedup();
     let inspector = cx.new(|cx| Inspector {
         focus: cx.focus_handle(),
         sample: None,
@@ -896,7 +899,8 @@ fn objects_panel(
     objects: Option<&Inspection>,
     baseline: Option<&Inspection>,
     selected: Option<ObjectId>,
-    pick_armed: bool,
+    // `Some(armed)` in a live session, `None` when there is nothing to pick.
+    pick_armed: Option<bool>,
     cx: &mut Context<'_, Inspector>,
 ) -> AnyElement {
     let mut panel = div()
@@ -913,24 +917,30 @@ fn objects_panel(
                 .items_center()
                 .gap_3()
                 .child(div().text_base().child("Objects"))
-                .child(button(
-                    if pick_armed {
-                        "Cancel pick"
-                    } else {
-                        "Pick in editor"
-                    },
-                    "pick",
-                    cx,
-                    Inspector::toggle_pick,
-                ))
-                .child(label(
-                    "pick-state",
-                    if pick_armed {
-                        "armed · next click selects, nothing reaches Nvim"
-                    } else {
-                        "idle"
-                    },
-                )),
+                .children(pick_armed.map(|armed| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(button(
+                            if armed {
+                                "Cancel pick"
+                            } else {
+                                "Pick in editor"
+                            },
+                            "pick",
+                            cx,
+                            Inspector::toggle_pick,
+                        ))
+                        .child(label(
+                            "pick-state",
+                            if armed {
+                                "armed · next click selects, nothing reaches Nvim"
+                            } else {
+                                "idle"
+                            },
+                        ))
+                })),
         );
     let Some(objects) = objects else {
         return panel
@@ -992,7 +1002,11 @@ fn objects_panel(
         None => {
             panel = panel.child(label(
                 "detail-role",
-                "Select an object or pick one in the editor",
+                if pick_armed.is_some() {
+                    "Select an object or pick one in the editor"
+                } else {
+                    "Select an object"
+                },
             ));
         }
     }
@@ -1104,7 +1118,7 @@ impl Inspector {
             self.objects.as_ref(),
             self.baseline_objects.as_ref(),
             self.selected,
-            false,
+            None,
             cx,
         ))
         .into_any_element()
@@ -1296,7 +1310,7 @@ impl Inspector {
             self.objects.as_ref(),
             self.baseline_objects.as_ref(),
             self.selected,
-            self.pick_armed,
+            Some(self.pick_armed),
             cx,
         ))
         .child(experiment)

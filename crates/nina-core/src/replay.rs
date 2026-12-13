@@ -574,11 +574,14 @@ pub fn scenes_for(run: &ReplayRun) -> Vec<crate::presentation::scene::Presentati
         .with_font_size(crate::font::DEFAULT_FONT_SIZE_PX);
     let mut memory = PresentationMemory::new();
     let mut scenes = Vec::with_capacity(run.published_frames.len());
-    for frame in &run.published_frames {
-        match scenes.last_mut() {
-            Some(previous) => PresentationScene::build_into(frame, &mut memory, params, previous),
-            None => scenes.push(PresentationScene::build(frame, &mut memory, params)),
-        }
+    let Some(first) = run.published_frames.first() else {
+        return scenes;
+    };
+    let mut scratch = PresentationScene::build(first, &mut memory, params);
+    scenes.push(scratch.clone());
+    for frame in &run.published_frames[1..] {
+        PresentationScene::build_into(frame, &mut memory, params, &mut scratch);
+        scenes.push(scratch.clone());
     }
     scenes
 }
