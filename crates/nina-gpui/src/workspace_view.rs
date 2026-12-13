@@ -61,6 +61,26 @@ pub struct NinaWorkspaceView {
     resolved_font: EffectiveFont,
 }
 
+/// Where the selected object sat under built-in values, when an override has moved it.
+///
+/// The development overlay draws this rectangle over the editor so the effect of an override
+/// is visible in place. `None` means nothing is selected or nothing moved.
+fn baseline_overlay(
+    frame: &PresentedFrame,
+    tuned: &PresentationScene,
+    baseline: &PresentationScene,
+    selected: Option<nina_core::inspection::ObjectId>,
+) -> Option<Rect> {
+    let id = selected?;
+    let now = nina_core::inspection::Inspection::build(frame, tuned)
+        .get(id)?
+        .rect?;
+    let before = nina_core::inspection::Inspection::build(frame, baseline)
+        .get(id)?
+        .rect?;
+    (before != now).then_some(before)
+}
+
 impl NinaWorkspaceView {
     /// Opens a detached developer window observing only painted workspace frames.
     /// Call only for an explicitly opted-in development session.
@@ -760,15 +780,17 @@ impl NinaWorkspaceView {
         }
     }
 
-    fn rebuild_scene_in_place(
-        &mut self,
+    /// Scene parameters for the live viewport: current font, scroll and recorded overrides.
+    fn scene_params(
+        &self,
         frame: &PresentedFrame,
-        bounds: Bounds<Pixels>,
+        width_px: f32,
+        height_px: f32,
         metrics: CellMetrics,
-    ) -> (f32, f32) {
-        let params = SceneParams {
-            viewport_width_px: f32::from(bounds.size.width),
-            viewport_height_px: f32::from(bounds.size.height),
+    ) -> SceneParams {
+        SceneParams {
+            viewport_width_px: width_px,
+            viewport_height_px: height_px,
             metrics,
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
@@ -777,7 +799,21 @@ impl NinaWorkspaceView {
             pending_redraw_backlog: 0,
             // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).
             font_resizing: self.font_changed_this_frame,
-        };
+        }
+    }
+
+    fn rebuild_scene_in_place(
+        &mut self,
+        frame: &PresentedFrame,
+        bounds: Bounds<Pixels>,
+        metrics: CellMetrics,
+    ) -> (f32, f32) {
+        let params = self.scene_params(
+            frame,
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+            metrics,
+        );
         self.font_changed_this_frame = false;
         let mut guard = self.scene.borrow_mut();
         if let Some(existing) = guard.as_mut() {
@@ -925,26 +961,18 @@ impl Render for NinaWorkspaceView {
         let inspector = self.inspector.clone();
         let selected = self.selected;
         // Baseline geometry of the selected object, for the development overlay only.
+        // Built-in values, not the frame's recorded overrides: `None` would resolve to those.
         let baseline_scene = inspector.is_some().then(|| {
             PresentationScene::build(
                 &frame,
                 &mut PresentationMemory::new(),
-                SceneParams::baseline(f32::from(bounds.width), f32::from(bounds.height), metrics)
-                    .with_font_size(self.font_size_px),
+                self.scene_params(&frame, f32::from(bounds.width), f32::from(bounds.height), metrics)
+                    .with_tuning(Tuning::default()),
             )
         });
-        let overlay = if let (Some(scene), Some(baseline)) =
-            (self.scene.borrow().as_ref(), baseline_scene.as_ref())
-        {
-            let baseline = nina_core::inspection::Inspection::build(&frame, baseline);
-            let tuned = nina_core::inspection::Inspection::build(&frame, scene);
-            selected.and_then(|id| {
-                let now = tuned.get(id)?.rect?;
-                let before = baseline.get(id)?.rect?;
-                (before != now).then_some(before)
-            })
-        } else {
-            None
+        let overlay = match (self.scene.borrow().as_ref(), baseline_scene.as_ref()) {
+            (Some(scene), Some(baseline)) => baseline_overlay(&frame, scene, baseline, selected),
+            _ => None,
         };
         let input_focus = self.focus_handle.clone();
         let input_view = cx.entity().downgrade();
@@ -2026,16 +2054,13 @@ mod tests {
     }
 
     /// A click while picking selects the frontmost object and stops before Nvim sees it.
-    #[gpui::test]
-    fn armed_pick_consumes_the_click_without_touching_nvim(cx: &mut TestAppContext) {
+    /// Starts a clean Nvim with the ui2 protocol enabled in an isolated HOME.
+    fn ui2_session(dir: &std::path::Path) -> LiveSession {
         use nina::session::SpawnEnv;
         use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
-        use nina_core::inspection::ObjectId;
         use std::collections::BTreeMap;
-        use std::time::Duration;
 
-        let dir = std::env::temp_dir().join(format!("nina-gpui-pick-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         let init = dir.join("init-ui2.lua");
         std::fs::write(
             &init,
@@ -2069,7 +2094,46 @@ mod tests {
                 "EXINIT".into(),
             ],
         };
-        let mut session = LiveSession::start(config, spawn_env, None);
+        LiveSession::start(config, spawn_env, None)
+    }
+
+    /// Pumps until the painted scene matches the flushed frame; returns the first window rect.
+    ///
+    /// The tests replace the waker with a no-op, so a flush does not schedule a repaint by
+    /// itself; asking for one and pumping is exactly what the real waker loop would do.
+    fn painted_window_rect(
+        view: &gpui::Entity<NinaWorkspaceView>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Rect {
+        for _ in 0..50 {
+            view.update(cx, |view, cx| {
+                view.session.poll();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let rect = cx.update(|_, cx| {
+                let view = view.read(cx);
+                let flush = view.session.presented_frame_arc().flush_index;
+                let scene = view.scene.borrow();
+                scene
+                    .as_ref()
+                    .filter(|scene| scene.flush_index == flush && !scene.windows.is_empty())
+                    .map(|scene| scene.windows[0].rect)
+            });
+            if let Some(rect) = rect {
+                return rect;
+            }
+        }
+        panic!("painted scene matching the flushed frame");
+    }
+
+    #[gpui::test]
+    fn armed_pick_consumes_the_click_without_touching_nvim(cx: &mut TestAppContext) {
+        use nina_core::inspection::ObjectId;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nina-gpui-pick-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
         let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
         assert!(
             matches!(lifecycle, SessionLifecycle::Active),
