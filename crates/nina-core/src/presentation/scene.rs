@@ -432,6 +432,9 @@ pub struct FloatingSurface {
     pub role: FloatRole,
     /// Bounding rectangle in logical pixels (constrained within viewport).
     pub rect: Rect,
+    /// Unpadded dialog cells in pixels. Give these space before adding decoration.
+    #[serde(default)]
+    pub dialog_extent: Option<(f32, f32)>,
     /// Horizontal cell scroll offset (for long single-line command entry).
     pub scroll_col_start: u32,
     /// Whether the workspace behind this surface should dim (true for Dialog).
@@ -467,8 +470,11 @@ impl FloatingSurface {
                 return self.rect;
             }
         };
-        let inset_x = inset_x.min(((self.rect.width - metrics.cell_width) * 0.5).max(0.0));
-        let inset_y = inset_y.min(((self.rect.height - metrics.line_height) * 0.5).max(0.0));
+        let (width, height) = self
+            .dialog_extent
+            .unwrap_or((metrics.cell_width, metrics.line_height));
+        let inset_x = inset_x.min(((self.rect.width - width) * 0.5).max(0.0));
+        let inset_y = inset_y.min(((self.rect.height - height) * 0.5).max(0.0));
         Rect::new(
             self.rect.x + inset_x,
             self.rect.y + inset_y,
@@ -965,6 +971,7 @@ impl PresentationScene {
                 let content_cols = grid_data.map_or(p.width.max(1), grid_content_cols);
                 let grid_rows = grid_data.map_or(p.height.max(1), |g| g.height.max(1));
 
+                let mut dialog_extent = None;
                 let (rect, scroll_col_start, dim_workspace, bg, border, anchor_stem) = match role {
                     FloatRole::Pager => {
                         let r = pager_rect.unwrap_or(editor_rect);
@@ -983,11 +990,11 @@ impl PresentationScene {
                         (Rect::new(x, 16.0, w, h), 0, false, panel_bg, None, None)
                     }
                     FloatRole::Dialog => {
-                        let max_w = (editor_width - 20.0).max(params.metrics.cell_width * 4.0);
-                        let max_h =
-                            (params.viewport_height_px - 20.0).max(params.metrics.line_height);
-                        let w = (col_px(content_cols + 4, params.metrics.cell_width)).min(max_w);
-                        let h = (row_px(grid_rows, params.metrics.line_height) + 28.0).min(max_h);
+                        let text_w = col_px(content_cols, params.metrics.cell_width);
+                        let text_h = row_px(grid_rows, params.metrics.line_height);
+                        dialog_extent = Some((text_w, text_h));
+                        let w = (text_w + 4.0 * params.metrics.cell_width).min(editor_width);
+                        let h = (text_h + 28.0).min(params.viewport_height_px);
                         let x = editor_x + ((editor_width - w) * 0.5).max(0.0);
                         let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
                         (Rect::new(x, y, w, h), 0, true, panel_bg, None, None)
@@ -1040,6 +1047,7 @@ impl PresentationScene {
                     role,
                     rect,
                     scroll_col_start,
+                    dialog_extent,
                     dim_workspace,
                     focused: active_grid == Some(p.grid),
                     background: bg,
@@ -2097,6 +2105,67 @@ mod tests {
         );
         assert!(pum2.rect.y >= 0.0);
         assert!(pum2.rect.y + pum2.rect.height <= default_params().viewport_height_px);
+    }
+
+    #[test]
+    fn constrained_dialog_keeps_the_last_column_visible_and_clickable() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "ext_messages".into(),
+                    value: OptionValue::Bool(true),
+                },
+                RedrawEvent::GridResize {
+                    grid: 12,
+                    width: 40,
+                    height: 2,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 12,
+                    win: 112,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 0.0,
+                    anchor_col: 0.0,
+                    focusable: false,
+                    zindex: 199,
+                    compindex: Some(1),
+                    screen_row: Some(0),
+                    screen_col: Some(0),
+                },
+                RedrawEvent::GridLine {
+                    grid: 12,
+                    row: 1,
+                    col_start: 39,
+                    cells: vec![GridLineCell {
+                        text: "?".into(),
+                        hl_id: Some(0),
+                        repeat: 1,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let mut memory = PresentationMemory::new();
+        let mut params = default_params();
+        let full = PresentationScene::build(frame, &mut memory, params);
+        let m = params.metrics;
+        params.viewport_width_px = full.editor_rect.x + m.cell_width * 40.0;
+        params.viewport_height_px = m.line_height * 2.0;
+        let scene = PresentationScene::build(frame, &mut memory, params);
+        let content = scene.floats[0].content_rect(0, m);
+        assert!(content.width >= m.cell_width * 40.0 && content.height >= m.line_height * 2.0);
+        let hit = scene.hit_test_px(
+            frame,
+            content.x + 39.5 * m.cell_width,
+            content.y + 1.5 * m.line_height,
+        );
+        assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if t.cell_text == "?"));
+        let tree = crate::accessibility::tree(frame, &scene, None);
+        assert!(tree.children.iter().any(|node| node.value.ends_with('?')));
     }
 
     #[test]
