@@ -75,6 +75,20 @@ class SelectorMiss(RuntimeError):
         self.nodes = nodes
 
 
+def matching(nodes, role=None, name=None, path=None, *, prefix=""):
+    """Keep matching (path, handle) pairs from one snapshot in traversal order."""
+    if role is None and name is None and path is None and not prefix:
+        return nodes
+    return [
+        (p, n)
+        for p, n in nodes
+        if (role is None or n.role == role)
+        and (name is None or n.name == name)
+        and (path is None or p == path)
+        and (not prefix or p.startswith(prefix))
+    ]
+
+
 def observe(driver, role=None, name=None, path=None, state=None, timeout=0.0):
     """Polls fresh snapshots until the selector matches (and carries `state`).
 
@@ -84,13 +98,7 @@ def observe(driver, role=None, name=None, path=None, state=None, timeout=0.0):
     deadline = time.monotonic() + timeout
     while True:
         nodes = snapshot(driver)
-        matches = [
-            (p, n)
-            for p, n in nodes
-            if (role is None or n.role == role)
-            and (name is None or n.name == name)
-            and (path is None or p == path)
-        ]
+        matches = matching(nodes, role, name, path)
         if not nodes:
             error = "no accessible root for PID; check process, session and accessibility permissions"
         elif not matches:
