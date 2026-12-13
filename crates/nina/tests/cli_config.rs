@@ -141,6 +141,38 @@ fn four_value_override_cascade_across_successive_launches() {
 }
 
 #[test]
+fn contrast_reports_each_winning_source_and_rejects_bad_values() {
+    let dir = fresh_temp_dir("contrast");
+    let path = dir.join("config.kdl");
+    std::fs::write(&path, "high-contrast #true\n").unwrap();
+    let mut launch = Command::new(nina_bin());
+    launch
+        .env_clear()
+        .args(["--print-config", "--config"])
+        .arg(&path);
+    let from_file = launch.output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&from_file.stdout)
+            .contains("high-contrast = true [source: config-file:")
+    );
+    let from_env = launch.env("NINA_HIGH_CONTRAST", "0").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&from_env.stdout).contains("high-contrast = false [source: env]")
+    );
+    let from_cli = launch.arg("--high-contrast=true").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&from_cli.stdout).contains("high-contrast = true [source: cli]")
+    );
+    let invalid = launch.args(["--high-contrast", "maybe"]).output().unwrap();
+    assert!(!invalid.status.success());
+    let error = String::from_utf8_lossy(&invalid.stderr);
+    for expected in ["high-contrast", "cli", "maybe"] {
+        assert!(error.contains(expected), "{error}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn invalid_config_exits_nonzero_with_key_source_and_value() {
     let dir = fresh_temp_dir("invalid");
     let cfg_path = dir.join("bad.kdl");

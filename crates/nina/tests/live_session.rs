@@ -506,21 +506,26 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let dir = fresh_temp_dir("edit-replay");
     let target_file = dir.join("edited.txt");
     let init = write_ui2_init(&dir, "vim.o.mouse = 'a'\n");
+    let config_file = dir.join("config.kdl");
+    std::fs::write(&config_file, "high-contrast #true\n").unwrap();
 
-    let cfg = resolve_launch_config_from_parts(
-        &CliConfigOverrides {
-            nvim_args: Some(vec![
-                "--clean".into(),
-                "-u".into(),
-                init.display().to_string(),
-                target_file.display().to_string(),
-            ]),
-            ..Default::default()
-        },
-        &BTreeMap::new(),
-        None,
-    )
-    .unwrap();
+    let launch_config = || {
+        nina_core::config::resolve_launch_config(
+            &CliConfigOverrides {
+                nvim_args: Some(vec![
+                    "--clean".into(),
+                    "-u".into(),
+                    init.display().to_string(),
+                    target_file.display().to_string(),
+                ]),
+                ..Default::default()
+            },
+            &BTreeMap::new(),
+            Some(&config_file),
+        )
+        .unwrap()
+    };
+    let cfg = launch_config();
 
     let recorder = Recorder::new(
         cfg.launch_mode(),
@@ -536,7 +541,17 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
         SessionLifecycle::Active
     );
 
-    session.set_high_contrast(true);
+    // Editing launch settings must not change this session's palette or ownership.
+    std::fs::write(
+        &config_file,
+        "high-contrast #false\nserver \"missing.sock\"\n",
+    )
+    .unwrap();
+    assert!(session.config().high_contrast.value);
+    assert!(session.config().server.value.is_none());
+    let next = launch_config();
+    assert!(!next.high_contrast.value);
+    assert_eq!(next.server.value.as_deref(), Some("missing.sock"));
     // Edit text containing a double-width glyph `界` followed by `Z`, save, and split vertically.
     session.send_user_action(UserAction::KeyInput {
         keys: "inina界Z<Esc>:write<CR>:vsplit<CR>".into(),

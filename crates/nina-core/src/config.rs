@@ -141,6 +141,8 @@ pub struct ResolvedConfig {
     pub log_format: SourcedValue<LogFormat>,
     /// Optional opt-in log file path (`None` means `stderr` only).
     pub log_file: SourcedValue<Option<PathBuf>>,
+    /// Use Nina's high-contrast palette without changing Neovim options.
+    pub high_contrast: SourcedValue<bool>,
 }
 
 impl ResolvedConfig {
@@ -195,6 +197,11 @@ impl ResolvedConfig {
             out,
             "lines = {} [source: {}]",
             self.lines.value, self.lines.source
+        );
+        let _ = writeln!(
+            out,
+            "high-contrast = {} [source: {}]",
+            self.high_contrast.value, self.high_contrast.source
         );
         let _ = writeln!(
             out,
@@ -262,6 +269,8 @@ pub struct CliConfigOverrides {
     pub log_format: Option<String>,
     /// Opt-in log file path (`--log-file <path>`).
     pub log_file: Option<String>,
+    /// High-contrast override (`true` or `false`, also `1` or `0`).
+    pub high_contrast: Option<String>,
 }
 
 /// Raw string values extracted from one input layer before validation.
@@ -275,6 +284,7 @@ struct Layer {
     log: Option<String>,
     log_format: Option<LogFormat>,
     log_file: Option<PathBuf>,
+    high_contrast: Option<bool>,
 }
 
 /// Resolves Nina's launch configuration once from CLI overrides, environment variables,
@@ -388,6 +398,13 @@ pub fn resolve_launch_config_from_parts(
     );
 
     Ok(ResolvedConfig {
+        high_contrast: pick_value(
+            cli_layer.high_contrast,
+            env_layer.high_contrast,
+            file_layer.high_contrast,
+            file_source.as_ref(),
+            false,
+        ),
         loaded_config_file,
         nvim,
         nvim_args,
@@ -562,6 +579,19 @@ fn parse_positive_u16(key: &str, raw: &str, source: &ConfigSource) -> Result<u16
     Ok(parsed)
 }
 
+fn parse_contrast(raw: &str, source: &ConfigSource) -> Result<bool, ConfigError> {
+    match raw.trim() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(ConfigError {
+            key: "high-contrast".into(),
+            origin: source.clone(),
+            value: raw.into(),
+            reason: "expected true or false (1 or 0)".into(),
+        }),
+    }
+}
+
 fn parse_log_format(raw: &str, source: &ConfigSource) -> Result<LogFormat, ConfigError> {
     match raw.trim() {
         "compact" => Ok(LogFormat::Compact),
@@ -608,6 +638,11 @@ fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
         None => None,
     };
     Ok(Layer {
+        high_contrast: cli
+            .high_contrast
+            .as_deref()
+            .map(|v| parse_contrast(v, &source))
+            .transpose()?,
         nvim,
         nvim_args: cli.nvim_args.clone(),
         server,
@@ -673,6 +708,10 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
         None => None,
     };
     Ok(Layer {
+        high_contrast: env
+            .get("NINA_HIGH_CONTRAST")
+            .map(|v| parse_contrast(v, &source))
+            .transpose()?,
         nvim,
         nvim_args,
         server,
@@ -736,6 +775,21 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
                 let val = expect_single_string_arg(name, node, source)?;
                 layer.log = Some(parse_non_empty_string(name, val, source)?);
             }
+            "high-contrast" => {
+                if layer.high_contrast.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                let [entry] = node.entries() else {
+                    return Err(invalid_contrast(node, source));
+                };
+                if entry.name().is_some() || node.children().is_some() {
+                    return Err(invalid_contrast(node, source));
+                }
+                let KdlValue::Bool(enabled) = entry.value() else {
+                    return Err(invalid_contrast(node, source));
+                };
+                layer.high_contrast = Some(*enabled);
+            }
             "log-format" => {
                 if layer.log_format.is_some() {
                     return Err(duplicate_key_error(name, source, &node.to_string()));
@@ -762,6 +816,15 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
     }
 
     Ok(layer)
+}
+
+fn invalid_contrast(node: &kdl::KdlNode, source: &ConfigSource) -> ConfigError {
+    ConfigError {
+        key: "high-contrast".into(),
+        origin: source.clone(),
+        value: node.to_string().trim().into(),
+        reason: "expected exactly one KDL boolean (#true or #false)".into(),
+    }
 }
 
 fn duplicate_key_error(key: &str, source: &ConfigSource, raw: &str) -> ConfigError {

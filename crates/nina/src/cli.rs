@@ -85,6 +85,9 @@ where
                 let val = next_value(&items, &mut i, "--log")?;
                 overrides.log = Some(val);
             }
+            "--high-contrast" => {
+                overrides.high_contrast = Some(next_value(&items, &mut i, "--high-contrast")?);
+            }
             "--log-format" => {
                 let val = next_value(&items, &mut i, "--log-format")?;
                 overrides.log_format = Some(val);
@@ -135,6 +138,11 @@ where
                         }
                         "--log" => {
                             overrides.log = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
+                        "--high-contrast" => {
+                            overrides.high_contrast = Some(val.to_string());
                             i += 1;
                             continue;
                         }
@@ -216,6 +224,7 @@ Options:\n\
       --columns <N>        Initial UI width in columns (env: NINA_COLUMNS)\n\
       --lines <N>          Initial UI height in lines (env: NINA_LINES)\n\
       --log <FILTER>       Tracing filter directive (env: NINA_LOG / RUST_LOG)\n\
+      --high-contrast <BOOL>  High-contrast palette: true or false (env: NINA_HIGH_CONTRAST)\n\
       --log-format <FMT>   Log format: compact or json (env: NINA_LOG_FORMAT)\n\
       --log-file <PATH>    Opt-in non-blocking log file path (env: NINA_LOG_FILE)\n\
       --capture <PATH>     Opt-in development trace output path (off by default)\n"

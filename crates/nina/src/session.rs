@@ -151,6 +151,9 @@ impl LiveSession {
             hold_metadata_replies: false,
             held_metadata_replies: Vec::new(),
         };
+        if session.config.high_contrast.value {
+            session.set_high_contrast(true);
+        }
         session.connect_current_mode();
         session
     }
