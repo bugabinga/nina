@@ -9,6 +9,8 @@ import time
 
 sys.dont_write_bytecode = True
 
+CANDIDATE_LIMIT = 12
+
 
 def adapter(pid):
     if sys.platform == "linux":
@@ -100,6 +102,15 @@ def matching(nodes, role=None, name=None, path=None, *, prefix=""):
         and (path is None or p == path)
         and (not prefix or p.startswith(prefix))
     ]
+
+
+def similar(nodes, role, name):
+    """Describe nodes sharing either selector field, in snapshot order."""
+    for path, node in nodes:
+        if (role is not None and node.role == role) or (
+            name is not None and node.name == name
+        ):
+            yield node.describe(path)
 
 
 def observe(driver, role=None, name=None, path=None, state=None, timeout=0.0):

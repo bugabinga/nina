@@ -30,6 +30,7 @@ import sys
 import time
 import traceback
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -108,7 +109,7 @@ class Scenario:
     def tree(self, role=None, name=None) -> list[dict]:
         """Describes every matching node in a fresh snapshot (possibly none)."""
         nodes = session.settled(self.driver)
-        return _describe(session.matching(nodes, role, name))
+        return [n.describe(p) for p, n in session.matching(nodes, role, name)]
 
     def select(
         self, tree: list[dict], role=None, name=None, path=None, action=None, state=None
@@ -130,7 +131,15 @@ class Scenario:
         ]
         if len(matches) == 1:
             return matches[0]
-        self._selector_error(role, name, path, action, state, matches, tree)
+        near = (
+            n
+            for n in tree
+            if (role is not None and n["role"] == role)
+            or (name is not None and n["name"] == name)
+        )
+        self._selector_error(
+            role, name, matches, near, path=path, action=action, state=state
+        )
 
     def resolve(
         self, role=None, name=None, within: dict | None = None, action=None, timeout=0.0
@@ -149,8 +158,9 @@ class Scenario:
                 path, node = matches[0]
                 return node.describe(path)
             if time.monotonic() >= deadline:
+                near = session.similar(nodes, role, name)
                 self._selector_error(
-                    role, name, parent, action, None, scoped, _describe(nodes)
+                    role, name, scoped, near, path=parent, action=action
                 )
             time.sleep(0.1)
 
@@ -171,9 +181,8 @@ class Scenario:
                     self._current.detail["observed"] = observed
                     return observed
             if time.monotonic() >= deadline:
-                self._selector_error(
-                    role, name, path, None, state, matches, _describe(nodes)
-                )
+                near = session.similar(nodes, role, name)
+                self._selector_error(role, name, matches, near, path=path, state=state)
             time.sleep(0.1)
 
     def control(self, container: dict, role=None, name=None, action=None) -> dict:
@@ -193,12 +202,7 @@ class Scenario:
                 self.fail("cannot prove absence: the tree is empty")
             hits = session.matching(nodes, role, name)
             if not hits:
-                return [
-                    n.describe(p)
-                    for p, n in nodes
-                    if (role is not None and n.role == role)
-                    or (name is not None and n.name == name)
-                ]
+                return list(session.similar(nodes, role, name))
             if time.monotonic() >= deadline:
                 self.fail(
                     f"expected absence, found {len(hits)}",
@@ -266,9 +270,8 @@ class Scenario:
         prefix = self._container(within, nodes) + "." if within is not None else ""
         matches = session.matching(nodes, role, name, path, prefix=prefix)
         if len(matches) != 1:
-            self._selector_error(
-                role, name, path, action, None, matches, _describe(nodes)
-            )
+            near = session.similar(nodes, role, name)
+            self._selector_error(role, name, matches, near, path=path, action=action)
         p, handle = matches[0]
         return handle.describe(p), handle
 
@@ -279,12 +282,13 @@ class Scenario:
             return within["path"]
         containers = session.matching(nodes, role, name)
         if len(containers) != 1:
-            self._selector_error(
-                role, name, None, None, None, containers, _describe(nodes)
-            )
+            near = session.similar(nodes, role, name)
+            self._selector_error(role, name, containers, near)
         return containers[0][0]
 
-    def _selector_error(self, role, name, path, action, state, matches, nodes):
+    def _selector_error(
+        self, role, name, matches, near, *, path=None, action=None, state=None
+    ):
         """Fails with what was there in the same snapshot, so the report teaches the truth."""
         if len(matches) > 1:
             problem = f"{len(matches)} matches"
@@ -292,12 +296,6 @@ class Scenario:
             problem = "match lacked " + ("action" if action else "state")
         else:
             problem = "no matching node"
-        near = [
-            (n["path"], n["role"], n["name"], n["actions"], n["states"])
-            for n in nodes
-            if (role is not None and n["role"] == role)
-            or (name is not None and n["name"] == name)
-        ]
         self.fail(
             problem,
             role=role,
@@ -305,7 +303,10 @@ class Scenario:
             path=path,
             action=action,
             state=state,
-            candidates=near[:12],
+            candidates=[
+                (n["path"], n["role"], n["name"], n["actions"], n["states"])
+                for n in islice(near, session.CANDIDATE_LIMIT)
+            ],
         )
 
     # -- assertions ------------------------------------------------------------
@@ -391,10 +392,6 @@ def _process_alive(pid: int) -> bool:
         check=False,
     ).stdout.strip()
     return bool(state) and not state.startswith("Z")
-
-
-def _describe(nodes):
-    return [node.describe(path) for path, node in nodes]
 
 
 def load(path: Path, entry: str):

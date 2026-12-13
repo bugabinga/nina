@@ -11,17 +11,18 @@
 import argparse
 import json
 import sys
+from itertools import islice
 
 # Set before importing siblings so a one-shot call never writes bytecode beside the sources.
 sys.dont_write_bytecode = True
 
-from session import SelectorMiss, act, adapter, observe, read_styles, read_text
+import session
 
 
 def execute(driver, args):
     """One observation: waits up to `args.timeout` for the selector, then acts at most once."""
     try:
-        _, matches = observe(
+        _, matches = session.observe(
             driver,
             role=args.role,
             name=args.name,
@@ -29,7 +30,7 @@ def execute(driver, args):
             state=args.state if args.command == "wait" else None,
             timeout=args.timeout if args.command == "wait" else 0.0,
         )
-    except SelectorMiss as exc:
+    except session.SelectorMiss as exc:
         raise missing(exc.nodes, args, str(exc)) from exc
     if args.command == "tree":
         return [n.describe(p) for p, n in matches]
@@ -38,35 +39,33 @@ def execute(driver, args):
     path, node = matches[0]
     result = node.describe(path)
     if args.command == "act":
-        act(node, args.action)
+        session.act(node, args.action)
         return {"dispatched": args.action, "verified": False, "before": result}
     if args.command == "styles":
-        return read_styles(node, args.offset)
+        return session.read_styles(node, args.offset)
     if args.command == "text":
-        return {"text": read_text(node)}
+        return {"text": session.read_text(node)}
     return result
 
 
 def ambiguous(matches):
-    """Names every match so the reader can pick a `--path`."""
-    listed = ", ".join(f"{p} {n.role} {n.name!r}" for p, n in matches[:12])
-    more = " …" if len(matches) > 12 else ""
+    """Lists candidates so the reader can pick a `--path`."""
+    listed = ", ".join(
+        f"{p} {n.role} {n.name!r}" for p, n in matches[: session.CANDIDATE_LIMIT]
+    )
+    more = " …" if len(matches) > session.CANDIDATE_LIMIT else ""
     return RuntimeError(f"ambiguous selector: {len(matches)} matches: {listed}{more}")
 
 
 def missing(nodes, args, cause):
     """Says what shared the role or the name in the same snapshot, so the error teaches."""
-    near = [
-        (p, n.role, n.name, list(n.actions))
-        for p, n in nodes
-        if (args.role is not None and n.role == args.role)
-        or (args.name is not None and n.name == args.name)
-    ]
-    if not near:
-        return RuntimeError(cause)
+    near = session.similar(nodes, args.role, args.name)
     listed = ", ".join(
-        f"{p} {r} {name!r} {actions}" for p, r, name, actions in near[:12]
+        f"{n['path']} {n['role']} {n['name']!r} {n['actions']}"
+        for n in islice(near, session.CANDIDATE_LIMIT)
     )
+    if not listed:
+        return RuntimeError(cause)
     return RuntimeError(f"{cause}; similar: {listed}")
 
 
@@ -121,7 +120,7 @@ Windows requires a UI Automation provider at compatible privilege level.""",
     if args.command in ("act", "text", "styles") and not (args.role or args.name):
         parser.error("require --role or --name, not a path alone")
     try:
-        print(json.dumps(execute(adapter(args.pid), args), ensure_ascii=True))
+        print(json.dumps(execute(session.adapter(args.pid), args), ensure_ascii=True))
     except RuntimeError as exc:
         sys.exit(json.dumps({"error": str(exc)}))
     except Exception as exc:  # noqa: BLE001 - native errors may include private text
