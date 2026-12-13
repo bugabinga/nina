@@ -145,6 +145,10 @@ pub struct ReplayRun {
     pub steps: Vec<StepObservation>,
     /// Every [`PresentedFrame`] published at each `RedrawEvent::Flush` (1-indexed by `flush_index`).
     pub published_frames: Vec<PresentedFrame>,
+    /// Layout inputs in effect at each published flush, in the same order. Empty for a capture
+    /// that predates recorded layout, which then lays out at the default viewport.
+    #[serde(default)]
+    pub published_layout: Vec<crate::presentation::scene::LayoutParams>,
     /// All outbound effects flattened in exact emission order.
     pub all_effects: Vec<CoreEffect>,
     /// Final presented frame at the end of the trace.
@@ -334,6 +338,7 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
     let mut all_effects = initial_effects.clone();
     let mut steps = Vec::with_capacity(capture.inputs.len());
     let mut published_frames = Vec::new();
+    let mut published_layout = Vec::new();
 
     for (step_index, input) in capture.inputs.iter().cloned().enumerate() {
         let received = match &input {
@@ -347,6 +352,7 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
         let (effects, published) = core.step_collecting_flushes(input);
         all_effects.extend(effects.iter().cloned());
         let flushed = !published.is_empty();
+        published_layout.extend(std::iter::repeat_n(core.layout(), published.len()));
         published_frames.extend(published);
         let retained_tuning = published_frames
             .last()
@@ -369,6 +375,7 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
         initial_effects,
         steps,
         published_frames,
+        published_layout,
         all_effects,
         final_frame: core.presented_frame().clone(),
         final_lifecycle: core.lifecycle().kind(),
@@ -618,23 +625,34 @@ fn compare_node(
 ///
 /// Live inspection and the development replay view resolve identical geometry from this.
 pub fn scenes_for(run: &ReplayRun) -> Vec<crate::presentation::scene::PresentationScene> {
-    use crate::presentation::scene::{
-        CellMetrics, PresentationMemory, PresentationScene, SceneParams,
-    };
-    let params = SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
-        .with_font_size(crate::font::DEFAULT_FONT_SIZE_PX);
+    use crate::presentation::scene::{PresentationMemory, PresentationScene};
     let mut memory = PresentationMemory::new();
     let mut scenes = Vec::with_capacity(run.published_frames.len());
     let Some(first) = run.published_frames.first() else {
         return scenes;
     };
-    let mut scratch = PresentationScene::build(first, &mut memory, params);
+    let mut scratch =
+        PresentationScene::build(first, &mut memory, params_for(&run.published_layout, 0));
     scenes.push(scratch.clone());
-    for frame in &run.published_frames[1..] {
+    for (index, frame) in run.published_frames[1..].iter().enumerate() {
+        let params = params_for(&run.published_layout, index + 1);
         PresentationScene::build_into(frame, &mut memory, params, &mut scratch);
         scenes.push(scratch.clone());
     }
     scenes
+}
+
+/// Scene parameters for the frame at `index`: its recorded layout, or the default viewport when
+/// the capture did not record one.
+fn params_for(
+    layout: &[crate::presentation::scene::LayoutParams],
+    index: usize,
+) -> crate::presentation::scene::SceneParams {
+    layout
+        .get(index)
+        .copied()
+        .unwrap_or_default()
+        .scene_params(None)
 }
 
 /// Lays the frame published at `flush` (1-based) out again with `tuning`, carrying the
@@ -643,39 +661,36 @@ pub fn scenes_for(run: &ReplayRun) -> Vec<crate::presentation::scene::Presentati
 /// Replay keeps presentation memory across frames: float roles pinned by handle history, the
 /// widest popupmenu, scroll offsets. A fresh layout could differ from what the session showed
 /// for reasons other than `tuning`; this differs only by it. `frames` is
-/// [`ReplayRun::published_frames`] in order; a `flush` beyond it lays out the last frame, and
-/// `None` means nothing was published.
+/// [`ReplayRun::published_frames`] in order and `layout` its [`ReplayRun::published_layout`];
+/// a `flush` beyond them lays out the last frame, and `None` means nothing was published.
 #[must_use]
 pub fn scene_with_tuning(
     frames: &[PresentedFrame],
+    layout: &[crate::presentation::scene::LayoutParams],
     flush: usize,
     tuning: crate::presentation::scene::Tuning,
 ) -> Option<crate::presentation::scene::PresentationScene> {
-    use crate::presentation::scene::{
-        CellMetrics, PresentationMemory, PresentationScene, SceneParams,
-    };
-    let params = SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
-        .with_font_size(crate::font::DEFAULT_FONT_SIZE_PX);
+    use crate::presentation::scene::{PresentationMemory, PresentationScene};
     let mut memory = PresentationMemory::new();
-    let (last, earlier) = frames
-        .get(..flush.max(1).min(frames.len()))
-        .and_then(|frames| frames.split_last())?;
+    let count = flush.max(1).min(frames.len());
+    let (last, earlier) = frames.get(..count)?.split_last()?;
     let Some((first, rest)) = earlier.split_first() else {
         // Only one published frame: nothing to carry.
         return Some(PresentationScene::build(
             last,
             &mut memory,
-            params.with_tuning(tuning),
+            params_for(layout, count - 1).with_tuning(tuning),
         ));
     };
-    let mut scratch = PresentationScene::build(first, &mut memory, params);
-    for frame in rest {
+    let mut scratch = PresentationScene::build(first, &mut memory, params_for(layout, 0));
+    for (index, frame) in rest.iter().enumerate() {
+        let params = params_for(layout, index + 1);
         PresentationScene::build_into(frame, &mut memory, params, &mut scratch);
     }
     Some(PresentationScene::build(
         last,
         &mut memory,
-        params.with_tuning(tuning),
+        params_for(layout, count - 1).with_tuning(tuning),
     ))
 }
 
@@ -1163,10 +1178,12 @@ mod tests {
         );
 
         // The lab shows the retained state by laying the newest published frame out again.
-        let scene = scene_with_tuning(&run.published_frames, 1, tuning).expect("published");
+        let scene = scene_with_tuning(&run.published_frames, &run.published_layout, 1, tuning)
+            .expect("published");
         assert_eq!(
             scene_with_tuning(
                 &run.published_frames,
+                &run.published_layout,
                 1,
                 crate::presentation::scene::Tuning::default()
             )
@@ -1178,6 +1195,117 @@ mod tests {
             scene,
             scenes_for(&run)[0],
             "the retained override changes the layout"
+        );
+    }
+
+    /// A capture records the viewport, cell geometry, font size and sidebar scroll the host
+    /// measured, and replay lays every frame out with them instead of a normalized viewport.
+    #[test]
+    fn replay_lays_frames_out_with_the_recorded_layout() {
+        use crate::config::LaunchMode;
+        use crate::presentation::scene::{
+            CellMetrics, LayoutParams, PresentationMemory, PresentationScene,
+        };
+        use crate::protocol::RedrawEvent;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "layout-test",
+            "unit",
+        );
+        recorder.record(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: crate::protocol::Ui2ProbeStatus::Active,
+            },
+        });
+        let wide = LayoutParams {
+            viewport_width_px: 1600.0,
+            viewport_height_px: 900.0,
+            metrics: CellMetrics {
+                cell_width: 9.0,
+                line_height: 22.0,
+            },
+            font_size_px: 14.0,
+            sidebar_scroll_px: 0.0,
+        };
+        let narrow = LayoutParams {
+            viewport_width_px: 800.0,
+            viewport_height_px: 400.0,
+            metrics: CellMetrics {
+                cell_width: 12.0,
+                line_height: 28.0,
+            },
+            font_size_px: 20.0,
+            sidebar_scroll_px: 30.0,
+        };
+        recorder.record(CoreInput::Presentation { layout: wide });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 80,
+                    height: 24,
+                },
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 1000,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        recorder.record(CoreInput::Presentation { layout: narrow });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+
+        let run = replay_capture(&recorder.finish());
+        assert_eq!(run.published_layout, [wide, narrow]);
+        let scenes = scenes_for(&run);
+        assert_eq!(scenes[0].viewport.width, 1600.0);
+        assert_eq!(scenes[1].viewport.width, 800.0);
+        assert_eq!(scenes[1].metrics, narrow.metrics);
+
+        let built = |index: usize| {
+            PresentationScene::build(
+                &run.published_frames[index],
+                &mut PresentationMemory::new(),
+                run.published_layout[index].scene_params(None),
+            )
+        };
+        assert_eq!(
+            scenes[1],
+            built(1),
+            "the second frame uses the second layout"
+        );
+        // The window is 40 cells wide in both frames; its pixels follow the recorded cell width.
+        let rect =
+            |scene: &PresentationScene| scene.windows.iter().find(|w| w.grid == 2).map(|w| w.rect);
+        assert_eq!(rect(&scenes[0]).map(|r| r.width), Some(40.0 * 9.0));
+        assert_eq!(rect(&scenes[1]).map(|r| r.width), Some(40.0 * 12.0));
+        // Without a recorded layout a capture still lays out at the default viewport.
+        let mut without = run.clone();
+        without.published_layout.clear();
+        assert_eq!(scenes_for(&without)[0].viewport.width, 1200.0);
+        // Re-laying for an override keeps each frame's own layout.
+        assert_eq!(
+            scene_with_tuning(
+                &run.published_frames,
+                &run.published_layout,
+                2,
+                run.published_frames[1].tuning
+            )
+            .expect("published"),
+            scenes[1]
         );
     }
 
@@ -1252,8 +1380,13 @@ mod tests {
         assert_eq!(run.published_frames.len(), 3);
         for (index, (frame, scene)) in run.published_frames.iter().zip(&scenes).enumerate() {
             assert_eq!(
-                scene_with_tuning(&run.published_frames, index + 1, frame.tuning)
-                    .expect("published"),
+                scene_with_tuning(
+                    &run.published_frames,
+                    &run.published_layout,
+                    index + 1,
+                    frame.tuning
+                )
+                .expect("published"),
                 *scene,
                 "flush {} must reproduce the recorded scene",
                 index + 1
@@ -1262,6 +1395,7 @@ mod tests {
         assert_ne!(
             scene_with_tuning(
                 &run.published_frames,
+                &run.published_layout,
                 3,
                 Tuning::default().with_sidebar_scale(1.5)
             )

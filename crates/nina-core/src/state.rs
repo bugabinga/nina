@@ -427,6 +427,9 @@ pub struct EnvironmentState {
     /// Session-local presentation overrides from the development inspector.
     #[serde(default)]
     pub tuning: crate::presentation::scene::Tuning,
+    /// Layout inputs the host last measured.
+    #[serde(default)]
+    pub layout: crate::presentation::scene::LayoutParams,
     /// Display scale factor in thousandths (e.g., `1000` = 1.0x, `2000` = 2.0x).
     pub scale_factor_milli: u32,
     /// Whether the native window currently has focus.
@@ -943,6 +946,13 @@ pub enum CoreInput {
         /// Effective presentation values.
         value: crate::presentation::scene::Tuning,
     },
+    /// Layout inputs the host measured (viewport, cell geometry, font size, sidebar scroll).
+    ///
+    /// Recorded so a replay lays every frame out as it was painted. Changes nothing Nvim owns.
+    Presentation {
+        /// Effective layout inputs.
+        layout: crate::presentation::scene::LayoutParams,
+    },
     /// Explicit host environment update.
     EnvironmentChange {
         /// Scale factor in thousandths (`1000` = 1.0x).
@@ -1284,6 +1294,7 @@ impl SessionCore {
         let environment = EnvironmentState {
             high_contrast: false,
             tuning: crate::presentation::scene::Tuning::default(),
+            layout: crate::presentation::scene::LayoutParams::default(),
             scale_factor_milli: 1000,
             focused: true,
             reduce_motion: false,
@@ -1405,6 +1416,12 @@ impl SessionCore {
     }
 
     /// Returns the deterministic virtual elapsed time in milliseconds.
+    /// Returns the layout inputs the host last reported.
+    pub fn layout(&self) -> crate::presentation::scene::LayoutParams {
+        self.environment.layout
+    }
+
+    /// Returns the deterministic virtual elapsed time in milliseconds.
     pub fn virtual_time_ms(&self) -> u64 {
         self.virtual_time_ms
     }
@@ -1464,6 +1481,9 @@ impl SessionCore {
             }
             CoreInput::FrameTick { delta_ms } => {
                 self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
+            }
+            CoreInput::Presentation { layout } => {
+                self.environment.layout = layout;
             }
             CoreInput::HighContrast { enabled } => {
                 self.environment.high_contrast = enabled;

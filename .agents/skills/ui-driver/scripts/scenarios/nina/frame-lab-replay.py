@@ -22,13 +22,24 @@ def evidence_line(s):
 
 def step_label(s):
     return next(
-        n["name"] for n in s.tree(role="label") if n["name"].startswith("Step ")
+        (n["name"] for n in s.tree(role="label") if n["name"].startswith("Step ")), ""
     )
+
+
+def wait_for_step_counter(s, timeout=10.0):
+    """Registration on the bus precedes the first paint; the counter is what says it happened."""
+    deadline = time.monotonic() + timeout
+    while not step_label(s):
+        if time.monotonic() >= deadline:
+            s.fail("the replay lab never showed its step counter")
+        time.sleep(0.05)
 
 
 def run(s):
     s.step("replay lab lists recorded steps")
-    labels = [n["name"] for n in s.ready() if n["role"] == "label"]
+    s.ready()
+    wait_for_step_counter(s)
+    labels = [n["name"] for n in s.tree(role="label")]
     s.check(
         any(name.startswith("Step ") for name in labels),
         "missing step counter",

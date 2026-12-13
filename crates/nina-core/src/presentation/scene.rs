@@ -658,6 +658,58 @@ impl Tuning {
     }
 }
 
+/// Layout inputs the host measures and the core does not own: viewport size, cell geometry,
+/// editor font size and sidebar scroll.
+///
+/// The live view records these whenever they change, so a replay lays every frame out exactly
+/// as it was painted instead of at a normalized viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutParams {
+    /// Viewport width in logical pixels.
+    pub viewport_width_px: f32,
+    /// Viewport height in logical pixels.
+    pub viewport_height_px: f32,
+    /// Primary monospace cell geometry.
+    pub metrics: CellMetrics,
+    /// Editor font size in logical pixels.
+    pub font_size_px: f32,
+    /// Sidebar scroll offset in logical pixels.
+    pub sidebar_scroll_px: f32,
+}
+
+impl Default for LayoutParams {
+    /// The fixed 1200 × 700 viewport with default metrics that headless replay used before
+    /// captures recorded their own.
+    fn default() -> Self {
+        Self {
+            viewport_width_px: 1200.0,
+            viewport_height_px: 700.0,
+            metrics: CellMetrics::default(),
+            font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
+            sidebar_scroll_px: 0.0,
+        }
+    }
+}
+
+impl LayoutParams {
+    /// Scene parameters for this layout. `tuning` is `None` for a frame's own recorded values.
+    #[must_use]
+    pub fn scene_params(self, tuning: Option<Tuning>) -> SceneParams {
+        SceneParams {
+            viewport_width_px: self.viewport_width_px,
+            viewport_height_px: self.viewport_height_px,
+            metrics: self.metrics,
+            font_size_px: self.font_size_px,
+            sidebar_scroll_px: self.sidebar_scroll_px,
+            tuning,
+            os_reduce_motion: false,
+            pending_redraw_backlog: 0,
+            font_resizing: false,
+        }
+    }
+}
+
 /// Inputs governing one deterministic [`PresentationScene::build`] pass.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SceneParams {

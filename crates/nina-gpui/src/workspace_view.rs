@@ -795,7 +795,8 @@ impl NinaWorkspaceView {
         }
     }
 
-    /// Scene parameters for the live viewport: current font, scroll and recorded overrides.
+    /// Scene parameters for the live viewport: what the host last reported and the frame's
+    /// recorded overrides.
     fn scene_params(
         &self,
         frame: &PresentedFrame,
@@ -852,6 +853,18 @@ impl NinaWorkspaceView {
         bounds: Bounds<Pixels>,
         metrics: CellMetrics,
     ) -> (f32, f32) {
+        let layout = nina_core::presentation::scene::LayoutParams {
+            viewport_width_px: f32::from(bounds.size.width),
+            viewport_height_px: f32::from(bounds.size.height),
+            metrics,
+            font_size_px: self.font_size_px,
+            sidebar_scroll_px: self.sidebar_scroll_px,
+        };
+        // The core records what the host measured, so a replay of this session lays every
+        // frame out exactly as it is painted here.
+        if layout != self.session.layout() {
+            self.session.set_layout(layout);
+        }
         let params = self.scene_params(
             frame,
             f32::from(bounds.size.width),

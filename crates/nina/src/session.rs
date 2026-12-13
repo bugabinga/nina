@@ -167,6 +167,17 @@ impl LiveSession {
         self.feed_core_input(CoreInput::Tuning { value });
     }
 
+    /// Reports the layout inputs the host measured; recorded so a replay lays frames out as
+    /// they were painted.
+    pub fn set_layout(&mut self, layout: nina_core::presentation::scene::LayoutParams) {
+        self.feed_core_input(CoreInput::Presentation { layout });
+    }
+
+    /// Returns the layout inputs the host last reported.
+    pub fn layout(&self) -> nina_core::presentation::scene::LayoutParams {
+        self.core.layout()
+    }
+
     /// Registers an event-driven waker invoked by the RPC reader thread whenever Neovim
     /// sends redraws, async replies, or disconnects (eliminating polling timers).
     pub fn set_waker(&mut self, waker: RpcWaker) {

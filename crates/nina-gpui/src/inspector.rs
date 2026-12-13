@@ -457,6 +457,8 @@ pub(crate) struct Inspector {
 /// A recorded capture opened for scrubbing.
 struct Replay {
     frames: Vec<PresentedFrame>,
+    /// Layout inputs recorded for each frame; empty for a capture that recorded none.
+    layout: Vec<nina_core::presentation::scene::LayoutParams>,
     scenes: Vec<PresentationScene>,
     /// One entry per recorded input: the event kinds it received and the frame it ended on.
     steps: Vec<nina_core::replay::StepObservation>,
@@ -563,6 +565,7 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
         owner: None,
         replay: Some(Replay {
             frames,
+            layout: run.published_layout,
             scenes,
             steps: run.steps,
             tuning_inputs,
@@ -787,8 +790,13 @@ impl Inspector {
         // Tuning takes effect on the retained frame at once. A capture that ends before the
         // next flush would otherwise never show the experiment it recorded.
         let relaid = self.unpublished_tuning.and_then(|tuning| {
-            nina_core::replay::scene_with_tuning(&replay.frames, frame_index, tuning)
-                .map(|scene| (tuning, scene))
+            nina_core::replay::scene_with_tuning(
+                &replay.frames,
+                &replay.layout,
+                frame_index,
+                tuning,
+            )
+            .map(|scene| (tuning, scene))
         });
         let (frame, scene) = match relaid {
             Some((tuning, scene)) => {
@@ -807,9 +815,13 @@ impl Inspector {
         self.objects = Some(Inspection::build(&frame, &scene));
         // Baseline is the same frame laid out with built-in values, not the recorded overrides,
         // and with the memory that produced `scene` so that tuning is the only difference.
-        self.baseline_objects =
-            nina_core::replay::scene_with_tuning(&replay.frames, frame_index, Tuning::default())
-                .map(|baseline| Inspection::build(&frame, &baseline));
+        self.baseline_objects = nina_core::replay::scene_with_tuning(
+            &replay.frames,
+            &replay.layout,
+            frame_index,
+            Tuning::default(),
+        )
+        .map(|baseline| Inspection::build(&frame, &baseline));
         cx.notify();
     }
 
