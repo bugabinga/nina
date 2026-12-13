@@ -657,6 +657,13 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    fn grid_window(&self, grid: u64) -> Option<i64> {
+        self.placements
+            .get(&grid)
+            .map(|p| p.win)
+            .or_else(|| self.external_windows.get(&grid).copied())
+    }
+
     /// External window under the editor cursor, if still presented.
     pub fn active_external_window(&self) -> Option<i64> {
         self.external_windows.get(&self.cursor?.grid).copied()
@@ -744,7 +751,7 @@ impl PresentedFrame {
                 .is_some_and(|prev| !prev.text.is_empty());
         Some(HitTarget {
             grid,
-            win: self.placements.get(&grid).map(|p| p.win),
+            win: self.grid_window(grid),
             row,
             col,
             cell_text: cell.text.to_string(),
@@ -1886,6 +1893,9 @@ impl SessionCore {
                     .grids
                     .get(&grid)
                     .map_or((0, 0), |g| (g.width, g.height));
+                if self.pending.external_windows.contains_key(&grid) {
+                    Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
+                }
                 let a_row = float_coord_to_u32(anchor_row);
                 let a_col = float_coord_to_u32(anchor_col);
                 let (resolved_row, resolved_col) =
@@ -2314,7 +2324,7 @@ impl SessionCore {
         } = *target;
         // Never redirect a click to a different window reusing the grid, or clamp
         // an out-of-bounds click onto a newly resized grid.
-        if self.presented.placements.get(&grid).map(|p| p.win) != target.win
+        if self.presented.grid_window(grid) != target.win
             || self
                 .presented
                 .grids

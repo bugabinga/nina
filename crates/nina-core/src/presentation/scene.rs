@@ -1065,7 +1065,7 @@ impl PresentationScene {
             panel_bg,
         );
 
-        let cursor_rect = if frame.busy {
+        let cursor_rect = if frame.busy || frame.active_external_window().is_some() {
             None
         } else {
             frame.cursor.map(|c| {
@@ -1795,6 +1795,28 @@ mod tests {
         let first = project(core.presented_frame());
         assert_eq!(first.children[0].active, Some(Id::Tab(42)));
         let win = core.presented_frame().active_external_window().unwrap();
+        let scene = PresentationScene::build(
+            core.presented_frame(),
+            &mut PresentationMemory::new(),
+            default_params(),
+        );
+        assert_eq!(scene.cursor_rect, None);
+        let external = crate::accessibility::external_window(
+            core.presented_frame(),
+            &scene,
+            10,
+            scene.viewport,
+        )
+        .unwrap();
+        assert_eq!(external.id, Id::Window(win));
+        assert_eq!(external.active, Some(Id::Cursor(win)));
+        assert_eq!(
+            core.presented_frame()
+                .grid_cell_target(10, 0, 0)
+                .unwrap()
+                .win,
+            Some(win)
+        );
         assert_eq!(
             core.step(CoreInput::UserAction {
                 action: UserAction::CloseExternalWindow { win }

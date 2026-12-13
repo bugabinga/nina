@@ -198,6 +198,30 @@ fn visible_cells(extent: f32, step: f32) -> u32 {
     (extent / step).ceil() as u32
 }
 
+/// Native text for a separately framed grid. It must not also appear in the main window.
+/// Returns nothing once Nvim hides the grid or changes its placement.
+pub fn external_window(
+    frame: &PresentedFrame,
+    scene: &PresentationScene,
+    grid: u64,
+    rect: Rect,
+) -> Option<Node> {
+    let win = *frame.external_windows.get(&grid)?;
+    let mut node = Node::new(Id::Window(win), Role::MultilineText, "External editor");
+    node.grid(
+        frame,
+        scene,
+        grid,
+        win,
+        GridClip {
+            rect,
+            start: 0,
+            background: scene.default_bg,
+        },
+    );
+    Some(node)
+}
+
 /// Derives the visible and spoken recovery offer without exposing launch arguments.
 pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> String {
     use crate::state::DisconnectCause;

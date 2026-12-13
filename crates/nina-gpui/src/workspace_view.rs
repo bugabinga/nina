@@ -30,9 +30,12 @@ use crate::cell_painter::{
     measure_text_width, paint_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
 };
 
+mod external;
+
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
 pub struct NinaWorkspaceView {
     session: LiveSession,
+    external: std::collections::BTreeSet<(u64, i64)>,
     inspector: Option<WeakEntity<crate::inspector::Inspector>>,
     announcements: nina_core::accessibility::Announcements,
     memory: PresentationMemory,
@@ -211,6 +214,7 @@ impl NinaWorkspaceView {
 
         let mut view = Self {
             session,
+            external: std::collections::BTreeSet::new(),
             inspector: None,
             announcements: nina_core::accessibility::Announcements::default(),
             memory: PresentationMemory::new(),
@@ -1074,6 +1078,7 @@ impl Render for NinaWorkspaceView {
         };
         let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
         self.session.mark_frame_painted();
+        self.sync_external_windows(&frame, metrics, cx);
         self.arm_motion_ticks(cx);
 
         // Synchronize Neovim grid dimensions once the session accepts input so the

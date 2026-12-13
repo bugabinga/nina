@@ -1,0 +1,259 @@
+//! Nvim owns the window lifetime. A platform close is a non-forced request, not permission
+//! to destroy the view: keep it visible until Nvim publishes a hide/close or the owner goes away.
+
+use gpui::{AppContext as _, WindowBounds, WindowOptions, accesskit};
+
+use super::{
+    App, Bounds, CellMetrics, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
+    NinaWorkspaceView, ParentElement, PresentedFrame, Rect, Render, SidebarTarget,
+    StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas, div, fill,
+    paint_grid, px, rect_to_bounds, rgb_to_hsla, size,
+};
+
+const HEADER: f32 = 30.0;
+
+struct External {
+    owner: WeakEntity<NinaWorkspaceView>,
+    grid: u64,
+    win: i64,
+    focus: FocusHandle,
+}
+
+fn extent(cells: u32, length: f32) -> f32 {
+    f32::from(u16::try_from(cells).unwrap_or(u16::MAX)) * length
+}
+
+impl NinaWorkspaceView {
+    pub(super) fn sync_external_windows(
+        &mut self,
+        frame: &PresentedFrame,
+        metrics: CellMetrics,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.external
+            .retain(|(grid, win)| frame.external_windows.get(grid) == Some(win));
+        for (&grid, &win) in frame.external_windows.iter() {
+            let Some(cells) = frame.grids.get(&grid) else {
+                continue;
+            };
+            if !self.external.insert((grid, win)) {
+                continue;
+            }
+            let bounds = Bounds::centered(
+                None,
+                size(
+                    px(extent(cells.width, metrics.cell_width).max(200.0)),
+                    px(HEADER + extent(cells.height, metrics.line_height)),
+                ),
+                cx,
+            );
+            let workspace = cx.entity();
+            let opening = cx.open_window(
+                WindowOptions {
+                    titlebar: None,
+                    app_id: Some("nina".into()),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: frame.active_external_window() == Some(win),
+                    ..WindowOptions::default()
+                },
+                move |window, cx| {
+                    window.set_window_title("Nina · External window");
+                    let owner = workspace.downgrade();
+                    let close = owner.clone();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        External::close(&close, grid, win, cx)
+                    });
+                    cx.new(|cx| {
+                        cx.observe_release_in(&workspace, window, |_, _, window, _| {
+                            window.remove_window();
+                        })
+                        .detach();
+                        cx.observe_in(&workspace, window, move |_, owner, window, cx| {
+                            if owner
+                                .read(cx)
+                                .session
+                                .presented_frame()
+                                .external_windows
+                                .get(&grid)
+                                == Some(&win)
+                            {
+                                cx.notify();
+                            } else {
+                                window.remove_window();
+                            }
+                        })
+                        .detach();
+                        let focus = cx.focus_handle();
+                        window.focus(&focus, cx);
+                        External {
+                            owner,
+                            grid,
+                            win,
+                            focus,
+                        }
+                    })
+                },
+            );
+            cx.spawn(async move |owner, cx| {
+                if let Err(error) = opening.await {
+                    tracing::error!(grid, win, %error, "cannot open external editor window");
+                    let _ = owner.update(cx, |view, _| view.external.remove(&(grid, win)));
+                }
+            })
+            .detach();
+        }
+    }
+}
+
+impl External {
+    fn close(owner: &WeakEntity<NinaWorkspaceView>, grid: u64, win: i64, cx: &mut App) -> bool {
+        owner
+            .update(cx, |view, cx| {
+                if view.session.presented_frame().external_windows.get(&grid) != Some(&win) {
+                    return true;
+                }
+                view.session
+                    .send_user_action(UserAction::CloseExternalWindow { win });
+                view.session.poll();
+                cx.notify();
+                false
+            })
+            .unwrap_or(true)
+    }
+}
+
+impl Render for External {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let (grid, win) = (self.grid, self.win);
+        let Some(owner) = self.owner.upgrade() else {
+            window.remove_window();
+            return div().into_any_element();
+        };
+        let view = owner.read(cx);
+        let frame = view.session.presented_frame_arc();
+        if frame.external_windows.get(&grid) != Some(&win) {
+            window.remove_window();
+            return div().into_any_element();
+        }
+        let scene = view.scene.borrow();
+        let Some(scene) = scene.as_ref() else {
+            return div().into_any_element();
+        };
+        let metrics = scene.metrics;
+        let (fg, bg) = (scene.default_fg, scene.default_bg);
+        let family = view.font_family.clone();
+        let font_size = view.font_size_px;
+        let cache = view.glyph_cache.clone();
+        let size = window.viewport_size();
+        let rect = Rect::new(
+            0.0,
+            HEADER,
+            size.width.into(),
+            (f32::from(size.height) - HEADER).max(0.0),
+        );
+        let text = window
+            .is_a11y_active()
+            .then(|| nina_core::accessibility::external_window(&frame, scene, grid, rect))
+            .flatten()
+            .map(|node| {
+                let active = node.active.map(|_| node.id);
+                crate::accessibility::surface::<fn(SidebarTarget, accesskit::Action, &mut App)>(
+                    node, active, None,
+                )
+            });
+        let close = self.owner.clone();
+        let button = self.owner.clone();
+        let keys = self.owner.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .bg(rgb_to_hsla(bg, 1.0))
+            .text_color(rgb_to_hsla(fg, 1.0))
+            .on_key_down(move |event, window, cx| {
+                let _ = keys.update(cx, |owner, cx| {
+                    if owner.session.presented_frame().active_external_window() == Some(win) {
+                        owner.handle_key_down(event, window, cx);
+                    }
+                });
+            })
+            .child(
+                div()
+                    .h(px(HEADER))
+                    .flex()
+                    .items_center()
+                    .bg(rgb_to_hsla(fg, 0.12))
+                    .child(
+                        div()
+                            .flex_1()
+                            .pl_2()
+                            .child("External window")
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move();
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("close-external")
+                            .role(gpui::Role::Button)
+                            .aria_label("Close external window")
+                            .cursor_pointer()
+                            .px_3()
+                            .child("×")
+                            .on_click(move |_, _, cx| {
+                                Self::close(&button, grid, win, cx);
+                            })
+                            .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                                Self::close(&close, grid, win, cx);
+                            }),
+                    ),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        let Some(cells) = frame.grids.get(&grid) else {
+                            return;
+                        };
+                        let rect = Rect::new(
+                            bounds.origin.x.into(),
+                            bounds.origin.y.into(),
+                            bounds.size.width.into(),
+                            bounds.size.height.into(),
+                        );
+                        paint_grid(
+                            window,
+                            &mut cache.borrow_mut(),
+                            cells,
+                            rect,
+                            0,
+                            None,
+                            metrics,
+                            &family,
+                            font_size,
+                            fg,
+                            bg,
+                            1.0,
+                            &frame.hl_attrs,
+                        );
+                        if !frame.busy
+                            && let Some(cursor) = frame.cursor.filter(|c| c.grid == grid)
+                        {
+                            let cur = Rect::new(
+                                rect.x + extent(cursor.col, metrics.cell_width),
+                                rect.y + extent(cursor.row, metrics.line_height),
+                                metrics.cell_width,
+                                metrics.line_height,
+                            );
+                            window.paint_quad(fill(rect_to_bounds(cur), rgb_to_hsla(fg, 0.8)));
+                        }
+                    },
+                )
+                .flex_1()
+                .w_full(),
+            )
+            .children(text)
+            .into_any_element()
+    }
+}

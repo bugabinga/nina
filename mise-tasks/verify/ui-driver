@@ -155,7 +155,9 @@ def run_scenarios(pid, scenario, high_contrast, inspector):
     )
     names = json.loads(listed.stdout)
     # Lab scenarios need `NINA_DEV`; the replay scenario needs `nina-gpui --inspect`.
-    live = [n for n in names if n not in ("nina/frame-lab-replay", "nina/frame-lab")]
+    # The external-window scenario starts with another Nvim window, not the shared fixture.
+    special = {"nina/frame-lab-replay", "nina/frame-lab", "nina/external-window"}
+    live = [n for n in names if n not in special]
     requested = (
         [scenario] if scenario else (live + ["nina/frame-lab"] if inspector else live)
     )
@@ -310,8 +312,15 @@ def main():
   vim.api.nvim_buf_set_extmark(0, ns, 0, 4, {end_col=5,hl_group='FixtureEnd'})
   vim.cmd('tabnew beta.txt')
   vim.cmd('badd workspace/日本語/a-very-long-buffer-name-with-a-distinct-suffix.lua')
+  if vim.env.NINA_FIXTURE_EXTERNAL then
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, {'External grid  A界Z', 'Line two'})
+    vim.api.nvim_open_win(buf, true, {external=true, width=42, height=7})
+  end
 end})
 """)
+        if scenario == "nina/external-window":
+            env["NINA_FIXTURE_EXTERNAL"] = "1"
         if inspector:
             env["NINA_DEV"] = "1"
         if high_contrast:
