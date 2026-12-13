@@ -244,7 +244,7 @@ fn live_nvim_sidebar_switches_duplicate_unicode_and_uri_buffers_and_remembers_ta
     let init = dir.0.join("init.lua");
     std::fs::write(
         &init,
-        r#"
+        r"
 vim.o.showtabline = 2
 vim.o.cmdheight = 0
 vim.api.nvim_create_autocmd('UIEnter', {
@@ -272,7 +272,7 @@ function PopulateSidebar()
     vim.bo[buf].modified = false
   end
 end
-"#,
+",
     )
     .unwrap();
     let mut session = start_presentation_session(&dir.0, &init);
@@ -462,10 +462,10 @@ end
             == first.tab)
     );
     // Change the visible tab's canvas without revisiting the hidden split.
-    let new_bg = if snapshot.bg_rgb == 0x112233 {
-        0x332211
+    let new_bg = if snapshot.bg_rgb == 0x0011_2233 {
+        0x0033_2211
     } else {
-        0x112233
+        0x0011_2233
     };
     session.send_user_action(UserAction::KeyInput {
         keys: format!(":highlight Normal guibg=#{new_bg:06x}<CR>"),

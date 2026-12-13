@@ -937,7 +937,8 @@ mod tests {
 
         let opaque = disambiguate_label("oil://host/a//", &[], 40, 20);
         assert_eq!(opaque.basename, "host/a//");
-        let dotted = disambiguate_label("oil://host/これは長い名前です.typescript", &[], 14, 20);
+        let uri = "oil://host/これは長い名前です.typescript";
+        let dotted = disambiguate_label(uri, &[], 14, 20);
         assert_eq!(dotted.basename, "host/これ…script");
 
         let peers = ["one/shared/deep/file", "two/shared/deep/file"].map(String::from);

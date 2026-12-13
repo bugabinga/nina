@@ -2686,7 +2686,7 @@ mod tests {
                 nvim: Some("/".into()),
                 ..Default::default()
             },
-            &Default::default(),
+            &std::collections::BTreeMap::new(),
             None,
         )
         .unwrap();
@@ -2725,7 +2725,7 @@ mod tests {
                     assert_eq!(metrics(view), before);
                 }
                 assert!(view.grid_font().wide.is_none());
-            })
+            });
         });
     }
 
@@ -2801,13 +2801,10 @@ mod tests {
         cx.simulate_keystrokes("f13 f63 cmd-j cmd-left b escape");
         view.update(cx, |view, _| {
             assert!(view.session.wait_until(Duration::from_secs(5), |session| {
-                session.presented_frame().mode == "normal"
+                let frame = session.presented_frame();
+                frame.mode == "normal"
+                    && row_texts(frame, 0).iter().any(|row| row.trim() == "aXYZLb")
             }));
-            assert!(
-                row_texts(view.session.presented_frame(), 0)
-                    .iter()
-                    .any(|row| row.trim() == "aXYZLb")
-            );
         });
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3122,10 +3119,13 @@ mod tests {
         session.send_user_action(UserAction::KeyInput {
             keys: concat!(
                 ":lua local b=vim.api.nvim_create_buf(false,true);",
-                "vim.api.nvim_buf_set_lines(b,0,-1,false,vim.split(string.rep('row\\n',200),'\\n'));",
+                "vim.api.nvim_buf_set_lines(b,0,-1,false,",
+                "vim.split(string.rep('row\\n',200),'\\n'));",
                 "vim.api.nvim_open_win(b,true,{external=true,width=42,height=12})<CR>",
-                ":set mouse=a mousescroll=ver:1,hor:1<CR>:setlocal winbar=Fixed scrolloff=0<CR>80Gzz"
-            ).into(),
+                ":set mouse=a mousescroll=ver:1,hor:1<CR>",
+                ":setlocal winbar=Fixed scrolloff=0<CR>80Gzz"
+            )
+            .into(),
         });
         assert!(session.wait_until(timeout, |s| {
             let frame = s.presented_frame();
@@ -3452,6 +3452,10 @@ mod tests {
             view.set_ime_preedit("に", cx);
             assert!(view.marked_text_len().is_some());
         });
+        cx.simulate_modifiers_change(gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        });
         cx.deactivate_window();
         view.update(cx, |view, _| {
             assert!(view.pointer_gesture.is_none());
@@ -3461,6 +3465,18 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         assert!(cx.update(|_, cx| view.read(cx).session.core().environment().focused));
+        // Ctrl went up outside the window. No matching release arrives here.
+        cx.simulate_keystrokes("i x escape");
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .wait_until(std::time::Duration::from_secs(5), |session| {
+                        let frame = session.presented_frame();
+                        frame.mode == "normal"
+                            && row_texts(frame, 0).iter().any(|row| row.trim() == "x")
+                    })
+            );
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -690,9 +690,9 @@ pub(crate) fn paint_scrolling_grid(
                                 GridPaint::Opacity(1.0)
                             },
                             &frame.hl_attrs,
-                        )
+                        );
                     },
-                )
+                );
             },
         );
     }
