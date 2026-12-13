@@ -1098,12 +1098,31 @@ impl PresentationScene {
                     row_px(cells.height, params.metrics.line_height),
                 )
             });
+        let anchor_cell = frame.popupmenu.as_ref().map(|menu| {
+            let grid = u64::try_from(menu.grid)
+                .ok()
+                .or(active_cmd_grid)
+                .unwrap_or(1);
+            compute_cursor_rect(
+                CursorPosition {
+                    grid,
+                    row: u32::try_from(menu.row).unwrap_or(0),
+                    col: u32::try_from(menu.col).unwrap_or(0),
+                },
+                &out.windows,
+                &out.floats,
+                menu_bounds.x,
+                params.metrics,
+                cmdheight,
+            )
+        });
         let popupmenu = layout_popupmenu(
             frame,
             memory,
             &command_area,
             PopupGeometry {
                 editor_rect: menu_bounds,
+                anchor_cell,
                 metrics: params.metrics,
                 popup_scale: popup_scale(params.tuning),
             },
@@ -1352,6 +1371,7 @@ fn layout_command_box(
 #[derive(Clone, Copy)]
 struct PopupGeometry {
     editor_rect: Rect,
+    anchor_cell: Option<Rect>,
     metrics: CellMetrics,
     popup_scale: f32,
 }
@@ -1381,6 +1401,7 @@ fn layout_popupmenu(
 
     let PopupGeometry {
         editor_rect,
+        anchor_cell,
         metrics,
         popup_scale,
     } = geometry;
@@ -1399,9 +1420,13 @@ fn layout_popupmenu(
                 .active_grid
                 .is_some_and(|grid| u64::try_from(pum.grid) == Ok(grid))
     });
-    let available = command.map_or(editor_rect.height, |r| {
-        r.y.max(editor_rect.height - r.y - r.height)
-    });
+    // Keep the entire prompt or completed word clear. The menu may shrink and
+    // scroll, but must not cover the cell the user is editing.
+    let cell = anchor_cell?;
+    let anchor = command.unwrap_or(cell);
+    let above = anchor.y.clamp(0.0, editor_rect.height);
+    let below = (anchor.y + anchor.height).clamp(0.0, editor_rect.height);
+    let available = above.max(editor_rect.height - below);
     // Never taller than the viewport: a window shorter than ten rows plus padding still shows
     // the selected entry, because the row count shrinks and scrolling takes over.
     let rows_fit = usize::try_from(px_to_index((available - 8.0).max(row_height), row_height))
@@ -1428,39 +1453,17 @@ fn layout_popupmenu(
     let ph = (row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + 8.0)
         .min(editor_rect.height);
 
-    let (ax, ay, flipped_above, joined_to_command) = if let Some(cmd_rect) = command {
-        let col_offset = u32::try_from(pum.col).unwrap_or(0);
-        let desired_x = (cmd_rect.x + col_px(col_offset, metrics.cell_width)).clamp(
-            editor_rect.x,
-            (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
-        );
-        let below_y = cmd_rect.y + cmd_rect.height;
-        if below_y + ph <= editor_rect.height {
-            (desired_x, below_y, false, true)
-        } else {
-            let above_y = (cmd_rect.y - ph).max(0.0);
-            (desired_x, above_y, true, true)
-        }
+    let joined_to_command = command.is_some();
+    let ax = cell.x.clamp(
+        editor_rect.x,
+        (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
+    );
+    let flipped_above = below + ph > editor_rect.height;
+    let ay = if flipped_above {
+        (above - ph).max(0.0)
     } else {
-        let (base_row, base_col) = u64::try_from(pum.grid)
-            .ok()
-            .and_then(|g| frame.placements.get(&g))
-            .map_or((0u32, 0u32), |p| (p.screen_row, p.screen_col));
-        let row = base_row.saturating_add(u32::try_from(pum.row).unwrap_or(0));
-        let col = base_col.saturating_add(u32::try_from(pum.col).unwrap_or(0));
-        let desired_x = (editor_rect.x + col_px(col, metrics.cell_width)).clamp(
-            editor_rect.x,
-            (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
-        );
-        let below_y = row_px(row.saturating_add(1), metrics.line_height);
-        if below_y + ph <= editor_rect.height {
-            (desired_x, below_y, false, false)
-        } else {
-            let above_y = (row_px(row, metrics.line_height) - ph).max(0.0);
-            (desired_x, above_y, true, false)
-        }
+        below
     };
-
     let rect = Rect::new(ax, ay, pw, ph);
 
     // Fixed-size info panel attached ONLY when at least one item provides non-empty info.
@@ -2566,6 +2569,15 @@ mod tests {
             );
             scene.popupmenu.expect("popupmenu")
         };
+        let short = PresentationScene::build(
+            frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(660.0, 7.0 * params.metrics.line_height, params.metrics),
+        );
+        let short_menu = short.popupmenu.unwrap();
+        assert_eq!(short_menu.rect.y, 2.0 * params.metrics.line_height);
+        assert!(short_menu.visible_rows < MAX_PUM_ROWS && short_menu.has_scrollbar);
+
         let baseline_scale = Tuning::default().popupmenu_scale;
         let plain = built(baseline_scale);
         let doubled = built(baseline_scale * 2.0);
