@@ -2274,12 +2274,19 @@ impl SessionCore {
                         )
                         .is_some_and(|win| motion.matches(win))
                 });
+                // Before the first paint every earlier publication is outstanding.
+                let backlog = self
+                    .presented
+                    .flush_index
+                    .saturating_sub(self.painted.as_ref().map_or(0, |p| p.flush_index));
+                if backlog >= crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD {
+                    // End rather than pause the fade: recovery must not hide the menu again.
+                    self.menu_shown_at_ms = None;
+                }
                 let mut next_frame = PresentedFrame {
                     feedback: FeedbackClock {
                         reduce_motion: self.environment.reduce_motion,
-                        backlog: self.painted.as_ref().map_or(0, |p| {
-                            self.presented.flush_index.saturating_sub(p.flush_index)
-                        }),
+                        backlog,
                         ..FeedbackClock::default()
                     },
                     scroll,

@@ -1465,6 +1465,21 @@ mod tests {
             core
         }
 
+        let mut burst = core_with(120);
+        burst.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::Flush;
+                crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD
+            ],
+        });
+        assert_eq!(burst.presented_frame().menu_alpha, 1.0);
+        burst.step(CoreInput::FramePainted);
+        burst.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+        assert_eq!(burst.presented_frame().menu_alpha, 1.0);
+        assert!(burst.presented_frame().popupmenu.is_some());
+
         let mut core = core_with(120);
         assert_eq!(core.menu_alpha(), 0.0, "the menu starts invisible");
         assert!(core.motion_active(), "a transition needs frame ticks");
