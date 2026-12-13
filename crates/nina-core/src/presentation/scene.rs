@@ -1565,7 +1565,7 @@ mod tests {
                 items: vec![PopupmenuItem {
                     word: "open".into(),
                     kind: "f".into(),
-                    menu: String::new(),
+                    menu: "io".into(),
                     info: String::new(),
                 }],
                 selected: 0,
@@ -1583,7 +1583,9 @@ mod tests {
         let mut changes = Announcements::default();
         let speech = changes.update(&frame, &root, false);
         assert_eq!(speech, ["Message", "Dialog", "Completion, 1 items"]);
-        assert_eq!(root.children.last().unwrap().active, Some(Id::Item(0)));
+        let completion = root.children.last().unwrap();
+        assert_eq!(completion.active, Some(Id::Item(0)));
+        assert_eq!(completion.children[0].name, "open, f, io");
         assert_eq!(changes.update(&frame, &root, false), Vec::<String>::new());
         frame.busy = true;
         let mut muted = Announcements::default();

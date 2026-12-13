@@ -400,8 +400,10 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
         {
             let name = [&item.word, &item.kind, &item.menu]
                 .into_iter()
-                .find(|s| !s.is_empty())
-                .map_or("", String::as_str);
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
             let mut option = Node::new(Id::Item(i), Role::Option, name);
             option.selected = Some(usize::try_from(menu.selected) == Ok(i));
             if option.selected == Some(true) {
