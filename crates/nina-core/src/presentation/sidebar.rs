@@ -187,6 +187,8 @@ pub struct SidebarTheme {
     pub high_contrast: bool,
     /// Sidebar fill background (`TabLineFill`).
     pub fill_bg: Rgb,
+    /// Title and section labels sit directly on the fill, not on a tab row.
+    pub fill_fg: Rgb,
     /// Hairline border separating sidebar from editor area.
     pub border: Rgb,
     /// Inactive tab/buffer row palette (`TabLine`).
@@ -221,6 +223,7 @@ impl SidebarTheme {
             return Self {
                 high_contrast: true,
                 fill_bg: Rgb(0),
+                fill_fg: inactive.base,
                 border: Rgb(0x00b0_b0b0),
                 inactive,
                 active,
@@ -276,9 +279,20 @@ impl SidebarTheme {
             &mut substitutions,
         );
 
+        let heading = resolve_emphasis(
+            group_attr("TabLineFill")
+                .and_then(|a| a.foreground)
+                .map_or(default_ink, Rgb),
+            fill_bg,
+            EmphasisLevel::Base,
+            floors[0],
+            false,
+            &mut substitutions,
+        );
         Self {
             high_contrast: false,
             fill_bg,
+            fill_fg: heading,
             border,
             inactive,
             active,
@@ -421,9 +435,7 @@ pub fn disambiguate_label(
     max_dir_chars: usize,
 ) -> DisambiguatedLabel {
     if let Some((scheme, rest)) = parse_uri(name) {
-        let opaque = rest.trim_end_matches('/');
-        let base_raw = if opaque.is_empty() { rest } else { opaque };
-        let (basename, base_truncated) = middle_ellipsize(base_raw, max_basename_chars);
+        let (basename, base_truncated) = middle_ellipsize(rest, max_basename_chars);
         return DisambiguatedLabel {
             full_name: name.to_string(),
             basename,
@@ -490,32 +502,28 @@ pub fn disambiguate_label(
         })
         .collect();
 
-    let mut dir_truncated = false;
-    while dir_char_len(&parts) > max_dir_chars {
-        let Some(pos) = parts
-            .iter()
-            .position(|p| !p.distinguishing && p.text != "…/")
-        else {
-            break;
-        };
-        parts[pos] = PathSegment {
-            text: "…/".to_string(),
-            distinguishing: false,
-        };
-        dir_truncated = true;
-        // Collapse consecutive `…/` markers into a single `…/`.
-        let mut deduped: Vec<PathSegment> = Vec::with_capacity(parts.len());
-        for p in parts {
-            if p.text == "…/" && deduped.last().is_some_and(|prev| prev.text == "…/") {
-                continue;
+    let mut width = dir_char_len(&parts);
+    let dir_truncated = width > max_dir_chars;
+    if dir_truncated {
+        // Only a prefix may disappear. Never turn a suffix after a marked
+        // directory into an ellipsis, even when the remaining path overflows.
+        let mut leading = 0;
+        for part in &parts {
+            if part.distinguishing || width + 2 <= max_dir_chars {
+                break;
             }
-            deduped.push(p);
+            width -= part.text.chars().count();
+            leading += 1;
         }
-        parts = deduped;
-    }
-
-    if dir_char_len(&parts) > max_dir_chars {
-        dir_truncated = true;
+        if leading > 0 {
+            parts.splice(
+                ..leading,
+                [PathSegment {
+                    text: "…/".into(),
+                    distinguishing: false,
+                }],
+            );
+        }
     }
 
     DisambiguatedLabel {
@@ -723,7 +731,18 @@ impl SidebarLayout {
         y += 24.0 * font_scale; // "buffers" section header
         let mut buffers = Vec::with_capacity(frame.tabline.buffers.len());
         for entry in &frame.tabline.buffers {
-            let label = disambiguate_label(&entry.name, &all_names, 16, 18);
+            // Buffer names share one line with their directory; reserve space
+            // for the number and gap before spending the rest on path segments.
+            let basename = entry
+                .name
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            let dir_budget = 24usize
+                .saturating_sub(basename.chars().take(16).count())
+                .min(18);
+            let label = disambiguate_label(&entry.name, &all_names, 16, dir_budget);
             let modified = frame.buffer_metadata.get(&entry.buffer).map(|m| m.modified);
             buffers.push(BufferRowItem {
                 buffer: entry.buffer,
@@ -825,17 +844,42 @@ impl SidebarLayout {
         }
     }
 
+    /// Label and actual row palette for the focused handle, independent of scroll position.
+    pub fn focused_item(
+        &self,
+        target: &SidebarTarget,
+    ) -> Option<(&DisambiguatedLabel, RowPalette)> {
+        let (label, active) = match target {
+            SidebarTarget::Tab(tab) => self
+                .tabs
+                .iter()
+                .find(|t| t.tab == *tab)
+                .map(|t| (&t.label, t.active)),
+            SidebarTarget::Buffer(buffer) => self
+                .buffers
+                .iter()
+                .find(|b| b.buffer == *buffer)
+                .map(|b| (&b.label, b.active)),
+        }?;
+        Some((
+            label,
+            if active {
+                self.theme.active
+            } else {
+                self.theme.inactive
+            },
+        ))
+    }
+
     /// Rect of the focused item for drawing a keyboard focus ring, in viewport coordinates.
     pub fn focus_ring(&self, target: &SidebarTarget) -> Option<Rect> {
         self.items()
             .find(|(t, _, _)| t == target)
-            .map(|(_, y, height)| {
-                Rect::new(
-                    0.0,
-                    (y - self.scroll_offset_px).max(0.0),
-                    self.width_px,
-                    height.min(self.viewport_height_px),
-                )
+            .and_then(|(_, y, height)| {
+                let top = y - self.scroll_offset_px;
+                let bottom = (top + height).min(self.viewport_height_px);
+                let visible = bottom - top.max(0.0);
+                (visible > 4.0).then(|| Rect::new(0.0, top.max(0.0), self.width_px, visible))
             })
     }
 }
@@ -884,6 +928,22 @@ mod tests {
         assert!(uri.is_uri);
         assert_eq!(uri.segments[0].text, "term:");
         assert_eq!(uri.basename, "~/proj//1234:/bin/nu");
+
+        let opaque = disambiguate_label("oil://host/a//", &[], 40, 20);
+        assert_eq!(opaque.basename, "host/a//");
+
+        let peers = ["one/shared/deep/file", "two/shared/deep/file"].map(String::from);
+        let tight = disambiguate_label(&peers[0], &peers, 10, 4);
+        assert!(tight.truncated);
+        assert!(tight.segments[0].distinguishing);
+        assert_eq!(
+            tight
+                .segments
+                .iter()
+                .map(|p| p.text.as_str())
+                .collect::<String>(),
+            "one/shared/deep/"
+        );
 
         // Long Unicode basename middle-ellipsizes while preserving `.rs` extension.
         let unicode_path = "src/日本語/とても長いファイル名テスト.rs";
@@ -1051,6 +1111,20 @@ mod tests {
         // Visited tab 10 has a frozen snapshot; never-visited tab 20 stays empty (`None`).
         assert!(layout.tabs[0].snapshot.is_some());
         assert!(layout.tabs[1].snapshot.is_none());
+
+        let first = SidebarTarget::Tab(10);
+        assert_eq!(
+            layout.focused_item(&first).unwrap().0.full_name,
+            tabs[0].name
+        );
+        let mut scrolled = layout.clone();
+        scrolled.scroll_offset_px = layout.tabs[0].y + TAB_CARD_HEIGHT_PX - 10.0;
+        assert_eq!(
+            scrolled.focus_ring(&first),
+            Some(Rect::new(0.0, 0.0, layout.width_px, 10.0))
+        );
+        scrolled.scroll_offset_px += 10.0;
+        assert_eq!(scrolled.focus_ring(&first), None);
 
         // Hit-testing selects by persistent handle, even after renaming tab 10.
         let hit_tab = layout.hit_test(40.0, layout.tabs[0].y + 10.0);

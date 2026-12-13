@@ -541,6 +541,54 @@ impl LiveSession {
         }
     }
 
+    /// Resolve a host clipboard request once, recording the observation for offline replay.
+    /// Unknown, duplicate and disconnected requests cannot trigger paste.
+    pub fn complete_clipboard_read(&mut self, request_id: u64, result: Result<String, String>) {
+        self.feed_core_input(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::ClipboardRead { request_id, result },
+        });
+    }
+
+    /// Record host motion preference changes for both the live and replay clocks.
+    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        let env = self.core.environment();
+        if env.reduce_motion != reduce_motion {
+            self.feed_core_input(CoreInput::EnvironmentChange {
+                scale_factor_milli: env.scale_factor_milli,
+                focused: env.focused,
+                reduce_motion,
+            });
+        }
+    }
+
+    /// Record the remainder of a wheel gesture for deterministic pixel scrolling.
+    pub fn wheel_offset(&mut self, grid: u64, win: i64, rows: f32) {
+        self.feed_core_input(CoreInput::WheelOffset { grid, win, rows });
+    }
+
+    /// Pin the current flush for scene-relative input. Repainting the same grid
+    /// contents with different layout metrics does not need another capture step.
+    pub fn mark_frame_painted(&mut self) {
+        if self
+            .core
+            .painted_frame()
+            .is_none_or(|frame| frame.flush_index != self.presented_frame().flush_index)
+        {
+            self.feed_core_input(CoreInput::FramePainted);
+        }
+    }
+
+    /// Record the flush used by one external surface without advancing main-window hits.
+    pub fn mark_external_painted(&mut self, grid: u64) {
+        if self
+            .core
+            .grid_paint(grid)
+            .is_none_or(|frame| frame.flush_index != self.presented_frame().flush_index)
+        {
+            self.feed_core_input(CoreInput::ExternalFramePainted { grid });
+        }
+    }
+
     fn feed_core_input(&mut self, input: CoreInput) -> Vec<CoreEffect> {
         if let Some(rec) = &mut self.recorder {
             rec.record(input.clone());
@@ -593,6 +641,12 @@ impl LiveSession {
                         self.pending_rpcs.insert(msgid, PendingRpc::ApiInfo);
                         staged.push(encode_request(msgid, "nvim_get_api_info", vec![]));
                     }
+                }
+                CoreEffect::Paste { text } => {
+                    staged.push(encode_notification(
+                        "nvim_paste",
+                        vec![Value::Str(text), Value::Bool(true), Value::Int(-1)],
+                    ));
                 }
                 CoreEffect::SendInput { keys } => {
                     staged.push(encode_notification("nvim_input", vec![Value::Str(keys)]));
@@ -688,6 +742,12 @@ impl LiveSession {
                     staged.push(encode_notification(
                         "nvim_set_current_buf",
                         vec![Value::Int(buffer)],
+                    ));
+                }
+                CoreEffect::SetCurrentWindow { win } => {
+                    staged.push(encode_notification(
+                        "nvim_set_current_win",
+                        vec![Value::Int(win)],
                     ));
                 }
                 CoreEffect::CloseWindow { win } => {

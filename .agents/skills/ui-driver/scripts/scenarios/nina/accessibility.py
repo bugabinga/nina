@@ -119,6 +119,14 @@ def run(s, high_contrast=False):
     first = s.text(role="entry", name="beta.txt").splitlines()[0].rstrip()
     s.check(first == "Beta", "buffer switch left stale accessible text", first=first)
 
+    s.step("focusing another buffer leaves the active buffer selected")
+    s.act(
+        "focus",
+        role="item",
+        name="workspace/日本語/a-very-long-buffer-name-with-a-distinct-suffix.lua",
+    )
+    selected("item", "beta.txt")
+
     s.step("same-name tabs disambiguate through a fresh path")
     tabs = s.tree(role="tab", name="beta.txt")
     s.check(

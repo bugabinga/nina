@@ -440,7 +440,7 @@ pub fn paint_text_line(
     width
 }
 
-/// Paints an entire [`Grid`] clipped to `rect` at `(rect.x, rect.y - scroll_frac_px)`.
+/// Paints a grid clipped to its bounds, moving only rows inside the tiled viewport.
 #[expect(
     clippy::too_many_arguments,
     reason = "immediate-mode grid painter passing explicit clip rect, theme, and scroll"
@@ -451,7 +451,7 @@ pub fn paint_grid(
     grid: &Grid,
     rect: Rect,
     col_start: u32,
-    scroll_frac_px: f32,
+    tile: Option<&nina_core::presentation::scene::TiledWindowSurface>,
     metrics: CellMetrics,
     font_family: &str,
     font_size_px: f32,
@@ -480,26 +480,44 @@ pub fn paint_grid(
                 clippy::cast_precision_loss,
                 reason = "row indices fit cleanly in exact f32 integer range"
             )]
-            let row_y = rect.y + (row_idx as f32) * metrics.line_height - scroll_frac_px;
+            let y = rect.y + (row_idx as f32) * metrics.line_height;
+            let moving = tile.filter(|t| {
+                t.scroll_frac_px != 0.0
+                    && t.scroll_rect
+                        .contains(rect.x, y + metrics.line_height * 0.5)
+            });
+            let row_y = y - moving.map_or(0.0, |t| t.scroll_frac_px);
             if row_y + metrics.line_height < rect.y || row_y > rect.y + rect.height {
                 continue;
             }
-            paint_grid_row(
-                window,
-                glyph_cache,
-                row,
-                rect.x,
-                row_y,
-                col_start,
-                max_cols,
-                metrics,
-                font_family,
-                font_size_px,
-                default_ink,
-                default_canvas,
-                alpha,
-                hl_attrs,
-            );
+            let mut paint = |window: &mut Window| {
+                paint_grid_row(
+                    window,
+                    glyph_cache,
+                    row,
+                    rect.x,
+                    row_y,
+                    col_start,
+                    max_cols,
+                    metrics,
+                    font_family,
+                    font_size_px,
+                    default_ink,
+                    default_canvas,
+                    alpha,
+                    hl_attrs,
+                );
+            };
+            if let Some(t) = moving {
+                window.with_content_mask(
+                    Some(gpui::ContentMask {
+                        bounds: rect_to_bounds(t.scroll_rect),
+                    }),
+                    paint,
+                );
+            } else {
+                paint(window);
+            }
         }
     });
 }
