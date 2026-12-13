@@ -1031,7 +1031,7 @@ impl PresentationScene {
                         let y = row_px(p.screen_row, params.metrics.line_height)
                             .clamp(0.0, (params.viewport_height_px - h).max(0.0));
                         let stem = if role == FloatRole::PluginFloat {
-                            anchor_stem_point(frame, p, editor_x, params.metrics)
+                            anchor_stem_point(p, &out.windows, editor_rect, params.metrics)
                         } else {
                             None
                         };
@@ -1102,6 +1102,37 @@ impl PresentationScene {
                         r.y += dy;
                         r.width -= 2.0 * dx;
                         r.height -= 2.0 * dy;
+                    }
+                    FloatRole::PluginFloat => {
+                        if let Some((x, y)) = surface.anchor_stem {
+                            let shrink = 0.14 * surface.entrance;
+                            r.x += (x - r.x) * shrink;
+                            r.y += (y - r.y) * shrink;
+                            r.width *= 1.0 - shrink;
+                            r.height *= 1.0 - shrink;
+                        }
+                    }
+                    FloatRole::Command if cmdheight == 0 => {
+                        if let Some(cursor) = frame.last_editor_cursor
+                            && out.windows.iter().any(|w| w.grid == cursor.grid)
+                        {
+                            let cell = compute_cursor_rect(
+                                cursor,
+                                &out.windows,
+                                &[],
+                                editor_x,
+                                params.metrics,
+                                0,
+                            );
+                            if editor_rect.contains(cell.x, cell.y) {
+                                let t = surface.entrance;
+                                r.x += (cell.x - r.x) * t;
+                                r.y += (cell.y - r.y) * t;
+                                r.width += (cell.width.min(r.width) - r.width) * t;
+                                r.height += (cell.height.min(r.height) - r.height) * t;
+                                active_cmd_rect = Some(*r);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1556,19 +1587,44 @@ fn layout_popupmenu(
     })
 }
 
+// The corner is protocol data; choosing the adjacent visible cell for a stem
+// is a presentation convention. Never invent an anchor outside a visible grid.
 fn anchor_stem_point(
-    frame: &PresentedFrame,
     placement: &GridPlacement,
-    editor_x: f32,
+    windows: &[TiledWindowSurface],
+    editor: Rect,
     metrics: CellMetrics,
 ) -> Option<(f32, f32)> {
-    let ag = placement.anchor_grid?;
-    let anchor_p = frame.placements.get(&ag)?;
-    let ar = placement.anchor_row.unwrap_or(0);
-    let ac = placement.anchor_col.unwrap_or(0);
-    let x = editor_x + col_px(anchor_p.screen_col.saturating_add(ac), metrics.cell_width);
-    let y = row_px(anchor_p.screen_row.saturating_add(ar), metrics.line_height);
-    Some((x, y))
+    let grid = placement.anchor_grid?;
+    let row = placement.anchor_row?;
+    let col = placement.anchor_col?;
+    let corner = placement.anchor.as_deref()?;
+    let row = if corner.starts_with('N') {
+        row.checked_sub(1)?
+    } else {
+        row
+    };
+    let col = if corner.ends_with('E') {
+        col.checked_sub(1)?
+    } else {
+        col
+    };
+    let bounds = if grid == 1 {
+        editor
+    } else {
+        windows.iter().find(|w| w.grid == grid)?.rect
+    };
+    let cell = compute_cursor_rect(
+        CursorPosition { grid, row, col },
+        windows,
+        &[],
+        editor.x,
+        metrics,
+        0,
+    );
+    let x = cell.x + metrics.cell_width * 0.5;
+    let y = cell.y + metrics.line_height * 0.5;
+    (bounds.contains(x, y) && editor.contains(x, y)).then_some((x, y))
 }
 
 fn compute_cursor_rect(
@@ -2860,6 +2916,71 @@ mod tests {
         let s2 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
         let replaced = s2.floats.iter().find(|f| f.grid == 29).unwrap();
         assert_eq!(replaced.role, FloatRole::UnknownFloat);
+    }
+
+    #[test]
+    fn plugin_float_opens_from_a_visible_cell_and_settles_at_the_reported_position() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 60,
+                    height: 20,
+                },
+                RedrawEvent::WinPos {
+                    grid: 3,
+                    win: 30,
+                    start_row: 1,
+                    start_col: 2,
+                    width: 60,
+                    height: 20,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 5,
+                    width: 20,
+                    height: 4,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 5,
+                    win: 50,
+                    anchor: "NW".into(),
+                    anchor_grid: 3,
+                    anchor_row: 4.0,
+                    anchor_col: 2.0,
+                    focusable: true,
+                    zindex: 50,
+                    compindex: Some(1),
+                    screen_row: Some(6),
+                    screen_col: Some(8),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let build = |core: &SessionCore| {
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                default_params(),
+            )
+        };
+        let first = build(&core);
+        let m = first.metrics;
+        let x = first.editor_rect.x;
+        assert_eq!(
+            first.floats[0].anchor_stem,
+            Some((x + 4.5 * m.cell_width, 4.5 * m.line_height))
+        );
+        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        let last = build(&core);
+        assert!(first.floats[0].rect.width < last.floats[0].rect.width);
+        assert_eq!(last.floats[0].rect.x, x + 8.0 * m.cell_width);
+        assert_eq!(last.floats[0].rect.y, 6.0 * m.line_height);
     }
 
     #[test]

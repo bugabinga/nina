@@ -1510,6 +1510,18 @@ fn paint_scene(
         // border as text; no margin or highlight authorizes dropping cells.
         if let Some(border) = fl.border {
             let r = fl.rect;
+            if let Some((x, y)) = fl.anchor_stem {
+                let edge = point(
+                    px(x.clamp(r.x, r.x + r.width)),
+                    px(y.clamp(r.y, r.y + r.height)),
+                );
+                let mut stem = gpui::PathBuilder::stroke(px(2.0));
+                stem.move_to(point(px(x), px(y)));
+                stem.line_to(edge);
+                if let Ok(path) = stem.build() {
+                    window.paint_path(path, rgb_to_hsla(border, 0.7));
+                }
+            }
             let bounds = Rect::new(r.x - 1.0, r.y - 1.0, r.width + 2.0, r.height + 2.0);
             window.paint_quad(gpui::outline(
                 rect_to_bounds(bounds),
