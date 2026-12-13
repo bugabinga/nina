@@ -60,4 +60,5 @@ class Driver:
             states,
             actions,
             (lambda: value.Value) if value else None,
+            refresh=lambda: self.describe(obj),
         )

@@ -186,12 +186,10 @@ class Driver:
             raise RuntimeError("defunct accessible; inspect again")
         name = _answer(result, "Get")[1]
         actions = {}
-        advertised = result["GetActions"]
-        if isinstance(advertised, RuntimeError):
-            # Only a node that has the interface owes an answer.
-            if ATSPI + "Action" in interfaces:
-                raise advertised
-            advertised = []
+        # Ignore speculative replies unless the node actually advertises Action.
+        advertised = (
+            _answer(result, "GetActions") if ATSPI + "Action" in interfaces else ()
+        )
         for i, (action, _, _) in enumerate(advertised):
             key = (
                 "activate"
