@@ -3307,6 +3307,7 @@ mod tests {
         core.step(CoreInput::FrameTick { delta_ms: 815 });
         assert!(!core.motion_active());
         assert!(!build(&core).feedback.bell_ripple);
+        core.step(CoreInput::FramePainted);
 
         core.step(redraw(vec![
             RedrawEvent::ModeChange {
@@ -3363,6 +3364,7 @@ mod tests {
         assert!(ghost(15) <= ghost(16));
         core.step(CoreInput::FrameTick { delta_ms: 200 });
         assert!(!core.motion_active());
+        core.step(CoreInput::FramePainted);
         core.step(CoreInput::EnvironmentChange {
             scale_factor_milli: 1000,
             focused: true,
@@ -3405,8 +3407,6 @@ mod tests {
         let mut core = active_core();
         core.step(CoreInput::RedrawBatch {
             events: vec![
-                RedrawEvent::BusyStart,
-                RedrawEvent::Bell,
                 RedrawEvent::GridResize {
                     grid: 2,
                     width: 40,
@@ -3419,6 +3419,27 @@ mod tests {
                     start_col: 0,
                     width: 40,
                     height: 10,
+                },
+                RedrawEvent::ModeChange {
+                    mode: "insert".into(),
+                    mode_idx: 0,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::BusyStart,
+                RedrawEvent::Bell,
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 0,
+                    col: 1,
                 },
                 RedrawEvent::GridLine {
                     grid: 2,
@@ -3436,30 +3457,55 @@ mod tests {
         });
 
         let mut memory = PresentationMemory::new();
-        let mut reduced = default_params();
-        reduced.tuning = Some(Tuning {
-            motion_mode: MotionMode::Reduced,
-            ..Tuning::default()
-        });
-        let scene = PresentationScene::build(core.presented_frame(), &mut memory, reduced);
-        assert!(scene.feedback.interactive_motion);
-        assert!(!scene.feedback.decorative_motion);
-        assert_eq!(scene.feedback.busy_indicator, BusyIndicator::StaticBar);
-        assert!(!scene.feedback.bell_ripple);
-        assert!(!scene.feedback.typing_ghost);
+        let frame = core.presented_frame();
+        assert_eq!(
+            frame.feedback.cells.len(),
+            1,
+            "a real typing ghost is pending"
+        );
+        for (motion_mode, os_reduce_motion, interactive, decorative) in [
+            (MotionMode::Auto, false, true, true),
+            (MotionMode::Auto, true, true, false),
+            (MotionMode::Full, true, true, true),
+            (MotionMode::Reduced, false, true, false),
+            (MotionMode::None, false, false, false),
+        ] {
+            let mut params = default_params().with_tuning(Tuning {
+                motion_mode,
+                ..Tuning::default()
+            });
+            params.os_reduce_motion = os_reduce_motion;
+            let feedback = PresentationScene::build(frame, &mut memory, params).feedback;
+            assert_eq!(feedback.interactive_motion, interactive, "{motion_mode:?}");
+            assert_eq!(feedback.decorative_motion, decorative, "{motion_mode:?}");
+            assert_eq!(
+                feedback.busy_indicator,
+                if decorative {
+                    BusyIndicator::Shimmer
+                } else {
+                    BusyIndicator::StaticBar
+                },
+                "{motion_mode:?}"
+            );
+            assert_eq!(feedback.bell_ripple, decorative, "{motion_mode:?}");
+            assert_eq!(feedback.typing_ghost, decorative, "{motion_mode:?}");
+            assert!(feedback.elevation, "static shadows need no animation");
+        }
 
-        // Under redraw load backlog -> sheds nonessential decorative effects first!
+        // A host backlog can also shed effects on a frame that contains them.
         let mut overloaded = default_params();
         overloaded.tuning = Some(Tuning {
             motion_mode: MotionMode::Full,
             ..Tuning::default()
         });
-        overloaded.pending_redraw_backlog = LOAD_SHED_BACKLOG_THRESHOLD + 2;
+        overloaded.pending_redraw_backlog = LOAD_SHED_BACKLOG_THRESHOLD;
         let shed_scene = PresentationScene::build(core.presented_frame(), &mut memory, overloaded);
         assert!(shed_scene.feedback.effects_shed);
         assert_eq!(shed_scene.feedback.busy_indicator, BusyIndicator::StaticBar);
+        assert!(shed_scene.feedback.interactive_motion);
         assert!(!shed_scene.feedback.cursor_trail);
-        assert!(scene.feedback.elevation, "static shadows need no animation");
+        assert!(!shed_scene.feedback.bell_ripple);
+        assert!(!shed_scene.feedback.typing_ghost);
         assert!(!shed_scene.feedback.elevation);
         let mut flat = Tuning::default();
         flat.effects.elevation = false;

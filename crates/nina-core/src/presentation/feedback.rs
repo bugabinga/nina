@@ -118,6 +118,9 @@ impl FeedbackClock {
                                 .is_some_and(|old| old.win == p.win)
                     })
                 }));
+        } else {
+            // Before the first paint, every earlier publication is still outstanding.
+            clock.backlog = previous.flush_index;
         }
         let mode = frame.tuning.motion_mode;
         let effects = frame.tuning.effects;
