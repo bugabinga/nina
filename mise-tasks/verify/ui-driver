@@ -164,8 +164,12 @@ def run_scenarios(pid, scenario, high_contrast, inspector):
         failures += run_one(
             pid,
             name,
+            # The accessibility scenario asserts that no developer lab exists, which is only
+            # true outside dev mode; the lab scenario covers the dev session itself.
             "high_contrast"
             if high_contrast and name == "nina/accessibility"
+            else "dev"
+            if inspector and name == "nina/accessibility"
             else "run",
         )
     if failures:

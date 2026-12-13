@@ -20,6 +20,16 @@ END = {
 HIGH = {"fg-color": "0,255,255", "bg-color": "0,32,80"}
 
 
+DEV = False
+
+
+def dev(s):
+    """Entry point for a session started with the developer lab: it is expected to be there."""
+    global DEV
+    DEV = True
+    run(s)
+
+
 def run(s, high_contrast=False):
     def selected(role, name, path=None):
         node = s.wait(role=role, name=name, path=path, state="selected", timeout=8)
@@ -34,8 +44,9 @@ def run(s, high_contrast=False):
     s.step("process registers with the accessibility bus")
     s.ready()
 
-    s.step("no dev inspector outside dev mode")
-    s.absent(name="Frame lab")
+    if not DEV:
+        s.step("no dev inspector outside dev mode")
+        s.absent(name="Frame lab")
 
     s.step("initial selection is reported")
     selected("tab", "beta.txt")
