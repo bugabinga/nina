@@ -1139,7 +1139,10 @@ impl PresentationScene {
 
             for &(p, role) in &classified {
                 let grid_data = frame.grids.get(&p.grid).map(AsRef::as_ref);
-                let content_cols = grid_data.map_or(p.width.max(1), grid_content_cols);
+                let cursor = frame.cursor.filter(|c| c.grid == p.grid);
+                let content_cols = grid_data
+                    .map_or(p.width.max(1), grid_content_cols)
+                    .max(cursor.map_or(0, |c| c.col.saturating_add(1)));
                 let grid_rows = grid_data.map_or(p.height.max(1), |g| g.height.max(1));
 
                 let mut dialog_extent = None;
@@ -1170,6 +1173,7 @@ impl PresentationScene {
                             wrapped_rows = wrap_output(
                                 grid,
                                 px_to_index(editor_width, params.metrics.cell_width),
+                                cursor,
                             );
                         }
                         let height = if wrapped_rows.is_empty() {
@@ -1207,7 +1211,7 @@ impl PresentationScene {
                             };
                             let cols = px_to_index(r.width - padding, params.metrics.cell_width);
                             if content_cols > cols {
-                                wrapped_rows = wrap_output(grid, cols);
+                                wrapped_rows = wrap_output(grid, cols, cursor);
                                 let n = u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX);
                                 let limit =
                                     command_output_limit(frame, editor_rect, params.metrics);
@@ -1444,6 +1448,7 @@ impl PresentationScene {
         }
         out.cursor_rect = cursor_rect;
         if out.feedback.interactive_motion
+            && frame.ime.preedit.is_none()
             && let Some(jump) = frame.feedback.jump
             && let Some(rect) = &mut out.cursor_rect
             && let Some(from) = out.windows.iter().find(|w| w.grid == jump.origin.grid)
@@ -2046,11 +2051,21 @@ fn grid_content_cols(grid: &crate::state::Grid) -> u32 {
     grid.rows_iter().map(row_content_cols).max().unwrap_or(1)
 }
 
-fn wrap_output(grid: &crate::state::Grid, columns: u32) -> Vec<(u32, u32, u32)> {
+fn wrap_output(
+    grid: &crate::state::Grid,
+    columns: u32,
+    cursor: Option<CursorPosition>,
+) -> Vec<(u32, u32, u32)> {
     let mut lines = Vec::new();
     for row in 0..grid.height {
         let cells = grid.row_slice(row).unwrap_or_default();
-        let width = row_content_cols(cells);
+        let width = row_content_cols(cells)
+            .max(
+                cursor
+                    .filter(|c| c.row == row)
+                    .map_or(0, |c| c.col.saturating_add(1)),
+            )
+            .min(grid.width);
         let mut start = 0u32;
         while start < width {
             let mut end = start.saturating_add(columns.max(2)).min(width);
@@ -2619,6 +2634,24 @@ mod tests {
         assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if (t.grid,t.row,t.col)==(12,1,39)));
         let tree = crate::accessibility::tree(frame, &scene, None);
         assert!(tree.children.iter().any(|node| node.value.ends_with('?')));
+
+        // A cursor on trailing whitespace still owns a cell on its visual row.
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridCursorGoto {
+                    grid: 12,
+                    row: 0,
+                    col: 29,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let scene = PresentationScene::build(frame, &mut memory, params);
+        let cursor = scene.cursor_rect.unwrap();
+        assert_eq!(scene.floats[0].scroll_col_start, 0);
+        let hit = scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0);
+        assert!(matches!(hit,Some(SceneHit::EditorCell(t)) if (t.row,t.col)==(0,29)));
     }
 
     #[test]
@@ -3700,6 +3733,16 @@ mod tests {
         assert!(start.feedback.bell_ripple);
         assert_eq!(core.presented_frame().feedback.cells.len(), 1);
         assert_eq!(start.cursor_rect.unwrap().x, start.editor_rect.x);
+        core.step(CoreInput::UserAction {
+            action: UserAction::ImePreedit { text: "に".into() },
+        });
+        assert_eq!(
+            build(&core).cursor_rect.unwrap().x,
+            start.editor_rect.x + 10.0 * start.metrics.cell_width
+        );
+        core.step(CoreInput::UserAction {
+            action: UserAction::ImeCancel,
+        });
         core.step(CoreInput::FrameTick { delta_ms: 85 });
         assert_eq!(
             build(&core).cursor_rect.unwrap().x,
