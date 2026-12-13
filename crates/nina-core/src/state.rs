@@ -1282,6 +1282,8 @@ pub struct SessionCore {
     virtual_time_ms: u64,
     /// Virtual time at which the completion menu last opened, while it fades in.
     menu_shown_at_ms: Option<u64>,
+    /// Whether a `popupmenu_show` arrived that no flush has published yet.
+    menu_opened_pending: bool,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
@@ -1358,6 +1360,7 @@ impl SessionCore {
             contrast_attrs: None,
             virtual_time_ms: 0,
             menu_shown_at_ms: None,
+            menu_opened_pending: false,
             resources: BTreeMap::new(),
             pending,
             presented,
@@ -2016,10 +2019,10 @@ impl SessionCore {
                     col,
                     grid,
                 }));
-                // Every show is an opening, so the fade starts here even when the previous
-                // menu was hidden in the same batch.
-                self.menu_shown_at_ms = Some(self.virtual_time_ms);
-                self.refresh_motion();
+                // Every show is an opening, so the fade starts when it is published, even when
+                // the previous menu was hidden in the same batch. Until then the presented
+                // menu keeps its opacity: an unflushed event must not change what is painted.
+                self.menu_opened_pending = true;
             }
             RedrawEvent::PopupmenuSelect { selected } => {
                 if let Some(pum) = &mut self.pending.popupmenu {
@@ -2028,8 +2031,6 @@ impl SessionCore {
             }
             RedrawEvent::PopupmenuHide => {
                 self.pending.popupmenu = None;
-                self.menu_shown_at_ms = None;
-                self.refresh_motion();
             }
             RedrawEvent::BusyStart => {
                 self.pending.busy = true;
@@ -2084,6 +2085,13 @@ impl SessionCore {
                         Arc::clone(&self.pending.hl_attrs),
                     )
                 };
+                // A transition belongs to the frame that publishes it, so it starts here.
+                if self.menu_opened_pending {
+                    self.menu_shown_at_ms = Some(self.virtual_time_ms);
+                    self.menu_opened_pending = false;
+                } else if self.pending.popupmenu.is_none() {
+                    self.menu_shown_at_ms = None;
+                }
                 let next_frame = Arc::new(PresentedFrame {
                     menu_alpha: self.menu_alpha(),
                     tuning: self.environment.tuning,
