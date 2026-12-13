@@ -2187,6 +2187,65 @@ mod tests {
     }
 
     #[test]
+    fn paste_consumes_only_its_recorded_clipboard_result_once() {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "paste",
+        );
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        let read = |request_id, result| CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::ClipboardRead { request_id, result },
+        };
+        let request = CoreInput::UserAction {
+            action: UserAction::RequestPaste,
+        };
+        recorder.record(request.clone());
+        recorder.record(read(1, Ok("<Esc>界".into())));
+        recorder.record(read(1, Ok("duplicate".into())));
+        recorder.record(request);
+        recorder.record(read(2, Err("no text".into())));
+        recorder.record(CoreInput::UserAction {
+            action: UserAction::KeyInput {
+                keys: "<C-v>".into(),
+            },
+        });
+        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        let relevant: Vec<_> = run
+            .all_effects
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    CoreEffect::ClipboardRead { .. }
+                        | CoreEffect::Paste { .. }
+                        | CoreEffect::SendInput { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            relevant,
+            [
+                CoreEffect::ClipboardRead { request_id: 1 },
+                CoreEffect::Paste {
+                    text: "<Esc>界".into()
+                },
+                CoreEffect::ClipboardRead { request_id: 2 },
+                CoreEffect::SendInput {
+                    keys: "<C-v>".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn pointer_tracks_paint_not_the_latest_flush_and_never_redirects_to_a_reused_grid() {
         let mut inputs = active_owned_prefix();
         let redraw = |events| CoreInput::RedrawBatch { events };

@@ -849,6 +849,8 @@ pub enum UserAction {
     },
     /// User requested reading the host clipboard (effect-based so replay never touches live OS clipboard).
     RequestClipboardRead,
+    /// Request text from the host clipboard for one explicit user paste.
+    RequestPaste,
     /// Keyboard: enter or leave Nina's sidebar focus mode.
     ///
     /// While active, `SidebarMove`/`SidebarActivate` navigate the tab and buffer list and
@@ -1018,6 +1020,11 @@ pub enum CoreEffect {
     SendInput {
         /// Neovim key notation string.
         keys: String,
+    },
+    /// Deliver literal clipboard contents in one non-streaming `nvim_paste` call.
+    Paste {
+        /// Unescaped text, including any line breaks and literal angle brackets.
+        text: String,
     },
     /// Forward pointer click via `nvim_input_mouse` targeting a resolved grid cell.
     SendMouse {
@@ -1302,13 +1309,19 @@ pub struct SessionCore {
     buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
     buffer_metadata_version: u64,
     in_flight_metadata: BTreeMap<u64, PendingMetadataRequest>,
-    in_flight_clipboard: BTreeSet<u64>,
+    in_flight_clipboard: BTreeMap<u64, ClipboardPurpose>,
     last_clipboard_read: Option<Result<String, String>>,
     last_quit_error: Option<String>,
     pointer_pos: Option<(u32, u32)>,
     last_hit_target: Option<HitTarget>,
     next_request_id: u64,
     nvim_version: Option<NvimVersion>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ClipboardPurpose {
+    Read,
+    Paste,
 }
 
 impl SessionCore {
@@ -1380,7 +1393,7 @@ impl SessionCore {
             buffer_metadata,
             buffer_metadata_version: 0,
             in_flight_metadata: BTreeMap::new(),
-            in_flight_clipboard: BTreeSet::new(),
+            in_flight_clipboard: BTreeMap::new(),
             last_clipboard_read: None,
             last_quit_error: None,
             pointer_pos: None,
@@ -2366,11 +2379,16 @@ impl SessionCore {
                     Arc::make_mut(&mut self.presented).ime.preedit = None;
                 }
             }
-            UserAction::RequestClipboardRead => {
+            UserAction::RequestClipboardRead | UserAction::RequestPaste => {
                 if self.lifecycle.accepts_input() {
                     let request_id = self.alloc_request_id();
                     tracing::debug!(request_id, "requesting clipboard read");
-                    self.in_flight_clipboard.insert(request_id);
+                    let purpose = if matches!(action, UserAction::RequestPaste) {
+                        ClipboardPurpose::Paste
+                    } else {
+                        ClipboardPurpose::Read
+                    };
+                    self.in_flight_clipboard.insert(request_id, purpose);
                     effects.push(CoreEffect::ClipboardRead { request_id });
                 }
             }
@@ -2662,9 +2680,16 @@ impl SessionCore {
                 Arc::make_mut(&mut self.presented).options = Arc::clone(&self.pending.options);
             }
             AsyncCompletion::ClipboardRead { request_id, result } => {
-                if self.in_flight_clipboard.remove(&request_id) {
-                    tracing::debug!(request_id, ok = result.is_ok(), "clipboard read completed");
-                    self.last_clipboard_read = Some(result);
+                match self.in_flight_clipboard.remove(&request_id) {
+                    Some(ClipboardPurpose::Read) => self.last_clipboard_read = Some(result),
+                    Some(ClipboardPurpose::Paste) if self.lifecycle.accepts_input() => {
+                        if let Ok(text) = result
+                            && !text.is_empty()
+                        {
+                            effects.push(CoreEffect::Paste { text });
+                        }
+                    }
+                    _ => {}
                 }
             }
             AsyncCompletion::QuitResult { ok, error } => {

@@ -541,6 +541,14 @@ impl LiveSession {
         }
     }
 
+    /// Resolve a host clipboard request once, recording the observation for offline replay.
+    /// Unknown, duplicate and disconnected requests cannot trigger paste.
+    pub fn complete_clipboard_read(&mut self, request_id: u64, result: Result<String, String>) {
+        self.feed_core_input(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::ClipboardRead { request_id, result },
+        });
+    }
+
     /// Pin the current flush for scene-relative input. Repainting the same grid
     /// contents with different layout metrics does not need another capture step.
     pub fn mark_frame_painted(&mut self) {
@@ -605,6 +613,12 @@ impl LiveSession {
                         self.pending_rpcs.insert(msgid, PendingRpc::ApiInfo);
                         staged.push(encode_request(msgid, "nvim_get_api_info", vec![]));
                     }
+                }
+                CoreEffect::Paste { text } => {
+                    staged.push(encode_notification(
+                        "nvim_paste",
+                        vec![Value::Str(text), Value::Bool(true), Value::Int(-1)],
+                    ));
                 }
                 CoreEffect::SendInput { keys } => {
                     staged.push(encode_notification("nvim_input", vec![Value::Str(keys)]));

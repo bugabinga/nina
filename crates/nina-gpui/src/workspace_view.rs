@@ -468,6 +468,28 @@ impl NinaWorkspaceView {
             self.session.send_user_action(UserAction::RequestRetry);
             self.session.poll();
             cx.notify();
+        } else if is_paste(event) {
+            if !event.is_held
+                && self
+                    .session
+                    .presented_frame()
+                    .sidebar_focus
+                    .focused
+                    .is_none()
+                && let [nina_core::state::CoreEffect::ClipboardRead { request_id }] = self
+                    .session
+                    .send_user_action(UserAction::RequestPaste)
+                    .as_slice()
+            {
+                // Finish before the next key: a later keystroke must not overtake this paste.
+                let text = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .ok_or_else(|| "clipboard has no text".to_owned());
+                self.session.complete_clipboard_read(*request_id, text);
+                self.session.poll();
+                cx.notify();
+            }
         } else if !self.handle_sidebar_key(event, cx)
             && let Some(keys) = translate_keystroke(event)
         {
@@ -1908,6 +1930,20 @@ fn paint_disambiguated_label(
     }
 }
 
+// Keep Ctrl-V for Nvim's block selection and literal input.
+fn is_paste(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let m = ks.modifiers;
+    ks.key.eq_ignore_ascii_case("v")
+        && !m.alt
+        && !m.function
+        && if cfg!(target_os = "macos") {
+            m.platform && !m.control && !m.shift
+        } else {
+            m.control && m.shift && !m.platform
+        }
+}
+
 fn translate_keystroke(event: &KeyDownEvent) -> Option<String> {
     let ks = &event.keystroke;
     let special = match ks.key.as_str() {
@@ -2271,6 +2307,62 @@ mod tests {
             }
         }
         panic!("painted scene matching the flushed frame");
+    }
+
+    #[gpui::test]
+    fn paste_keeps_key_notation_literal_and_inserts_each_line_once(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-paste-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput { keys: "ia".into() });
+        assert!(session.wait_until(Duration::from_secs(5), |session| {
+            row_texts(session.presented_frame(), 0)
+                .iter()
+                .any(|row| row.trim() == "a")
+        }));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        // GPUI's test platform has its own in-memory clipboard.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("<Esc>界\r\nsecond".into()));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-shift-v"
+        });
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                row_texts(session.presented_frame(), 1)
+                    .iter()
+                    .any(|row| row.trim() == "second")
+            }));
+            let result = view
+                .session
+                .rpc_call_sync(
+                    "nvim_buf_get_lines",
+                    vec![
+                        nina::msgpack::Value::Int(0),
+                        nina::msgpack::Value::Int(0),
+                        nina::msgpack::Value::Int(-1),
+                        nina::msgpack::Value::Bool(true),
+                    ],
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert_eq!(
+                result,
+                nina::msgpack::Value::Array(vec![
+                    nina::msgpack::Value::Str("a<Esc>界".into()),
+                    nina::msgpack::Value::Str("second".into()),
+                ])
+            );
+        });
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
