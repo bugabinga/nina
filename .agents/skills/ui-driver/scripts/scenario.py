@@ -24,8 +24,10 @@ Scenarios worth keeping live under `scripts/scenarios/<topic>/<name>.py`.
 import argparse
 import importlib.util
 import json
+import os
 import sys
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -102,109 +104,214 @@ class Scenario:
         nodes = _snapshot(self.driver)
         return [n.describe(p) for p, n in nodes if _matches(p, n, role, name)]
 
+    def select(
+        self, tree: list[dict], role=None, name=None, path=None, action=None, state=None
+    ) -> dict:
+        """Answers a selector from an already-observed `tree`: no new snapshot, no round trip.
+
+        Use it only when the UI cannot have changed since `tree` was taken. Prefer `resolve`
+        whenever an action or time has passed.
+        """
+        prefix = (path + ".") if path else ""
+        matches = [
+            n
+            for n in tree
+            if n["path"].startswith(prefix)
+            and (role is None or n["role"] == role)
+            and (name is None or n["name"] == name)
+            and (action is None or action in n["actions"])
+            and (state is None or state in n["states"])
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        self._selector_error(role, name, path, action, state, matches)
+
     def resolve(
         self, role=None, name=None, within: dict | None = None, action=None, timeout=0.0
     ) -> dict:
         """Fresh snapshot; returns the one matching node's description (with `path`)."""
         deadline = time.monotonic() + timeout
-        prefix = (within["path"] + ".") if within else ""
+        path = (within["path"] + ".") if within else None
         while True:
-            nodes = _snapshot(self.driver)
-            matches = [
-                (p, n)
-                for p, n in nodes
-                if p.startswith(prefix)
-                and _matches(p, n, role, name)
-                and (action is None or action in n.actions)
-            ]
+            matches = self._find(role, name, path, action, None)
             if len(matches) == 1:
-                p, n = matches[0]
-                return n.describe(p)
-            if len(matches) > 1:
-                self.fail(
-                    f"ambiguous selector: {len(matches)} matches", role=role, name=name
-                )
+                return matches[0]
             if time.monotonic() >= deadline:
-                self.fail("no matching node", role=role, name=name)
+                self._selector_error(role, name, path, action, None, matches)
             time.sleep(0.1)
 
     def wait(self, role=None, name=None, path=None, state=None, timeout=8.0) -> dict:
-        """Waits until exactly one node matches (and carries `state`); records the result."""
+        """Waits until exactly one node matches (and carries `state`); returns it.
+
+        The returned node is what was on screen when the wait ended; use it to plan the next
+        step instead of observing again.
+        """
         deadline = time.monotonic() + timeout
         while True:
-            nodes = _snapshot(self.driver)
-            matches = [(p, n) for p, n in nodes if _matches(p, n, role, name, path)]
-            error = None
-            if len(matches) > 1:
-                self.fail(
-                    f"ambiguous selector: {len(matches)} matches", role=role, name=name
-                )
-            if not matches:
-                error = "no matching node"
-            elif state is not None and state not in matches[0][1].states:
-                error = f"state not observed: {state}"
-            if error is None:
-                p, n = matches[0]
-                result = n.describe(p)
-                self._current.detail["observed"] = result
-                return result
+            matches = self._find(role, name, path, None, state)
+            if len(matches) == 1:
+                self._current.detail["observed"] = matches[0]
+                return matches[0]
             if time.monotonic() >= deadline:
-                self.fail(error, role=role, name=name)
+                self._selector_error(role, name, path, None, state, matches)
             time.sleep(0.1)
 
-    def absent(self, role=None, name=None, timeout=0.0):
-        """Asserts that no node matches now (or within `timeout`)."""
+    def absent(self, role=None, name=None, timeout=0.0) -> list[dict]:
+        """Asserts no node matches; returns what shares the role or name instead.
+
+        An empty list means nothing similar existed. The return value lets the caller learn
+        the actual shape without another observation.
+        """
         deadline = time.monotonic() + timeout
         while True:
-            count = len(self.tree(role=role, name=name))
-            if count == 0:
-                return
+            nodes = self._all()
+            hits = [
+                n
+                for n in nodes
+                if (role is None or n["role"] == role)
+                and (name is None or n["name"] == name)
+            ]
+            if not hits:
+                return [
+                    n
+                    for n in nodes
+                    if (role is not None and n["role"] == role)
+                    or (name is not None and n["name"] == name)
+                ]
             if time.monotonic() >= deadline:
-                self.fail(f"expected absence, found {count}", role=role, name=name)
+                self.fail(
+                    f"expected absence, found {len(hits)}",
+                    role=role,
+                    name=name,
+                    found=[(n["path"], n["role"], n["name"]) for n in hits],
+                )
             time.sleep(0.1)
 
     def act(self, action: str, role=None, name=None, path=None) -> dict:
-        """Dispatches one advertised action; success is a separate `wait`."""
-        observed_path, node = self._one(role=role, name=name, path=path)
-        before = node.describe(observed_path)
-        if action not in node.actions:
-            self.fail(f"unsupported action: {action}", node=before)
-        if not node.actions[action]():
+        """Dispatches one advertised action; returns the node as seen before dispatch.
+
+        Dispatch is not confirmation: a following `wait` or `tree` is. The returned node
+        carries the `path` to confirm against. An unadvertised action is reported with the
+        actions the node does offer, so the reader learns what is possible.
+        """
+        matches = self._find(role, name, path, None, None)
+        if len(matches) != 1:
+            self._selector_error(role, name, path, action, None, matches)
+        node = matches[0]
+        if action not in node["actions"]:
             self.fail(
-                "native action rejected; inspect again before retrying", node=before
+                f"unsupported action: {action}",
+                node=node,
+                action=action,
+                advertised=node["actions"],
             )
-        self._current.detail["dispatched"] = {"action": action, "node": before}
-        return before
+        if not self._dispatch(self._handle(node), action):
+            self.fail(
+                "native action rejected; inspect again before retrying",
+                node=node,
+                action=action,
+            )
+        self._current.detail["dispatched"] = {"action": action, "node": node}
+        return node
 
     def text(self, role=None, name=None, path=None) -> str:
-        _, node = self._one(role=role, name=name, path=path)
-        if node.read is None:
-            self.fail("text unavailable or protected")
-        value = node.read()
+        matches = self._find(role, name, path, None, None)
+        if len(matches) != 1:
+            self._selector_error(role, name, path, None, None, matches)
+        node = matches[0]
+        if not node["readable"]:
+            self.fail("text unavailable or protected", node=node)
+        value = self._read(self._handle(node))
         self._current.detail["length"] = len(value)
         return value
 
     def styles(self, offset: int, role=None, name=None, path=None) -> dict:
-        _, node = self._one(role=role, name=name, path=path)
-        if node.styles is None:
-            self.fail("native text attributes unavailable or protected")
+        matches = self._find(role, name, path, None, None)
+        if len(matches) != 1:
+            self._selector_error(role, name, path, None, None, matches)
+        node = matches[0]
+        if not node["readable"]:
+            self.fail("native text attributes unavailable or protected", node=node)
         try:
-            value = node.styles(offset)
+            value = self._style(self._handle(node), offset)
         except RuntimeError as exc:
-            self.fail(str(exc))
+            self.fail(str(exc), node=node, offset=offset)
         self._current.detail["styles"] = value
         return value
 
-    def _one(self, role=None, name=None, path=None):
-        nodes = _snapshot(self.driver)
-        matches = [(p, n) for p, n in nodes if _matches(p, n, role, name, path)]
-        if not matches:
-            self.fail("no matching node", role=role, name=name)
-        if len(matches) > 1:
-            self.fail(
-                f"ambiguous selector: {len(matches)} matches", role=role, name=name
+    # -- internals -------------------------------------------------------------
+
+    def _all(self) -> list[dict]:
+        import session
+
+        return [n.describe(p) for p, n in session.settled(self.driver)]
+
+    def _find(self, role, name, path, action, state) -> list[dict]:
+        """One fresh snapshot; each match keeps its native handle for an immediate action."""
+        import session
+
+        self._handles = {}
+        out = []
+        for p, n in session.settled(self.driver):
+            d = n.describe(p)
+            if (
+                (role is None or d["role"] == role)
+                and (name is None or d["name"] == name)
+                and (path is None or p == path)
+                and (action is None or action in d["actions"])
+                and (state is None or state in d["states"])
+            ):
+                self._handles[p] = n
+                out.append(d)
+        return out
+
+    def _handle(self, node: dict):
+        """The native handle of a node found by the last `_find`, valid for this snapshot only."""
+        handle = getattr(self, "_handles", {}).get(node["path"])
+        if handle is None:
+            self.fail("node handle expired; observe again before acting", node=node)
+        return handle
+
+    def _dispatch(self, handle, action: str) -> bool:
+        import session
+
+        return session.dispatch(self.driver, handle, action)
+
+    def _read(self, handle) -> str:
+        import session
+
+        return session.read(self.driver, handle)
+
+    def _style(self, handle, offset: int) -> dict:
+        import session
+
+        return session.style(self.driver, handle, offset)
+
+    def _selector_error(self, role, name, path, action, state, matches):
+        """Fails with what was there instead, so the report teaches the UI's actual shape."""
+        if matches:
+            problem = (
+                f"{len(matches)} matches"
+                if len(matches) > 1
+                else "match lacked " + ("action" if action else "state")
             )
-        return matches[0]
+        else:
+            problem = "no matching node"
+        near = [
+            (n["path"], n["role"], n["name"], n["actions"], n["states"])
+            for n in self._all()
+            if (role is not None and n["role"] == role)
+            or (name is not None and n["name"] == name)
+        ]
+        self.fail(
+            problem,
+            role=role,
+            name=name,
+            path=path,
+            action=action,
+            state=state,
+            candidates=near[:12],
+        )
 
     # -- assertions ------------------------------------------------------------
 
@@ -330,6 +437,8 @@ A failing step stops the scenario. Fix the application or the scenario; never re
     except (RuntimeError, TypeError, FileNotFoundError) as exc:
         sys.exit(json.dumps({"error": str(exc)}))
     except Exception as exc:  # noqa: BLE001 - native errors may include private text
+        if os.environ.get("UI_DRIVER_DEBUG"):
+            traceback.print_exc()
         sys.exit(
             json.dumps({"error": f"native accessibility failure: {type(exc).__name__}"})
         )

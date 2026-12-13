@@ -41,7 +41,7 @@ def run(s, high_contrast=False):
     selected("tab", "beta.txt")
 
     s.step("ambiguous selector is rejected before any action")
-    s.expect_error("ambiguous selector: 2 matches", s.act, "activate", role="tab")
+    s.expect_error("2 matches", s.act, "activate", role="tab")
     s.step("missing selector is rejected before any action")
     s.expect_error("no matching node", s.act, "activate", role="tab", name="missing")
 
@@ -116,9 +116,7 @@ def run(s, high_contrast=False):
         tabs=tabs,
     )
     target = tabs[1]["path"]
-    s.expect_error(
-        "ambiguous selector: 2 matches", s.act, "activate", role="tab", name="beta.txt"
-    )
+    s.expect_error("2 matches", s.act, "activate", role="tab", name="beta.txt")
     s.act("activate", role="tab", name="beta.txt", path=target)
     selected("tab", "beta.txt", target)
 

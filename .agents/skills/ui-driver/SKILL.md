@@ -16,3 +16,4 @@ description: Inspect, operate, or verify desktop applications through native acc
 - For multi-step checks, write a scenario instead of chaining CLI calls; see [scenarios](references/scenarios.md).
 - Keep one-off scenarios in OS temp space; commit the ones worth rerunning under `scripts/scenarios/`.
 - When a failure's cause is not obvious, stop and attribute it: see [attribution](references/attribution.md).
+- Before changing the scripts, hold them to [api](references/api.md): free state, batching, errors that teach.

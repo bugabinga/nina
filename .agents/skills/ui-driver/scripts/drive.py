@@ -12,26 +12,39 @@ import argparse
 import json
 import sys
 
-from session import act, adapter, observe, read_styles, read_text
+# Set before importing siblings so a one-shot call never writes bytecode beside the sources.
+sys.dont_write_bytecode = True
+
+from session import Stale, act, adapter, observe, read_styles, read_text, snapshot
 
 
 def execute(driver, args):
     """One observation: waits up to `args.timeout` for the selector, then acts at most once."""
-    _, matches = observe(
-        driver,
-        role=args.role,
-        name=args.name,
-        path=args.path,
-        state=args.state if args.command == "wait" else None,
-        timeout=args.timeout if args.command == "wait" else 0.0,
-    )
+    try:
+        _, matches = observe(
+            driver,
+            role=args.role,
+            name=args.name,
+            path=args.path,
+            state=args.state if args.command == "wait" else None,
+            timeout=args.timeout if args.command == "wait" else 0.0,
+        )
+    except RuntimeError as exc:
+        # `observe` reports a bare outcome; add what was there so the error teaches.
+        raise missing(driver, args, cause=str(exc)) from exc
     if args.command == "tree":
         return [n.describe(p) for p, n in matches]
     if len(matches) > 1:
-        raise RuntimeError(f"ambiguous selector: {len(matches)} matches")
+        raise ambiguous(matches)
+    if not matches:
+        raise missing(driver, args)
     path, node = matches[0]
     result = node.describe(path)
     if args.command == "act":
+        if args.action not in node.actions:
+            raise RuntimeError(
+                f"unsupported action: {args.action}; advertised: {list(node.actions)}"
+            )
         act(node, args.action)
         return {"dispatched": args.action, "verified": False, "before": result}
     if args.command == "styles":
@@ -39,6 +52,37 @@ def execute(driver, args):
     if args.command == "text":
         return {"text": read_text(node)}
     return result
+
+
+def ambiguous(matches):
+    """Names every match so the reader can pick a `--path`."""
+    listed = ", ".join(f"{p} {n.role} {n.name!r}" for p, n in matches[:12])
+    more = " …" if len(matches) > 12 else ""
+    return RuntimeError(f"ambiguous selector: {len(matches)} matches: {listed}{more}")
+
+
+def missing(driver, args, cause=None):
+    """Says what shared the role or the name, so the reader learns the actual shape."""
+    try:
+        nodes = snapshot(driver)
+    except Stale:
+        return RuntimeError(
+            "no matching node; the tree changed while reading, try again"
+        )
+    near = [
+        (p, n.role, n.name, list(n.actions))
+        for p, n in nodes
+        if (args.role is not None and n.role == args.role)
+        or (args.name is not None and n.name == args.name)
+    ]
+    if not near:
+        return RuntimeError(
+            f"no matching node ({cause})" if cause else "no matching node"
+        )
+    listed = ", ".join(
+        f"{p} {r} {name!r} {actions}" for p, r, name, actions in near[:12]
+    )
+    return RuntimeError(f"no matching node; similar: {listed}")
 
 
 def main():

@@ -47,7 +47,9 @@ def run(s):
         s.act("activate", role="button", name="▶")
     else:
         s.fail("no flush ever publishes an editor window")
-    (window,) = [n for n in s.tree(role="button") if n["name"].startswith("Editor window")]
+    (window,) = [
+        n for n in s.tree(role="button") if n["name"].startswith("Editor window")
+    ]
     s.act("activate", role="button", name=window["name"], path=window["path"])
     s.wait(role="label", name="Geometry · reported by Nvim")
     displayed = [
