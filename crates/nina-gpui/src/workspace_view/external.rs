@@ -284,7 +284,11 @@ impl Render for External {
             .text_color(rgb_to_hsla(fg, 1.0))
             .on_key_down(move |event, window, cx| {
                 let _ = keys.update(cx, |owner, cx| {
-                    if owner.session.presented_frame().active_external_window() == Some(win) {
+                    let frame = owner.session.presented_frame();
+                    if frame.external_windows.get(&grid) == Some(&win)
+                        && (frame.active_external_window() == Some(win)
+                            || frame.mode.starts_with("cmdline"))
+                    {
                         owner.handle_key_down(event, window, cx);
                     }
                 });

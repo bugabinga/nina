@@ -2661,6 +2661,26 @@ mod tests {
                         == Some(win))
             );
             view.session.send_user_action(UserAction::KeyInput {
+                keys: ":set cmdheight=0<CR>".into(),
+            });
+            cx.notify();
+        });
+        child.run_until_parked();
+        child.simulate_input(":");
+        view.update(cx, |view, cx| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().mode.starts_with("cmdline"))
+            );
+            cx.notify();
+        });
+        child.run_until_parked();
+        child.simulate_keystrokes("escape");
+        view.update(cx, |view, cx| {
+            assert!(view.session.wait_until(timeout, |s| {
+                !s.presented_frame().mode.starts_with("cmdline")
+            }));
+            view.session.send_user_action(UserAction::KeyInput {
                 keys: ":set mouse=a<CR>:lua vim.api.nvim_win_set_width(0,55)<CR>".into(),
             });
             assert!(view.session.wait_until(timeout, |s| {
