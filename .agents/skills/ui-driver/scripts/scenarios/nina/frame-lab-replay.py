@@ -167,7 +167,8 @@ def retained(s):
     for _ in range(400):
         if step_label(s).startswith(f"Step {target} /"):
             break
-        s.act("activate", role="button", name="▶")
+        if not advance(s):
+            s.fail("replay did not advance", target=target, at=step_label(s))
     else:
         s.fail("never reached the tuning step", target=target, at=step_label(s))
     evidence = evidence_line(s)
