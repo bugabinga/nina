@@ -1198,6 +1198,168 @@ mod tests {
         );
     }
 
+    /// The completion menu fades in over the motion duration on the virtual clock. The built-in
+    /// duration is zero, so nothing waits for it unless a developer asks for a transition.
+    #[test]
+    fn the_completion_menu_fades_in_over_the_motion_duration() {
+        use crate::config::LaunchMode;
+        use crate::presentation::scene::Tuning;
+        use crate::protocol::{PopupmenuItem, RedrawEvent};
+
+        fn core_with(duration: u32) -> SessionCore {
+            let mut core = SessionCore::new(
+                LaunchMode::Owned {
+                    executable: None,
+                    args: vec![],
+                },
+                80,
+                24,
+            );
+            core.step(CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::EligibilityChecked {
+                    version: NvimVersion::new(0, 13, 0, false),
+                    ui2: crate::protocol::Ui2ProbeStatus::Active,
+                },
+            });
+            core.step(CoreInput::Tuning {
+                value: Tuning {
+                    motion_duration_ms: duration,
+                    ..Tuning::default()
+                },
+            });
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::PopupmenuShow {
+                        items: vec![PopupmenuItem {
+                            word: "read".into(),
+                            kind: "f".into(),
+                            menu: String::new(),
+                            info: String::new(),
+                        }],
+                        selected: 0,
+                        row: 1,
+                        col: 1,
+                        grid: 1,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            core
+        }
+
+        let mut core = core_with(120);
+        assert_eq!(core.menu_alpha(), 0.0, "the menu starts invisible");
+        assert!(core.motion_active(), "a transition needs frame ticks");
+        core.step(CoreInput::FrameTick { delta_ms: 60 });
+        assert!((core.menu_alpha() - 0.5).abs() < f32::EPSILON);
+        assert_eq!(core.presented_frame().menu_alpha, core.menu_alpha());
+        core.step(CoreInput::FrameTick { delta_ms: 60 });
+        assert_eq!(core.menu_alpha(), 1.0);
+        assert!(!core.motion_active(), "a finished transition stops ticking");
+        // A second menu appearing later fades again; time does not accumulate.
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuHide,
+                RedrawEvent::PopupmenuShow {
+                    items: vec![PopupmenuItem {
+                        word: "write".into(),
+                        kind: "f".into(),
+                        menu: String::new(),
+                        info: String::new(),
+                    }],
+                    selected: 0,
+                    row: 1,
+                    col: 1,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        assert_eq!(core.menu_alpha(), 0.0);
+
+        // Built-in values and reduced motion are instant.
+        assert_eq!(core_with(0).menu_alpha(), 1.0);
+        assert!(!core_with(0).motion_active());
+        let mut reduced = core_with(120);
+        reduced.step(CoreInput::EnvironmentChange {
+            scale_factor_milli: 1000,
+            focused: true,
+            reduce_motion: true,
+        });
+        assert_eq!(
+            reduced.menu_alpha(),
+            1.0,
+            "the host asked for reduced motion"
+        );
+        // Resetting the duration mid-fade finishes it at once.
+        let mut reset = core_with(120);
+        reset.step(CoreInput::Tuning {
+            value: Tuning::default(),
+        });
+        assert_eq!(reset.menu_alpha(), 1.0);
+        assert!(!reset.motion_active());
+    }
+
+    /// Recorded frame ticks reproduce the fade, so a capture shows the same opacities the
+    /// session painted.
+    #[test]
+    fn replay_reproduces_the_menu_fade_from_recorded_ticks() {
+        use crate::config::LaunchMode;
+        use crate::presentation::scene::Tuning;
+        use crate::protocol::{PopupmenuItem, RedrawEvent};
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "fade-test",
+            "unit",
+        );
+        recorder.record(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: crate::protocol::Ui2ProbeStatus::Active,
+            },
+        });
+        recorder.record(CoreInput::Tuning {
+            value: Tuning {
+                motion_duration_ms: 100,
+                ..Tuning::default()
+            },
+        });
+        let show = RedrawEvent::PopupmenuShow {
+            items: vec![PopupmenuItem {
+                word: "read".into(),
+                kind: "f".into(),
+                menu: String::new(),
+                info: String::new(),
+            }],
+            selected: 0,
+            row: 1,
+            col: 1,
+            grid: 1,
+        };
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![show, RedrawEvent::Flush],
+        });
+        recorder.record(CoreInput::FrameTick { delta_ms: 50 });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+        recorder.record(CoreInput::FrameTick { delta_ms: 50 });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+
+        let run = replay_capture(&recorder.finish());
+        let alphas: Vec<f32> = run.published_frames.iter().map(|f| f.menu_alpha).collect();
+        assert_eq!(alphas, [0.0, 0.5, 1.0]);
+        assert_eq!(run.final_frame.menu_alpha, 1.0);
+    }
+
     /// A capture records the viewport, cell geometry, font size and sidebar scroll the host
     /// measured, and replay lays every frame out with them instead of a normalized viewport.
     #[test]

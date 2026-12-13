@@ -48,6 +48,8 @@ pub struct NinaWorkspaceView {
     font_changed_this_frame: bool,
     scene: Rc<RefCell<Option<PresentationScene>>>,
     recheck_timer_armed: bool,
+    /// Whether a frame tick for a running decorative transition is already scheduled.
+    motion_timer_armed: bool,
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
@@ -222,6 +224,7 @@ impl NinaWorkspaceView {
             font_changed_this_frame: false,
             scene: Rc::new(RefCell::new(None)),
             recheck_timer_armed: false,
+            motion_timer_armed: false,
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
@@ -350,6 +353,30 @@ impl NinaWorkspaceView {
                     cx.notify();
                 }
                 view.arm_recheck_wakeup(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Feeds virtual frame ticks while a decorative transition runs, so a fade advances on the
+    /// core's clock and a capture reproduces it. Nothing waits for it: the transition only
+    /// changes opacity, and a menu is presented to accessibility and input from the first frame.
+    fn arm_motion_ticks(&mut self, cx: &mut Context<'_, Self>) {
+        if self.motion_timer_armed || !self.session.motion_active() {
+            return;
+        }
+        self.motion_timer_armed = true;
+        let started = Instant::now();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(16))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.motion_timer_armed = false;
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(16);
+                view.session.frame_tick(elapsed.max(1));
+                cx.notify();
+                view.arm_motion_ticks(cx);
             });
         })
         .detach();
@@ -978,6 +1005,7 @@ impl Render for NinaWorkspaceView {
             size: bounds,
         };
         let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
+        self.arm_motion_ticks(cx);
 
         // Synchronize Neovim grid dimensions once the session accepts input so the
         // initial viewport resize is never dropped during `SessionLifecycle::Starting`.
@@ -1260,10 +1288,17 @@ fn paint_scene(
     }
 
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
-    if let (Some(pum_surf), Some(pum_data)) = (&scene.popupmenu, &frame.popupmenu) {
+    if let (Some(pum_surf), Some(pum_data)) = (&scene.popupmenu, &frame.popupmenu)
+        && frame.menu_alpha > 0.0
+    {
+        // The menu fades in over the motion duration; nothing about it waits for input.
+        let fade = |color: gpui::Hsla| gpui::Hsla {
+            a: color.a * frame.menu_alpha,
+            ..color
+        };
         window.paint_quad(fill(
             rect_to_bounds(pum_surf.rect),
-            rgb_to_hsla(pum_surf.background, 1.0),
+            fade(rgb_to_hsla(pum_surf.background, 1.0)),
         ));
         let item_font = make_font(font_family, false, false);
         let pum_text_px = type_scale.size_px(font_size_px, ChromeRole::Popupmenu);
@@ -1287,7 +1322,7 @@ fn paint_scene(
                             px(pum_surf.row_height_px),
                         ),
                     },
-                    rgb_to_hsla(pum_surf.selected_background, 1.0),
+                    fade(rgb_to_hsla(pum_surf.selected_background, 1.0)),
                 ));
             }
             let fg = if is_selected {
@@ -1314,9 +1349,9 @@ fn paint_scene(
                     pum_surf.row_height_px,
                     item_font.clone(),
                     pum_text_px,
-                    rgb_to_hsla(fg, 1.0),
+                    fade(rgb_to_hsla(fg, 1.0)),
                 );
-                let metadata = rgb_to_hsla(fg, 0.65);
+                let metadata = fade(rgb_to_hsla(fg, 0.65));
                 let right = pum_surf.rect.x + pum_surf.rect.width - 12.0;
                 let menu_w =
                     measure_text_width(window, glyph_cache, font_family, pum_text_px, &item.menu);
@@ -1364,7 +1399,7 @@ fn paint_scene(
                     origin: point(px(track_x), px(pum_surf.rect.y + 4.0)),
                     size: size(px(2.0), px((pum_surf.rect.height - 8.0).max(0.0))),
                 },
-                rgb_to_hsla(pum_surf.foreground, 0.15),
+                fade(rgb_to_hsla(pum_surf.foreground, 0.15)),
             ));
             let track_h = (pum_surf.rect.height - 8.0).max(0.0);
             let thumb_h = (track_h * f32::from(visible) / f32::from(total)).max(8.0);
@@ -1376,7 +1411,7 @@ fn paint_scene(
                     origin: point(px(track_x), px(thumb_y)),
                     size: size(px(2.0), px(thumb_h)),
                 },
-                rgb_to_hsla(pum_surf.foreground, 0.5),
+                fade(rgb_to_hsla(pum_surf.foreground, 0.5)),
             ));
         }
         // Information panel for the selected entry, when the scene reserved one.
@@ -1387,7 +1422,7 @@ fn paint_scene(
         {
             window.paint_quad(fill(
                 rect_to_bounds(info_rect),
-                rgb_to_hsla(pum_surf.background, 1.0),
+                fade(rgb_to_hsla(pum_surf.background, 1.0)),
             ));
             let panel = gpui::ContentMask {
                 bounds: rect_to_bounds(info_rect),
@@ -1407,7 +1442,7 @@ fn paint_scene(
                         pum_surf.row_height_px,
                         item_font.clone(),
                         pum_text_px,
-                        rgb_to_hsla(pum_surf.foreground, 1.0),
+                        fade(rgb_to_hsla(pum_surf.foreground, 1.0)),
                     );
                     y += pum_surf.row_height_px;
                 }

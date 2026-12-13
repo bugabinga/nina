@@ -30,6 +30,7 @@ enum Value {
     ContrastDistinguishing,
     ContrastRemaining,
     Motion,
+    MotionDuration,
     Effect(Effect),
 }
 
@@ -141,6 +142,7 @@ impl Value {
             Self::ContrastDistinguishing => "contrast-distinguishing",
             Self::ContrastRemaining => "contrast-remaining",
             Self::Motion => "motion",
+            Self::MotionDuration => "motion-duration",
             Self::Effect(effect) => effect.id(),
         }
     }
@@ -157,6 +159,7 @@ impl Value {
             Self::ContrastDistinguishing => "Contrast floor · distinguishing",
             Self::ContrastRemaining => "Contrast floor · remaining",
             Self::Motion => "Motion",
+            Self::MotionDuration => "Motion duration",
             Self::Effect(effect) => effect.title(),
         }
     }
@@ -179,6 +182,7 @@ impl Value {
                 differs(self.contrast(tuning), self.contrast(&base), 0.5)
             }
             Self::Motion => tuning.motion_mode != base.motion_mode,
+            Self::MotionDuration => tuning.motion_duration_ms != base.motion_duration_ms,
             Self::Effect(effect) => effect.read(tuning) != effect.read(&base),
         }
     }
@@ -204,6 +208,10 @@ impl Value {
                 )
             }
             Self::Motion => format!("{:?} · baseline {:?}", tuning.motion_mode, base.motion_mode),
+            Self::MotionDuration => format!(
+                "{} ms · baseline {} ms",
+                tuning.motion_duration_ms, base.motion_duration_ms
+            ),
             Self::Effect(effect) => format!(
                 "{} · baseline {}",
                 on_off(effect.read(tuning)),
@@ -250,6 +258,7 @@ impl Value {
                 self.set_contrast(tuning, baseline);
             }
             Self::Motion => tuning.motion_mode = base.motion_mode,
+            Self::MotionDuration => tuning.motion_duration_ms = base.motion_duration_ms,
             Self::Effect(effect) => effect.write(tuning, effect.read(&base)),
         }
     }
@@ -290,6 +299,14 @@ impl Value {
                     (_, MotionMode::None) if delta < 0 => MotionMode::Reduced,
                     _ => MotionMode::Auto,
                 };
+            }
+            Self::MotionDuration => {
+                let step = delta * 40;
+                tuning.motion_duration_ms = i32::try_from(tuning.motion_duration_ms)
+                    .unwrap_or(0)
+                    .saturating_add(step)
+                    .clamp(0, 1000)
+                    .cast_unsigned();
             }
             Self::Effect(effect) => effect.write(tuning, !effect.read(tuning)),
         }
@@ -870,7 +887,8 @@ fn experiment_row_inner(
         | Value::SidebarScale
         | Value::ContrastBase
         | Value::ContrastDistinguishing
-        | Value::ContrastRemaining => controls
+        | Value::ContrastRemaining
+        | Value::MotionDuration => controls
             .child(button("−", "decrement", cx, step(-1)))
             .child(button("+", "increment", cx, step(1))),
         Value::Effect(effect) => controls.child(button(
@@ -1262,6 +1280,7 @@ impl Inspector {
                 Value::ContrastDistinguishing,
                 Value::ContrastRemaining,
                 Value::Motion,
+                Value::MotionDuration,
             ])
             .chain(EFFECTS.into_iter().map(Value::Effect))
             .any(|value| value.overridden(&tuning));
@@ -1364,6 +1383,7 @@ impl Inspector {
                 Value::ContrastDistinguishing,
                 Value::ContrastRemaining,
                 Value::Motion,
+                Value::MotionDuration,
             ])
             .chain(EFFECTS.into_iter().map(Value::Effect))
         {

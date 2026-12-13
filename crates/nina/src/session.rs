@@ -167,6 +167,17 @@ impl LiveSession {
         self.feed_core_input(CoreInput::Tuning { value });
     }
 
+    /// Whether a decorative transition is still running and needs another frame tick.
+    pub fn motion_active(&self) -> bool {
+        self.core.motion_active()
+    }
+
+    /// Advances the deterministic virtual clock by `delta_ms`; recorded so a replay reproduces
+    /// any decorative transition that was running.
+    pub fn frame_tick(&mut self, delta_ms: u64) {
+        self.feed_core_input(CoreInput::FrameTick { delta_ms });
+    }
+
     /// Reports the layout inputs the host measured; recorded so a replay lays frames out as
     /// they were painted.
     pub fn set_layout(&mut self, layout: nina_core::presentation::scene::LayoutParams) {

@@ -45,13 +45,24 @@ def run(s):
     s.wait(role="label", name="0.80 · baseline 0.80")
     s.wait(role="label", name="Baseline")
 
-    s.step("two values step and the whole experiment resets")
-    for row in ("Header scale", "Contrast floor · base"):
+    s.step("a motion constant steps, reports overridden, and resets alone")
+    s.wait(role="label", name="0 ms · baseline 0 ms")
+    control(s, "Motion duration", "+")
+    s.wait(role="label", name="40 ms · baseline 0 ms")
+    s.wait(role="label", name="Overrides active")
+    control(s, "Motion duration", "Reset")
+    s.wait(role="label", name="0 ms · baseline 0 ms")
+    s.wait(role="label", name="Baseline")
+
+    s.step("three values step and the whole experiment resets")
+    for row in ("Header scale", "Contrast floor · base", "Motion duration"):
         control(s, row, "+")
     s.wait(role="label", name="5.0:1 · baseline 4.5:1")
+    s.wait(role="label", name="40 ms · baseline 0 ms")
     s.act("activate", role="button", name="Reset experiment")
     s.wait(role="label", name="0.80 · baseline 0.80")
     s.wait(role="label", name="4.5:1 · baseline 4.5:1")
+    s.wait(role="label", name="0 ms · baseline 0 ms")
     s.wait(role="label", name="Baseline")
 
     s.step("a presented window reports its evidence against the baseline")

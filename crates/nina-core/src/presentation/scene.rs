@@ -558,6 +558,9 @@ pub struct Tuning {
     pub contrast_remaining: f64,
     /// Mode that interactive and decorative motion resolve from.
     pub motion_mode: MotionMode,
+    /// Duration of decorative transitions in milliseconds; zero, the built-in value, is
+    /// instant. Input and editor state never wait for it.
+    pub motion_duration_ms: u32,
     /// Toggleable feedback effects.
     pub effects: EffectsConfig,
 }
@@ -576,6 +579,7 @@ impl Default for Tuning {
             contrast_distinguishing: MIN_CONTRAST_DISTINGUISHING,
             contrast_remaining: MIN_CONTRAST_REMAINING,
             motion_mode: MotionMode::Auto,
+            motion_duration_ms: 0,
             effects: EffectsConfig::default(),
         }
     }
