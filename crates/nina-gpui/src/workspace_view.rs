@@ -668,6 +668,7 @@ impl NinaWorkspaceView {
         };
 
         match hit {
+            SceneHit::Sidebar(_) if event.button != MouseButton::Left => return,
             SceneHit::Sidebar(SidebarTarget::Tab(tab)) => {
                 tracing::debug!(tab, "sidebar tab clicked");
                 self.session.send_user_action(UserAction::SelectTab { tab });
@@ -678,10 +679,22 @@ impl NinaWorkspaceView {
                     .send_user_action(UserAction::SelectBuffer { buffer });
             }
             SceneHit::EditorCell(target) => {
-                if !frame.mouse_enabled
-                    || !self.session.presented_frame().mouse_enabled
-                    || self.pointer_gesture.is_some()
-                {
+                if self.pointer_gesture.is_some() {
+                    return;
+                }
+                if !frame.mouse_enabled || !self.session.presented_frame().mouse_enabled {
+                    if event.button == MouseButton::Left
+                        && self
+                            .session
+                            .presented_frame()
+                            .sidebar_focus
+                            .focused
+                            .is_some()
+                    {
+                        self.session
+                            .send_user_action(UserAction::SidebarFocusToggle);
+                        self.after_sidebar_action(cx);
+                    }
                     return;
                 }
                 let Some(button) = mouse_button_name(event.button) else {
@@ -1114,6 +1127,7 @@ impl Render for NinaWorkspaceView {
                 return None;
             }
             let panel = div()
+                .occlude()
                 .absolute()
                 .left(px(8.0))
                 .max_w((bounds.width - px(16.0)).max(px(1.0)))
@@ -1202,6 +1216,9 @@ impl Render for NinaWorkspaceView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .child(
@@ -2361,6 +2378,71 @@ mod tests {
                     nina::msgpack::Value::Str("second".into()),
                 ])
             );
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn pointer_release_outside_and_mouse_off_return_control_to_editor(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-pointer-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let rect = painted_window_rect(&view, cx);
+        let inside = point(px(rect.x + 3.0), px(rect.y + 3.0));
+        let mods = gpui::Modifiers::default();
+        cx.simulate_mouse_down(inside, MouseButton::Left, mods);
+        assert!(cx.update(|_, cx| view.read(cx).pointer_gesture.is_some()));
+        cx.simulate_mouse_up(point(px(-20.0), px(-20.0)), MouseButton::Left, mods);
+        view.update(cx, |view, cx| {
+            assert!(view.pointer_gesture.is_none());
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: ":set mouse=<CR>".into(),
+            });
+            assert!(view.session.wait_until(Duration::from_secs(5), |s| {
+                !s.presented_frame().mouse_enabled
+            }));
+            view.session
+                .send_user_action(UserAction::SidebarFocusToggle);
+            view.after_sidebar_action(cx);
+        });
+        let _ = painted_window_rect(&view, cx);
+        let tab = cx.update(|_, cx| {
+            let view = view.read(cx);
+            let scene = view.scene.borrow();
+            point(
+                px(30.0),
+                px(scene.as_ref().unwrap().sidebar.tabs[0].y + 10.0),
+            )
+        });
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            cx.simulate_mouse_down(tab, button, mods);
+            cx.simulate_mouse_up(tab, button, mods);
+            assert!(cx.update(|_, cx| {
+                view.read(cx)
+                    .session
+                    .presented_frame()
+                    .sidebar_focus
+                    .focused
+                    .is_some()
+            }));
+        }
+        cx.simulate_mouse_down(inside, MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .presented_frame()
+                    .sidebar_focus
+                    .focused
+                    .is_none()
+            );
+            assert!(view.pointer_gesture.is_none());
         });
         let _ = std::fs::remove_dir_all(dir);
     }
