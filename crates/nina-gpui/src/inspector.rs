@@ -469,19 +469,29 @@ pub(crate) fn attach(
     tuning: Tuning,
     cx: &mut App,
 ) -> gpui::Entity<Inspector> {
-    cx.new(|cx| Inspector {
-        focus: cx.focus_handle(),
-        sample: None,
-        index: 0,
-        tuning,
-        objects: None,
-        baseline_objects: None,
-        selected: None,
-        pick_armed: false,
-        owner: Some(owner),
-        replay: None,
-        flush: 0,
-        unpublished_tuning: None,
+    cx.new(|cx| {
+        // A lab that is closed while picking is armed must not leave the workspace swallowing
+        // the next ordinary click.
+        cx.on_release(|inspector: &mut Inspector, cx| {
+            if let Some(owner) = inspector.owner.clone() {
+                let _ = owner.update(cx, |view, cx| view.set_pick_armed(false, cx));
+            }
+        })
+        .detach();
+        Inspector {
+            focus: cx.focus_handle(),
+            sample: None,
+            index: 0,
+            tuning,
+            objects: None,
+            baseline_objects: None,
+            selected: None,
+            pick_armed: false,
+            owner: Some(owner),
+            replay: None,
+            flush: 0,
+            unpublished_tuning: None,
+        }
     })
 }
 

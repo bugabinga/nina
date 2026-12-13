@@ -817,12 +817,14 @@ impl NinaWorkspaceView {
         }
     }
 
-    /// The live viewport laid out again with built-in values, in the live presentation memory.
+    /// The live viewport laid out again with built-in values, in a copy of the live
+    /// presentation memory.
     ///
     /// Built-in values, not the frame's recorded overrides: `None` would resolve to those. The
-    /// memory is shared with the tuned scene so that tuning is the only difference between
+    /// memory is copied from the tuned scene so that tuning is the only difference between
     /// them; a fresh one could classify a float or size the completion menu differently and
-    /// draw an overlay for a change the override never made.
+    /// draw an overlay for a change the override never made. A copy, not the live one: laying
+    /// the baseline out must not reset what the live scene remembers about an open menu.
     fn baseline_scene(
         &mut self,
         frame: &PresentedFrame,
@@ -834,12 +836,13 @@ impl NinaWorkspaceView {
             .scene_params(frame, width_px, height_px, metrics)
             .with_tuning(Tuning::default());
         let painted = self.scene.borrow().clone();
+        let mut memory = self.memory.clone();
         match painted {
             Some(mut scene) => {
-                PresentationScene::build_into(frame, &mut self.memory, params, &mut scene);
+                PresentationScene::build_into(frame, &mut memory, params, &mut scene);
                 scene
             }
-            None => PresentationScene::build(frame, &mut self.memory, params),
+            None => PresentationScene::build(frame, &mut memory, params),
         }
     }
 
@@ -2341,6 +2344,20 @@ mod tests {
         assert!(
             baseline_overlay(&overridden, &tuned, &tuned, selected).is_none(),
             "identical geometry draws no overlay"
+        );
+
+        // A lab that goes away while picking is armed must not leave the workspace eating
+        // the next ordinary click.
+        inspector.update(cx, crate::inspector::Inspector::toggle_pick);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).pick_armed()));
+        drop(inspector);
+        // Dropped entities are released while effects flush, which an update triggers.
+        view.update(cx, |_, _| {});
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|_, cx| view.read(cx).pick_armed()),
+            "closing the lab disarms picking"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

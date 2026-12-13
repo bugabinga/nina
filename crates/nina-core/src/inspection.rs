@@ -264,7 +264,13 @@ impl Inspection {
                 id: ObjectId::Popupmenu,
                 role: "Completion menu".into(),
                 rect: Some(menu.rect),
-                panel_rect: menu.info_rect,
+                // The panel is painted only for a selected item that has information.
+                panel_rect: menu.info_rect.filter(|_| {
+                    usize::try_from(data.selected)
+                        .ok()
+                        .and_then(|index| data.items.get(index))
+                        .is_some_and(|item| !item.info.trim().is_empty())
+                }),
                 grid: None,
                 win: None,
                 anchor_cell: anchor,
@@ -543,6 +549,60 @@ mod tests {
             "the panel is painted outside the menu rectangle"
         );
         assert_eq!(
+            inspection
+                .pick(panel.x + panel.width * 0.5, panel.y + panel.height * 0.5)
+                .map(|object| object.id),
+            Some(ObjectId::Popupmenu)
+        );
+
+        // Selecting an item without information leaves the panel area unpainted, and a click
+        // there must fall through to whatever is underneath.
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuShow {
+                    items: vec![
+                        PopupmenuItem {
+                            word: "read".into(),
+                            kind: "f".into(),
+                            menu: String::new(),
+                            info: "read({file})".into(),
+                        },
+                        PopupmenuItem {
+                            word: "readonly".into(),
+                            kind: "f".into(),
+                            menu: String::new(),
+                            info: String::new(),
+                        },
+                    ],
+                    selected: 1,
+                    row: 2,
+                    col: 4,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame().clone();
+        let scene = PresentationScene::build(
+            &frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(1200.0, 700.0, CellMetrics::default()),
+        );
+        assert!(
+            scene.popupmenu.as_ref().expect("menu").info_rect.is_some(),
+            "the layout still reserves the panel"
+        );
+        let inspection = Inspection::build(&frame, &scene);
+        assert_eq!(
+            inspection
+                .get(ObjectId::Popupmenu)
+                .expect("completion menu")
+                .panel_rect,
+            None,
+            "an unpainted panel is not a pick region"
+        );
+        assert_ne!(
             inspection
                 .pick(panel.x + panel.width * 0.5, panel.y + panel.height * 0.5)
                 .map(|object| object.id),
