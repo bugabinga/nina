@@ -365,14 +365,15 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
         let (effects, published) = core.step_collecting_flushes(input);
         all_effects.extend(effects.iter().cloned());
         let flushed = !published.is_empty();
-        // Every retained frame is painted with the layout in effect now, the one before this
-        // flush; the host measures a change only after it has processed the batch.
-        for layout in &mut published_layout {
-            *layout = core.layout();
-        }
         published_layout.extend(std::iter::repeat_n(core.layout(), published.len()));
         tuning_transitions.extend(std::iter::repeat_n(Vec::new(), published.len()));
         published_frames.extend(published);
+        // Only the retained frame can still be repainted, so only its layout keeps following
+        // the host. The host measures a change only after it has processed the batch, which is
+        // why the layout a frame was replaced with is the one in effect before this step.
+        if let Some(retained) = published_layout.last_mut() {
+            *retained = core.layout();
+        }
         let retained_tuning = published_frames
             .last()
             .filter(|published| published.tuning != core.presented_frame().tuning)
@@ -390,10 +391,6 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
         });
     }
 
-    // The last frame stays painted with whatever the host measured last.
-    for layout in &mut published_layout {
-        *layout = core.layout();
-    }
     ReplayRun {
         initial_effects,
         steps,
@@ -1634,19 +1631,28 @@ mod tests {
                 RedrawEvent::Flush,
             ],
         });
+        for _ in 0..3 {
+            recorder.record(CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::Flush],
+            });
+        }
         recorder.record(CoreInput::Presentation { layout: narrow });
         recorder.record(CoreInput::RedrawBatch {
             events: vec![RedrawEvent::Flush],
         });
 
         let run = replay_capture(&recorder.finish());
-        // The host repaints a retained frame when its layout changes, so the first frame was
-        // last painted with the second layout, and so was the second.
-        assert_eq!(run.published_layout, [narrow, narrow]);
+        // The host repaints the retained frame when its layout changes, and only that frame:
+        // the first three were already replaced when the viewport changed, and the fourth was
+        // the one on screen, so both it and its successor were painted at the new size.
+        assert_eq!(run.published_layout, [wide, wide, wide, narrow, narrow]);
         let scenes = scenes_for(&run);
-        assert_eq!(scenes[0].viewport.width, 800.0);
-        assert_eq!(scenes[1].viewport.width, 800.0);
-        assert_eq!(scenes[1].metrics, narrow.metrics);
+        for scene in &scenes[..3] {
+            assert_eq!(scene.viewport.width, 1600.0);
+        }
+        assert_eq!(scenes[3].viewport.width, 800.0);
+        assert_eq!(scenes[4].viewport.width, 800.0);
+        assert_eq!(scenes[4].metrics, narrow.metrics);
 
         let built = |index: usize| {
             PresentationScene::build(
@@ -1655,16 +1661,15 @@ mod tests {
                 run.published_layout[index].scene_params(None),
             )
         };
-        assert_eq!(
-            scenes[1],
-            built(1),
-            "the second frame uses the second layout"
-        );
-        // The window is 40 cells wide in both frames; its pixels follow the recorded cell width.
+        assert_eq!(scenes[4], built(4), "the last frame uses the last layout");
+        // The window is 40 cells wide in every frame; its pixels follow the recorded cell width.
         let rect =
             |scene: &PresentationScene| scene.windows.iter().find(|w| w.grid == 2).map(|w| w.rect);
-        assert_eq!(rect(&scenes[0]).map(|r| r.width), Some(40.0 * 12.0));
-        assert_eq!(rect(&scenes[1]).map(|r| r.width), Some(40.0 * 12.0));
+        assert_eq!(rect(&scenes[0]).map(|r| r.width), Some(40.0 * 9.0));
+        assert_eq!(rect(&scenes[1]).map(|r| r.width), Some(40.0 * 9.0));
+        assert_eq!(rect(&scenes[2]).map(|r| r.width), Some(40.0 * 9.0));
+        assert_eq!(rect(&scenes[3]).map(|r| r.width), Some(40.0 * 12.0));
+        assert_eq!(rect(&scenes[4]).map(|r| r.width), Some(40.0 * 12.0));
         // Without a recorded layout a capture still lays out at the default viewport.
         let mut without = run.clone();
         without.published_layout.clear();
@@ -1675,11 +1680,11 @@ mod tests {
                 &run.published_frames,
                 &run.published_layout,
                 &run.tuning_transitions,
-                2,
-                run.published_frames[1].tuning
+                5,
+                run.published_frames[4].tuning
             )
             .expect("published"),
-            scenes[1]
+            scenes[4]
         );
     }
 
