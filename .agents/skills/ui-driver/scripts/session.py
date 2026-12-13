@@ -35,16 +35,19 @@ class Stale(RuntimeError):
 
 
 def snapshot(driver):
-    # Never decide uniqueness on a truncated traversal.
-    pending = [(str(i), root) for i, root in enumerate(driver.roots())][::-1]
+    """Every node of the tree in pre-order, each with its native handle.
+
+    The walk reads a level at a time: every request for the nodes of one level goes out
+    together, so the walk costs one round trip per level instead of several per node. A
+    request that fails on any node invalidates the whole snapshot; it is never trusted in part.
+    """
+    frontier = [(str(i), root) for i, root in enumerate(driver.roots())]
     nodes = []
-    while pending:
-        path, obj = pending.pop()
-        if len(nodes) >= 2000 or path.count(".") > 64:
+    while frontier:
+        if len(nodes) + len(frontier) > 2000:
             raise RuntimeError("incomplete tree: traversal limit exceeded")
         try:
-            described = driver.describe(obj)
-            children = driver.children(obj)
+            read = driver.read([obj for _, obj in frontier])
         except RuntimeError as exc:
             # A node that vanished, went defunct or was rebuilt mid-walk invalidates this
             # snapshot only. Any failed request on a node is that kind of change: the node was
@@ -52,11 +55,15 @@ def snapshot(driver):
             if "defunct" in str(exc) or "AT-SPI request failed" in str(exc):
                 raise Stale(str(exc)) from exc
             raise
-        nodes.append((path, described))
-        pending.extend(
-            (f"{path}.{i}", children[i]) for i in reversed(range(len(children)))
-        )
-    return nodes
+        deeper = []
+        for (path, _), (described, children) in zip(frontier, read, strict=True):
+            if path.count(".") > 64:
+                raise RuntimeError("incomplete tree: traversal limit exceeded")
+            nodes.append((path, described))
+            deeper.extend((f"{path}.{i}", child) for i, child in enumerate(children))
+        frontier = deeper
+    # Levels come breadth-first; paths sort back into the pre-order a reader expects.
+    return sorted(nodes, key=lambda node: tuple(map(int, node[0].split("."))))
 
 
 def settled(driver, timeout=2.0):
