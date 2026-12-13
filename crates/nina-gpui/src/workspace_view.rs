@@ -2098,14 +2098,30 @@ mod tests {
                 .cursor
                 .expect("cursor")
         });
-        let scene_rect = cx.update(|_, cx| {
-            view.read(cx)
-                .scene
-                .borrow()
-                .as_ref()
-                .map(|scene| scene.windows[0].rect)
-                .expect("painted scene")
-        });
+        // The test replaced the waker with a no-op, so a flush does not schedule a repaint by
+        // itself; ask for one and pump, exactly as the real waker loop would. A click before
+        // the first paint legitimately does nothing, so wait for frame and scene to agree.
+        let mut scene_rect = None;
+        for _ in 0..50 {
+            view.update(cx, |view, cx| {
+                view.session.poll();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            scene_rect = cx.update(|_, cx| {
+                let view = view.read(cx);
+                let flush = view.session.presented_frame_arc().flush_index;
+                let scene = view.scene.borrow();
+                scene
+                    .as_ref()
+                    .filter(|scene| scene.flush_index == flush && !scene.windows.is_empty())
+                    .map(|scene| scene.windows[0].rect)
+            });
+            if scene_rect.is_some() {
+                break;
+            }
+        }
+        let scene_rect = scene_rect.expect("painted scene matching the flushed frame");
         let inside = point(
             px(scene_rect.x + scene_rect.width * 0.5),
             px(scene_rect.y + scene_rect.height * 0.5),
