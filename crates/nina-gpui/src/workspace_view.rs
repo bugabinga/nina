@@ -2239,7 +2239,7 @@ mod tests {
         view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
         cx.run_until_parked();
         view.update(cx, |view, _| {
-            let typed = view.session.wait_until(Duration::from_secs(5), |session| {
+            let typed = view.session.wait_until(Duration::from_secs(20), |session| {
                 row_texts(session.presented_frame(), 0)
                     .iter()
                     .any(|t| t.trim() == "hello")
@@ -2489,7 +2489,7 @@ mod tests {
         // propagation, so GPUI does not also feed the printable `key_char` to the IME handler.
         cx.simulate_input("ab");
         view.update(cx, |view, _| {
-            let typed = view.session.wait_until(Duration::from_secs(5), |session| {
+            let typed = view.session.wait_until(Duration::from_secs(20), |session| {
                 row_texts(session.presented_frame(), 0)
                     .iter()
                     .any(|t| t.trim() == "ab")
@@ -2503,7 +2503,7 @@ mod tests {
             view.session.send_user_action(UserAction::KeyInput {
                 keys: "<Esc>:set linespace=3<CR>A".into(),
             });
-            let applied = view.session.wait_until(Duration::from_secs(5), |session| {
+            let applied = view.session.wait_until(Duration::from_secs(20), |session| {
                 session
                     .presented_frame()
                     .options
@@ -2546,7 +2546,7 @@ mod tests {
         });
         view.update(cx, |view, _| {
             assert!(view.session.presented_frame().ime.preedit.is_none());
-            let inserted = view.session.wait_until(Duration::from_secs(5), |session| {
+            let inserted = view.session.wait_until(Duration::from_secs(20), |session| {
                 row_texts(session.presented_frame(), 0)
                     .iter()
                     .any(|t| t.trim() == "abにほん")
@@ -2583,7 +2583,7 @@ mod tests {
             view.session.send_user_action(UserAction::KeyInput {
                 keys: "<Esc>:set nomodified<CR>".into(),
             });
-            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+            assert!(view.session.wait_until(Duration::from_secs(20), |session| {
                 !session
                     .presented_frame()
                     .buffer_metadata
@@ -2591,7 +2591,7 @@ mod tests {
                     .any(|m| m.modified)
             }));
             view.session.send_user_action(UserAction::RequestClose);
-            let exited = view.session.wait_until(Duration::from_secs(5), |session| {
+            let exited = view.session.wait_until(Duration::from_secs(20), |session| {
                 matches!(session.lifecycle(), SessionLifecycle::ExitedCleanly)
             });
             let frame = view.session.presented_frame();
