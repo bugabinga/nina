@@ -379,6 +379,93 @@ mod tests {
 
     /// Before the anchor event, after it, and after its flush, the same pick must report
     /// "not present", "received evidence only", then a pickable object.
+    /// Replay distinguishes a received event from a published object: the step that carries
+    /// `popupmenu_show` without a `flush` reports the event and publishes nothing, and the
+    /// object becomes pickable only at the step that flushes.
+    #[test]
+    fn replay_separates_received_evidence_from_published_objects() {
+        use crate::config::LaunchMode;
+        use crate::protocol::{PopupmenuItem, RedrawEvent};
+        use crate::replay::{Recorder, replay_capture};
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "inspection-test",
+            "unit",
+        );
+        recorder.record(CoreInput::AsyncCompletion {
+            completion: crate::state::AsyncCompletion::EligibilityChecked {
+                version: crate::protocol::NvimVersion::new(0, 13, 0, false),
+                ui2: crate::protocol::Ui2ProbeStatus::Active,
+            },
+        });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 80,
+                    height: 24,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::PopupmenuShow {
+                items: vec![PopupmenuItem {
+                    word: "read".into(),
+                    kind: "f".into(),
+                    menu: String::new(),
+                    info: String::new(),
+                }],
+                selected: 0,
+                row: 2,
+                col: 4,
+                grid: 1,
+            }],
+        });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+
+        let run = replay_capture(&recorder.finish());
+        let show = &run.steps[2];
+        assert_eq!(
+            show.received,
+            ["popupmenu_show"],
+            "evidence is named as Nvim spells it"
+        );
+        assert!(
+            !show.flushed,
+            "a received event without a flush publishes nothing"
+        );
+        assert_eq!(run.steps[3].received, Vec::<String>::new());
+        assert!(run.steps[3].flushed, "the following flush publishes");
+        assert_eq!(run.published_frames.len(), 2);
+
+        let scene = |frame: &PresentedFrame| {
+            PresentationScene::build(
+                frame,
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(1200.0, 700.0, CellMetrics::default()),
+            )
+        };
+        let before = Inspection::build(&run.published_frames[0], &scene(&run.published_frames[0]));
+        let after = Inspection::build(&run.published_frames[1], &scene(&run.published_frames[1]));
+        assert!(
+            before.get(ObjectId::Popupmenu).is_none(),
+            "not present before the flush"
+        );
+        assert!(
+            after.get(ObjectId::Popupmenu).is_some(),
+            "pickable after the flush"
+        );
+    }
+
     #[test]
     fn completion_menu_provenance_follows_the_anchor_event_then_the_flush() {
         use crate::protocol::{PopupmenuItem, RedrawEvent};

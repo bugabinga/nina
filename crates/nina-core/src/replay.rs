@@ -113,6 +113,14 @@ pub struct StepObservation {
     pub flush_index: usize,
     /// Outbound effects emitted by this step.
     pub effects: Vec<CoreEffect>,
+    /// Redraw event kinds received in this step, in wire order, as `snake_case` names.
+    ///
+    /// A received event is evidence, not a presented object: it becomes visible only at the
+    /// flush this step or a later one publishes. `flush` itself is not listed.
+    #[serde(default)]
+    pub received: Vec<String>,
+    /// Whether this step published at least one frame at a `flush`.
+    pub flushed: bool,
     /// Pointer or click hit target computed during this step, if any.
     pub hit_target: Option<HitTarget>,
     /// Virtual clock after this step.
@@ -284,6 +292,24 @@ pub enum CaptureError {
     MalformedFixture(String),
 }
 
+/// Snake-case name of a redraw event's kind, as Nvim spells it (`popupmenu_show`, `grid_line`).
+fn event_kind(event: &RedrawEvent) -> String {
+    let debug = format!("{event:?}");
+    let camel = debug.split(['(', ' ']).next().unwrap_or(&debug);
+    let mut out = String::with_capacity(camel.len() + 4);
+    for (index, ch) in camel.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if index > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Replays `capture` from a fresh [`SessionCore`] with zero Nvim, window, GPU, or OS queries.
 pub fn replay_capture(capture: &Capture) -> ReplayRun {
     let mut core = SessionCore::new(
@@ -301,14 +327,25 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
     let mut published_frames = Vec::new();
 
     for (step_index, input) in capture.inputs.iter().cloned().enumerate() {
-        let (effects, flushes) = core.step_collecting_flushes(input);
+        let received = match &input {
+            CoreInput::RedrawBatch { events } => events
+                .iter()
+                .filter(|event| !matches!(event, RedrawEvent::Flush))
+                .map(event_kind)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let (effects, published) = core.step_collecting_flushes(input);
         all_effects.extend(effects.iter().cloned());
-        published_frames.extend(flushes);
+        let flushed = !published.is_empty();
+        published_frames.extend(published);
         steps.push(StepObservation {
             step_index,
             lifecycle: core.lifecycle().kind(),
             flush_index: core.presented_frame().flush_index,
             effects,
+            received,
+            flushed,
             hit_target: core.last_hit_target().cloned(),
             virtual_time_ms: core.virtual_time_ms(),
         });

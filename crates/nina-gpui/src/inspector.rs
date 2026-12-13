@@ -456,6 +456,8 @@ pub(crate) struct Inspector {
 struct Replay {
     frames: Vec<PresentedFrame>,
     scenes: Vec<PresentationScene>,
+    /// One entry per recorded input: the event kinds it received and the frame it ended on.
+    steps: Vec<nina_core::replay::StepObservation>,
     tuning_inputs: Vec<usize>,
 }
 
@@ -542,12 +544,13 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
         replay: Some(Replay {
             frames,
             scenes,
+            steps: run.steps,
             tuning_inputs,
         }),
         flush: 0,
     });
     inspector.update(cx, |view, cx| {
-        let last = view.replay.as_ref().map_or(0, |r| r.frames.len());
+        let last = view.replay.as_ref().map_or(0, |r| r.steps.len());
         view.scrub(last, cx);
     });
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
@@ -715,19 +718,26 @@ impl Inspector {
     }
 
     /// Shows one recorded flush: its objects, the baseline they compare against, and its cursor row.
-    fn scrub(&mut self, flush: usize, cx: &mut Context<'_, Self>) {
+    /// Shows one recorded step: the events it received, whether it flushed, and the objects
+    /// of the newest published frame. Step `0` is before any input.
+    fn scrub(&mut self, step: usize, cx: &mut Context<'_, Self>) {
         let Some(replay) = &self.replay else {
             return;
         };
-        let flush = flush.min(replay.frames.len());
-        self.flush = flush;
-        if flush == 0 {
+        let step = step.min(replay.steps.len());
+        self.flush = step;
+        let frame_index = if step == 0 {
+            0
+        } else {
+            replay.steps[step - 1].flush_index
+        };
+        if frame_index == 0 {
             self.sample = None;
             self.objects = None;
             self.baseline_objects = None;
         } else {
-            let frame = &replay.frames[flush - 1];
-            let scene = &replay.scenes[flush - 1];
+            let frame = &replay.frames[frame_index - 1];
+            let scene = &replay.scenes[frame_index - 1];
             self.sample = Some(Sample::painted(
                 frame,
                 scene,
@@ -841,6 +851,18 @@ fn experiment_row_inner(
                 )),
         )
         .child(div().pl(px(140.)).child(controls))
+}
+
+/// Compact evidence: how many events, which kinds once each, newest last.
+fn summarize(received: &[String]) -> String {
+    let mut kinds: Vec<&str> = Vec::new();
+    for kind in received {
+        if !kinds.contains(&kind.as_str()) {
+            kinds.push(kind);
+        }
+    }
+    let tail: Vec<&str> = kinds.iter().rev().take(4).rev().copied().collect();
+    format!("Received {} events · {}", received.len(), tail.join(", "))
 }
 
 fn provenance_text(source: Provenance) -> &'static str {
@@ -1028,11 +1050,15 @@ impl Inspector {
         let Some(replay) = self.replay.as_ref() else {
             return div().child("Not in replay mode").into_any_element();
         };
-        let total = replay.frames.len();
-        let flush = self.flush;
-        let tuned_here = replay.tuning_inputs.contains(&flush);
-        let next = self.flush.saturating_add(1).min(total);
-        let previous = self.flush.saturating_sub(1);
+        let total = replay.steps.len();
+        let step = self.flush;
+        let tuned_here = replay.tuning_inputs.contains(&step);
+        let (received, flushed, frame_index) = if step == 0 {
+            (Vec::new(), false, 0)
+        } else {
+            let s = &replay.steps[step - 1];
+            (s.received.clone(), s.flushed, s.flush_index)
+        };
         let root = div()
             .id("frame-lab")
             .role(Role::Group)
@@ -1061,7 +1087,7 @@ impl Inspector {
                             .child("NINA / DEV"),
                     )
                     .child(div().flex_1().text_xl().child("Frame lab · replay"))
-                    .child(label("mode", format!("{total} recorded flushes"))),
+                    .child(label("mode", format!("{total} recorded steps"))),
             )
             .child(
                 div()
@@ -1072,31 +1098,48 @@ impl Inspector {
                     .bg(rgb(PANEL))
                     .border_1()
                     .border_color(rgb(0x0037_423d))
-                    .child(button("◀", "flush-previous", cx, |this, cx| {
+                    .child(button("◀", "step-previous", cx, |this, cx| {
                         let target = this.flush.saturating_sub(1);
                         this.scrub(target, cx);
                     }))
                     .child(label(
-                        "flush",
+                        "step",
                         format!(
-                            "Flush {flush} / {total}{}",
+                            "Step {step} / {total} · frame {frame_index}{}",
                             if tuned_here { " · tuning changed" } else { "" }
                         ),
                     ))
-                    .child(button("▶", "flush-next", cx, |this, cx| {
+                    .child(button("▶", "step-next", cx, |this, cx| {
                         let target = this.flush + 1;
                         this.scrub(target, cx);
                     }))
                     .child(label(
                         "tuning-marks",
-                        format!("Tuning changes at flushes {:?}", replay.tuning_inputs),
+                        format!("Tuning changes at steps {:?}", replay.tuning_inputs),
                     )),
-            );
+            )
+            .child(label(
+                "evidence",
+                match (received.is_empty(), flushed, frame_index) {
+                    (true, _, 0) => "No input yet".to_string(),
+                    (true, false, _) => "No redraw events".to_string(),
+                    (true, true, _) => format!("Flush · published frame {frame_index}"),
+                    (false, false, _) => {
+                        format!("{} · awaiting flush", summarize(&received))
+                    }
+                    (false, true, _) => {
+                        format!(
+                            "{} · flush published frame {frame_index}",
+                            summarize(&received)
+                        )
+                    }
+                },
+            ));
         let Some(objects) = self.objects.as_ref() else {
             return root
                 .child(label(
                     "state",
-                    if flush == 0 {
+                    if frame_index == 0 {
                         "Before the first flush"
                     } else {
                         "No objects"
@@ -1104,14 +1147,12 @@ impl Inspector {
                 ))
                 .into_any_element();
         };
-        let _ = (previous, next);
+        let shown = &replay.frames[objects.flush_index - 1];
         root.child(label(
             "state",
             format!(
                 "Frame {} · tuning sidebar {} · motion {:?}",
-                objects.flush_index,
-                replay.frames[flush.saturating_sub(1)].tuning.sidebar_scale,
-                replay.frames[flush.saturating_sub(1)].tuning.motion_mode
+                objects.flush_index, shown.tuning.sidebar_scale, shown.tuning.motion_mode
             ),
         ))
         .child(objects_panel(

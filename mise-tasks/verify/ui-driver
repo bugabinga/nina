@@ -365,6 +365,24 @@ def verify(pid, capture, inspector, high_contrast):
     )
 
 
+def split_capture(source, target):
+    """Rewrites the last batch that carries both events and a flush into two steps."""
+    capture = json.loads(source.read_text())
+    for index in range(len(capture["inputs"]) - 1, -1, -1):
+        step = capture["inputs"][index]
+        events = step.get("events")
+        if not events or events[-1]["event"] != "Flush" or len(events) < 2:
+            continue
+        capture["inputs"][index : index + 1] = [
+            {"input": "RedrawBatch", "events": events[:-1]},
+            {"input": "RedrawBatch", "events": events[-1:]},
+        ]
+        target.write_text(json.dumps(capture))
+        print(f"Split capture: {len(capture['inputs'])} steps, split at {index}", flush=True)
+        return
+    raise RuntimeError("no batch carries events and a flush together")
+
+
 def run_one(pid, name, entry="run"):
     """Runs one scenario through the runner and prints its step verdicts; returns 1 on failure."""
     skill = ROOT / ".agents/skills/ui-driver/scripts/scenario.py"
@@ -633,8 +651,36 @@ end})
             capture("replay")
             if run_one(replay.pid, "nina/frame-lab-replay"):
                 raise RuntimeError("replay scenario failed")
-            print("Replay: scrubbed the recorded capture without Nvim.")
             stop(replay)
+            print("Replay: scrubbed the recorded capture without Nvim.")
+
+            # Nvim flushes every batch, so a live capture never shows an event that was
+            # received but not yet published. Split one real batch into its events and its
+            # flush; the data stays Nvim's, only the batching changes, which is the variable.
+            split_capture(work / "capture.json", work / "capture-split.json")
+            split = start(
+                ROOT / "target/debug/nina-gpui",
+                "--inspect",
+                work / "capture-split.json",
+            )
+            for _ in range(100):
+                if drive_ok(
+                    split.pid,
+                    "tree",
+                    "--role",
+                    "window",
+                    "--name",
+                    "Nina · Frame lab · replay",
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("split replay lab did not register with AT-SPI")
+            capture("replay-split")
+            if run_one(split.pid, "nina/frame-lab-replay", "split"):
+                raise RuntimeError("split replay scenario failed")
+            print("Replay: a received event is shown as evidence until its flush.")
+            stop(split)
 
 
 if __name__ == "__main__":
