@@ -3451,6 +3451,7 @@ dependencies = [
  "dhat",
  "gpui",
  "gpui_platform",
+ "gpui_renderer_wgpu",
  "miette",
  "nina",
  "nina-core",

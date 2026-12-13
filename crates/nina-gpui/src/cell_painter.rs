@@ -102,12 +102,43 @@ pub fn rect_to_bounds(rect: Rect) -> Bounds<Pixels> {
     }
 }
 
+const ICON_FAMILY: &str = "Symbols Nerd Font Mono";
+
+/// Register the bundled `JetBrains Mono` and `Symbols Nerd Font Mono` faces before opening a window.
+/// Installed families take precedence. A platform rejection leaves system fallback available.
+pub fn install_fonts(system: &gpui::TextSystem) {
+    use std::borrow::Cow;
+    let installed = system.all_font_names();
+    let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
+    if !installed.iter().any(|name| name == DEFAULT_FONT_FAMILY) {
+        fonts.push(Cow::Borrowed(include_bytes!(
+            "../fonts/JetBrainsMono-Regular.ttf"
+        )));
+        fonts.push(Cow::Borrowed(include_bytes!(
+            "../fonts/JetBrainsMono-Bold.ttf"
+        )));
+    }
+    if !installed.iter().any(|name| name == ICON_FAMILY) {
+        fonts.push(Cow::Borrowed(include_bytes!(
+            "../fonts/SymbolsNerdFontMono-Regular.ttf"
+        )));
+    }
+    if !fonts.is_empty()
+        && let Err(error) = system.add_fonts(fonts)
+    {
+        tracing::warn!(%error, "could not register bundled fonts");
+    }
+}
+
 /// Builds a GPUI [`Font`] from family name and highlight style flags.
 pub fn make_font(family: &str, bold: bool, italic: bool) -> Font {
+    static FALLBACKS: std::sync::LazyLock<gpui::FontFallbacks> = std::sync::LazyLock::new(|| {
+        gpui::FontFallbacks::from_fonts(vec![DEFAULT_FONT_FAMILY.into(), ICON_FAMILY.into()])
+    });
     Font {
         family: SharedString::from(family.to_string()),
         features: FontFeatures::default(),
-        fallbacks: None,
+        fallbacks: Some(FALLBACKS.clone()),
         weight: if bold {
             FontWeight::BOLD
         } else {
@@ -374,34 +405,67 @@ pub fn paint_grid_row(
             &cell.text,
         );
 
+        // A fallback icon can advance two columns even in a one-cell protocol span.
+        // Fit its ink, not the grid: the following glyph retains its Nvim origin.
+        let advance = f32::from(shaped.width);
+        let scale = if advance > span_w {
+            span_w / advance
+        } else {
+            1.0
+        };
+        let glyph_size = px(font_size_px * scale);
         let extra_x = if is_wide {
-            ((span_w - f32::from(shaped.width)) * 0.5).max(0.0)
+            ((span_w - advance * scale) * 0.5).max(0.0)
         } else {
             0.0
         };
         let baseline_y = row_origin_y
-            + ((metrics.line_height - f32::from(shaped.ascent + shaped.descent)) * 0.5).max(0.0)
-            + f32::from(shaped.ascent);
+            + ((metrics.line_height - f32::from(shaped.ascent + shaped.descent) * scale) * 0.5)
+                .max(0.0)
+            + f32::from(shaped.ascent) * scale;
 
-        for shaped_run in &shaped.runs {
-            for glyph in &shaped_run.glyphs {
-                let origin: Point<Pixels> = point(
-                    px(cell_x + extra_x) + glyph.position.x,
-                    px(baseline_y) + glyph.position.y,
-                );
-                if glyph.is_emoji {
-                    let _ =
-                        window.paint_emoji(origin, shaped_run.font_id, glyph.id, px(font_size_px));
-                } else {
-                    let _ = window.paint_glyph(
-                        origin,
-                        shaped_run.font_id,
-                        glyph.id,
-                        px(font_size_px),
-                        color,
+        let draw = |window: &mut Window| {
+            for shaped_run in &shaped.runs {
+                for glyph in &shaped_run.glyphs {
+                    let origin: Point<Pixels> = point(
+                        px(cell_x + extra_x) + glyph.position.x * scale,
+                        px(baseline_y) + glyph.position.y * scale,
                     );
+                    if glyph.is_emoji {
+                        let _ =
+                            window.paint_emoji(origin, shaped_run.font_id, glyph.id, glyph_size);
+                    } else {
+                        let _ = window.paint_glyph(
+                            origin,
+                            shaped_run.font_id,
+                            glyph.id,
+                            glyph_size,
+                            color,
+                        );
+                    }
                 }
             }
+        };
+        // Raster ink can extend beyond even a monospace fallback's reported advance.
+        if !cell.text.is_ascii() || advance > span_w {
+            // GPUI expands fractional masks outward. Snap both edges to the same
+            // device pixel as the adjacent cell rather than leaking one column.
+            let dpi = window.scale_factor();
+            let left = (cell_x * dpi).round() / dpi;
+            let right = ((cell_x + span_w) * dpi).round() / dpi;
+            window.with_content_mask(
+                Some(gpui::ContentMask {
+                    bounds: rect_to_bounds(Rect::new(
+                        left,
+                        row_origin_y,
+                        right - left,
+                        metrics.line_height,
+                    )),
+                }),
+                draw,
+            );
+        } else {
+            draw(window);
         }
     }
 }
@@ -677,6 +741,36 @@ mod tests {
     use nina_core::state::{AsyncCompletion, CoreInput, SessionCore};
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bundled_faces_shape_text_and_nerd_icons_without_system_fonts() {
+        use std::sync::Arc;
+        let platform =
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(platform)));
+        install_fonts(&system);
+        let text = gpui::WindowTextSystem::new(system);
+        let sample = "A\u{f09d1}Z";
+        let run = TextRun {
+            len: sample.len(),
+            font: make_font(DEFAULT_FONT_FAMILY, false, false),
+            color: gpui::white(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = text.shape_line(sample.into(), px(15.0), &[run], None);
+        let glyphs: Vec<_> = line
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|g| (run.font_id, g.id.0)))
+            .collect();
+        assert_eq!(glyphs.len(), 3);
+        assert!(glyphs.iter().all(|(_, id)| *id != 0));
+        assert_eq!(glyphs[0].0, glyphs[2].0);
+        assert_ne!(glyphs[0].0, glyphs[1].0);
+    }
 
     #[gpui::test]
     fn gpui_wide_glyph_does_not_shift_following_cell_or_hit_target(cx: &mut TestAppContext) {

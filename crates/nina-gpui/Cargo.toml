@@ -37,5 +37,8 @@ tikv-jemallocator.workspace = true
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_renderer_wgpu = "0.3.0"
+
 [lints]
 workspace = true
