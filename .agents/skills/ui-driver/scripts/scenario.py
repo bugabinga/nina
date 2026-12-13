@@ -163,7 +163,8 @@ class Scenario:
         """Resolves one child of an observed `container` and returns it with its `path`.
 
         Containers (a settings row, a toolbar) repeat control names, so the parent scopes the
-        selector. The result is from a fresh snapshot, so act on it right away.
+        selector. Prefer `act(..., within=container)`, which resolves container and control in
+        the snapshot it dispatches on; this is for reading a control before deciding.
         """
         return self.resolve(role=role, name=name, within=container, action=action)
 
@@ -202,14 +203,41 @@ class Scenario:
                 )
             time.sleep(0.1)
 
-    def act(self, action: str, role=None, name=None, path=None) -> dict:
+    def act(self, action: str, role=None, name=None, path=None, within=None) -> dict:
         """Dispatches one advertised action; returns the node as seen before dispatch.
 
         Dispatch is not confirmation: a following `wait` or `tree` is. The returned node
         carries the `path` to confirm against. An unadvertised action is reported with the
         actions the node does offer, so the reader learns what is possible.
+
+        `within` scopes the selector to a container given by its `role` and `name`. Both are
+        resolved in the snapshot the action is dispatched on, so a row that moved between
+        observations cannot redirect the action to another row's control. A container given
+        only by `path` still scopes by position, which cannot be re-checked that way.
         """
         matches, nodes = self._find(role, name, path, None, None)
+        if within is not None:
+            if within.get("role") is None and within.get("name") is None:
+                prefix = within["path"] + "."
+            else:
+                containers = [
+                    n
+                    for n in nodes
+                    if (within.get("role") is None or n["role"] == within["role"])
+                    and (within.get("name") is None or n["name"] == within["name"])
+                ]
+                if len(containers) != 1:
+                    self._selector_error(
+                        within.get("role"),
+                        within.get("name"),
+                        None,
+                        None,
+                        None,
+                        containers,
+                        nodes,
+                    )
+                prefix = containers[0]["path"] + "."
+            matches = [n for n in matches if n["path"].startswith(prefix)]
         if len(matches) != 1:
             self._selector_error(role, name, path, action, None, matches, nodes)
         node = matches[0]
@@ -237,6 +265,7 @@ class Scenario:
         if not node["readable"]:
             self.fail("text unavailable or protected", node=node)
         value = self._read(self._handle(node))
+        self._current.detail["observed"] = node
         self._current.detail["length"] = len(value)
         return value
 
@@ -251,6 +280,7 @@ class Scenario:
             value = self._style(self._handle(node), offset)
         except RuntimeError as exc:
             self.fail(str(exc), node=node, offset=offset)
+        self._current.detail["observed"] = node
         self._current.detail["styles"] = value
         return value
 
@@ -437,6 +467,17 @@ def list_scenarios() -> list[str]:
     )
 
 
+def _unexpected(exc: Exception) -> str:
+    """Summarizes a failure the scenario API does not raise itself.
+
+    Driver-raised errors carry their own fixed wording and no node text. Anything else comes
+    from a native binding and is named by type only.
+    """
+    if isinstance(exc, (RuntimeError, ConnectionError, OSError)):
+        return f"{type(exc).__name__}: {exc}"
+    return f"native accessibility failure: {type(exc).__name__}"
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -471,6 +512,10 @@ A failing step stops the scenario. Fix the application or the scenario; never re
             scenario._close()
         except Failure as exc:
             scenario._close(ok=False, error=str(exc))
+        except Exception as exc:  # noqa: BLE001 - a broken run must still report its steps
+            if os.environ.get("UI_DRIVER_DEBUG"):
+                traceback.print_exc()
+            scenario._close(ok=False, error=_unexpected(exc))
         report = scenario.report(str(path))
         report["duration_s"] = round(time.monotonic() - started, 3)
         print(json.dumps(report, ensure_ascii=True))

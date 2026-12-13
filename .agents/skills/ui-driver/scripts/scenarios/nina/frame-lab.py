@@ -11,9 +11,7 @@ WINDOW = "Nina · Frame lab"
 def control(s, row_name, button_name):
     """A button inside the named experiment row; rows repeat `+`, `-` and `Reset`."""
     row = s.resolve(role="panel", name=row_name)
-    target = s.resolve(role="button", name=button_name, within=row)
-    s.act("activate", role="button", name=button_name, path=target["path"])
-    return target
+    return s.act("activate", role="button", name=button_name, within=row)
 
 
 def row_value(s, row_name):

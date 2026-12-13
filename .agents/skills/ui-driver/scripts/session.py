@@ -115,10 +115,32 @@ def read_styles(node, offset):
 
 
 def act(node, action):
-    """Dispatches one advertised action; returns whether the application accepted it."""
+    """Dispatches one advertised action; returns whether the application accepted it.
+
+    The node is read again immediately before dispatch. A walk can take thousands of round
+    trips, so the node observed earlier may have been relabelled, replaced or removed, and an
+    action list read earlier may have been reordered. Acting on the stale description would
+    click the wrong thing; a mismatch stops the action instead.
+    """
     if action not in node.actions:
         raise RuntimeError(f"unsupported action: {action}")
-    accepted = bool(node.actions[action]())
+    target = node
+    if node.refresh is not None:
+        try:
+            target = node.refresh()
+        except (RuntimeError, ConnectionError) as exc:
+            raise RuntimeError(f"node vanished before dispatch: {exc}") from exc
+        if (target.role, target.name) != (node.role, node.name):
+            raise RuntimeError(
+                f"node changed before dispatch: {node.role} {node.name!r} is now "
+                f"{target.role} {target.name!r}"
+            )
+    if action not in target.actions:
+        raise RuntimeError(
+            f"node changed before dispatch: {action} is no longer advertised; "
+            f"advertised: {list(target.actions)}"
+        )
+    accepted = bool(target.actions[action]())
     if not accepted:
         raise RuntimeError("native action rejected; inspect again before retrying")
     return accepted
