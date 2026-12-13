@@ -17,8 +17,8 @@ use gpui::{
 use nina::session::LiveSession;
 use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
 use nina_core::presentation::scene::{
-    BusyIndicator, CellMetrics, EffectsConfig, FloatRole, MotionMode, PresentationMemory,
-    PresentationScene, Rect, SceneHit, SceneParams,
+    BusyIndicator, CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit,
+    SceneParams, Tuning,
 };
 use nina_core::presentation::sidebar::{DisambiguatedLabel, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
@@ -42,8 +42,7 @@ pub struct NinaWorkspaceView {
     font_size_px: f32,
     linespace_px: f32,
     sidebar_scroll_px: f32,
-    motion_mode: MotionMode,
-    effects: EffectsConfig,
+    tuning: Tuning,
     last_grid_size: (u16, u16),
     font_changed_this_frame: bool,
     scene: Rc<RefCell<Option<PresentationScene>>>,
@@ -65,7 +64,25 @@ impl NinaWorkspaceView {
     /// Opens a detached developer window observing only painted workspace frames.
     /// Call only for an explicitly opted-in development session.
     pub fn open_inspector(&mut self, cx: &mut Context<'_, Self>) {
-        self.inspector = Some(crate::inspector::open(cx));
+        self.inspector = Some(crate::inspector::open(
+            cx.entity().downgrade(),
+            self.tuning,
+            cx,
+        ));
+    }
+
+    /// Applies one session-local presentation override.
+    ///
+    /// Overrides are dev-only, never reach Nvim or the launch settings, and take effect on the
+    /// next painted frame. Call only for a session that opted into the inspector.
+    pub fn tune(&mut self, tuning: Tuning, cx: &mut Context<'_, Self>) {
+        self.tuning = tuning;
+        cx.notify();
+    }
+
+    /// Current effective presentation overrides.
+    pub fn tuning(&self) -> Tuning {
+        self.tuning
     }
 
     /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session with event-driven
@@ -143,8 +160,7 @@ impl NinaWorkspaceView {
             font_size_px: DEFAULT_FONT_SIZE_PX,
             linespace_px: 0.0,
             sidebar_scroll_px: 0.0,
-            motion_mode: MotionMode::Auto,
-            effects: EffectsConfig::default(),
+            tuning: Tuning::default(),
             last_grid_size: initial_size,
             font_changed_this_frame: false,
             scene: Rc::new(RefCell::new(None)),
@@ -706,9 +722,8 @@ impl NinaWorkspaceView {
             metrics,
             font_size_px: self.font_size_px,
             sidebar_scroll_px: self.sidebar_scroll_px,
-            motion_mode: self.motion_mode,
+            tuning: self.tuning,
             os_reduce_motion: false,
-            effects: self.effects,
             pending_redraw_backlog: 0,
             // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).
             font_resizing: self.font_changed_this_frame,
@@ -991,7 +1006,7 @@ fn paint_scene(
     #[cfg(feature = "profiling-tracy")]
     profiling::scope!("nina::paint_scene");
     // Neovim owns the font: every chrome size below is the editor font scaled per role.
-    let type_scale = TypeScale::default();
+    let type_scale = &scene.type_scale;
 
     // 1. Editor background.
     window.paint_quad(fill(
@@ -1277,7 +1292,7 @@ fn paint_scene(
         scene,
         frame.sidebar_focus.focused.as_ref(),
         font_family,
-        &type_scale,
+        type_scale,
         font_size_px,
     );
 

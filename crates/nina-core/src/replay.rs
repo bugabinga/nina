@@ -571,22 +571,14 @@ pub fn accessible_tree(
     run: &ReplayRun,
     flush: usize,
 ) -> Result<crate::accessibility::Node, FirstDivergence> {
-    use crate::presentation::scene::{
-        MotionMode, PresentationMemory, PresentationScene, SceneParams,
-    };
+    use crate::presentation::scene::{PresentationMemory, PresentationScene, SceneParams};
     let frame = get_flush(run, flush)?;
-    let params = SceneParams {
-        viewport_width_px: 1200.0,
-        viewport_height_px: 700.0,
-        metrics: crate::presentation::scene::CellMetrics::default(),
-        font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
-        sidebar_scroll_px: 0.0,
-        motion_mode: MotionMode::Auto,
-        os_reduce_motion: false,
-        effects: crate::presentation::scene::EffectsConfig::default(),
-        pending_redraw_backlog: 0,
-        font_resizing: false,
-    };
+    let params = SceneParams::baseline(
+        1200.0,
+        700.0,
+        crate::presentation::scene::CellMetrics::default(),
+    )
+    .with_font_size(crate::font::DEFAULT_FONT_SIZE_PX);
     // Float classification pins the first observed handle for each ui2 role.
     let mut memory = PresentationMemory::new();
     let mut scene = PresentationScene::build(&run.published_frames[0], &mut memory, params);

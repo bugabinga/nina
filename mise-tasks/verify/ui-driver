@@ -34,6 +34,48 @@ def stop(process):
             process.wait()
 
 
+def tune_experiment(drive, capture):
+    """Steps one value, resets only it, then steps two and resets the whole experiment."""
+
+    def control(row_name, button_name):
+        """Resolves a row's button through a fresh snapshot; paths are snapshot-local."""
+        tree = drive("tree")
+        (row,) = [n for n in tree if n["role"] == "panel" and n["name"] == row_name]
+        (button,) = [
+            n
+            for n in tree
+            if n["role"] == "button"
+            and n["path"].startswith(row["path"] + ".")
+            and n["name"] == button_name
+        ]
+        drive(
+            "act",
+            "activate",
+            "--role",
+            "button",
+            "--name",
+            button_name,
+            "--path",
+            button["path"],
+        )
+
+    drive("wait", "--role", "label", "--name", "0.80 · baseline 0.80")
+    control("Header scale", "+")
+    drive("wait", "--role", "label", "--name", "0.85 · baseline 0.80")
+    drive("wait", "--role", "label", "--name", "Overrides active")
+    control("Header scale", "Reset")
+    drive("wait", "--role", "label", "--name", "0.80 · baseline 0.80")
+    drive("wait", "--role", "label", "--name", "Baseline")
+    for name in ("Header scale", "Contrast floor · base"):
+        control(name, "+")
+    drive("wait", "--role", "label", "--name", "5.0:1 · baseline 4.5:1")
+    capture("experiment")
+    drive("act", "activate", "--role", "button", "--name", "Reset experiment")
+    drive("wait", "--role", "label", "--name", "0.80 · baseline 0.80")
+    drive("wait", "--role", "label", "--name", "4.5:1 · baseline 4.5:1")
+    drive("wait", "--role", "label", "--name", "Baseline")
+
+
 def verify(pid, capture, inspector, high_contrast):
     def drive(*args, reject=None):
         run = sp.run(
@@ -154,7 +196,16 @@ def verify(pid, capture, inspector, high_contrast):
             if high_contrast
             else "Editor palette · no override"
         )
-        drive("wait", "--role", "label", "--name", palette)
+        for _ in range(80):
+            names = [n["name"] for n in drive("tree", "--role", "label")]
+            if any(
+                name.startswith("Live · flush") and name.endswith(palette)
+                for name in names
+            ):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(f"inspector missing {palette}")
         drive("act", "activate", "--role", "button", "--name", "Next style")
         drive("wait", "--role", "label", "--name", "Bold · Italic")
         labels = [n["name"] for n in drive("tree", "--role", "label")]
@@ -164,6 +215,8 @@ def verify(pid, capture, inspector, high_contrast):
                 raise RuntimeError(f"inspector missing {prefix}")
         if drive("text", "--role", "entry", "--name", "alpha.txt")["text"] != content:
             raise RuntimeError("inspection changed the editor rows")
+    if inspector:
+        tune_experiment(drive, capture)
     capture("02-tab-activated")
     drive("act", "activate", "--role", "item", "--name", "beta.txt")
     selected("item", "beta.txt")
