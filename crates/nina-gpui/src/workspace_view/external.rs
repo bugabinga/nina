@@ -256,6 +256,7 @@ impl Render for External {
         let face = scene.grid_face;
         let word = scene.completion_word(grid);
         let family = view.font_family.clone();
+        let wide_font = view.wide_font.clone();
         let font_size = view.font_size_px;
         let cache = view.glyph_cache.clone();
         let size = window.viewport_size();
@@ -380,6 +381,7 @@ impl Render for External {
                             family: &family,
                             size_px: font_size,
                             face,
+                            wide: wide_font.as_deref(),
                         };
                         paint_grid(
                             window,

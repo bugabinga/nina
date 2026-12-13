@@ -10,6 +10,7 @@ use gpui::{
     App, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, PathBuilder, Pixels, Point,
     ShapedLine, SharedString, Size, TextRun, Window, fill, point, px, size,
 };
+use nina_core::font::{GridFace, GuifontCandidate};
 use nina_core::presentation::scene::{CellMetrics, Rect};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::protocol::HlAttr;
@@ -21,16 +22,24 @@ const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GlyphKey {
     family: SmolStr,
+    fallbacks: [Option<SmolStr>; 2],
     bold: bool,
     italic: bool,
     size_bits: u32,
     text: SmolStr,
 }
 
+#[derive(Debug)]
+struct CachedGlyph {
+    line: ShapedLine,
+    missing: bool,
+}
+
 /// Bounded per-cell shaped-glyph cache eliminating redundant `shape_line` calls on steady frames.
 #[derive(Debug, Default)]
 pub struct GlyphCache {
-    entries: HashMap<GlyphKey, ShapedLine>,
+    entries: HashMap<GlyphKey, CachedGlyph>,
+    installed: Option<Vec<String>>,
 }
 
 impl GlyphCache {
@@ -38,10 +47,11 @@ impl GlyphCache {
     pub fn new() -> Self {
         Self {
             entries: HashMap::with_capacity(512),
+            installed: None,
         }
     }
 
-    /// Returns a cached [`ShapedLine`] for a single cell, shaping once on miss.
+    /// Returns a cached [`ShapedLine`] for plain text, shaping once on miss.
     pub fn get_or_shape(
         &mut self,
         window: &Window,
@@ -51,10 +61,74 @@ impl GlyphCache {
         font_size_px: f32,
         text: &SmolStr,
     ) -> &ShapedLine {
+        &self
+            .shape(
+                window.text_system(),
+                family,
+                [None, None],
+                GridFace { bold, italic },
+                font_size_px,
+                text,
+            )
+            .line
+    }
+
+    fn shape_cell(
+        &mut self,
+        system: &gpui::WindowTextSystem,
+        grid_font: GridFont<'_>,
+        attr: Option<&HlAttr>,
+        is_wide: bool,
+        text: &SmolStr,
+    ) -> &CachedGlyph {
+        let wide = grid_font.wide.filter(|_| is_wide);
+        let family = wide.map_or(grid_font.family, |font| font.family.as_str());
+        let size = wide
+            .and_then(|font| font.height_pt)
+            .map_or(grid_font.size_px, |pt| pt * 4.0 / 3.0);
+        let face = wide.map_or(grid_font.face, |font| GridFace {
+            bold: font.bold,
+            italic: font.italic,
+        });
+        // GPUI falls back to its own default when the requested family cannot load,
+        // bypassing that family's custom cascade. Skip uninstalled highlight families.
+        let highlight = attr.and_then(|attr| attr.font.as_deref()).and_then(|name| {
+            self.installed
+                .get_or_insert_with(|| system.all_font_names())
+                .iter()
+                .find(|installed| installed.eq_ignore_ascii_case(name))
+                .map(SmolStr::new)
+        });
+        let regular = wide.map(|_| grid_font.family);
+        let (family, fallbacks) = if let Some(highlight) = highlight.as_deref() {
+            (highlight, [Some(family), regular])
+        } else {
+            (family, [regular, None])
+        };
+        self.shape(
+            system,
+            family,
+            fallbacks,
+            face.highlighted(attr),
+            size,
+            text,
+        )
+    }
+
+    fn shape(
+        &mut self,
+        system: &gpui::WindowTextSystem,
+        family: &str,
+        fallbacks: [Option<&str>; 2],
+        face: GridFace,
+        font_size_px: f32,
+        text: &SmolStr,
+    ) -> &CachedGlyph {
         let key = GlyphKey {
             family: SmolStr::new(family),
-            bold,
-            italic,
+            fallbacks: fallbacks.map(|name| name.map(SmolStr::new)),
+            bold: face.bold,
+            italic: face.italic,
             size_bits: font_size_px.to_bits(),
             text: text.clone(),
         };
@@ -62,7 +136,18 @@ impl GlyphCache {
             self.entries.clear();
         }
         self.entries.entry(key).or_insert_with(|| {
-            let font = make_font(family, bold, italic);
+            let mut font = make_font(family, face.bold, face.italic);
+            if fallbacks[0].is_some() {
+                font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+                    fallbacks
+                        .into_iter()
+                        .flatten()
+                        .chain([DEFAULT_FONT_FAMILY, ICON_FAMILY])
+                        .filter(|fallback| !fallback.eq_ignore_ascii_case(family))
+                        .map(str::to_owned)
+                        .collect(),
+                ));
+            }
             let run = TextRun {
                 len: text.len(),
                 font,
@@ -71,12 +156,15 @@ impl GlyphCache {
                 underline: None,
                 strikethrough: None,
             };
-            window.text_system().shape_line(
+            let line = system.shape_line(
                 SharedString::from(text.as_str().to_string()),
                 px(font_size_px),
                 &[run],
                 None,
-            )
+            );
+            let mut glyphs = line.runs.iter().flat_map(|run| &run.glyphs).peekable();
+            let missing = glyphs.peek().is_none() || glyphs.any(|glyph| glyph.id.0 == 0);
+            CachedGlyph { line, missing }
         })
     }
 }
@@ -160,7 +248,10 @@ pub struct GridFont<'a> {
     /// Logical text size.
     pub size_px: f32,
     /// Base emphasis before highlight attributes.
-    pub face: nina_core::font::GridFace,
+    pub face: GridFace,
+    /// Installed wide candidate, used only for protocol cells with a continuation.
+    /// It affects glyph ink, never the primary cell metrics.
+    pub wide: Option<&'a GuifontCandidate>,
 }
 
 /// Measures primary monospace [`CellMetrics`] via GPUI's active `WindowTextSystem`.
@@ -215,22 +306,18 @@ pub struct PositionedCell {
 /// Shapes a single grid row through GPUI's `WindowTextSystem` and computes exact protocol-locked
 /// cell origins without painting.
 ///
-/// Used both by [`paint_grid_row`] and by automated cell-alignment verification tests.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pure cell layout helper taking explicit font, metrics, and highlight table"
-)]
+/// Uses the same shaping path as [`paint_grid_row`] for cell-alignment verification.
 pub fn layout_row_cells(
     window: &Window,
     row: &[GridCell],
     row_origin_x: f32,
     row_origin_y: f32,
     metrics: CellMetrics,
-    font_family: &str,
-    font_size_px: f32,
+    grid_font: GridFont<'_>,
     hl_attrs: &std::collections::BTreeMap<u64, HlAttr>,
 ) -> Vec<PositionedCell> {
     let mut out = Vec::new();
+    let mut cache = GlyphCache::new();
     for (idx, cell) in row.iter().enumerate() {
         if cell.text.is_empty() {
             // Empty right-half continuation of a double-width glyph: never paint or shift.
@@ -264,26 +351,9 @@ pub fn layout_row_cells(
         }
 
         let attr = hl_attrs.get(&cell.hl_id);
-        let family = attr.and_then(|a| a.font.as_deref()).unwrap_or(font_family);
-        let font = make_font(
-            family,
-            attr.is_some_and(|a| a.bold),
-            attr.is_some_and(|a| a.italic),
-        );
-        let run = TextRun {
-            len: cell.text.len(),
-            font,
-            color: gpui::white(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = window.text_system().shape_line(
-            SharedString::from(cell.text.as_str().to_string()),
-            px(font_size_px),
-            &[run],
-            None,
-        );
+        let shaped = &cache
+            .shape_cell(window.text_system(), grid_font, attr, is_wide, &cell.text)
+            .line;
         let glyph_count: usize = shaped.runs.iter().map(|r| r.glyphs.len()).sum();
         out.push(PositionedCell {
             col,
@@ -402,30 +472,32 @@ pub fn paint_grid_row(
             continue;
         }
 
-        let family = attr
-            .and_then(|a| a.font.as_deref())
-            .unwrap_or(grid_font.family);
-        let font_size_px = grid_font.size_px;
-        let face = grid_font.face.highlighted(attr);
         let color = paint.color(fg_rgb);
-        let shaped = glyph_cache.get_or_shape(
-            window,
-            family,
-            face.bold,
-            face.italic,
-            font_size_px,
-            &cell.text,
-        );
+        let glyph =
+            glyph_cache.shape_cell(window.text_system(), grid_font, attr, is_wide, &cell.text);
+        if glyph.missing {
+            // Font-independent marker inside the original one- or two-column span.
+            window.paint_quad(gpui::outline(
+                rect_to_bounds(Rect::new(
+                    cell_x + span_w * 0.25,
+                    row_origin_y + metrics.line_height * 0.2,
+                    span_w * 0.5,
+                    metrics.line_height * 0.6,
+                )),
+                color,
+                gpui::BorderStyle::Solid,
+            ));
+            continue;
+        }
+        let shaped = &glyph.line;
 
-        // A fallback icon can advance two columns even in a one-cell protocol span.
-        // Fit its ink, not the grid: the following glyph retains its Nvim origin.
+        // Fit fallback ink to its protocol span without changing cell geometry.
         let advance = f32::from(shaped.width);
-        let scale = if advance > span_w {
-            span_w / advance
-        } else {
-            1.0
-        };
-        let glyph_size = px(font_size_px * scale);
+        let height = f32::from(shaped.ascent + shaped.descent);
+        let scale = 1.0_f32
+            .min(span_w / advance)
+            .min(metrics.line_height / height);
+        let glyph_size = shaped.font_size * scale;
         let extra_x = if is_wide {
             ((span_w - advance * scale) * 0.5).max(0.0)
         } else {
@@ -459,7 +531,11 @@ pub fn paint_grid_row(
             }
         };
         // Raster ink can extend beyond even a monospace fallback's reported advance.
-        if !cell.text.is_ascii() || advance > span_w {
+        if is_wide
+            || !cell.text.is_ascii()
+            || attr.is_some_and(|a| a.font.is_some())
+            || advance > span_w
+        {
             // GPUI expands fractional masks outward. Snap both edges to the same
             // device pixel as the adjacent cell rather than leaking one column.
             let dpi = window.scale_factor();
@@ -792,6 +868,91 @@ mod tests {
         assert_ne!(glyphs[0].0, glyphs[1].0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn grid_font_shapes_regular_and_wide_cells_and_detects_missing_ink() {
+        use std::sync::Arc;
+        let platform =
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(platform)));
+        install_fonts(&system);
+        // Register a second loadable text family without depending on installed host fonts.
+        // GPUI's Linux backend requires a Latin 'm' in a primary face, unlike its fallback.
+        let wide_family = "Nina Wide Test";
+        let utf16 = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>()
+        };
+        let from = utf16(DEFAULT_FONT_FAMILY);
+        let to = utf16(wide_family);
+        let mut bytes = include_bytes!("../fonts/JetBrainsMono-Regular.ttf").to_vec();
+        let names = bytes
+            .windows(from.len())
+            .enumerate()
+            .filter_map(|(i, name)| (name == from).then_some(i))
+            .collect::<Vec<_>>();
+        for start in names {
+            bytes[start..start + to.len()].copy_from_slice(&to);
+        }
+        system.add_fonts(vec![bytes.into()]).unwrap();
+        let text = gpui::WindowTextSystem::new(system);
+        let wide = GuifontCandidate {
+            family: wide_family.into(),
+            height_pt: Some(12.0),
+            bold: false,
+            italic: false,
+        };
+        let font = GridFont {
+            family: DEFAULT_FONT_FAMILY,
+            size_px: 15.0,
+            face: GridFace::default(),
+            wide: Some(&wide),
+        };
+        let mut cache = GlyphCache::new();
+        let shared = SmolStr::new("A");
+        let family = |glyph: &CachedGlyph| {
+            assert!(!glyph.missing);
+            text.get_font_for_id(glyph.line.runs[0].font_id)
+                .unwrap()
+                .family
+        };
+        let regular = cache.shape_cell(&text, font, None, false, &shared);
+        assert_eq!(family(regular).as_str(), DEFAULT_FONT_FAMILY);
+        let wide_glyph = cache.shape_cell(&text, font, None, true, &shared);
+        assert_eq!(family(wide_glyph).as_str(), wide_family);
+        assert_eq!(wide_glyph.line.font_size, px(16.0));
+
+        let highlight = HlAttr {
+            font: Some(DEFAULT_FONT_FAMILY.into()),
+            ..HlAttr::default()
+        };
+        let highlighted = cache.shape_cell(&text, font, Some(&highlight), true, &shared);
+        assert_eq!(family(highlighted).as_str(), DEFAULT_FONT_FAMILY);
+        let unavailable = HlAttr {
+            font: Some("Uninstalled Nina Test Family".into()),
+            ..HlAttr::default()
+        };
+        let fallback = cache.shape_cell(&text, font, Some(&unavailable), true, &shared);
+        assert_eq!(family(fallback).as_str(), wide_family);
+
+        for (sample, is_wide) in [("\u{f09d1}", true), ("\u{f09d1}", false)] {
+            assert!(
+                !cache
+                    .shape_cell(&text, font, None, is_wide, &sample.into())
+                    .missing
+            );
+        }
+        // A noncharacter has no glyph in this fixture: both spans must choose the marker.
+        for is_wide in [false, true] {
+            assert!(
+                cache
+                    .shape_cell(&text, font, None, is_wide, &"\u{10ffff}".into())
+                    .missing
+            );
+        }
+    }
+
     #[gpui::test]
     fn gpui_wide_glyph_does_not_shift_following_cell_or_hit_target(cx: &mut TestAppContext) {
         let mut core = SessionCore::new(
@@ -889,15 +1050,19 @@ mod tests {
         let frame = core.presented_frame().clone();
         let (_view, cx) = cx.add_window_view(|_window, _cx| gpui::Empty);
         cx.update(|window, _app| {
-            let metrics = measure_cell_metrics(
-                window,
-                GridFont {
-                    family: DEFAULT_FONT_FAMILY,
-                    size_px: DEFAULT_FONT_SIZE_PX,
-                    face: nina_core::font::GridFace::default(),
-                },
-                0.0,
-            );
+            let wide = GuifontCandidate {
+                family: ICON_FAMILY.into(),
+                height_pt: Some(24.0),
+                bold: false,
+                italic: false,
+            };
+            let font = GridFont {
+                family: DEFAULT_FONT_FAMILY,
+                size_px: DEFAULT_FONT_SIZE_PX,
+                face: GridFace::default(),
+                wide: Some(&wide),
+            };
+            let metrics = measure_cell_metrics(window, font, 0.0);
             assert!(metrics.cell_width > 0.0);
             assert!(metrics.line_height > 0.0);
 
@@ -916,8 +1081,7 @@ mod tests {
                 split4.rect.x,
                 split4.rect.y,
                 metrics,
-                DEFAULT_FONT_FAMILY,
-                DEFAULT_FONT_SIZE_PX,
+                font,
                 &BTreeMap::new(),
             );
 

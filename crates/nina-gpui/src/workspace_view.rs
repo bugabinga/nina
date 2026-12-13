@@ -62,6 +62,8 @@ pub struct NinaWorkspaceView {
     last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
     resolved_font: EffectiveFont,
+    wide_font_option: SharedString,
+    wide_font: Option<Rc<GuifontCandidate>>,
 }
 
 /// Where the selected object sat under built-in values, when an override has moved it.
@@ -250,6 +252,8 @@ impl NinaWorkspaceView {
             last_tile: None,
             font_candidates: Vec::new(),
             resolved_font: EffectiveFont::default_with_scale(1.0),
+            wide_font_option: SharedString::default(),
+            wide_font: None,
         };
         view.arm_recheck_wakeup(cx);
         view
@@ -1049,16 +1053,40 @@ impl NinaWorkspaceView {
         }
     }
 
-    /// Applies Neovim's `'guifont'` / `'linespace'` (from `option_set`) to the live cell font.
-    ///
-    /// A change updates the font, size, and linespace exactly once and marks the frame as a
-    /// font-driven resize so layout changes without animation. The glyph cache is keyed on
-    /// `(family, bold, italic, size)`, so no explicit invalidation is needed.
+    fn grid_font(&self) -> GridFont<'_> {
+        GridFont {
+            family: &self.font_family,
+            size_px: self.font_size_px,
+            face: self.grid_face,
+            wide: self.wide_font.as_deref(),
+        }
+    }
+
+    /// Applies reported font options. Only `'guifont'` and `'linespace'` change grid metrics;
+    /// a reported `'guifontwide'` changes the ink in existing two-cell spans.
     ///
     /// GPUI `Pixels` are logical pixels and apply the display scale themselves, so the font is
     /// resolved at scale `1000`; pre-scaling here would double it on `HiDPI` displays and change
     /// the logical size whenever the window moves between displays.
     fn apply_nvim_font(&mut self, frame: &PresentedFrame, window: &Window) {
+        let wide = frame
+            .options
+            .get("guifontwide")
+            .and_then(OptionValue::as_str)
+            .unwrap_or_default();
+        if wide != self.wide_font_option.as_ref() {
+            self.wide_font_option = SharedString::from(wide.to_owned());
+            let candidates = nina_core::font::parse_guifont(wide);
+            let installed = window.text_system().all_font_names();
+            self.wide_font = candidates.into_iter().find_map(|mut candidate| {
+                candidate.family.clone_from(
+                    installed
+                        .iter()
+                        .find(|name| name.eq_ignore_ascii_case(&candidate.family))?,
+                );
+                Some(Rc::new(candidate))
+            });
+        }
         let guifont = frame
             .options
             .get("guifont")
@@ -1138,15 +1166,7 @@ impl Render for NinaWorkspaceView {
         self.session.set_reduce_motion(cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
         self.apply_nvim_font(&frame, window);
-        let metrics = measure_cell_metrics(
-            window,
-            GridFont {
-                family: &self.font_family,
-                size_px: self.font_size_px,
-                face: self.grid_face,
-            },
-            self.linespace_px,
-        );
+        let metrics = measure_cell_metrics(window, self.grid_font(), self.linespace_px);
         let bounds = window.viewport_size();
         let viewport_bounds = Bounds {
             origin: point(px(0.0), px(0.0)),
@@ -1197,6 +1217,7 @@ impl Render for NinaWorkspaceView {
             .filter(|_| window.is_a11y_active())
             .map(|scene| nina_core::accessibility::tree(&frame, scene, banner.as_deref()));
         let font_family = self.font_family.clone();
+        let wide_font = self.wide_font.clone();
         let font_size_px = self.font_size_px;
         let glyph_cache = Rc::clone(&self.glyph_cache);
         let scene_ref = Rc::clone(&self.scene);
@@ -1359,8 +1380,12 @@ impl Render for NinaWorkspaceView {
                                 scene,
                                 &frame,
                                 banner.as_deref(),
-                                &font_family,
-                                font_size_px,
+                                GridFont {
+                                    family: &font_family,
+                                    size_px: font_size_px,
+                                    face: scene.grid_face,
+                                    wide: wide_font.as_deref(),
+                                },
                                 overlay,
                             );
                             if let (Some(inspector), Some(baseline)) =
@@ -1396,8 +1421,7 @@ fn paint_scene(
     scene: &PresentationScene,
     frame: &PresentedFrame,
     refusal_banner: Option<&str>,
-    font_family: &str,
-    font_size_px: f32,
+    grid_font: GridFont<'_>,
     overlay: Option<Rect>,
 ) {
     #[cfg(feature = "profiling-tracy")]
@@ -1405,11 +1429,8 @@ fn paint_scene(
     // Neovim owns the font: every chrome size below is the editor font scaled per role.
     let type_scale = &scene.type_scale;
 
-    let grid_font = GridFont {
-        family: font_family,
-        size_px: font_size_px,
-        face: scene.grid_face,
-    };
+    let font_family = grid_font.family;
+    let font_size_px = grid_font.size_px;
     let preedit = frame
         .ime
         .preedit
@@ -2658,6 +2679,68 @@ impl WheelAccumulator {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reported_wide_font_selects_the_first_available_candidate_and_clears_without_resize() {
+        use nina::session::SpawnEnv;
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(
+                gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+            ),
+        );
+        cx.update(|app| crate::cell_painter::install_fonts(app.text_system()));
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                nvim: Some("/".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        let session = LiveSession::start(config, SpawnEnv::default(), None);
+        let mut frame = session.presented_frame().clone();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| {
+                let metrics = |view: &NinaWorkspaceView| {
+                    let m = measure_cell_metrics(window, view.grid_font(), view.linespace_px);
+                    (m.cell_width, m.line_height)
+                };
+                let before = metrics(view);
+                assert!(view.grid_font().wide.is_none());
+                for (option, height) in [
+                    (
+                        "Uninstalled Nina Test Family:h40,jetbrains_mono:h30:i",
+                        Some(30.0),
+                    ),
+                    ("", None),
+                ] {
+                    Arc::make_mut(&mut frame.options)
+                        .insert("guifontwide".into(), OptionValue::String(option.into()));
+                    view.apply_nvim_font(&frame, window);
+                    assert_eq!(
+                        view.grid_font().wide.and_then(|font| font.height_pt),
+                        height
+                    );
+                    if let Some(font) = view.grid_font().wide {
+                        assert_eq!(font.family, DEFAULT_FONT_FAMILY);
+                        assert!(font.italic);
+                    } else {
+                        assert!(height.is_none());
+                    }
+                    assert_eq!(metrics(view), before);
+                }
+                assert!(view.grid_font().wide.is_none());
+            })
+        });
+    }
 
     #[test]
     fn wheel_accumulator_keeps_fractions_and_respects_direction() {
