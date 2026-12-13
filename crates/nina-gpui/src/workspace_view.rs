@@ -26,8 +26,9 @@ use nina_core::protocol::{CursorShape, OptionValue};
 use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
 use crate::cell_painter::{
-    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, make_font, measure_cell_metrics,
-    measure_text_width, paint_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
+    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridPaint, make_font,
+    measure_cell_metrics, measure_text_width, paint_grid, paint_text_line, rect_to_bounds,
+    rgb_to_hsla,
 };
 
 mod external;
@@ -1405,19 +1406,23 @@ fn paint_scene(
             font_size_px,
             scene.default_fg,
             scene.default_bg,
-            1.0,
+            GridPaint::Opacity(1.0),
             &frame.hl_attrs,
         );
     }
 
     // 3. Tiled editor windows.
     for win in &scene.windows {
-        window.paint_quad(fill(
-            rect_to_bounds(win.rect),
-            rgb_to_hsla(scene.default_bg, 1.0),
-        ));
+        let (style, canvas) = if win.dimmed {
+            (
+                GridPaint::Inactive(scene.default_bg),
+                scene.default_bg.inactive(scene.default_bg),
+            )
+        } else {
+            (GridPaint::Opacity(1.0), scene.default_bg)
+        };
+        window.paint_quad(fill(rect_to_bounds(win.rect), rgb_to_hsla(canvas, 1.0)));
         if let Some(grid) = frame.grids.get(&win.grid) {
-            let alpha = if win.dimmed { 0.72 } else { 1.0 };
             let shift = win.scroll_frac_px;
             if shift != 0.0
                 && let Some((old, rows)) = frame
@@ -1455,7 +1460,7 @@ fn paint_scene(
                             font_size_px,
                             scene.default_fg,
                             scene.default_bg,
-                            alpha,
+                            style,
                             &frame.hl_attrs,
                         );
                     },
@@ -1473,7 +1478,7 @@ fn paint_scene(
                 font_size_px,
                 scene.default_fg,
                 scene.default_bg,
-                alpha,
+                style,
                 &frame.hl_attrs,
             );
             crate::feedback::tile(window, scene, frame, win);
@@ -1514,7 +1519,7 @@ fn paint_scene(
                 font_size_px,
                 ink,
                 bg,
-                alpha,
+                GridPaint::Opacity(alpha),
                 &old.attrs,
             );
         }
@@ -1583,7 +1588,7 @@ fn paint_scene(
                 font_size_px,
                 scene.default_fg,
                 fl.background,
-                panel_alpha,
+                GridPaint::Opacity(panel_alpha),
                 &frame.hl_attrs,
             );
         }

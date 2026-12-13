@@ -160,6 +160,12 @@ impl Node {
                         std::mem::swap(&mut attributes.foreground, &mut attributes.background);
                         attributes.reverse = false;
                     }
+                    if clip.dimmed {
+                        let dim = |rgb| Rgb(rgb).inactive(scene.default_bg).0;
+                        attributes.foreground = attributes.foreground.map(dim);
+                        attributes.background = attributes.background.map(dim);
+                        attributes.special = attributes.special.map(dim);
+                    }
                     self.styles.push(Style {
                         attributes,
                         bytes: start..self.value.len(),
@@ -185,6 +191,7 @@ impl Node {
 
 #[derive(Clone, Copy)]
 struct GridClip {
+    dimmed: bool,
     rect: Rect,
     row: u32,
     start: u32,
@@ -253,6 +260,7 @@ pub fn external_window(
         grid,
         win,
         GridClip {
+            dimmed: false,
             rect,
             start: 0,
             row: 0,
@@ -413,6 +421,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             w.grid,
             w.win,
             GridClip {
+                dimmed: w.dimmed,
                 rect: w.rect,
                 start: 0,
                 row: 0,
@@ -436,6 +445,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             f.grid,
             f.win,
             GridClip {
+                dimmed: false,
                 rect: f.content_rect(scene.command_area.cmdheight, scene.metrics),
                 start: f.scroll_col_start,
                 row: f.scroll_row_start,

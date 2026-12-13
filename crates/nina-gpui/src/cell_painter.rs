@@ -257,6 +257,24 @@ pub fn layout_row_cells(
     out
 }
 
+/// Distinguishes translucent surfaces from opaque, muted editor splits.
+#[derive(Clone, Copy)]
+pub enum GridPaint {
+    /// Preserve highlight colors at this opacity (0 to 1).
+    Opacity(f32),
+    /// Desaturate against the workspace canvas without showing underlying grids.
+    Inactive(Rgb),
+}
+
+impl GridPaint {
+    fn color(self, rgb: Rgb) -> Hsla {
+        match self {
+            Self::Opacity(alpha) => rgb_to_hsla(rgb, alpha),
+            Self::Inactive(canvas) => rgb_to_hsla(rgb.inactive(canvas), 1.0),
+        }
+    }
+}
+
 /// Paints a single Neovim grid row directly via GPUI `paint_quad` + `paint_glyph`/`paint_emoji`,
 /// locking every cell origin strictly to `row_origin_x + col * metrics.cell_width`.
 #[expect(
@@ -276,7 +294,7 @@ pub fn paint_grid_row(
     font_size_px: f32,
     default_ink: Rgb,
     default_canvas: Rgb,
-    alpha: f32,
+    paint: GridPaint,
     hl_attrs: &std::collections::BTreeMap<u64, HlAttr>,
 ) {
     let start_idx = col_start as usize;
@@ -313,7 +331,7 @@ pub fn paint_grid_row(
                     origin: point(px(cell_x), px(row_origin_y)),
                     size: size(px(span_w + 0.5), px(metrics.line_height)),
                 },
-                rgb_to_hsla(bg_rgb, alpha),
+                paint.color(bg_rgb),
             ));
         }
         paint_cell_decorations(
@@ -324,7 +342,7 @@ pub fn paint_grid_row(
             span_w,
             fg_rgb,
             metrics,
-            alpha,
+            paint,
         );
 
         if cell.text == " " {
@@ -334,7 +352,7 @@ pub fn paint_grid_row(
         let family = attr.and_then(|a| a.font.as_deref()).unwrap_or(font_family);
         let bold = attr.is_some_and(|a| a.bold);
         let italic = attr.is_some_and(|a| a.italic);
-        let color = rgb_to_hsla(fg_rgb, alpha);
+        let color = paint.color(fg_rgb);
         let shaped =
             glyph_cache.get_or_shape(window, family, bold, italic, font_size_px, &cell.text);
 
@@ -457,7 +475,7 @@ pub fn paint_grid(
     font_size_px: f32,
     default_ink: Rgb,
     default_canvas: Rgb,
-    alpha: f32,
+    style: GridPaint,
     hl_attrs: &std::collections::BTreeMap<u64, HlAttr>,
 ) {
     let max_cols = if metrics.cell_width > 0.0 {
@@ -504,7 +522,7 @@ pub fn paint_grid(
                     font_size_px,
                     default_ink,
                     default_canvas,
-                    alpha,
+                    style,
                     hl_attrs,
                 );
             };
@@ -545,7 +563,7 @@ fn paint_cell_decorations(
     span_w: f32,
     ink: Rgb,
     metrics: CellMetrics,
-    alpha: f32,
+    paint: GridPaint,
 ) {
     let Some(attr) = attr else {
         return;
@@ -553,7 +571,7 @@ fn paint_cell_decorations(
     if !(attr.underline || attr.undercurl || attr.strikethrough) {
         return;
     }
-    let color = rgb_to_hsla(attr.special.map_or(ink, Rgb), alpha);
+    let color = paint.color(attr.special.map_or(ink, Rgb));
     let thickness = decoration_thickness(metrics);
     if attr.underline {
         window.paint_quad(fill(

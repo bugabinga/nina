@@ -391,7 +391,7 @@ impl Render for External {
                             font_size,
                             fg,
                             bg,
-                            1.0,
+                            super::GridPaint::Opacity(1.0),
                             &frame.hl_attrs,
                         );
                         if elevation && let Some(layout) = &menu {

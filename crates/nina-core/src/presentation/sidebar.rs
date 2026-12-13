@@ -52,6 +52,18 @@ const DEFAULT_BG: u32 = 0x0016_181d;
 pub struct Rgb(pub u32);
 
 impl Rgb {
+    /// Resolve an inactive split color against the workspace canvas.
+    /// Half the original color remains; the rest mixes luma and canvas (65:35).
+    #[must_use]
+    pub fn inactive(self, canvas: Self) -> Self {
+        let gray = (299 * u32::from(self.r())
+            + 587 * u32::from(self.g())
+            + 114 * u32::from(self.b())
+            + 500)
+            / 1000;
+        self.mix(Self(gray * 0x01_01_01).mix(canvas, 0.65), 0.5)
+    }
+
     /// Extracts red channel (`0..=255`).
     pub const fn r(self) -> u8 {
         ((self.0 >> 16) & 0xff) as u8
@@ -958,6 +970,14 @@ mod tests {
         );
         assert!(uni.basename.contains('…'), "got {}", uni.basename);
         assert!(uni.basename.chars().count() <= 10, "got {}", uni.basename);
+    }
+
+    #[test]
+    fn inactive_split_desaturates_highlights_and_preserves_a_neutral_canvas() {
+        let canvas = Rgb(0x10_10_10);
+        assert_eq!(Rgb(0xff_00_00).inactive(canvas), Rgb(0x9b_1c_1c));
+        assert_eq!(Rgb(0xff_ff_ff).inactive(canvas), Rgb(0xd5_d5_d5));
+        assert_eq!(canvas.inactive(canvas), canvas);
     }
 
     #[test]
