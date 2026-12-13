@@ -637,19 +637,46 @@ pub fn scenes_for(run: &ReplayRun) -> Vec<crate::presentation::scene::Presentati
     scenes
 }
 
-/// Lays one frame out with the fixed 1200 × 700 logical pixels, default metrics and default
-/// font size that [`scenes_for`] uses.
+/// Lays the frame published at `flush` (1-based) out again with `tuning`, carrying the
+/// presentation memory that produced the recorded scene.
 ///
-/// This is a fresh layout of a single frame: it does not carry the cross-frame state
-/// `scenes_for` keeps, so it suits a frame that differs from a published one only by tuning.
+/// Replay keeps presentation memory across frames: float roles pinned by handle history, the
+/// widest popupmenu, scroll offsets. A fresh layout could differ from what the session showed
+/// for reasons other than `tuning`; this differs only by it. `frames` is
+/// [`ReplayRun::published_frames`] in order; a `flush` beyond it lays out the last frame, and
+/// `None` means nothing was published.
 #[must_use]
-pub fn scene_for_frame(frame: &PresentedFrame) -> crate::presentation::scene::PresentationScene {
+pub fn scene_with_tuning(
+    frames: &[PresentedFrame],
+    flush: usize,
+    tuning: crate::presentation::scene::Tuning,
+) -> Option<crate::presentation::scene::PresentationScene> {
     use crate::presentation::scene::{
         CellMetrics, PresentationMemory, PresentationScene, SceneParams,
     };
     let params = SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
         .with_font_size(crate::font::DEFAULT_FONT_SIZE_PX);
-    PresentationScene::build(frame, &mut PresentationMemory::new(), params)
+    let mut memory = PresentationMemory::new();
+    let (last, earlier) = frames
+        .get(..flush.max(1).min(frames.len()))
+        .and_then(|frames| frames.split_last())?;
+    let Some((first, rest)) = earlier.split_first() else {
+        // Only one published frame: nothing to carry.
+        return Some(PresentationScene::build(
+            last,
+            &mut memory,
+            params.with_tuning(tuning),
+        ));
+    };
+    let mut scratch = PresentationScene::build(first, &mut memory, params);
+    for frame in rest {
+        PresentationScene::build_into(frame, &mut memory, params, &mut scratch);
+    }
+    Some(PresentationScene::build(
+        last,
+        &mut memory,
+        params.with_tuning(tuning),
+    ))
 }
 
 /// Rebuilds the semantic tree at a one-based flush with fixed 1200 × 700 logical pixels
@@ -1136,18 +1163,111 @@ mod tests {
         );
 
         // The lab shows the retained state by laying the newest published frame out again.
-        let mut effective = run.published_frames[0].clone();
-        effective.tuning = tuning;
-        let scene = scene_for_frame(&effective);
+        let scene = scene_with_tuning(&run.published_frames, 1, tuning).expect("published");
         assert_eq!(
-            scene_for_frame(&run.published_frames[0]),
+            scene_with_tuning(
+                &run.published_frames,
+                1,
+                crate::presentation::scene::Tuning::default()
+            )
+            .expect("published"),
             scenes_for(&run)[0],
-            "a fresh layout of a published frame matches the incremental one"
+            "with the published tuning the re-layout is the recorded scene"
         );
         assert_ne!(
             scene,
             scenes_for(&run)[0],
             "the retained override changes the layout"
+        );
+    }
+
+    /// Re-laying a later frame with its own tuning reproduces the recorded scene, floats and
+    /// completion menu included. A fresh layout per frame would not: float roles are pinned by
+    /// handle history that only exists in the memory carried from earlier frames.
+    #[test]
+    fn relaying_a_later_frame_carries_its_presentation_memory() {
+        use crate::config::LaunchMode;
+        use crate::presentation::scene::Tuning;
+        use crate::protocol::{PopupmenuItem, RedrawEvent};
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "memory-test",
+            "unit",
+        );
+        recorder.record(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: crate::protocol::Ui2ProbeStatus::Active,
+            },
+        });
+        for events in [
+            vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 80,
+                    height: 24,
+                },
+                RedrawEvent::Flush,
+            ],
+            vec![
+                RedrawEvent::WinFloatPos {
+                    grid: 3,
+                    win: 1001,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 2.0,
+                    anchor_col: 4.0,
+                    focusable: true,
+                    zindex: 50,
+                    compindex: None,
+                    screen_row: None,
+                    screen_col: None,
+                },
+                RedrawEvent::PopupmenuShow {
+                    items: vec![PopupmenuItem {
+                        word: "read".into(),
+                        kind: "f".into(),
+                        menu: String::new(),
+                        info: String::new(),
+                    }],
+                    selected: 0,
+                    row: 3,
+                    col: 5,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+            vec![RedrawEvent::Flush],
+        ] {
+            recorder.record(CoreInput::RedrawBatch { events });
+        }
+        let run = replay_capture(&recorder.finish());
+        let scenes = scenes_for(&run);
+        assert_eq!(run.published_frames.len(), 3);
+        for (index, (frame, scene)) in run.published_frames.iter().zip(&scenes).enumerate() {
+            assert_eq!(
+                scene_with_tuning(&run.published_frames, index + 1, frame.tuning)
+                    .expect("published"),
+                *scene,
+                "flush {} must reproduce the recorded scene",
+                index + 1
+            );
+        }
+        assert_ne!(
+            scene_with_tuning(
+                &run.published_frames,
+                3,
+                Tuning::default().with_sidebar_scale(1.5)
+            )
+            .expect("published"),
+            scenes[2],
+            "the override is what changes the layout"
         );
     }
 

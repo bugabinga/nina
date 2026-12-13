@@ -764,45 +764,42 @@ impl Inspector {
         let observation = step.checked_sub(1).map(|index| &replay.steps[index]);
         let frame_index = observation.map_or(0, |s| s.flush_index);
         self.unpublished_tuning = observation.and_then(|s| s.retained_tuning);
-        if frame_index == 0 {
+        let published = frame_index
+            .checked_sub(1)
+            .and_then(|index| replay.frames.get(index));
+        let Some(published) = published else {
             self.sample = None;
             self.objects = None;
             self.baseline_objects = None;
-        } else {
-            let published = &replay.frames[frame_index - 1];
-            // Tuning takes effect on the retained frame at once. A capture that ends before the
-            // next flush would otherwise never show the experiment it recorded.
-            let (frame, scene) = match self.unpublished_tuning {
-                Some(tuning) => {
-                    let mut frame = published.clone();
-                    frame.tuning = tuning;
-                    let scene = nina_core::replay::scene_for_frame(&frame);
-                    (frame, scene)
-                }
-                None => (published.clone(), replay.scenes[frame_index - 1].clone()),
-            };
-            self.sample = Some(Sample::painted(
-                &frame,
-                &scene,
-                DEFAULT_FONT_FAMILY,
-                DEFAULT_FONT_SIZE_PX,
-            ));
-            self.objects = Some(Inspection::build(&frame, &scene));
-            // Baseline is the same frame laid out with built-in values, not the recorded overrides.
-            let mut baseline_memory = nina_core::presentation::scene::PresentationMemory::new();
-            let baseline = PresentationScene::build(
-                &frame,
-                &mut baseline_memory,
-                nina_core::presentation::scene::SceneParams::baseline(
-                    scene.viewport.width,
-                    scene.viewport.height,
-                    scene.metrics,
-                )
-                .with_font_size(DEFAULT_FONT_SIZE_PX)
-                .with_tuning(Tuning::default()),
-            );
-            self.baseline_objects = Some(Inspection::build(&frame, &baseline));
-        }
+            cx.notify();
+            return;
+        };
+        // Tuning takes effect on the retained frame at once. A capture that ends before the
+        // next flush would otherwise never show the experiment it recorded.
+        let relaid = self.unpublished_tuning.and_then(|tuning| {
+            nina_core::replay::scene_with_tuning(&replay.frames, frame_index, tuning)
+                .map(|scene| (tuning, scene))
+        });
+        let (frame, scene) = match relaid {
+            Some((tuning, scene)) => {
+                let mut frame = published.clone();
+                frame.tuning = tuning;
+                (frame, scene)
+            }
+            None => (published.clone(), replay.scenes[frame_index - 1].clone()),
+        };
+        self.sample = Some(Sample::painted(
+            &frame,
+            &scene,
+            DEFAULT_FONT_FAMILY,
+            DEFAULT_FONT_SIZE_PX,
+        ));
+        self.objects = Some(Inspection::build(&frame, &scene));
+        // Baseline is the same frame laid out with built-in values, not the recorded overrides,
+        // and with the memory that produced `scene` so that tuning is the only difference.
+        self.baseline_objects =
+            nina_core::replay::scene_with_tuning(&replay.frames, frame_index, Tuning::default())
+                .map(|baseline| Inspection::build(&frame, &baseline));
         cx.notify();
     }
 
@@ -1043,15 +1040,15 @@ fn objects_panel(
                     format!("Baseline    {}", rect_text(before)),
                 ))
                 .child(label(
+                    "detail-source",
+                    format!("Geometry · {}", provenance_text(object.rect_source)),
+                ))
                 .child(label(
                     "detail-cells",
                     match object.cells_source {
                         Some(source) => format!("Cells · {}", provenance_text(source)),
                         None => "Cells · none reported".to_string(),
                     },
-                ))
-                    "detail-source",
-                    format!("Geometry · {}", provenance_text(object.rect_source)),
                 ))
                 .child(label(
                     "detail-grid",

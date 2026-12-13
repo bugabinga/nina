@@ -806,6 +806,32 @@ impl NinaWorkspaceView {
         }
     }
 
+    /// The live viewport laid out again with built-in values, in the live presentation memory.
+    ///
+    /// Built-in values, not the frame's recorded overrides: `None` would resolve to those. The
+    /// memory is shared with the tuned scene so that tuning is the only difference between
+    /// them; a fresh one could classify a float or size the completion menu differently and
+    /// draw an overlay for a change the override never made.
+    fn baseline_scene(
+        &mut self,
+        frame: &PresentedFrame,
+        width_px: f32,
+        height_px: f32,
+        metrics: CellMetrics,
+    ) -> PresentationScene {
+        let params = self
+            .scene_params(frame, width_px, height_px, metrics)
+            .with_tuning(Tuning::default());
+        let painted = self.scene.borrow().clone();
+        match painted {
+            Some(mut scene) => {
+                PresentationScene::build_into(frame, &mut self.memory, params, &mut scene);
+                scene
+            }
+            None => PresentationScene::build(frame, &mut self.memory, params),
+        }
+    }
+
     fn rebuild_scene_in_place(
         &mut self,
         frame: &PresentedFrame,
@@ -965,18 +991,12 @@ impl Render for NinaWorkspaceView {
         let inspector = self.inspector.clone();
         let selected = self.selected;
         // Baseline geometry of the selected object, for the development overlay only.
-        // Built-in values, not the frame's recorded overrides: `None` would resolve to those.
         let baseline_scene = inspector.is_some().then(|| {
-            PresentationScene::build(
+            self.baseline_scene(
                 &frame,
-                &mut PresentationMemory::new(),
-                self.scene_params(
-                    &frame,
-                    f32::from(bounds.width),
-                    f32::from(bounds.height),
-                    metrics,
-                )
-                .with_tuning(Tuning::default()),
+                f32::from(bounds.width),
+                f32::from(bounds.height),
+                metrics,
             )
         });
         let overlay = match (self.scene.borrow().as_ref(), baseline_scene.as_ref()) {
@@ -2290,12 +2310,16 @@ mod tests {
             let params = cx.update(|_, cx| params(view.read(cx), &overridden));
             PresentationScene::build(&overridden, &mut memory, params)
         };
-        let baseline = {
-            let params = cx
-                .update(|_, cx| params(view.read(cx), &overridden))
-                .with_tuning(Tuning::default());
-            PresentationScene::build(&overridden, &mut memory, params)
-        };
+        let baseline = cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.baseline_scene(
+                    &overridden,
+                    scene.viewport.width,
+                    scene.viewport.height,
+                    scene.metrics,
+                )
+            })
+        });
         assert_eq!(
             baseline_overlay(&overridden, &tuned, &baseline, selected),
             nina_core::inspection::Inspection::build(&overridden, &baseline)
