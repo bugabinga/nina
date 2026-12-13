@@ -1,10 +1,16 @@
 {
 	"schemaVersion": 0,
 	"items": {
+		"NINA-SPEC-LJZHA2XM": {
+			"state": "todo",
+			"source": "agent",
+			"updatedAt": "2026-12-13T02:43:11.146Z",
+			"note": "AT-SPI verifies objects+provenance, pick before Nvim, requested vs displayed, overlay, reset one/all, replay received vs published. Left: no effect animates, no motion constant"
+		},
 		"NINA-SPEC-XA8JNXMP": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-13T02:01:18.706Z",
+			"source": "agent",
 			"note": "Native AT-SPI (mise qa:ui) verifies tab/buffer activation, cursor, visible text, style ranges across a wide glyph, high contrast, and Frame lab live+replay; 56 tests green"
 		}
 	}
