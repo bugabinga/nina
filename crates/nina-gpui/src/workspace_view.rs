@@ -572,6 +572,17 @@ impl NinaWorkspaceView {
         let y = f32::from(event.position.y);
         let frame = self.session.presented_frame_arc();
         if self.pick_armed {
+            let painted = self
+                .scene
+                .borrow()
+                .as_ref()
+                .is_some_and(|scene| scene.flush_index == frame.flush_index);
+            if !painted {
+                // A flush landed after the last paint. Picking now would name objects of a
+                // frame that is no longer on screen, so the click is spent and pick stays armed.
+                tracing::debug!("pick click before the painted scene caught up; ignored");
+                return;
+            }
             // Development pick: identify the frontmost object and stop here. Nvim must not see it.
             let picked = self.scene.borrow().as_ref().and_then(|scene| {
                 nina_core::inspection::Inspection::build(&frame, scene)
