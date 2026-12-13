@@ -131,6 +131,14 @@ def run(s, high_contrast=False):
     s.act("activate", role="tab", name="beta.txt", path=target)
     selected("tab", "beta.txt", target)
 
+    s.step("focusing another buffer leaves the active buffer selected")
+    s.act(
+        "focus",
+        role="item",
+        name="workspace/日本語/a-very-long-buffer-name-with-a-distinct-suffix.lua",
+    )
+    selected("item", "beta.txt")
+
 
 def high_contrast(s):
     """Entry point for `NINA_HIGH_CONTRAST=1`."""

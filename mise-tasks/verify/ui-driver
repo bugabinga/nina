@@ -309,6 +309,7 @@ def main():
   vim.api.nvim_buf_set_extmark(0, ns, 0, 1, {end_col=4,hl_group='FixtureWide'})
   vim.api.nvim_buf_set_extmark(0, ns, 0, 4, {end_col=5,hl_group='FixtureEnd'})
   vim.cmd('tabnew beta.txt')
+  vim.cmd('badd workspace/日本語/a-very-long-buffer-name-with-a-distinct-suffix.lua')
 end})
 """)
         if inspector:

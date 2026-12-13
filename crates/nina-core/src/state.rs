@@ -854,6 +854,11 @@ pub enum UserAction {
     /// While active, `SidebarMove`/`SidebarActivate` navigate the tab and buffer list and
     /// keystrokes are not forwarded to Nvim. This is Nina-owned chrome, not an editor mapping.
     SidebarFocusToggle,
+    /// Focus a listed sidebar item by handle without activating it.
+    SidebarFocusItem {
+        /// Handle requested by the native accessibility client.
+        target: SidebarTarget,
+    },
     /// Keyboard: move the sidebar focus by `delta` items (negative = up).
     SidebarMove {
         /// Signed item delta.
@@ -2396,6 +2401,13 @@ impl SessionCore {
                 self.pending.sidebar_focus.focused = next;
                 Arc::make_mut(&mut self.presented).sidebar_focus =
                     self.pending.sidebar_focus.clone();
+            }
+            UserAction::SidebarFocusItem { target } => {
+                if self.lifecycle.accepts_input() && self.sidebar_items().contains(&target) {
+                    self.pending.sidebar_focus.focused = Some(target);
+                    Arc::make_mut(&mut self.presented).sidebar_focus =
+                        self.pending.sidebar_focus.clone();
+                }
             }
             UserAction::SidebarMove { delta } => {
                 if !self.lifecycle.accepts_input() || delta == 0 {

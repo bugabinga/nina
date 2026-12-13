@@ -1081,6 +1081,33 @@ impl Render for NinaWorkspaceView {
         let input_focus = self.focus_handle.clone();
         let input_view = cx.entity().downgrade();
 
+        // A focused path can exceed both the character budget and the actual
+        // shaped width (notably for wide glyphs). Give it the viewport to wrap.
+        let focused_name = frame.sidebar_focus.focused.as_ref().and_then(|target| {
+            let guard = self.scene.borrow();
+            let sb = &guard.as_ref()?.sidebar;
+            let ring = sb.focus_ring(target)?;
+            let (label, _) = sb.focused_item(target)?;
+            if !label.truncated && label.segments.is_empty() && label.basename.is_ascii() {
+                return None;
+            }
+            let panel = div()
+                .absolute()
+                .left(px(8.0))
+                .max_w((bounds.width - px(16.0)).max(px(1.0)))
+                .bg(rgb_to_hsla(sb.theme.fill_bg, 1.0))
+                .text_color(rgb_to_hsla(sb.theme.fill_fg, 1.0))
+                .text_size(px(self.font_size_px))
+                .px_2()
+                .py_1()
+                .shadow_md()
+                .child(label.full_name.clone());
+            Some(if ring.y > sb.viewport_height_px * 0.5 {
+                panel.top(px(8.0))
+            } else {
+                panel.bottom(px(8.0))
+            })
+        });
         let mut workspace = div().id("workspace").role(gpui::Role::Application);
         if let Some(tree) = tree {
             let speech = self
@@ -1106,29 +1133,33 @@ impl Render for NinaWorkspaceView {
                     builder.parent_node().set_live_atomic();
                 });
             let view = cx.entity().downgrade();
-            let activate = move |target: SidebarTarget, cx: &mut App| {
-                let _ = view.update(cx, |view, cx| {
-                    let frame = view.session.presented_frame();
-                    if !frame.editable {
-                        return;
-                    }
-                    let action = match target {
-                        SidebarTarget::Tab(tab)
-                            if frame.tabline.tabs.iter().any(|t| t.tab == tab) =>
-                        {
-                            UserAction::SelectTab { tab }
+            let activate =
+                move |target: SidebarTarget, request: gpui::accesskit::Action, cx: &mut App| {
+                    let _ = view.update(cx, |view, cx| {
+                        let frame = view.session.presented_frame();
+                        if !frame.editable {
+                            return;
                         }
-                        SidebarTarget::Buffer(buffer)
-                            if frame.tabline.buffers.iter().any(|b| b.buffer == buffer) =>
-                        {
-                            UserAction::SelectBuffer { buffer }
-                        }
-                        _ => return,
-                    };
-                    view.session.send_user_action(action);
-                    view.after_sidebar_action(cx);
-                });
-            };
+                        let action = match target {
+                            _ if request == gpui::accesskit::Action::Focus => {
+                                UserAction::SidebarFocusItem { target }
+                            }
+                            SidebarTarget::Tab(tab)
+                                if frame.tabline.tabs.iter().any(|t| t.tab == tab) =>
+                            {
+                                UserAction::SelectTab { tab }
+                            }
+                            SidebarTarget::Buffer(buffer)
+                                if frame.tabline.buffers.iter().any(|b| b.buffer == buffer) =>
+                            {
+                                UserAction::SelectBuffer { buffer }
+                            }
+                            _ => return,
+                        };
+                        view.session.send_user_action(action);
+                        view.after_sidebar_action(cx);
+                    });
+                };
             workspace = workspace.child(live).aria_label(tree.name).children(
                 tree.children.into_iter().map(|node| {
                     crate::accessibility::surface(
@@ -1195,6 +1226,7 @@ impl Render for NinaWorkspaceView {
                 )
                 .size_full(),
             )
+            .children(focused_name)
     }
 }
 
@@ -1738,11 +1770,14 @@ fn paint_sidebar(
 
     // Keyboard focus ring: drawn above the sidebar content so a keyboard-only user can
     // always see which tab/buffer Enter will activate. Hidden when the sidebar is not focused.
-    if let Some(ring) = focus.and_then(|t| sb.focus_ring(t)) {
+    if let Some(target) = focus
+        && let Some(ring) = sb.focus_ring(target)
+        && let Some((_, palette)) = sb.focused_item(target)
+    {
         let (x0, y0) = (ring.x + 2.0, ring.y + 2.0);
         let (x1, y1) = (ring.x + ring.width - 2.0, ring.y + ring.height - 2.0);
         let stroke = 2.0;
-        let color = rgb_to_hsla(sb.theme.active.base, 1.0);
+        let color = rgb_to_hsla(palette.base, 1.0);
         for (origin, sz) in [
             (point(px(x0), px(y0)), size(px(x1 - x0), px(stroke))),
             (

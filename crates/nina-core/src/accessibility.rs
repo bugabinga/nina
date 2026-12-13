@@ -2,7 +2,7 @@
 
 use crate::presentation::scene::{FloatRole, PresentationScene, Rect};
 use crate::presentation::sidebar::Rgb;
-use crate::presentation::sidebar::{DisambiguatedLabel, SidebarTarget};
+use crate::presentation::sidebar::SidebarTarget;
 use crate::state::PresentedFrame;
 use serde::{Deserialize, Serialize};
 
@@ -198,12 +198,6 @@ fn visible_cells(extent: f32, step: f32) -> u32 {
     (extent / step).ceil() as u32
 }
 
-fn label(l: &DisambiguatedLabel) -> String {
-    let mut name: String = l.segments.iter().map(|s| s.text.as_str()).collect();
-    name.push_str(&l.basename);
-    name
-}
-
 /// Derives the visible and spoken recovery offer without exposing launch arguments.
 pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> String {
     use crate::state::DisconnectCause;
@@ -325,7 +319,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
     let mut tabs = Node::new(Id::Tabs, Role::TabList, "Tabs");
     let mut buffers = Node::new(Id::Buffers, Role::ListBox, "Buffers");
     for t in &scene.sidebar.tabs {
-        let mut tab = Node::new(Id::Tab(t.tab), Role::Tab, label(&t.label));
+        let mut tab = Node::new(Id::Tab(t.tab), Role::Tab, &t.label.full_name);
         tab.selected = Some(t.active);
         if frame.sidebar_focus.focused == Some(SidebarTarget::Tab(t.tab)) {
             tabs.active = Some(tab.id);
@@ -333,7 +327,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
         tabs.children.push(tab);
     }
     for b in &scene.sidebar.buffers {
-        let mut buffer = Node::new(Id::Buffer(b.buffer), Role::Option, label(&b.label));
+        let mut buffer = Node::new(Id::Buffer(b.buffer), Role::Option, &b.label.full_name);
         buffer.selected = Some(b.active);
         buffer.modified = b.modified;
         if frame.sidebar_focus.focused == Some(SidebarTarget::Buffer(b.buffer)) {
