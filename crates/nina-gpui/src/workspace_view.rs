@@ -581,6 +581,10 @@ impl NinaWorkspaceView {
             tracing::debug!(?picked, x, y, "inspector pick");
             self.pick_armed = false;
             self.selected = picked;
+            // The lab owns the controls that armed this pick, so it must see the result too.
+            if let Some(inspector) = self.inspector.as_ref().and_then(WeakEntity::upgrade) {
+                let _ = inspector.update(cx, |inspector, cx| inspector.adopt_pick(picked, cx));
+            }
             cx.notify();
             return;
         }
@@ -2162,30 +2166,9 @@ mod tests {
                 .cursor
                 .expect("cursor")
         });
-        // The test replaced the waker with a no-op, so a flush does not schedule a repaint by
-        // itself; ask for one and pump, exactly as the real waker loop would. A click before
-        // the first paint legitimately does nothing, so wait for frame and scene to agree.
-        let mut scene_rect = None;
-        for _ in 0..50 {
-            view.update(cx, |view, cx| {
-                view.session.poll();
-                cx.notify();
-            });
-            cx.run_until_parked();
-            scene_rect = cx.update(|_, cx| {
-                let view = view.read(cx);
-                let flush = view.session.presented_frame_arc().flush_index;
-                let scene = view.scene.borrow();
-                scene
-                    .as_ref()
-                    .filter(|scene| scene.flush_index == flush && !scene.windows.is_empty())
-                    .map(|scene| scene.windows[0].rect)
-            });
-            if scene_rect.is_some() {
-                break;
-            }
-        }
-        let scene_rect = scene_rect.expect("painted scene matching the flushed frame");
+        // A click before the first paint legitimately does nothing, so wait for frame and scene
+        // to agree.
+        let scene_rect = painted_window_rect(&view, cx);
         let inside = point(
             px(scene_rect.x + scene_rect.width * 0.5),
             px(scene_rect.y + scene_rect.height * 0.5),
@@ -2213,6 +2196,111 @@ mod tests {
             "the click selects the editor window under the pointer"
         );
         assert_eq!(after.2, Some(before), "Nvim must not see the pick click");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn a_pick_reaches_the_lab_and_the_overlay_shows_the_baseline(cx: &mut TestAppContext) {
+        use nina_core::inspection::ObjectId;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nina-gpui-lab-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert!(
+            matches!(
+                session.wait_for_eligibility(Duration::from_secs(10)),
+                SessionLifecycle::Active
+            ),
+            "the fixture session must become active"
+        );
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        let rect = painted_window_rect(&view, cx);
+
+        let inspector = view.update(cx, |view, cx| {
+            let inspector = crate::inspector::attach(
+                cx.entity().downgrade(),
+                view.session.presented_frame().tuning,
+                cx,
+            );
+            view.inspector = Some(inspector.downgrade());
+            inspector
+        });
+        inspector.update(cx, |inspector, cx| inspector.toggle_pick(cx));
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_, cx| view.read(cx).pick_armed()),
+            "the lab arms the workspace"
+        );
+
+        let inside = point(
+            px(rect.x + rect.width * 0.5),
+            px(rect.y + rect.height * 0.5),
+        );
+        cx.simulate_mouse_down(inside, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(inside, MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        let grid = cx.update(|_, cx| {
+            view.read(cx)
+                .session
+                .presented_frame_arc()
+                .cursor
+                .expect("cursor")
+                .grid
+        });
+        let (selected, armed) =
+            inspector.update(cx, |inspector, _| (inspector.selected(), inspector.pick_armed()));
+        assert_eq!(
+            selected,
+            Some(ObjectId::Window { grid }),
+            "the lab shows what the click picked"
+        );
+        assert!(!armed, "the lab disarms when the click is consumed");
+
+        // The overlay needs a baseline laid out with built-in values. With the frame's own
+        // overrides it would coincide with the displayed rectangle and never be drawn.
+        let (frame, scene) = cx.update(|_, cx| {
+            let view = view.read(cx);
+            (
+                view.session.presented_frame_arc(),
+                view.scene.borrow().clone().expect("painted scene"),
+            )
+        });
+        let mut overridden = (*frame).clone();
+        overridden.tuning = Tuning::default().with_sidebar_scale(1.6);
+        let mut memory = PresentationMemory::new();
+        let params = |view: &NinaWorkspaceView, frame: &PresentedFrame| {
+            view.scene_params(
+                frame,
+                scene.viewport.width,
+                scene.viewport.height,
+                scene.metrics,
+            )
+        };
+        let tuned = {
+            let params = cx.update(|_, cx| params(view.read(cx), &overridden));
+            PresentationScene::build(&overridden, &mut memory, params)
+        };
+        let baseline = {
+            let params = cx
+                .update(|_, cx| params(view.read(cx), &overridden))
+                .with_tuning(Tuning::default());
+            PresentationScene::build(&overridden, &mut memory, params)
+        };
+        assert_eq!(
+            baseline_overlay(&overridden, &tuned, &baseline, selected),
+            nina_core::inspection::Inspection::build(&overridden, &baseline)
+                .get(selected.expect("selected"))
+                .and_then(|object| object.rect),
+            "the overlay is where the object sat before the override"
+        );
+        assert!(
+            baseline_overlay(&overridden, &tuned, &tuned, selected).is_none(),
+            "identical geometry draws no overlay"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

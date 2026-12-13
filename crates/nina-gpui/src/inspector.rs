@@ -461,13 +461,13 @@ struct Replay {
     tuning_inputs: Vec<usize>,
 }
 
-pub(crate) fn open(
+/// Creates the lab without a window, so an owner can attach to it.
+pub(crate) fn attach(
     owner: WeakEntity<NinaWorkspaceView>,
     tuning: Tuning,
-    cx: &mut Context<'_, NinaWorkspaceView>,
-) -> WeakEntity<Inspector> {
-    let workspace = cx.entity();
-    let inspector = cx.new(|cx| Inspector {
+    cx: &mut App,
+) -> gpui::Entity<Inspector> {
+    cx.new(|cx| Inspector {
         focus: cx.focus_handle(),
         sample: None,
         index: 0,
@@ -479,7 +479,16 @@ pub(crate) fn open(
         owner: Some(owner),
         replay: None,
         flush: 0,
-    });
+    })
+}
+
+pub(crate) fn open(
+    owner: WeakEntity<NinaWorkspaceView>,
+    tuning: Tuning,
+    cx: &mut Context<'_, NinaWorkspaceView>,
+) -> WeakEntity<Inspector> {
+    let workspace = cx.entity();
+    let inspector = attach(owner, tuning, cx);
     let weak = inspector.downgrade();
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
     let opening = cx.open_window(
@@ -592,7 +601,12 @@ pub(crate) fn publish(
     let baseline_objects = Inspection::build(frame, baseline);
     cx.defer(move |cx| {
         view.update(cx, |view, cx| {
-            if view.sample.as_ref() == Some(&sample) {
+            // Geometry can change without a new cursor row (an idle tuning change moves the
+            // sidebar), so the painted sample alone is not enough to skip a publication.
+            let sample_changed = view.sample.as_ref() != Some(&sample);
+            let objects_changed = view.objects.as_ref() != Some(&objects)
+                || view.baseline_objects.as_ref() != Some(&baseline_objects);
+            if !sample_changed && !objects_changed {
                 return;
             }
             if view
@@ -682,6 +696,25 @@ impl Inspector {
         });
     }
 
+    /// Takes the outcome of a click in the editor while picking was armed.
+    pub(crate) fn adopt_pick(&mut self, id: Option<ObjectId>, cx: &mut Context<'_, Self>) {
+        self.selected = id;
+        self.pick_armed = false;
+        cx.notify();
+    }
+
+    /// Object currently shown in the detail panel.
+    #[cfg(test)]
+    pub(crate) fn selected(&self) -> Option<ObjectId> {
+        self.selected
+    }
+
+    /// Whether the lab still waits for a click in the editor.
+    #[cfg(test)]
+    pub(crate) fn pick_armed(&self) -> bool {
+        self.pick_armed
+    }
+
     /// Selects an object for inspection; the workspace only repaints its overlay.
     fn select_object(&mut self, id: Option<ObjectId>, cx: &mut Context<'_, Self>) {
         self.selected = id;
@@ -705,7 +738,7 @@ impl Inspector {
         });
     }
 
-    fn toggle_pick(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn toggle_pick(&mut self, cx: &mut Context<'_, Self>) {
         let Some(owner) = self.owner.clone() else {
             return;
         };
