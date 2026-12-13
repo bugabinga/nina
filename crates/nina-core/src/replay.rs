@@ -81,6 +81,13 @@ impl Recorder {
         }
     }
 
+    /// Record attachment only in response to an explicit transport-ready observation.
+    /// Live hosts use this before connecting, since a launch may fail before any UI request.
+    pub fn with_recorded_transport(mut self) -> Self {
+        self.capture.emit_initial_attach = false;
+        self
+    }
+
     /// Sets the observed Neovim version once known.
     pub fn set_nvim_version(&mut self, version: NvimVersion) {
         self.capture.nvim_version = Some(version);
@@ -2277,6 +2284,16 @@ mod tests {
                     keys: "STALE_EDIT".into(),
                 },
             },
+            // A late eligibility result must not reopen the disconnected session.
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::EligibilityChecked {
+                    version: NvimVersion::new(0, 13, 0, false),
+                    ui2: crate::protocol::Ui2ProbeStatus::Active,
+                },
+            },
+            CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::Flush],
+            },
             // User clicks explicit retry -> emits RetrySession, never sends STALE_EDIT.
             CoreInput::UserAction {
                 action: UserAction::RequestRetry,
@@ -2321,7 +2338,11 @@ mod tests {
             },
         }));
         assert_eq!(run.steps[5].lifecycle, SessionLifecycleKind::Disconnected);
-        assert_eq!(run.steps[7].lifecycle, SessionLifecycleKind::Starting);
+        assert_eq!(run.steps[7].lifecycle, SessionLifecycleKind::Disconnected);
+        assert!(!run.steps[8].flushed);
+        assert_eq!(run.published_frames.len(), 1);
+        assert_eq!(run.steps[9].lifecycle, SessionLifecycleKind::Starting);
+        assert!(run.final_frame.grids.is_empty());
     }
 
     #[test]

@@ -177,7 +177,14 @@ fn missing_explicit_executable_reports_exact_path_without_path_fallback() {
     )
     .unwrap();
 
-    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+    let recorder = Recorder::new(
+        cfg.launch_mode(),
+        cfg.columns.value,
+        cfg.lines.value,
+        "missing",
+        "launch",
+    );
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), Some(recorder));
     let state = session.wait_for_eligibility(Duration::from_secs(3));
     match state {
         SessionLifecycle::Refused {
@@ -186,6 +193,13 @@ fn missing_explicit_executable_reports_exact_path_without_path_fallback() {
         other => panic!("expected MissingExecutable refusal, got {other:?}"),
     }
 
+    let run =
+        verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
+    assert!(
+        !run.all_effects
+            .iter()
+            .any(|e| matches!(e, CoreEffect::AttachUi { .. }))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -747,7 +761,14 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
     )
     .unwrap();
 
-    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+    let recorder = Recorder::new(
+        cfg.launch_mode(),
+        cfg.columns.value,
+        cfg.lines.value,
+        "clean",
+        "retry",
+    );
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), Some(recorder));
     assert_eq!(
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
@@ -810,7 +831,12 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         keys: "iSTALE_AFTER_CRASH<Esc>".into(),
     });
 
+    let old_flush = session.presented_frame().flush_index;
     session.send_user_action(UserAction::RequestRetry);
+    assert!(session.presented_frame().grids.is_empty());
+    assert!(session.presented_frame().buffer_metadata.is_empty());
+    assert!(session.core().nvim_version().is_none());
+    assert_eq!(session.presented_frame().flush_index, old_flush);
     assert_eq!(
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
@@ -832,6 +858,17 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         first_line, "",
         "stale input from disconnected session must never replay into replacement session"
     );
+
+    let run =
+        verify_determinism_and_rebatch_invariance(&session.snapshot_capture().unwrap()).unwrap();
+    assert_eq!(
+        run.all_effects
+            .iter()
+            .filter(|e| matches!(e, CoreEffect::AttachUi { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(run.final_lifecycle, SessionLifecycleKind::Active);
 
     // Cleanly close replacement session.
     session.send_user_action(UserAction::RequestClose);

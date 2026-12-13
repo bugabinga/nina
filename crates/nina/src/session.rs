@@ -146,7 +146,7 @@ impl LiveSession {
             transport: TransportHandle::None,
             pending_rpcs: HashMap::new(),
             pending_ui2_recheck: None,
-            recorder,
+            recorder: recorder.map(Recorder::with_recorded_transport),
             waker: None,
             hold_metadata_replies: false,
             held_metadata_replies: Vec::new(),
@@ -394,6 +394,7 @@ impl LiveSession {
     fn connect_current_mode(&mut self) {
         self.cleanup_transport();
         self.pending_rpcs.clear();
+        self.held_metadata_replies.clear();
         self.pending_ui2_recheck = None;
 
         match self.core.launch_mode().clone() {
@@ -446,8 +447,9 @@ impl LiveSession {
                             child,
                             rpc,
                         };
-                        let effects = self.core.begin_launch();
-                        self.execute_effects(effects);
+                        self.feed_core_input(CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::TransportReady,
+                        });
                     }
                     Err(err) => {
                         let reason = RefusalReason::MissingExecutable {
@@ -496,8 +498,9 @@ impl LiveSession {
                                 if let Some(rec) = &mut self.recorder {
                                     rec.set_nvim_version(ver);
                                 }
-                                let effects = self.core.begin_launch();
-                                self.execute_effects(effects);
+                                self.feed_core_input(CoreInput::AsyncCompletion {
+                                    completion: AsyncCompletion::TransportReady,
+                                });
                             }
                             Err(reason) => {
                                 self.feed_core_input(CoreInput::AsyncCompletion {

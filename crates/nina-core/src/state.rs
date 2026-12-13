@@ -876,6 +876,8 @@ pub enum UserAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "completion")]
 pub enum AsyncCompletion {
+    /// A new transport is ready for UI attachment, including after an explicit retry.
+    TransportReady,
     /// Initial `nvim_ui_attach` succeeded.
     UiAttached,
     /// Session startup/connect failed before attach completed.
@@ -1590,9 +1592,9 @@ impl SessionCore {
         match input {
             CoreInput::RedrawBatch { events } => {
                 for event in events {
-                    let is_flush = matches!(event, RedrawEvent::Flush);
+                    let previous = self.presented.flush_index;
                     self.apply_redraw_event(event, &mut effects);
-                    if is_flush {
+                    if self.presented.flush_index != previous {
                         flushed.push((*self.presented).clone());
                     }
                 }
@@ -2456,18 +2458,25 @@ impl SessionCore {
                         dropped_inputs = info.dropped_inputs,
                         "retrying disconnected session cleanly"
                     );
-                    // Reset pending/presented state cleanly; never replay stale input or claim saved edits.
-                    self.pending = PendingWorkspace::new();
-                    self.contrast_attrs = None;
-                    self.buffer_metadata = Arc::new(BTreeMap::new());
-                    self.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
-                    self.in_flight_metadata.clear();
-                    self.in_flight_clipboard.clear();
-                    self.last_quit_error = None;
-                    self.lifecycle = SessionLifecycle::Starting;
-                    let presented = Arc::make_mut(&mut self.presented);
-                    presented.disconnected = None;
-                    presented.editable = false;
+                    // Only host observations and trace-wide counters survive replacement.
+                    // In particular, never make the disconnected grids editable during startup.
+                    let mut fresh = Self::new(
+                        self.launch_mode.clone(),
+                        self.environment.columns,
+                        self.environment.lines,
+                    );
+                    fresh.environment = self.environment.clone();
+                    fresh.virtual_time_ms = self.virtual_time_ms;
+                    fresh.resources = std::mem::take(&mut self.resources);
+                    fresh.next_request_id = self.next_request_id;
+                    fresh.last_clipboard_read = self.last_clipboard_read.take();
+                    fresh.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
+                    let frame = Arc::make_mut(&mut fresh.presented);
+                    frame.flush_index = self.presented.flush_index;
+                    frame.buffer_metadata_version = fresh.buffer_metadata_version;
+                    frame.tuning = self.environment.tuning;
+                    frame.high_contrast = self.environment.high_contrast;
+                    *self = fresh;
                     effects.push(CoreEffect::RetrySession { offer });
                 }
             }
@@ -2479,7 +2488,21 @@ impl SessionCore {
         completion: AsyncCompletion,
         effects: &mut Vec<CoreEffect>,
     ) {
+        if matches!(
+            self.lifecycle,
+            SessionLifecycle::Disconnected { .. }
+                | SessionLifecycle::Refused { .. }
+                | SessionLifecycle::Detached
+                | SessionLifecycle::ExitedCleanly
+        ) {
+            return;
+        }
         match completion {
+            AsyncCompletion::TransportReady => {
+                if self.lifecycle == SessionLifecycle::Starting {
+                    effects.extend(self.begin_launch());
+                }
+            }
             AsyncCompletion::UiAttached => {
                 if matches!(self.lifecycle, SessionLifecycle::Starting) {
                     // For owned processes, startup prompts must be visible and answerable while
