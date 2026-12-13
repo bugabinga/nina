@@ -578,6 +578,7 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let click_screen_row = right_split.screen_row;
     let target_flush = session.presented_frame().flush_index;
 
+    let click_step = session.snapshot_capture().unwrap().inputs.len();
     let click_effects = session.send_user_action(UserAction::PointerClick {
         button: "left".into(),
         action: "press".into(),
@@ -626,6 +627,49 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
         }],
     )
     .unwrap();
+
+    let target = nina_core::state::HitTarget {
+        grid: right_split.grid,
+        win: Some(right_split.win),
+        row: 0,
+        col: 6,
+        cell_text: "Z".into(),
+        is_wide_continuation: false,
+        flush_index: target_flush,
+    };
+    verify_expectations(
+        &run,
+        &[
+            Expectation::HitTargetAtStep {
+                step: click_step,
+                expected: Some(target.clone()),
+            },
+            Expectation::EffectEmittedAtStep {
+                step: click_step,
+                expected: CoreEffect::SendMouse {
+                    button: "left".into(),
+                    action: "press".into(),
+                    modifier: String::new(),
+                    grid: right_split.grid,
+                    row: 0,
+                    col: 6,
+                },
+            },
+        ],
+    )
+    .unwrap();
+    let wrong = verify_expectations(
+        &run,
+        &[Expectation::HitTargetAtStep {
+            step: click_step,
+            expected: Some(nina_core::state::HitTarget { col: 5, ..target }),
+        }],
+    )
+    .unwrap_err();
+    assert_eq!(wrong.step_index, Some(click_step));
+    assert_eq!(wrong.flush_index, Some(target_flush));
+    assert!(wrong.expected.contains("col: 5"));
+    assert!(wrong.actual.contains("col: 6"));
 
     // Deliberately wrong expectation must report the exact first divergence.
     let bad = verify_expectations(

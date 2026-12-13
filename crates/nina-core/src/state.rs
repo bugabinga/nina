@@ -1585,6 +1585,14 @@ impl SessionCore {
         &mut self,
         input: CoreInput,
     ) -> (Vec<CoreEffect>, Vec<PresentedFrame>) {
+        self.step_with_boundaries(input, |_, _| {})
+    }
+
+    pub(crate) fn step_with_boundaries(
+        &mut self,
+        input: CoreInput,
+        mut on_redraw: impl FnMut(usize, usize),
+    ) -> (Vec<CoreEffect>, Vec<PresentedFrame>) {
         let mut effects = Vec::new();
         let mut flushed = Vec::new();
         self.last_hit_target = None;
@@ -1597,6 +1605,7 @@ impl SessionCore {
                     if self.presented.flush_index != previous {
                         flushed.push((*self.presented).clone());
                     }
+                    on_redraw(self.presented.flush_index, effects.len());
                 }
             }
             other => {
