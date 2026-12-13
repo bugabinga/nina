@@ -88,7 +88,20 @@ def verify(pid, capture, inspector, high_contrast):
     drive("act", "activate", "--role", "tab", "--name", "alpha.txt")
     selected("tab", "alpha.txt")
     selected("item", "alpha.txt")
-    drive("act", "activate", "--role", "entry", reject="unsupported action")
+    drive(
+        "act",
+        "activate",
+        "--role",
+        "entry",
+        "--name",
+        "alpha.txt",
+        reject="unsupported action",
+    )
+    drive("wait", "--role", "dialog", "--name", "Command")
+    command = ["--role", "entry", "--name", "Command contents"]
+    if not drive("text", *command)["text"]:
+        raise RuntimeError("command grid missing native text")
+    drive("styles", *command, "--offset", "0")
     # A virtual seat does not guarantee keyboard focus.
     tree = drive("tree")
     (cursor,) = [

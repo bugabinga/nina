@@ -109,6 +109,9 @@ pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
     active: Option<Id>,
     activate: Option<&F>,
 ) -> impl IntoElement + use<F> {
+    let text_label = (matches!(node.role, Role::Dialog | Role::Alert | Role::Log)
+        && !node.value.is_empty())
+    .then(|| format!("{} contents", node.name));
     let mut surface = div()
         .absolute()
         .id(gpui::SharedString::from(format!("{:?}", node.id)))
@@ -144,7 +147,20 @@ pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
     } else if active == Some(node.id) {
         surface = surface.aria_active_descendant();
     }
-    surface.a11y_synthetic_children(move |builder| {
+    // Keep the semantic container, but give its grid a native text provider.
+    // A value on a dialog, alert or log alone does not expose text ranges.
+    let container = if let Some(label) = text_label {
+        node.role = Role::MultilineText;
+        let text = div()
+            .absolute()
+            .id("contents")
+            .role(role(node.role))
+            .aria_label(label);
+        Some(std::mem::replace(&mut surface, text))
+    } else {
+        None
+    };
+    let surface = surface.a11y_synthetic_children(move |builder| {
         if node.role == Role::MultilineText {
             text_runs(builder, &node);
         }
@@ -185,5 +201,9 @@ pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
             }
             builder.push_child(id, leaf);
         }
-    })
+    });
+    match container {
+        Some(parent) => parent.child(surface),
+        None => surface,
+    }
 }
