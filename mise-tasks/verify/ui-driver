@@ -86,6 +86,21 @@ def split_capture(source, target):
     raise RuntimeError("no batch carries events and a flush together")
 
 
+def retained_capture(source, target):
+    """Adds one tuning change after the last flush, so no flush ever publishes it."""
+    capture = json.loads(source.read_text())
+    inputs = capture["inputs"]
+    # A closed session ignores input, so the override goes before a trailing user action.
+    at = (
+        len(inputs) - 1
+        if inputs and inputs[-1].get("input") == "UserAction"
+        else len(inputs)
+    )
+    inputs.insert(at, {"input": "Tuning", "value": {"sidebar_scale": 1.37}})
+    target.write_text(json.dumps(capture))
+    print(f"Retained capture: tuning change at step {at + 1}", flush=True)
+
+
 def run_one(pid, name, entry="run"):
     """Runs one scenario through the runner and prints its step verdicts; returns 1 on failure."""
     skill = ROOT / ".agents/skills/ui-driver/scripts/scenario.py"
@@ -369,6 +384,34 @@ end})
                 raise RuntimeError("split replay scenario failed")
             print("Replay: a received event is shown as evidence until its flush.")
             stop(split)
+
+            # Nvim flushes every batch and the lab ends the session at once, so a live capture
+            # never ends on an override that no flush published. Add one; only the batching
+            # changes, the data stays Nvim's.
+            retained_capture(work / "capture.json", work / "capture-retained.json")
+            retained = start(
+                ROOT / "target/debug/nina-gpui",
+                "--inspect",
+                work / "capture-retained.json",
+            )
+            for _ in range(100):
+                if drive_ok(
+                    retained.pid,
+                    "tree",
+                    "--role",
+                    "window",
+                    "--name",
+                    "Nina · Frame lab · replay",
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("retained replay lab did not register with AT-SPI")
+            capture("replay-retained")
+            if run_one(retained.pid, "nina/frame-lab-replay", "retained"):
+                raise RuntimeError("retained replay scenario failed")
+            print("Replay: an override no flush published is shown from its step.")
+            stop(retained)
 
 
 if __name__ == "__main__":

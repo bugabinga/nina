@@ -136,3 +136,50 @@ def split(s):
     )
     # Objects at the awaiting step were the previous frame's; the lab never invents one.
     s.check(True, "")
+
+
+def retained(s):
+    """Entry point for a capture ending on a tuning change that no flush published.
+
+    Proves that an experiment is visible from the step that made it, not only from the next
+    flush, and that the lab says the frame it shows is not published yet.
+    """
+    run(s)
+    s.step("the last tuning change is visible from its own step")
+    marks = next(
+        n["name"]
+        for n in s.tree(role="label")
+        if n["name"].startswith("Tuning changes")
+    )
+    steps = [
+        int(part)
+        for part in marks.split("[")[1].split("]")[0].split(",")
+        if part.strip()
+    ]
+    if not steps:
+        s.fail("no recorded tuning change", marks=marks)
+    target = max(steps)
+    for _ in range(400):
+        if step_label(s).startswith(f"Step {target} /"):
+            break
+        s.act("activate", role="button", name="▶")
+    else:
+        s.fail("never reached the tuning step", target=target, at=step_label(s))
+    evidence = evidence_line(s)
+    s.check(
+        "tuning applied to the retained frame, not yet published" in evidence,
+        "the tuning step must report an unpublished override",
+        evidence=evidence[-160:],
+    )
+    state = next(
+        (n["name"] for n in s.tree(role="label") if n["name"].startswith("Frame ")), ""
+    )
+    s.check(
+        "tuning sidebar 1.37" in state and "not yet published" in state,
+        "the lab must show the retained tuning and that it is unpublished",
+        state=state,
+    )
+    s.check(
+        any(n["name"].startswith("Editor window") for n in s.tree(role="button")),
+        "the retained frame must lay out its objects",
+    )

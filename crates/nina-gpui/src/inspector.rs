@@ -450,6 +450,8 @@ pub(crate) struct Inspector {
     /// Recorded frames and their scenes when the lab scrubs a capture instead of a live session.
     replay: Option<Replay>,
     flush: usize,
+    /// Tuning the current step applied to the retained frame without a flush publishing it.
+    unpublished_tuning: Option<Tuning>,
 }
 
 /// A recorded capture opened for scrubbing.
@@ -479,6 +481,7 @@ pub(crate) fn attach(
         owner: Some(owner),
         replay: None,
         flush: 0,
+        unpublished_tuning: None,
     })
 }
 
@@ -525,8 +528,9 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
     let run = nina_core::replay::replay_capture(capture);
     let frames = run.published_frames.clone();
     let scenes = nina_core::replay::scenes_for(&run);
-    // Flush at which each recorded tuning change became visible, to mark it on the timeline.
-    let mut tuning_inputs: Vec<usize> = run
+    // Recorded steps that changed tuning, to mark them on the timeline. A step, not a flush:
+    // an override that no flush published still belongs to the step that made it.
+    let tuning_inputs: Vec<usize> = run
         .steps
         .iter()
         .filter(|step| {
@@ -535,11 +539,8 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
                 Some(nina_core::state::CoreInput::Tuning { .. })
             )
         })
-        .map(|step| step.flush_index)
+        .map(|step| step.step_index + 1)
         .collect();
-    // Every experiment step is its own recorded input; the timeline marks each flush once.
-    tuning_inputs.sort_unstable();
-    tuning_inputs.dedup();
     let inspector = cx.new(|cx| Inspector {
         focus: cx.focus_handle(),
         sample: None,
@@ -556,6 +557,7 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
             steps: run.steps,
             tuning_inputs,
         }),
+        unpublished_tuning: None,
         flush: 0,
     });
     inspector.update(cx, |view, cx| {
@@ -759,29 +761,37 @@ impl Inspector {
         };
         let step = step.min(replay.steps.len());
         self.flush = step;
-        let frame_index = if step == 0 {
-            0
-        } else {
-            replay.steps[step - 1].flush_index
-        };
+        let observation = step.checked_sub(1).map(|index| &replay.steps[index]);
+        let frame_index = observation.map_or(0, |s| s.flush_index);
+        self.unpublished_tuning = observation.and_then(|s| s.retained_tuning);
         if frame_index == 0 {
             self.sample = None;
             self.objects = None;
             self.baseline_objects = None;
         } else {
-            let frame = &replay.frames[frame_index - 1];
-            let scene = &replay.scenes[frame_index - 1];
+            let published = &replay.frames[frame_index - 1];
+            // Tuning takes effect on the retained frame at once. A capture that ends before the
+            // next flush would otherwise never show the experiment it recorded.
+            let (frame, scene) = match self.unpublished_tuning {
+                Some(tuning) => {
+                    let mut frame = published.clone();
+                    frame.tuning = tuning;
+                    let scene = nina_core::replay::scene_for_frame(&frame);
+                    (frame, scene)
+                }
+                None => (published.clone(), replay.scenes[frame_index - 1].clone()),
+            };
             self.sample = Some(Sample::painted(
-                frame,
-                scene,
+                &frame,
+                &scene,
                 DEFAULT_FONT_FAMILY,
                 DEFAULT_FONT_SIZE_PX,
             ));
-            self.objects = Some(Inspection::build(frame, scene));
+            self.objects = Some(Inspection::build(&frame, &scene));
             // Baseline is the same frame laid out with built-in values, not the recorded overrides.
             let mut baseline_memory = nina_core::presentation::scene::PresentationMemory::new();
             let baseline = PresentationScene::build(
-                frame,
+                &frame,
                 &mut baseline_memory,
                 nina_core::presentation::scene::SceneParams::baseline(
                     scene.viewport.width,
@@ -791,7 +801,7 @@ impl Inspector {
                 .with_font_size(DEFAULT_FONT_SIZE_PX)
                 .with_tuning(Tuning::default()),
             );
-            self.baseline_objects = Some(Inspection::build(frame, &baseline));
+            self.baseline_objects = Some(Inspection::build(&frame, &baseline));
         }
         cx.notify();
     }
@@ -1153,18 +1163,27 @@ impl Inspector {
             )
             .child(label(
                 "evidence",
-                match (received.is_empty(), flushed, frame_index) {
-                    (true, _, 0) => "No input yet".to_string(),
-                    (true, false, _) => "No redraw events".to_string(),
-                    (true, true, _) => format!("Flush · published frame {frame_index}"),
-                    (false, false, _) => {
-                        format!("{} · awaiting flush", summarize(&received))
-                    }
-                    (false, true, _) => {
-                        format!(
-                            "{} · flush published frame {frame_index}",
-                            summarize(&received)
-                        )
+                if step > 0 && self.unpublished_tuning.is_some() {
+                    let what = if received.is_empty() {
+                        "No redraw events".to_string()
+                    } else {
+                        summarize(&received)
+                    };
+                    format!("{what} · tuning applied to the retained frame, not yet published")
+                } else {
+                    match (received.is_empty(), flushed, frame_index) {
+                        (true, _, 0) => "No input yet".to_string(),
+                        (true, false, _) => "No redraw events".to_string(),
+                        (true, true, _) => format!("Flush · published frame {frame_index}"),
+                        (false, false, _) => {
+                            format!("{} · awaiting flush", summarize(&received))
+                        }
+                        (false, true, _) => {
+                            format!(
+                                "{} · flush published frame {frame_index}",
+                                summarize(&received)
+                            )
+                        }
                     }
                 },
             ));
@@ -1181,11 +1200,19 @@ impl Inspector {
                 .into_any_element();
         };
         let shown = &replay.frames[objects.flush_index - 1];
+        let tuning = self.unpublished_tuning.unwrap_or(shown.tuning);
         root.child(label(
             "state",
             format!(
-                "Frame {} · tuning sidebar {} · motion {:?}",
-                objects.flush_index, shown.tuning.sidebar_scale, shown.tuning.motion_mode
+                "Frame {} · tuning sidebar {} · motion {:?}{}",
+                objects.flush_index,
+                tuning.sidebar_scale,
+                tuning.motion_mode,
+                if self.unpublished_tuning.is_some() {
+                    " · not yet published"
+                } else {
+                    ""
+                }
             ),
         ))
         .child(objects_panel(

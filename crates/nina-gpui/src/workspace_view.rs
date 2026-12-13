@@ -583,7 +583,7 @@ impl NinaWorkspaceView {
             self.selected = picked;
             // The lab owns the controls that armed this pick, so it must see the result too.
             if let Some(inspector) = self.inspector.as_ref().and_then(WeakEntity::upgrade) {
-                let _ = inspector.update(cx, |inspector, cx| inspector.adopt_pick(picked, cx));
+                inspector.update(cx, |inspector, cx| inspector.adopt_pick(picked, cx));
             }
             cx.notify();
             return;
@@ -970,8 +970,13 @@ impl Render for NinaWorkspaceView {
             PresentationScene::build(
                 &frame,
                 &mut PresentationMemory::new(),
-                self.scene_params(&frame, f32::from(bounds.width), f32::from(bounds.height), metrics)
-                    .with_tuning(Tuning::default()),
+                self.scene_params(
+                    &frame,
+                    f32::from(bounds.width),
+                    f32::from(bounds.height),
+                    metrics,
+                )
+                .with_tuning(Tuning::default()),
             )
         });
         let overlay = match (self.scene.borrow().as_ref(), baseline_scene.as_ref()) {
@@ -2228,7 +2233,7 @@ mod tests {
             view.inspector = Some(inspector.downgrade());
             inspector
         });
-        inspector.update(cx, |inspector, cx| inspector.toggle_pick(cx));
+        inspector.update(cx, crate::inspector::Inspector::toggle_pick);
         cx.run_until_parked();
         assert!(
             cx.update(|_, cx| view.read(cx).pick_armed()),
@@ -2251,8 +2256,9 @@ mod tests {
                 .expect("cursor")
                 .grid
         });
-        let (selected, armed) =
-            inspector.update(cx, |inspector, _| (inspector.selected(), inspector.pick_armed()));
+        let (selected, armed) = inspector.update(cx, |inspector, _| {
+            (inspector.selected(), inspector.pick_armed())
+        });
         assert_eq!(
             selected,
             Some(ObjectId::Window { grid }),

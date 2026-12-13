@@ -103,7 +103,8 @@ impl Recorder {
 }
 
 /// Observation recorded for one executed [`CoreInput`] step during replay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// Not `Eq`: a retained tuning carries the effective floating-point scales.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepObservation {
     /// Zero-based index into `capture.inputs`.
     pub step_index: usize,
@@ -121,6 +122,14 @@ pub struct StepObservation {
     pub received: Vec<String>,
     /// Whether this step published at least one frame at a `flush`.
     pub flushed: bool,
+    /// Tuning in effect on the retained frame after this step, when it differs from the newest
+    /// published frame's.
+    ///
+    /// Presentation overrides take effect on the retained frame at once; the frame carrying
+    /// them is published only at the next flush. Recording this lets a replay show an
+    /// experiment that no flush ever published, instead of stopping at the last flush.
+    #[serde(default)]
+    pub retained_tuning: Option<crate::presentation::scene::Tuning>,
     /// Pointer or click hit target computed during this step, if any.
     pub hit_target: Option<HitTarget>,
     /// Virtual clock after this step.
@@ -339,6 +348,10 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
         all_effects.extend(effects.iter().cloned());
         let flushed = !published.is_empty();
         published_frames.extend(published);
+        let retained_tuning = published_frames
+            .last()
+            .filter(|published| published.tuning != core.presented_frame().tuning)
+            .map(|_| core.presented_frame().tuning);
         steps.push(StepObservation {
             step_index,
             lifecycle: core.lifecycle().kind(),
@@ -346,6 +359,7 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
             effects,
             received,
             flushed,
+            retained_tuning,
             hit_target: core.last_hit_target().cloned(),
             virtual_time_ms: core.virtual_time_ms(),
         });
@@ -621,6 +635,21 @@ pub fn scenes_for(run: &ReplayRun) -> Vec<crate::presentation::scene::Presentati
         scenes.push(scratch.clone());
     }
     scenes
+}
+
+/// Lays one frame out with the fixed 1200 × 700 logical pixels, default metrics and default
+/// font size that [`scenes_for`] uses.
+///
+/// This is a fresh layout of a single frame: it does not carry the cross-frame state
+/// `scenes_for` keeps, so it suits a frame that differs from a published one only by tuning.
+#[must_use]
+pub fn scene_for_frame(frame: &PresentedFrame) -> crate::presentation::scene::PresentationScene {
+    use crate::presentation::scene::{
+        CellMetrics, PresentationMemory, PresentationScene, SceneParams,
+    };
+    let params = SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
+        .with_font_size(crate::font::DEFAULT_FONT_SIZE_PX);
+    PresentationScene::build(frame, &mut PresentationMemory::new(), params)
 }
 
 /// Rebuilds the semantic tree at a one-based flush with fixed 1200 × 700 logical pixels
@@ -1048,6 +1077,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A tuning change after the last flush is retained by the step that made it.
+    #[test]
+    fn replay_retains_tuning_that_no_flush_published() {
+        use crate::config::LaunchMode;
+        use crate::protocol::RedrawEvent;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "retained-tuning-test",
+            "unit",
+        );
+        recorder.record(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: crate::protocol::Ui2ProbeStatus::Active,
+            },
+        });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 80,
+                    height: 24,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let tuning = crate::presentation::scene::Tuning::default().with_sidebar_scale(1.5);
+        recorder.record(CoreInput::Tuning { value: tuning });
+
+        let run = replay_capture(&recorder.finish());
+        assert_eq!(
+            run.published_frames.len(),
+            1,
+            "the tuning step publishes nothing"
+        );
+        assert_eq!(
+            run.steps[1].retained_tuning, None,
+            "a flush step retains nothing"
+        );
+        assert_eq!(
+            run.steps[2].retained_tuning,
+            Some(tuning),
+            "the step that changed tuning keeps it even though no flush published it"
+        );
+        assert_eq!(
+            run.published_frames[0].tuning,
+            crate::presentation::scene::Tuning::default(),
+            "the published frame is untouched by an unpublished override"
+        );
+
+        // The lab shows the retained state by laying the newest published frame out again.
+        let mut effective = run.published_frames[0].clone();
+        effective.tuning = tuning;
+        let scene = scene_for_frame(&effective);
+        assert_eq!(
+            scene_for_frame(&run.published_frames[0]),
+            scenes_for(&run)[0],
+            "a fresh layout of a published frame matches the incremental one"
+        );
+        assert_ne!(
+            scene,
+            scenes_for(&run)[0],
+            "the retained override changes the layout"
+        );
     }
 
     #[test]
