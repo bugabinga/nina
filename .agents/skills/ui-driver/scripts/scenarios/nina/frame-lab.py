@@ -10,49 +10,57 @@ WINDOW = "Nina · Frame lab"
 
 def control(s, row_name, button_name):
     """A button inside the named experiment row; rows repeat `+`, `-` and `Reset`."""
-    row = s.resolve(role="panel", name=row_name)
-    return s.act("activate", role="button", name=button_name, within=row)
+    return s.act(
+        "activate",
+        role="button",
+        name=button_name,
+        within={"role": "panel", "name": row_name},
+    )
 
 
-def row_value(s, row_name):
-    """The `current · baseline` label of an experiment row (rows also carry a status label)."""
-    row = s.resolve(role="panel", name=row_name)
-    values = [
-        n
-        for n in s.tree(role="label")
-        if n["path"].startswith(row["path"] + ".") and " · baseline " in n["name"]
+def check_override(s, row, baseline, changed):
+    s.wait(role="label", name=baseline)
+    control(s, row, "+")
+    s.wait(role="label", name=changed)
+    s.wait(role="label", name="Overrides active")
+    control(s, row, "Reset")
+    s.wait(role="label", name=baseline)
+    s.wait(role="label", name="Baseline")
+
+
+def object_rects(s):
+    labels = [n["name"] for n in s.tree(role="label")]
+    displayed = [
+        n.removeprefix("Displayed   ") for n in labels if n.startswith("Displayed   x ")
     ]
-    (value,) = values
-    return value["name"]
+    baseline = [
+        n.removeprefix("Baseline    ") for n in labels if n.startswith("Baseline    x ")
+    ]
+    s.check(
+        len(displayed) == 1 and len(baseline) == 1,
+        "the selected object must show exactly one displayed and one baseline rect",
+        labels=labels,
+    )
+    return displayed[0], baseline[0]
 
 
 def run(s):
     s.step("the lab opens beside the workspace without resizing it")
     s.wait(role="window", name=WINDOW)
     # The active buffer's text is the control: nothing in the lab may change it.
-    active = s.resolve(role="entry", action="focus")
+    active = s.resolve(role="entry", action="focus", timeout=8)
     before = s.text(role="entry", name=active["name"])
 
     s.step("palette verdict is shown")
     s.wait(role="label", name="Sidebar · 0 automatic color substitutions")
 
     s.step("one value steps, reports overridden, and resets alone")
-    s.wait(role="label", name="0.80 · baseline 0.80")
-    control(s, "Header scale", "+")
-    s.wait(role="label", name="0.85 · baseline 0.80")
-    s.wait(role="label", name="Overrides active")
-    control(s, "Header scale", "Reset")
-    s.wait(role="label", name="0.80 · baseline 0.80")
-    s.wait(role="label", name="Baseline")
+    check_override(s, "Header scale", "0.80 · baseline 0.80", "0.85 · baseline 0.80")
 
     s.step("a motion constant steps, reports overridden, and resets alone")
-    s.wait(role="label", name="0 ms · baseline 0 ms")
-    control(s, "Motion duration", "+")
-    s.wait(role="label", name="40 ms · baseline 0 ms")
-    s.wait(role="label", name="Overrides active")
-    control(s, "Motion duration", "Reset")
-    s.wait(role="label", name="0 ms · baseline 0 ms")
-    s.wait(role="label", name="Baseline")
+    check_override(
+        s, "Motion duration", "0 ms · baseline 0 ms", "40 ms · baseline 0 ms"
+    )
 
     s.step("three values step and the whole experiment resets")
     for row in ("Header scale", "Contrast floor · base", "Motion duration"):
@@ -66,26 +74,13 @@ def run(s):
     s.wait(role="label", name="Baseline")
 
     s.step("a presented window reports its evidence against the baseline")
-    window = s.resolve(role="button", name="Editor window · focused · grid 3")
-    s.act("activate", role="button", name=window["name"], path=window["path"])
+    s.act("activate", role="button", name="Editor window · focused · grid 3")
     # Nvim reports cells; the pixel rectangle is always Nina's layout, and an override moves it.
     s.wait(role="label", name="Geometry · Nina layout")
     s.wait(role="label", name="Cells · reported by Nvim")
-    labels = [n["name"] for n in s.tree(role="label")]
-    displayed = [
-        n[len("Displayed   ") :] for n in labels if n.startswith("Displayed   x ")
-    ]
-    baseline = [
-        n[len("Baseline    ") :] for n in labels if n.startswith("Baseline    x ")
-    ]
-    # Exactly one pair: a label that vanished would otherwise let any comparison pass.
+    displayed, baseline = object_rects(s)
     s.check(
-        len(displayed) == 1 and len(baseline) == 1,
-        "the selected object must show exactly one displayed and one baseline rect",
-        labels=labels,
-    )
-    s.check(
-        displayed[0] == baseline[0],
+        displayed == baseline,
         "untuned object must match its baseline",
         displayed=displayed,
         baseline=baseline,
@@ -95,33 +90,31 @@ def run(s):
     for _ in range(4):
         control(s, "Sidebar scale", "+")
     s.wait(role="label", name="1.20 · baseline 1.00")
-    labels = [x["name"] for x in s.tree(role="label")]
-    moved = [n[len("Displayed   ") :] for n in labels if n.startswith("Displayed   x ")]
-    still = [n[len("Baseline    ") :] for n in labels if n.startswith("Baseline    x ")]
-    # Exactly one of each again: a label that vanished must not let the comparison pass.
-    # The baseline itself may differ from before, because a wider sidebar gives Nvim a smaller
-    # grid and Nvim's own resize changes the cells every baseline is laid out from.
+    # A sidebar resize can change the grid, so the baseline itself may also move.
+    moved, _ = object_rects(s)
     s.check(
-        len(moved) == 1 and len(still) == 1,
-        "the selected object must keep exactly one displayed and one baseline rect",
-        labels=labels,
-    )
-    s.check(
-        moved[0] != displayed[0],
-        "sidebar scale must move the selected tab card",
+        moved != displayed,
+        "sidebar scale must move the selected editor window",
         before=displayed,
         after=moved,
     )
     s.act("activate", role="button", name="Reset experiment")
     for _ in range(40):
-        if row_value(s, "Sidebar scale") == "1.00 · baseline 1.00":
+        tree = s.tree()
+        row = s.select(tree, role="panel", name="Sidebar scale")
+        values = [
+            n["name"]
+            for n in tree
+            if n["role"] == "label"
+            and n["path"].startswith(row["path"] + ".")
+            and " · baseline " in n["name"]
+        ]
+        s.check(len(values) == 1, "expected one sidebar scale value", values=values)
+        if values[0] == "1.00 · baseline 1.00":
             break
         time.sleep(0.05)
     else:
-        s.fail(
-            "reset experiment must restore the sidebar scale",
-            value=row_value(s, "Sidebar scale"),
-        )
+        s.fail("reset experiment must restore the sidebar scale", values=values)
     s.wait(role="label", name="Baseline")
 
     s.step("picking arms and disarms without touching the editor")

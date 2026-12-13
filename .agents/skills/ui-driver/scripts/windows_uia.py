@@ -25,6 +25,10 @@ class Driver:
     def children(self, obj):
         return [child for child in obj.GetChildren() if child.ProcessId == self.pid]
 
+    def read(self, objs):
+        """Describes each of `objs` and lists its children, in order."""
+        return [(self.describe(obj), self.children(obj)) for obj in objs]
+
     def describe(self, obj):
         kind = obj.ControlTypeName.removesuffix("Control")
         role = ROLES.get(kind, kind.lower())
@@ -56,6 +60,5 @@ class Driver:
             states,
             actions,
             (lambda: value.Value) if value else None,
-            None,
-            lambda: self.describe(obj),
+            refresh=lambda: self.describe(obj),
         )

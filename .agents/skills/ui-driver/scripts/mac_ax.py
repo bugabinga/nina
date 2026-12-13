@@ -41,6 +41,10 @@ class Driver:
                 result.append(child)
         return result
 
+    def read(self, objs):
+        """Describes each of `objs` and lists its children, in order."""
+        return [(self.describe(obj), self.children(obj)) for obj in objs]
+
     def describe(self, obj):
         kind = attribute(obj, "AXRole") or "AXUnknown"
         subrole = attribute(obj, "AXSubrole")
@@ -67,5 +71,5 @@ class Driver:
         if subrole != "AXSecureTextField" and role in ("entry", "label"):
             read = lambda: attribute(obj, "AXValue")
         return Element(
-            role, str(name), states, actions, read, None, lambda: self.describe(obj)
+            role, str(name), states, actions, read, refresh=lambda: self.describe(obj)
         )

@@ -8,46 +8,41 @@ import time
 FIRST = "Before the first flush"
 
 
-def evidence_line(s):
-    """The lab's one-line verdict for the current step: received events and flush state."""
+def label(tree, prefix):
     return next(
         (
             n["name"]
-            for n in s.tree(role="label")
-            if n["name"].startswith(("Received ", "Flush", "No redraw", "No input"))
+            for n in tree
+            if n["role"] == "label" and n["name"].startswith(prefix)
         ),
         "",
     )
 
 
-def step_label(s):
-    return next(
-        (n["name"] for n in s.tree(role="label") if n["name"].startswith("Step ")), ""
-    )
+def editor_window(tree):
+    for node in tree:
+        if node["role"] == "button" and node["name"].startswith("Editor window"):
+            return node
+    return None
 
 
-def wait_for_step_counter(s, timeout=10.0):
-    """Registration on the bus precedes the first paint; the counter is what says it happened."""
-    deadline = time.monotonic() + timeout
-    while not step_label(s):
-        if time.monotonic() >= deadline:
-            s.fail("the replay lab never showed its step counter")
-        time.sleep(0.05)
+def evidence_line(tree):
+    return label(tree, ("Received ", "Flush", "No redraw", "No input"))
 
 
 def run(s):
     s.step("replay lab lists recorded steps")
-    s.ready()
-    wait_for_step_counter(s)
-    labels = [n["name"] for n in s.tree(role="label")]
+    tree = s.ready()
+    # Bus registration can precede the first paint.
+    deadline = time.monotonic() + 10
+    while not label(tree, "Step "):
+        if time.monotonic() >= deadline:
+            s.fail("the replay lab never showed its step counter")
+        time.sleep(0.05)
+        tree = s.tree()
+    marks = label(tree, "Tuning changes")
     s.check(
-        any(name.startswith("Step ") for name in labels),
-        "missing step counter",
-        labels=labels,
-    )
-    marks = [name for name in labels if name.startswith("Tuning changes")]
-    s.check(
-        bool(marks) and "[]" not in marks[0],
+        bool(marks) and "[]" not in marks,
         "recorded tuning changes missing from the capture",
         marks=marks,
     )
@@ -63,14 +58,16 @@ def run(s):
 
     s.step("stepping on reaches a step with a pickable editor window")
     for _ in range(200):
-        if any(n["name"].startswith("Editor window") for n in s.tree(role="button")):
+        tree = s.tree()
+        window = editor_window(tree)
+        if window:
             break
         s.act("activate", role="button", name="▶")
     else:
         s.fail("no step ever publishes an editor window")
     # The object list shows the newest published frame; the evidence line describes the
     # current step, which either published that frame or is still awaiting a flush.
-    evidence = evidence_line(s)
+    evidence = evidence_line(tree)
     s.check(bool(evidence), "no evidence line for the current step")
     s.check(
         "published frame" in evidence
@@ -78,9 +75,6 @@ def run(s):
         or evidence.startswith("No "),
         "evidence line neither published nor awaits",
         evidence=evidence[-120:],
-    )
-    window = next(
-        n for n in s.tree(role="button") if n["name"].startswith("Editor window")
     )
     s.act("activate", role="button", name=window["name"], path=window["path"])
     # Nvim reports cells; the pixel rectangle is always Nina's layout of them.
@@ -99,15 +93,17 @@ def run(s):
     s.absent(role="button", name="Pick in editor")
 
 
-def advance(s):
-    """Clicks the next-step button and waits until the step label changes."""
-    before = step_label(s)
+def advance(s, tree):
+    """Return the first fresh snapshot that confirms the counter changed."""
+    before = label(tree, "Step ")
     s.act("activate", role="button", name="▶")
     for _ in range(40):
-        if step_label(s) != before:
-            return True
+        tree = s.tree()
+        after = label(tree, "Step ")
+        if after and after != before:
+            return tree
         time.sleep(0.05)
-    return False
+    return None
 
 
 def split(s):
@@ -120,25 +116,29 @@ def split(s):
     s.step("the split step received events without publishing")
     # Nvim flushes every batch, so the split is the only step that received redraw events
     # without flushing, wherever the capture happens to end. Walk until it shows up.
+    tree = s.tree()
     for _ in range(400):
-        if "awaiting flush" in evidence_line(s):
+        if "awaiting flush" in evidence_line(tree):
             break
-        if not advance(s):
+        following = advance(s, tree)
+        if not following:
             break
-    evidence = evidence_line(s)
+        tree = following
+    evidence = evidence_line(tree)
     s.check(
         "Received" in evidence and "awaiting flush" in evidence,
         "the split step must be received evidence awaiting a flush",
         evidence=evidence[-160:],
     )
-    before = step_label(s)
-    s.check(advance(s), "no step follows the split step", at=before)
-    evidence = evidence_line(s)
+    before = label(tree, "Step ")
+    tree = advance(s, tree)
+    s.check(bool(tree), "no step follows the split step", at=before)
+    evidence = evidence_line(tree)
     s.check(
         "published frame" in evidence,
         "the following step must publish the frame",
         before=before,
-        after=step_label(s),
+        after=label(tree, "Step "),
         evidence=evidence[-160:],
     )
 
@@ -151,11 +151,9 @@ def retained(s):
     """
     run(s)
     s.step("the last tuning change is visible from its own step")
-    marks = next(
-        n["name"]
-        for n in s.tree(role="label")
-        if n["name"].startswith("Tuning changes")
-    )
+    tree = s.tree()
+    marks = label(tree, "Tuning changes")
+    s.check(bool(marks), "no recorded tuning change")
     steps = [
         int(part)
         for part in marks.split("[")[1].split("]")[0].split(",")
@@ -165,26 +163,27 @@ def retained(s):
         s.fail("no recorded tuning change", marks=marks)
     target = max(steps)
     for _ in range(400):
-        if step_label(s).startswith(f"Step {target} /"):
+        before = label(tree, "Step ")
+        if before.startswith(f"Step {target} /"):
             break
-        s.act("activate", role="button", name="▶")
+        tree = advance(s, tree)
+        if not tree:
+            s.fail("replay did not advance", target=target, at=before)
     else:
-        s.fail("never reached the tuning step", target=target, at=step_label(s))
-    evidence = evidence_line(s)
+        s.fail("never reached the tuning step", target=target, at=label(tree, "Step "))
+    evidence = evidence_line(tree)
     s.check(
         "tuning applied to the retained frame, not yet published" in evidence,
         "the tuning step must report an unpublished override",
         evidence=evidence[-160:],
     )
-    state = next(
-        (n["name"] for n in s.tree(role="label") if n["name"].startswith("Frame ")), ""
-    )
+    state = label(tree, "Frame ")
     s.check(
         "tuning sidebar 1.37" in state and "not yet published" in state,
         "the lab must show the retained tuning and that it is unpublished",
         state=state,
     )
     s.check(
-        any(n["name"].startswith("Editor window") for n in s.tree(role="button")),
+        editor_window(tree) is not None,
         "the retained frame must lay out its objects",
     )
