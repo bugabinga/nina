@@ -383,7 +383,7 @@ impl Render for External {
                             &mut cache.borrow_mut(),
                             cells,
                             rect,
-                            0,
+                            (0, 0),
                             None,
                             metrics,
                             &family,

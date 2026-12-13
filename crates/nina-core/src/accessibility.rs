@@ -126,7 +126,8 @@ impl Node {
         self.count = frame.viewports.get(&grid).and_then(|v| v.line_count);
         let cols = visible_cells(clip.rect.width, scene.metrics.cell_width)
             .min(cells.width.saturating_sub(clip.start));
-        let rows = visible_cells(clip.rect.height, scene.metrics.line_height).min(cells.height);
+        let rows = visible_cells(clip.rect.height, scene.metrics.line_height)
+            .min(cells.height.saturating_sub(clip.row));
         self.omitted_cells =
             u64::from(cells.width) * u64::from(cells.height) - u64::from(cols) * u64::from(rows);
         for row in 0..rows {
@@ -134,7 +135,7 @@ impl Node {
                 self.value.push('\n');
             }
             for cell in cells
-                .row_slice(row)
+                .row_slice(clip.row + row)
                 .unwrap_or_default()
                 .iter()
                 .skip(clip.start as usize)
@@ -185,6 +186,7 @@ impl Node {
 #[derive(Clone, Copy)]
 struct GridClip {
     rect: Rect,
+    row: u32,
     start: u32,
     background: Rgb,
 }
@@ -253,6 +255,7 @@ pub fn external_window(
         GridClip {
             rect,
             start: 0,
+            row: 0,
             background: scene.default_bg,
         },
     );
@@ -412,6 +415,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             GridClip {
                 rect: w.rect,
                 start: 0,
+                row: 0,
                 background: scene.default_bg,
             },
         );
@@ -434,6 +438,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             GridClip {
                 rect: f.content_rect(scene.command_area.cmdheight, scene.metrics),
                 start: f.scroll_col_start,
+                row: f.scroll_row_start,
                 background: f.background,
             },
         );

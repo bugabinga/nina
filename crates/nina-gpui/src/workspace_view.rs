@@ -1398,7 +1398,7 @@ fn paint_scene(
             glyph_cache,
             grid1,
             scene.editor_rect,
-            0,
+            (0, 0),
             None,
             scene.metrics,
             font_family,
@@ -1448,7 +1448,7 @@ fn paint_scene(
                             glyph_cache,
                             old,
                             previous,
-                            0,
+                            (0, 0),
                             None,
                             scene.metrics,
                             font_family,
@@ -1466,7 +1466,7 @@ fn paint_scene(
                 glyph_cache,
                 grid,
                 win.rect,
-                0,
+                (0, 0),
                 Some(win),
                 scene.metrics,
                 font_family,
@@ -1520,7 +1520,7 @@ fn paint_scene(
                 glyph_cache,
                 grid,
                 inset_rect,
-                fl.scroll_col_start,
+                (fl.scroll_row_start, fl.scroll_col_start),
                 None,
                 scene.metrics,
                 font_family,
@@ -1530,6 +1530,27 @@ fn paint_scene(
                 panel_alpha,
                 &frame.hl_attrs,
             );
+        }
+    }
+
+    if let Some(pager) = scene
+        .floats
+        .iter()
+        .find(|f| f.role == FloatRole::Pager && f.focused)
+    {
+        let r = pager.rect;
+        let accent = scene.default_fg;
+        window.paint_quad(fill(
+            rect_to_bounds(Rect::new(r.x, r.y, 2.0, r.height)),
+            rgb_to_hsla(accent, 0.85),
+        ));
+        if !frame.high_contrast
+            && let Some(cursor) = scene.cursor_rect
+        {
+            window.paint_quad(fill(
+                rect_to_bounds(Rect::new(r.x, cursor.y, r.width, cursor.height)),
+                rgb_to_hsla(accent, 0.08),
+            ));
         }
     }
 

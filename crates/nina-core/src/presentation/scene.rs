@@ -435,7 +435,10 @@ pub struct FloatingSurface {
     /// Unpadded dialog cells in pixels. Give these space before adding decoration.
     #[serde(default)]
     pub dialog_extent: Option<(f32, f32)>,
-    /// Horizontal cell scroll offset (for long single-line command entry).
+    /// First row visible after revealing the focused cell in a constrained float.
+    #[serde(default)]
+    pub scroll_row_start: u32,
+    /// First column visible after revealing the focused cell.
     pub scroll_col_start: u32,
     /// Whether the workspace behind this surface should dim (true for Dialog).
     pub dim_workspace: bool,
@@ -972,10 +975,10 @@ impl PresentationScene {
                 let grid_rows = grid_data.map_or(p.height.max(1), |g| g.height.max(1));
 
                 let mut dialog_extent = None;
-                let (rect, scroll_col_start, dim_workspace, bg, border, anchor_stem) = match role {
+                let (rect, dim_workspace, bg, border, anchor_stem) = match role {
                     FloatRole::Pager => {
                         let r = pager_rect.unwrap_or(editor_rect);
-                        (r, 0, false, panel_bg, None, None)
+                        (r, false, panel_bg, None, None)
                     }
                     FloatRole::Message => {
                         let right_edge = pager_rect.map_or(params.viewport_width_px, |pr| pr.x);
@@ -987,7 +990,7 @@ impl PresentationScene {
                             (params.viewport_height_px - 32.0).max(params.metrics.line_height),
                         );
                         let x = (right_edge - 16.0 - w).max(editor_x + 8.0);
-                        (Rect::new(x, 16.0, w, h), 0, false, panel_bg, None, None)
+                        (Rect::new(x, 16.0, w, h), false, panel_bg, None, None)
                     }
                     FloatRole::Dialog => {
                         let text_w = col_px(content_cols, params.metrics.cell_width);
@@ -997,7 +1000,7 @@ impl PresentationScene {
                         let h = (text_h + 28.0).min(params.viewport_height_px);
                         let x = editor_x + ((editor_width - w) * 0.5).max(0.0);
                         let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
-                        (Rect::new(x, y, w, h), 0, true, panel_bg, None, None)
+                        (Rect::new(x, y, w, h), true, panel_bg, None, None)
                     }
                     FloatRole::Command => {
                         let is_cmd_active = frame.mode.starts_with("cmdline")
@@ -1005,9 +1008,8 @@ impl PresentationScene {
                         if !is_cmd_active && cmdheight == 0 {
                             continue;
                         }
-                        let (r, scroll_start) = layout_command_box(
+                        let r = layout_command_box(
                             frame,
-                            p.grid,
                             grid_rows,
                             cmdheight,
                             editor_rect,
@@ -1015,7 +1017,7 @@ impl PresentationScene {
                         );
                         active_cmd_rect = Some(r);
                         active_cmd_grid = Some(p.grid);
-                        (r, scroll_start, false, panel_bg, None, None)
+                        (r, false, panel_bg, None, None)
                     }
                     FloatRole::PluginFloat | FloatRole::UnknownFloat => {
                         let w = col_px(p.width, params.metrics.cell_width).min(editor_width);
@@ -1032,7 +1034,6 @@ impl PresentationScene {
                         };
                         (
                             Rect::new(x, y, w, h),
-                            0,
                             false,
                             float_bg,
                             Some(float_border),
@@ -1046,7 +1047,8 @@ impl PresentationScene {
                     win: p.win,
                     role,
                     rect,
-                    scroll_col_start,
+                    scroll_col_start: 0,
+                    scroll_row_start: 0,
                     dialog_extent,
                     dim_workspace,
                     focused: active_grid == Some(p.grid),
@@ -1055,6 +1057,22 @@ impl PresentationScene {
                     anchor_stem,
                     zindex: p.zindex,
                 });
+            }
+        }
+
+        for surface in &mut out.floats {
+            if surface.role == FloatRole::Pager && cmdheight > 0 {
+                surface.rect.height = active_cmd_rect.map_or_else(
+                    || (editor_rect.height - reserved_bottom_px).max(0.0),
+                    |cmd| cmd.y,
+                );
+            }
+            if let Some(cursor) = frame.cursor.filter(|c| c.grid == surface.grid) {
+                let content = surface.content_rect(cmdheight, params.metrics);
+                let cols = px_to_index(content.width, params.metrics.cell_width);
+                let rows = px_to_index(content.height, params.metrics.line_height);
+                surface.scroll_col_start = cursor.col.saturating_sub(cols.saturating_sub(1));
+                surface.scroll_row_start = cursor.row.saturating_sub(rows.saturating_sub(1));
             }
         }
 
@@ -1166,6 +1184,7 @@ impl PresentationScene {
                     .saturating_add(float_surf.scroll_col_start)
                     .min(grid.width.saturating_sub(1));
                 let row = px_to_index(y - content.y, self.metrics.line_height)
+                    .saturating_add(float_surf.scroll_row_start)
                     .min(grid.height.saturating_sub(1));
                 if let Some(cell) = grid.cell(row, col) {
                     let is_wide_continuation = cell.text.is_empty()
@@ -1290,20 +1309,15 @@ fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut 
 
 fn layout_command_box(
     frame: &PresentedFrame,
-    grid: u64,
     grid_rows: u32,
     cmdheight: u32,
     editor_rect: Rect,
     metrics: CellMetrics,
-) -> (Rect, u32) {
+) -> Rect {
     if cmdheight > 0 {
         let h = (row_px(grid_rows.max(cmdheight), metrics.line_height)).min(editor_rect.height);
         let y = (editor_rect.height - h).max(0.0);
-        let rect = Rect::new(editor_rect.x, y, editor_rect.width, h);
-        let ncols = px_to_index(rect.width, metrics.cell_width).max(1);
-        let cursor_col = frame.cursor.filter(|c| c.grid == grid).map_or(0, |c| c.col);
-        let scroll_start = cursor_col.saturating_sub(ncols.saturating_sub(1));
-        return (rect, scroll_start);
+        return Rect::new(editor_rect.x, y, editor_rect.width, h);
     }
 
     // cmdheight == 0: centered on last editor cursor line, <= 84 columns.
@@ -1330,16 +1344,7 @@ fn layout_command_box(
     let free = editor_rect.height - h;
     let margin = (free * 0.5).min(8.0);
     let y = (anchor_y - COMMAND_CONTENT_INSET_Y_PX).clamp(margin, free - margin);
-    let rect = Rect::new(x, y, w, h);
-
-    let inner_cols = px_to_index(
-        (w - 2.0 * FLOAT_CONTENT_INSET_X_PX).max(metrics.cell_width),
-        metrics.cell_width,
-    )
-    .max(1);
-    let cursor_col = frame.cursor.filter(|c| c.grid == grid).map_or(0, |c| c.col);
-    let scroll_start = cursor_col.saturating_sub(inner_cols.saturating_sub(1));
-    (rect, scroll_start)
+    Rect::new(x, y, w, h)
 }
 
 /// Where a popupmenu is laid out: the editor it is anchored in and the cell geometry of its
@@ -1535,7 +1540,11 @@ fn compute_cursor_rect(
         let content = f.content_rect(cmdheight, metrics);
         return Rect::new(
             content.x + col_px(rel_col, metrics.cell_width),
-            content.y + row_px(cursor.row, metrics.line_height),
+            content.y
+                + row_px(
+                    cursor.row.saturating_sub(f.scroll_row_start),
+                    metrics.line_height,
+                ),
             metrics.cell_width,
             metrics.line_height,
         );
@@ -2731,6 +2740,43 @@ mod tests {
         assert!(
             msg.rect.x + msg.rect.width <= pager.rect.x,
             "message toast must stay clear of pager"
+        );
+
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridLine {
+                    grid: 21,
+                    row: 9,
+                    col_start: 39,
+                    cells: vec![GridLineCell {
+                        text: "Z".into(),
+                        hl_id: Some(0),
+                        repeat: 1,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 21,
+                    row: 9,
+                    col: 39,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let narrow = PresentationScene::build(
+            core.presented_frame(),
+            &mut memory,
+            SceneParams::baseline(560.0, 126.0, CellMetrics::default()),
+        );
+        let cursor = narrow.cursor_rect.unwrap();
+        assert!(cursor.x + cursor.width <= 560.0 && cursor.y + cursor.height <= 126.0);
+        let hit = narrow.hit_test_px(core.presented_frame(), cursor.x + 1.0, cursor.y + 1.0);
+        assert!(matches!(hit,Some(SceneHit::EditorCell(t)) if (t.grid,t.row,t.col)==(21,9,39)));
+        let tree = crate::accessibility::tree(core.presented_frame(), &narrow, None);
+        assert!(
+            tree.children
+                .iter()
+                .any(|n| n.name == "Pager" && n.value.ends_with('Z'))
         );
 
         // Replace window at zindex 198 with an unfamiliar handle -> classified as UnknownFloat!
