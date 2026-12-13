@@ -522,6 +522,7 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
         SessionLifecycle::Active
     );
 
+    session.set_high_contrast(true);
     // Edit text containing a double-width glyph `界` followed by `Z`, save, and split vertically.
     session.send_user_action(UserAction::KeyInput {
         keys: "inina界Z<Esc>:write<CR>:vsplit<CR>".into(),
@@ -588,6 +589,16 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let reloaded: nina_core::replay::Capture = serde_json::from_str(&json).unwrap();
 
     let run = verify_determinism_and_rebatch_invariance(&reloaded).unwrap();
+    let tree = nina_core::replay::accessible_tree(&run, target_flush).unwrap();
+    let split = tree
+        .children
+        .iter()
+        .find(|node| node.id == nina_core::accessibility::Id::Window(right_split.win))
+        .unwrap();
+    assert_eq!(split.role, nina_core::accessibility::Role::MultilineText);
+    assert_eq!(split.value.lines().next().unwrap().trim_end(), "nina界Z");
+    assert_eq!(split.styles[0].attributes.background, Some(0));
+    assert!(run.published_frames[target_flush - 1].high_contrast);
     verify_expectations(
         &run,
         &[Expectation::HitTargetAtFlush {

@@ -10,6 +10,7 @@
 //! Platform I/O (process spawning, sockets, wall clocks, live clipboards, native windows)
 //! stays outside this crate so every state transition can be replayed deterministically.
 
+pub mod accessibility;
 pub mod config;
 pub mod font;
 pub mod presentation;

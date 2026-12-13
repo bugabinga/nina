@@ -1,0 +1,348 @@
+#!/usr/bin/env -S uv run --no-project --script
+# MISE description="Exercise the local UI driver against Nina on an isolated Linux accessibility bus"
+# USAGE flag "--screenshots" help="Keep four Weston PNGs in a new private temporary directory"
+# USAGE flag "--inspector" help="Check the separate developer inspector window"
+# USAGE flag "--high-contrast" help="Verify the explicit palette override"
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Opt-in desktop integration test; requires Weston with --fake-seat, AT-SPI2 and gdbus."""
+
+import ast
+import json
+import os
+import shutil
+import signal
+import subprocess as sp
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SKILL = ROOT / ".agents/skills/ui-driver/scripts/drive.py"
+
+
+def stop(process):
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(3)
+        except sp.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
+def verify(pid, capture, inspector, high_contrast):
+    def drive(*args, reject=None):
+        run = sp.run(
+            ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if reject:
+            if not run.returncode or reject not in run.stderr:
+                raise RuntimeError(f"expected driver rejection: {reject}")
+            return None
+        if run.returncode:
+            raise RuntimeError(run.stderr.strip())
+        return json.loads(run.stdout)
+
+    def selected(role, name, path=None):
+        drive(
+            "wait",
+            "--role",
+            role,
+            "--name",
+            name,
+            *(["--path", path] if path else []),
+            "--state",
+            "selected",
+            "--timeout",
+            "8",
+        )
+        rows = drive("tree", "--role", role)
+        if [row["name"] for row in rows if "selected" in row["states"]] != [name]:
+            raise RuntimeError(f"expected one selected {role}")
+
+    selected("tab", "beta.txt")
+    if inspector:
+        drive("wait", "--role", "window", "--name", "Nina · Frame lab")
+    else:
+        drive("tree", "--name", "Frame lab", reject="no matching node")
+    drive("act", "activate", "--role", "tab", reject="ambiguous selector")
+    drive(
+        "act",
+        "activate",
+        "--role",
+        "tab",
+        "--name",
+        "missing",
+        reject="no matching node",
+    )
+    selected("tab", "beta.txt")
+    capture("01-initial")
+    drive("act", "activate", "--role", "tab", "--name", "alpha.txt")
+    selected("tab", "alpha.txt")
+    selected("item", "alpha.txt")
+    drive(
+        "act",
+        "activate",
+        "--role",
+        "entry",
+        "--name",
+        "alpha.txt",
+        reject="unsupported action",
+    )
+    drive("wait", "--role", "dialog", "--name", "Command")
+    command = ["--role", "entry", "--name", "Command contents"]
+    if not drive("text", *command)["text"]:
+        raise RuntimeError("command grid missing native text")
+    drive("styles", *command, "--offset", "0")
+    # A virtual seat does not guarantee keyboard focus.
+    tree = drive("tree")
+    (cursor,) = [
+        n for n in tree if n["role"] == "label" and n["name"] == "Row 1, column 1"
+    ]
+    active = any(
+        n["role"] == "window" and n["name"] == "Nina" and "active" in n["states"]
+        for n in tree
+    )
+    if ("focused" in cursor["states"]) != active:
+        raise RuntimeError("cursor focus disagrees with desktop window activation")
+    content = drive("text", "--role", "entry", "--name", "alpha.txt")["text"]
+    if [row.rstrip() for row in content.splitlines()[:2]] != ["A界Z", "second"]:
+        raise RuntimeError(
+            "visible rows or wide character did not survive native text access"
+        )
+    for offset, expected in [
+        (
+            1,
+            {
+                "fg-color": "18,171,52",
+                "bg-color": "18,35,52",
+                "weight": "700",
+                "style": "italic",
+            },
+        ),
+        (
+            2,
+            {
+                "fg-color": "171,205,239",
+                "bg-color": "33,50,67",
+                "underline": "single",
+                "strikethrough": "true",
+            },
+        ),
+    ]:
+        if high_contrast:
+            expected.update({"fg-color": "0,255,255", "bg-color": "0,32,80"})
+        run = drive(
+            "styles", "--role", "entry", "--name", "alpha.txt", "--offset", str(offset)
+        )
+        if (run["start"], run["end"]) != (
+            offset,
+            offset + 1,
+        ) or not expected.items() <= run["attributes"].items():
+            raise RuntimeError(f"wrong native style at {offset}: {run}")
+    if inspector:
+        palette = (
+            "High contrast · override"
+            if high_contrast
+            else "Editor palette · no override"
+        )
+        drive("wait", "--role", "label", "--name", palette)
+        drive("act", "activate", "--role", "button", "--name", "Next style")
+        drive("wait", "--role", "label", "--name", "Bold · Italic")
+        labels = [n["name"] for n in drive("tree", "--role", "label")]
+        shown = "#00FFFF / #002050" if high_contrast else "#12AB34 / #122334"
+        for prefix in ("Requested   #12AB34 / #122334", f"Displayed   {shown}"):
+            if not any(name.startswith(prefix) for name in labels):
+                raise RuntimeError(f"inspector missing {prefix}")
+        if drive("text", "--role", "entry", "--name", "alpha.txt")["text"] != content:
+            raise RuntimeError("inspection changed the editor rows")
+    capture("02-tab-activated")
+    drive("act", "activate", "--role", "item", "--name", "beta.txt")
+    selected("item", "beta.txt")
+    content = drive("text", "--role", "entry", "--name", "beta.txt")["text"]
+    if content.splitlines()[0].rstrip() != "Beta":
+        raise RuntimeError("buffer switch left stale accessible text")
+    if inspector:
+        drive("wait", "--role", "label", "--name", "Regular")
+    capture("03-buffer-activated")
+    if inspector:
+        drive("act", "activate", "--role", "button", "--name", "Close inspector")
+        drive("tree", "--name", "Frame lab", reject="no matching node")
+        if drive("text", "--role", "entry", "--name", "beta.txt")["text"] != content:
+            raise RuntimeError("closing inspector changed the editor rows")
+
+    # Both tabs now show the same buffer. A name alone cannot identify either.
+    tabs = drive("tree", "--role", "tab", "--name", "beta.txt")
+    if len(tabs) != 2 or "selected" not in tabs[0]["states"]:
+        raise RuntimeError("expected two same-name tabs with the first selected")
+    target = tabs[1]["path"]
+    selector = ["--role", "tab", "--name", "beta.txt"]
+    drive("act", "activate", *selector, reject="ambiguous selector")
+    drive("act", "activate", *selector, "--path", target)
+    selected("tab", "beta.txt", target)
+    capture("04-same-name-tab")
+    print(
+        "AT-SPI: verified target guards, tab and buffer activation, cursor, visible text and style runs."
+    )
+
+
+def main():
+    os.chdir(ROOT)
+    registry = next(
+        (
+            p
+            for folder in ["/usr/lib", "/usr/libexec", "/usr/lib/at-spi2-core"]
+            if (p := Path(folder) / "at-spi2-registryd").is_file()
+        ),
+        None,
+    )
+    if not registry or not shutil.which("weston"):
+        raise SystemExit("Install Weston and AT-SPI2 before running this desktop test.")
+    inspector = os.environ.get("usage_inspector") == "true"
+    high_contrast = os.environ.get("usage_high_contrast") == "true"
+    screenshots = os.environ.get("usage_screenshots") == "true"
+    if screenshots and not shutil.which("weston-screenshooter"):
+        raise SystemExit("--screenshots requires weston-screenshooter")
+    sp.run(["mise", "run", "build", "nina-gpui"], check=True)
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
+        work = Path(temp)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("NINA_", "NVIM", "AT_SPI_", "DBUS_"))
+        }
+        env.update(
+            XDG_RUNTIME_DIR=temp,
+            GSETTINGS_BACKEND="memory",
+            GIO_USE_VFS="local",
+            WAYLAND_DISPLAY="probe",
+            XDG_CONFIG_HOME=temp,
+        )
+        env.pop("DISPLAY", None)
+        env.pop("WAYLAND_SOCKET", None)
+
+        def start(*command, **kwargs):
+            proc = sp.Popen(
+                command, env=env.copy(), cwd=work, start_new_session=True, **kwargs
+            )
+            cleanup.callback(stop, proc)
+            return proc
+
+        bus = start(
+            "dbus-daemon",
+            "--session",
+            "--nofork",
+            "--print-address=1",
+            stdout=sp.PIPE,
+            stderr=sp.DEVNULL,
+            text=True,
+        )
+        env["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().strip()
+        if not env["DBUS_SESSION_BUS_ADDRESS"]:
+            raise RuntimeError("private session bus failed to start")
+
+        # Never change accessibility settings on the user's own session bus.
+        def request(method, *args):
+            return sp.check_output(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "-d",
+                    "org.a11y.Bus",
+                    "-o",
+                    "/org/a11y/bus",
+                    "-m",
+                    method,
+                    *args,
+                ],
+                env=env,
+                text=True,
+                timeout=5,
+            )
+
+        request(
+            "org.freedesktop.DBus.Properties.Set",
+            "org.a11y.Status",
+            "IsEnabled",
+            "<true>",
+        )
+        env["AT_SPI_BUS_ADDRESS"] = ast.literal_eval(
+            request("org.a11y.Bus.GetAddress")
+        )[0]
+        start(registry, stdout=sp.DEVNULL)
+        start(
+            "weston",
+            "-B",
+            "headless",
+            "--fake-seat",
+            *(["--debug"] if screenshots else []),
+            # Kiosk hides the workspace under a second window, suppressing paint.
+            "--shell=desktop" if inspector else "--shell=kiosk",
+            "--width=1920" if inspector else "--width=1200",
+            "--height=1080" if inspector else "--height=760",
+            "--renderer=gl",
+            "-S",
+            "probe",
+            "--no-config",
+            stderr=sp.DEVNULL,
+        )
+        for _ in range(100):
+            if (work / "probe").is_socket():
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError(
+                "headless Weston did not start; check --fake-seat support"
+            )
+        (work / "beta.txt").write_text("Beta\n", encoding="utf-8")
+        (work / "alpha.txt").write_text("A界Z\nsecond\n", encoding="utf-8")
+        init = work / "init.lua"
+        init.write_text("""vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
+  require('vim._core.ui2').enable({})
+  vim.cmd('edit alpha.txt')
+  local ns = vim.api.nvim_create_namespace('style-test')
+  vim.api.nvim_set_hl(0, 'FixtureWide', {fg='#12ab34',bg='#122334',bold=true,italic=true})
+  vim.api.nvim_set_hl(0, 'FixtureEnd', {fg='#abcdef',bg='#213243',underline=true,strikethrough=true})
+  vim.api.nvim_buf_set_extmark(0, ns, 0, 1, {end_col=4,hl_group='FixtureWide'})
+  vim.api.nvim_buf_set_extmark(0, ns, 0, 4, {end_col=5,hl_group='FixtureEnd'})
+  vim.cmd('tabnew beta.txt')
+end})
+""")
+        if inspector:
+            env["NINA_DEV"] = "1"
+        if high_contrast:
+            env["NINA_HIGH_CONTRAST"] = "1"
+        app = start(
+            ROOT / "target/debug/nina-gpui",
+            "--nvim-arg=--clean",
+            "--nvim-arg=-u",
+            f"--nvim-arg={init}",
+        )
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
+        os.environ["AT_SPI_BUS_ADDRESS"] = env["AT_SPI_BUS_ADDRESS"]
+        if screenshots:
+            output = Path(tempfile.mkdtemp(prefix="nina-ui-"))
+            print(f"Weston screenshots: {output}", flush=True)
+
+        def capture(stage):
+            if not screenshots:
+                return
+            # Weston names files by wall-clock second. Move each before taking the next.
+            sp.run(["weston-screenshooter"], cwd=work, env=env, check=True, timeout=5)
+            (png,) = work.glob("wayland-screenshot*.png")
+            png.rename(output / f"{stage}.png")
+
+        verify(app.pid, capture, inspector, high_contrast)
+
+
+if __name__ == "__main__":
+    main()

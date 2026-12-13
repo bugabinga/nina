@@ -1,0 +1,209 @@
+//! Translate Nina's frame-local hierarchy to GPUI containers and AccessKit leaves.
+use gpui::{
+    App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    accesskit, div,
+};
+use nina_core::accessibility::{Id, Node, Role};
+use nina_core::presentation::sidebar::SidebarTarget;
+
+fn role(role: Role) -> accesskit::Role {
+    match role {
+        Role::Application => accesskit::Role::Application,
+        Role::TabList => accesskit::Role::TabList,
+        Role::Tab => accesskit::Role::Tab,
+        Role::ListBox => accesskit::Role::ListBox,
+        Role::Option => accesskit::Role::ListBoxOption,
+        Role::MultilineText => accesskit::Role::MultilineTextInput,
+        Role::Cursor => accesskit::Role::Label,
+        Role::Dialog => accesskit::Role::Dialog,
+        Role::Alert => accesskit::Role::Alert,
+        Role::Log => accesskit::Role::Log,
+    }
+}
+
+fn color(rgb: u32) -> accesskit::Color {
+    let [_, red, green, blue] = rgb.to_be_bytes();
+    accesskit::Color {
+        red,
+        green,
+        blue,
+        alpha: 255,
+    }
+}
+
+// AccessKit stores styling per node. Never misrepresent a mixed grid as uniformly styled.
+fn apply_uniform_style(parent: &mut accesskit::Node, styles: &[nina_core::accessibility::Style]) {
+    let Some(first) = styles.first() else { return };
+    let attrs = &first.attributes;
+    if styles.iter().any(|s| s.attributes != *attrs) {
+        return;
+    }
+    if let Some(fg) = attrs.foreground {
+        parent.set_foreground_color(color(fg));
+    }
+    if let Some(bg) = attrs.background {
+        parent.set_background_color(color(bg));
+    }
+    if attrs.italic {
+        parent.set_italic();
+    }
+    if attrs.bold {
+        parent.set_font_weight(700.0);
+    }
+    let decoration = accesskit::TextDecoration {
+        style: accesskit::TextDecorationStyle::Solid,
+        color: color(attrs.special.or(attrs.foreground).unwrap_or_default()),
+    };
+    if attrs.underline || attrs.undercurl {
+        parent.set_underline(decoration);
+    }
+    if attrs.strikethrough {
+        parent.set_strikethrough(decoration);
+    }
+}
+
+// AccessKit exposes native text ranges only when the text input has TextRun
+// children. These are formatting data, filtered out of the platform widget tree.
+fn text_runs(builder: &mut gpui::A11ySubtreeBuilder<'_>, node: &Node) {
+    let mut previous = None;
+    let mut spans = node.styles.iter().peekable();
+    let mut start = 0;
+    while start < node.value.len() {
+        let style = spans.next_if(|s| s.bytes.start == start);
+        let mut end = style.map_or(start, |s| s.bytes.end);
+        if node.value.as_bytes().get(end) == Some(&b'\n') {
+            end += 1;
+        }
+        if end <= start {
+            break;
+        }
+        let text = &node.value[start..end];
+        let id = builder.synthetic_node_id(("text", start));
+        let mut run = accesskit::Node::new(accesskit::Role::TextRun);
+        run.set_value(text);
+        // Read-only ranges use Unicode scalars, never grid columns or a synthetic caret.
+        run.set_character_lengths(
+            text.chars()
+                .map(|c| u8::try_from(c.len_utf8()).unwrap_or_default())
+                .collect::<Vec<_>>(),
+        );
+        if let Some(style) = style {
+            apply_uniform_style(&mut run, std::slice::from_ref(style));
+        }
+        if let Some(prev) = previous {
+            run.set_previous_on_line(prev);
+        }
+        previous = if end < node.value.len() && !text.ends_with('\n') {
+            run.set_next_on_line(builder.synthetic_node_id(("text", end)));
+            Some(id)
+        } else {
+            None
+        };
+        builder.push_child(id, run);
+        start = end;
+    }
+}
+
+pub(crate) fn surface<F: Fn(SidebarTarget, &mut App) + Clone + 'static>(
+    mut node: Node,
+    active: Option<Id>,
+    activate: Option<&F>,
+) -> impl IntoElement + use<F> {
+    let text_label = (matches!(node.role, Role::Dialog | Role::Alert | Role::Log)
+        && !node.value.is_empty())
+    .then(|| format!("{} contents", node.name));
+    let mut surface = div()
+        .absolute()
+        .id(gpui::SharedString::from(format!("{:?}", node.id)))
+        .role(role(node.role))
+        .aria_label(std::mem::take(&mut node.name));
+    // Synthetic leaves cannot register GPUI action handlers. Only sidebar entries
+    // are Nina-owned controls; editor cells and completion rows remain read-only.
+    if matches!(node.id, Id::Tabs | Id::Buffers) {
+        for child in node.children.drain(..) {
+            let target = match child.id {
+                Id::Tab(tab) => SidebarTarget::Tab(tab),
+                Id::Buffer(buffer) => SidebarTarget::Buffer(buffer),
+                _ => continue,
+            };
+            let mut item = div()
+                .absolute()
+                .id(gpui::SharedString::from(format!("{:?}", child.id)))
+                .role(role(child.role))
+                .aria_label(child.name)
+                .aria_selected(child.selected.unwrap_or(false));
+            if let Some(invoke) = activate.cloned() {
+                item = item
+                    .on_a11y_action(accesskit::Action::Click, move |_, _, cx| invoke(target, cx));
+            }
+            if let Some(modified) = child.modified {
+                item = item.aria_description(if modified { "Modified" } else { "Unmodified" });
+            }
+            if node.active == Some(child.id) {
+                item = item.aria_active_descendant();
+            }
+            surface = surface.child(item);
+        }
+    } else if active == Some(node.id) {
+        surface = surface.aria_active_descendant();
+    }
+    // Keep the semantic container, but give its grid a native text provider.
+    // A value on a dialog, alert or log alone does not expose text ranges.
+    let container = if let Some(label) = text_label {
+        node.role = Role::MultilineText;
+        let text = div()
+            .absolute()
+            .id("contents")
+            .role(role(node.role))
+            .aria_label(label);
+        Some(std::mem::replace(&mut surface, text))
+    } else {
+        None
+    };
+    let surface = surface.a11y_synthetic_children(move |builder| {
+        if node.role == Role::MultilineText {
+            text_runs(builder, &node);
+        }
+        let parent = builder.parent_node();
+        if matches!(
+            node.role,
+            Role::MultilineText | Role::Dialog | Role::Log | Role::Alert
+        ) {
+            parent.set_read_only();
+            apply_uniform_style(parent, &node.styles);
+            if node.omitted_cells > 0 {
+                parent.set_description(format!("{} cells omitted", node.omitted_cells));
+            }
+            if !node.value.is_empty() {
+                parent.set_value(node.value);
+            }
+        }
+        if let Some(count) = node.count.and_then(|n| usize::try_from(n).ok()) {
+            if node.id == Id::Completion {
+                parent.set_size_of_set(count);
+            } else {
+                parent.set_row_count(count);
+            }
+        }
+        for child in node.children {
+            let id = builder.synthetic_node_id(child.id);
+            let mut leaf = accesskit::Node::new(role(child.role));
+            if child.role == Role::Cursor {
+                leaf.set_value(child.name);
+            } else {
+                leaf.set_label(child.name);
+            }
+            if let Some(selected) = child.selected {
+                leaf.set_selected(selected);
+            }
+            if node.active == Some(child.id) {
+                builder.parent_node().set_active_descendant(id);
+            }
+            builder.push_child(id, leaf);
+        }
+    });
+    match container {
+        Some(parent) => parent.child(surface),
+        None => surface,
+    }
+}

@@ -1,0 +1,15 @@
+---
+name: ui-driver
+description: Inspect, operate, or verify desktop applications through native accessibility APIs.
+---
+
+# UI driver
+
+- Run `uv run --isolated --no-project --script scripts/drive.py --help` from this skill directory.
+- Target one authorized process by PID.
+- Inspect roles, states and actions before acting.
+- Require exactly one match before mutation.
+- Read text only when needed and authorized.
+- Verify each action through fresh observable state, not its return value.
+- Report absent nodes, unsupported actions and ambiguous targets explicitly.
+- Never compensate with app-specific APIs, inferred controls or coordinate clicks.
