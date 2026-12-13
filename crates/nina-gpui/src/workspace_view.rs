@@ -1648,6 +1648,25 @@ fn paint_scene(
                 );
             }
         }
+        if fl.overflow_rows != 0 {
+            // A thin continuation track, not a synthetic command or an extra text cell.
+            let r = fl.rect;
+            let x = r.x + r.width - 3.0;
+            let shown = fl
+                .content_rect(scene.command_area.cmdheight, scene.metrics)
+                .height;
+            let remaining = f32::from(u16::try_from(fl.overflow_rows).unwrap_or(u16::MAX))
+                * scene.metrics.line_height;
+            let thumb = (r.height * shown / (shown + remaining))
+                .max(2.0)
+                .min(r.height);
+            for (height, alpha) in [(r.height, 0.2), (thumb, 0.9)] {
+                window.paint_quad(fill(
+                    rect_to_bounds(Rect::new(x, r.y, 2.0, height)),
+                    rgb_to_hsla(scene.default_fg, alpha),
+                ));
+            }
+        }
         if fl.role == FloatRole::Pager && fl.focused {
             let r = fl.rect;
             let accent = scene.default_fg;

@@ -548,10 +548,13 @@ pub struct FloatingSurface {
     /// Unpadded dialog cells in pixels. Give these space before adding decoration.
     #[serde(default)]
     pub dialog_extent: Option<(f32, f32)>,
-    /// For wrapped dialogs, each visual row's original (row, column, cell count).
+    /// For wrapped dialogs and command output, each visual row's original (row, column, cell count).
     /// Empty when the protocol rows fit intact.
     #[serde(default)]
     pub wrapped_rows: Vec<(u32, u32, u32)>,
+    /// Additional visual rows hidden below the command output limit.
+    #[serde(default)]
+    pub overflow_rows: u32,
     /// First row visible after revealing the focused cell in a constrained float.
     #[serde(default)]
     pub scroll_row_start: u32,
@@ -1141,6 +1144,7 @@ impl PresentationScene {
 
                 let mut dialog_extent = None;
                 let mut wrapped_rows = Vec::new();
+                let mut overflow_rows = 0;
                 let (rect, dim_workspace, bg, border, anchor_stem) = match role {
                     FloatRole::Pager => {
                         let r = pager_rect.unwrap_or(editor_rect);
@@ -1163,7 +1167,7 @@ impl PresentationScene {
                         if text_w > editor_width
                             && let Some(grid) = grid_data
                         {
-                            wrapped_rows = wrap_dialog(
+                            wrapped_rows = wrap_output(
                                 grid,
                                 px_to_index(editor_width, params.metrics.cell_width),
                             );
@@ -1187,13 +1191,38 @@ impl PresentationScene {
                         if !is_cmd_active && cmdheight == 0 {
                             continue;
                         }
-                        let r = layout_command_box(
-                            frame,
-                            grid_rows,
-                            cmdheight,
-                            editor_rect,
-                            params.metrics,
-                        );
+                        let layout = |rows| {
+                            layout_command_box(frame, rows, cmdheight, editor_rect, params.metrics)
+                        };
+                        let mut r = layout(grid_rows);
+                        // Input follows the cursor horizontally. Output has no caret to
+                        // follow, so wrap its protocol rows within the actual text area.
+                        if !frame.mode.starts_with("cmdline")
+                            && let Some(grid) = grid_data
+                        {
+                            let padding = if cmdheight == 0 {
+                                2.0 * FLOAT_CONTENT_INSET_X_PX
+                            } else {
+                                0.0
+                            };
+                            let cols = px_to_index(r.width - padding, params.metrics.cell_width);
+                            if content_cols > cols {
+                                wrapped_rows = wrap_output(grid, cols);
+                                let n = u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX);
+                                let limit =
+                                    command_output_limit(frame, editor_rect, params.metrics);
+                                r = layout(n.min(limit.max(grid_rows)));
+                                let inset = if cmdheight == 0 {
+                                    2.0 * COMMAND_CONTENT_INSET_Y_PX
+                                } else {
+                                    0.0
+                                };
+                                overflow_rows = n.saturating_sub(px_to_index(
+                                    r.height - inset,
+                                    params.metrics.line_height,
+                                ));
+                            }
+                        }
                         active_cmd_rect = Some(r);
                         active_cmd_grid = Some(p.grid);
                         (r, false, panel_bg, None, None)
@@ -1219,6 +1248,7 @@ impl PresentationScene {
                     entrance: 0.0,
                     dialog_extent,
                     wrapped_rows,
+                    overflow_rows,
                     dim_workspace,
                     focused: active_grid == Some(p.grid),
                     background: bg,
@@ -1882,6 +1912,25 @@ fn compute_cursor_rect(
     )
 }
 
+fn command_output_limit(frame: &PresentedFrame, editor: Rect, metrics: CellMetrics) -> u32 {
+    let percent = frame
+        .options
+        .get("messagesopt")
+        .and_then(OptionValue::as_str)
+        .and_then(|options| {
+            options
+                .split(',')
+                .find_map(|s| s.strip_prefix("maxheight:")?.parse::<u32>().ok())
+        })
+        .unwrap_or(50)
+        .clamp(1, 100);
+    let lines = frame.grids.get(&1).map_or_else(
+        || px_to_index(editor.height, metrics.line_height),
+        |grid| grid.height,
+    );
+    lines.saturating_mul(percent).div_ceil(100).max(1)
+}
+
 fn extract_cmdheight(frame: &PresentedFrame) -> u32 {
     match frame.options.get("cmdheight") {
         Some(OptionValue::Int(v)) => u32::try_from(*v).unwrap_or(0),
@@ -1997,7 +2046,7 @@ fn grid_content_cols(grid: &crate::state::Grid) -> u32 {
     grid.rows_iter().map(row_content_cols).max().unwrap_or(1)
 }
 
-fn wrap_dialog(grid: &crate::state::Grid, columns: u32) -> Vec<(u32, u32, u32)> {
+fn wrap_output(grid: &crate::state::Grid, columns: u32) -> Vec<(u32, u32, u32)> {
     let mut lines = Vec::new();
     for row in 0..grid.height {
         let cells = grid.row_slice(row).unwrap_or_default();
@@ -2457,6 +2506,44 @@ mod tests {
         );
         assert!(pum2.rect.y >= 0.0);
         assert!(pum2.rect.y + pum2.rect.height <= default_params().viewport_height_px);
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuHide,
+                RedrawEvent::ModeChange {
+                    mode: "normal".into(),
+                    mode_idx: 0,
+                },
+                RedrawEvent::OptionSet {
+                    name: "messagesopt".into(),
+                    value: OptionValue::String("history:500,maxheight:10".into()),
+                },
+                RedrawEvent::GridLine {
+                    grid: 20,
+                    row: 0,
+                    col_start: 0,
+                    cells: vec![GridLineCell {
+                        text: "x".into(),
+                        hl_id: Some(0),
+                        repeat: 80,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let params = SceneParams::baseline(
+            440.0,
+            440.0,
+            CellMetrics {
+                cell_width: 10.0,
+                line_height: 22.0,
+            },
+        );
+        let expanded = PresentationScene::build(core.presented_frame(), &mut memory, params);
+        let output = &expanded.floats[0];
+        assert_eq!(output.wrapped_rows.len(), 5);
+        assert_eq!(output.overflow_rows, 3);
+        assert_eq!(output.rect.height, 44.0);
     }
 
     #[test]

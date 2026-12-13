@@ -1992,9 +1992,10 @@ impl SessionCore {
                     },
                 );
                 if zindex == 200 && self.lifecycle.accepts_input() {
-                    effects.push(CoreEffect::QueryOption {
-                        name: "cmdheight".to_string(),
-                    });
+                    // ui2 command output can wrap onto more visual rows than Nvim reports.
+                    for name in ["cmdheight", "messagesopt"] {
+                        effects.push(CoreEffect::QueryOption { name: name.into() });
+                    }
                 }
             }
             RedrawEvent::WinExternalPos { grid, win } => {
