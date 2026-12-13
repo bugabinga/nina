@@ -740,7 +740,7 @@ impl PresentedFrame {
     /// Resolves an already chosen grid-local cell into a [`HitTarget`] against this frame.
     ///
     /// Used for input the presenter positioned itself (see [`UserAction::PointerCellClick`]);
-    /// `win` is `None` for the default grid `1` and for grids without a placement.
+    /// `win` is `None` for the default grid `1` and for grids without a window.
     pub fn grid_cell_target(&self, grid: u64, row: u32, col: u32) -> Option<HitTarget> {
         let grid_data = self.grids.get(&grid)?;
         let cell = grid_data.cell(row, col)?;
@@ -759,6 +759,18 @@ impl PresentedFrame {
             flush_index: self.flush_index,
         })
     }
+}
+
+pub(crate) fn scroll_window(
+    placements: &BTreeMap<u64, GridPlacement>,
+    external_windows: &BTreeMap<u64, i64>,
+    grid: u64,
+) -> Option<i64> {
+    placements
+        .get(&grid)
+        .filter(|p| !p.floating)
+        .map(|p| p.win)
+        .or_else(|| external_windows.get(&grid).copied())
 }
 
 /// Target of a non-blocking metadata read issued to Nvim.
@@ -1657,11 +1669,12 @@ impl SessionCore {
                 if self.lifecycle.accepts_input()
                     && self.presented.mouse_enabled
                     && rows.is_finite()
-                    && self
-                        .presented
-                        .placements
-                        .get(&grid)
-                        .is_some_and(|p| !p.floating && p.win == win)
+                    && self.presented.grids.contains_key(&grid)
+                    && scroll_window(
+                        &self.presented.placements,
+                        &self.presented.external_windows,
+                        grid,
+                    ) == Some(win)
                 {
                     Arc::make_mut(&mut self.presented)
                         .scroll
@@ -2252,10 +2265,13 @@ impl SessionCore {
                 }
                 self.pending.viewport_updates.clear();
                 scroll.retain(|grid, motion| {
-                    self.pending
-                        .placements
-                        .get(grid)
-                        .is_some_and(|p| !p.floating && motion.matches(p.win))
+                    self.pending.grids.contains_key(grid)
+                        && scroll_window(
+                            &self.pending.placements,
+                            &self.pending.external_windows,
+                            *grid,
+                        )
+                        .is_some_and(|win| motion.matches(win))
                 });
                 let mut next_frame = PresentedFrame {
                     feedback: FeedbackClock {

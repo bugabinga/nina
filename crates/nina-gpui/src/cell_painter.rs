@@ -11,10 +11,10 @@ use gpui::{
     ShapedLine, SharedString, Size, TextRun, Window, fill, point, px, size,
 };
 use nina_core::font::{GridFace, GuifontCandidate};
-use nina_core::presentation::scene::{CellMetrics, Rect};
+use nina_core::presentation::scene::{CellMetrics, Rect, TiledWindowSurface};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::protocol::HlAttr;
-use nina_core::state::{Grid, GridCell};
+use nina_core::state::{Grid, GridCell, PresentedFrame};
 use smol_str::SmolStr;
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
@@ -628,7 +628,91 @@ pub fn paint_text_line(
     width
 }
 
-/// Paints a grid from the first visible `(row, column)`, moving only rows inside the tiled viewport.
+/// Paints the live grid and, during a glide, the outgoing strip behind it.
+#[expect(clippy::too_many_arguments, reason = "explicit grid paint inputs")]
+pub(crate) fn paint_scrolling_grid(
+    window: &mut Window,
+    glyph_cache: &mut GlyphCache,
+    frame: &PresentedFrame,
+    surface: &TiledWindowSurface,
+    metrics: CellMetrics,
+    font: GridFont<'_>,
+    (fg, bg): (Rgb, Rgb),
+    style: GridPaint,
+) {
+    let Some(grid) = frame.grids.get(&surface.grid) else {
+        return;
+    };
+    let shift = surface.scroll_frac_px;
+    if shift != 0.0
+        && let Some((old, rows)) = frame
+            .scroll
+            .get(&surface.grid)
+            .and_then(|motion| motion.outgoing())
+        && (old.width, old.height) == (grid.width, grid.height)
+    {
+        let r = surface.scroll_rect;
+        let height = shift.abs().min(r.height);
+        let y = if shift < 0.0 {
+            r.y
+        } else {
+            r.y + r.height - height
+        };
+        let strip = Rect::new(r.x, y, r.width, height);
+        let previous = Rect {
+            y: surface.rect.y + rows * metrics.line_height - shift,
+            ..surface.rect
+        };
+        window.with_content_mask(
+            Some(gpui::ContentMask {
+                bounds: rect_to_bounds(surface.rect),
+            }),
+            |window| {
+                window.with_content_mask(
+                    Some(gpui::ContentMask {
+                        bounds: rect_to_bounds(strip),
+                    }),
+                    |window| {
+                        paint_grid(
+                            window,
+                            glyph_cache,
+                            old,
+                            previous,
+                            (0, 0),
+                            None,
+                            metrics,
+                            font,
+                            fg,
+                            bg,
+                            if surface.dimmed {
+                                GridPaint::Inactive(bg)
+                            } else {
+                                GridPaint::Opacity(1.0)
+                            },
+                            &frame.hl_attrs,
+                        )
+                    },
+                )
+            },
+        );
+    }
+    paint_grid(
+        window,
+        glyph_cache,
+        grid,
+        surface.rect,
+        (0, 0),
+        Some(surface),
+        metrics,
+        font,
+        fg,
+        bg,
+        style,
+        &frame.hl_attrs,
+    );
+}
+
+/// Paints a grid from the first visible `(row, column)`, moving only rows inside the viewport.
 #[expect(
     clippy::too_many_arguments,
     reason = "immediate-mode grid painter passing explicit clip rect, theme, and scroll"
@@ -639,7 +723,7 @@ pub fn paint_grid(
     grid: &Grid,
     rect: Rect,
     (row_start, col_start): (u32, u32),
-    tile: Option<&nina_core::presentation::scene::TiledWindowSurface>,
+    tile: Option<&TiledWindowSurface>,
     metrics: CellMetrics,
     grid_font: GridFont<'_>,
     default_ink: Rgb,

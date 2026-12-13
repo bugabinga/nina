@@ -1,6 +1,10 @@
 //! Nvim owns the window lifetime. A platform close is a non-forced request, not permission
 //! to destroy the view: keep it visible until Nvim publishes a hide/close or the owner goes away.
 
+use std::{cell::RefCell, rc::Rc};
+
+use nina_core::presentation::scene::TiledWindowSurface;
+
 use super::{HitTarget, WheelAccumulator};
 use gpui::{
     AppContext as _, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
@@ -11,7 +15,7 @@ use super::{
     App, Bounds, CellMetrics, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     NinaInputHandler, NinaWorkspaceView, ParentElement, PresentedFrame, Rect, Render,
     SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas,
-    cursor_bounds, div, fill, paint_grid, px, rect_to_bounds, rgb_to_hsla, size,
+    cursor_bounds, div, fill, paint_scrolling_grid, px, rect_to_bounds, rgb_to_hsla, size,
 };
 
 const HEADER: f32 = 30.0;
@@ -21,7 +25,7 @@ struct External {
     grid: u64,
     win: i64,
     focus: FocusHandle,
-    metrics: CellMetrics,
+    painted: Rc<RefCell<Option<(TiledWindowSurface, CellMetrics)>>>,
     requested: Size<Pixels>,
 }
 
@@ -115,7 +119,7 @@ impl NinaWorkspaceView {
                             grid,
                             win,
                             focus,
-                            metrics,
+                            painted: Rc::default(),
                             requested,
                         }
                     })
@@ -135,7 +139,6 @@ impl NinaWorkspaceView {
 impl External {
     fn hit(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<HitTarget> {
         let frame = view.session.core().grid_paint(self.grid)?;
-        let (x, y) = (f32::from(pos.x), f32::from(pos.y) - HEADER);
         if frame.external_windows.get(&self.grid) != Some(&self.win)
             || view
                 .session
@@ -143,20 +146,12 @@ impl External {
                 .external_windows
                 .get(&self.grid)
                 != Some(&self.win)
-            || !(x >= 0.0 && y >= 0.0)
         {
             return None;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "nonnegative positions; grid_cell_target rejects cells beyond the grid"
-        )]
-        let (row, col) = (
-            (y / self.metrics.line_height) as u32,
-            (x / self.metrics.cell_width) as u32,
-        );
-        frame.grid_cell_target(self.grid, row, col)
+        let painted = self.painted.borrow();
+        let (surface, metrics) = painted.as_ref()?;
+        surface.hit_test_px(frame, *metrics, pos.x.into(), pos.y.into())
     }
 
     fn down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
@@ -185,8 +180,9 @@ impl External {
         let _ = self.owner.update(cx, |view, cx| {
             if view.begin_scroll_event(e.touch_phase, cx)
                 && let Some(hit) = self.hit(view, e.position)
+                && let Some((_, metrics)) = self.painted.borrow().as_ref()
             {
-                view.scroll_cell(e, &hit, self.metrics, cx);
+                view.scroll_cell(e, &hit, *metrics, cx);
             }
         });
     }
@@ -214,9 +210,10 @@ impl Render for External {
             window.remove_window();
             return div().into_any_element();
         };
-        owner.update(cx, |view, _| {
+        owner.update(cx, |view, cx| {
             if view.session.presented_frame().external_windows.get(&grid) == Some(&win) {
-                view.session.mark_external_painted(grid);
+                // The main surface can be occluded while this grid is still being painted.
+                view.arm_motion_ticks(cx);
             }
         });
         let view = owner.read(cx);
@@ -242,7 +239,7 @@ impl Render for External {
         });
         let scene = refreshed.as_ref().unwrap_or(scene);
         let metrics = scene.metrics;
-        self.metrics = metrics;
+        let font_resizing = view.font_changed_this_frame;
         if let Some(cells) = frame.grids.get(&grid) {
             let requested = grid_size(cells.width, cells.height, metrics);
             if requested != self.requested {
@@ -304,6 +301,8 @@ impl Render for External {
         let keys = self.owner.clone();
         let input = self.owner.clone();
         let focus = self.focus.clone();
+        let paint_owner = self.owner.clone();
+        let painted = Rc::clone(&self.painted);
         div()
             .size_full()
             .flex()
@@ -368,9 +367,6 @@ impl Render for External {
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, cx| {
-                        let Some(cells) = frame.grids.get(&grid) else {
-                            return;
-                        };
                         let rect = Rect::new(
                             bounds.origin.x.into(),
                             bounds.origin.y.into(),
@@ -383,34 +379,48 @@ impl Render for External {
                             face,
                             wide: wide_font.as_deref(),
                         };
-                        paint_grid(
+                        let surface = TiledWindowSurface::external(
+                            &frame,
+                            grid,
+                            rect,
+                            metrics,
+                            font_resizing,
+                        );
+                        let Some(surface) = surface else {
+                            painted.replace(None);
+                            return;
+                        };
+                        let pinned = paint_owner
+                            .update(cx, |view, _| {
+                                if !std::ptr::eq(view.session.presented_frame(), frame.as_ref()) {
+                                    return false;
+                                }
+                                view.session.mark_external_painted(grid);
+                                true
+                            })
+                            .unwrap_or(false);
+                        painted.replace(pinned.then(|| (surface.clone(), metrics)));
+                        paint_scrolling_grid(
                             window,
                             &mut cache.borrow_mut(),
-                            cells,
-                            rect,
-                            (0, 0),
-                            None,
+                            &frame,
+                            &surface,
                             metrics,
                             grid_font,
-                            fg,
-                            bg,
+                            (fg, bg),
                             word.map_or(
                                 super::GridPaint::Opacity(1.0),
                                 super::GridPaint::Completing,
                             ),
-                            &frame.hl_attrs,
                         );
-                        let cursor = frame.cursor.filter(|c| c.grid == grid).map(|c| {
-                            Rect::new(
-                                rect.x + extent(c.col, metrics.cell_width),
-                                rect.y + extent(c.row, metrics.line_height),
-                                metrics.cell_width,
-                                metrics.line_height,
-                            )
-                        });
+                        let cursor = frame
+                            .cursor
+                            .filter(|c| c.grid == grid)
+                            .map(|c| surface.cell_rect(c.row, c.col, metrics));
                         let preedit_painted = !frame.busy
                             && cursor.zip(frame.ime.preedit.as_deref()).is_some_and(
                                 |(cur, text)| {
+                                    let cells = &frame.grids[&grid];
                                     let content = Rect::new(
                                         rect.x,
                                         rect.y,

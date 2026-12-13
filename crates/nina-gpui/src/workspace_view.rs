@@ -27,8 +27,8 @@ use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot,
 
 use crate::cell_painter::{
     DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridFont, GridPaint, make_font,
-    measure_cell_metrics, measure_text_width, paint_grid, paint_text_line, rect_to_bounds,
-    rgb_to_hsla,
+    measure_cell_metrics, measure_text_width, paint_grid, paint_scrolling_grid, paint_text_line,
+    rect_to_bounds, rgb_to_hsla,
 };
 
 mod external;
@@ -936,8 +936,7 @@ impl NinaWorkspaceView {
             };
         }
         let actions = self.wheel.push(dx, dy);
-        if !frame.external_windows.contains_key(&target.grid)
-            && dy.is_finite()
+        if dy.is_finite()
             && dy != 0.0
             && let Some(win) = target.win
         {
@@ -1490,64 +1489,18 @@ fn paint_scene(
             (GridPaint::Opacity(1.0), scene.default_bg)
         };
         window.paint_quad(fill(rect_to_bounds(win.rect), rgb_to_hsla(canvas, 1.0)));
-        if let Some(grid) = frame.grids.get(&win.grid) {
-            let shift = win.scroll_frac_px;
-            if shift != 0.0
-                && let Some((old, rows)) = frame
-                    .scroll
-                    .get(&win.grid)
-                    .and_then(|motion| motion.outgoing())
-                && (old.width, old.height) == (grid.width, grid.height)
-            {
-                let r = win.scroll_rect;
-                let height = shift.abs().min(r.height);
-                let top = if shift < 0.0 {
-                    r.y
-                } else {
-                    r.y + r.height - height
-                };
-                let strip = Rect::new(r.x, top, r.width, height);
-                let previous = Rect {
-                    y: win.rect.y + rows * scene.metrics.line_height - shift,
-                    ..win.rect
-                };
-                window.with_content_mask(
-                    Some(gpui::ContentMask {
-                        bounds: rect_to_bounds(strip),
-                    }),
-                    |window| {
-                        paint_grid(
-                            window,
-                            glyph_cache,
-                            old,
-                            previous,
-                            (0, 0),
-                            None,
-                            scene.metrics,
-                            grid_font,
-                            scene.default_fg,
-                            scene.default_bg,
-                            style,
-                            &frame.hl_attrs,
-                        );
-                    },
-                );
-            }
-            paint_grid(
+        if frame.grids.contains_key(&win.grid) {
+            paint_scrolling_grid(
                 window,
                 glyph_cache,
-                grid,
-                win.rect,
-                (0, 0),
-                Some(win),
+                frame,
+                win,
                 scene.metrics,
                 grid_font,
-                scene.default_fg,
-                scene.default_bg,
+                (scene.default_fg, scene.default_bg),
                 scene
                     .completion_word(win.grid)
                     .map_or(style, GridPaint::Completing),
-                &frame.hl_attrs,
             );
             crate::feedback::tile(window, scene, frame, win);
             if scene.feedback.scroll_fade && win.scroll_frac_px != 0.0 && !frame.high_contrast {
@@ -3119,6 +3072,145 @@ mod tests {
             );
             assert!(view.pointer_gesture.is_none());
         });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn external_scroll_routes_input_using_the_childs_painted_viewport(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-external-scroll-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: concat!(
+                ":lua local b=vim.api.nvim_create_buf(false,true);",
+                "vim.api.nvim_buf_set_lines(b,0,-1,false,vim.split(string.rep('row\\n',200),'\\n'));",
+                "vim.api.nvim_open_win(b,true,{external=true,width=42,height=12})<CR>",
+                ":set mouse=a mousescroll=ver:1,hor:1<CR>:setlocal winbar=Fixed scrolloff=0<CR>80Gzz"
+            ).into(),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame.external_windows.keys().any(|g| {
+                frame
+                    .viewports
+                    .get(g)
+                    .is_some_and(|v| v.curline == 79 && v.topline > 0)
+                    && frame.viewport_margins.get(g).is_some_and(|m| m.top == 1)
+                    && frame.mouse_enabled
+            })
+        }));
+        let grid = *session
+            .presented_frame()
+            .external_windows
+            .keys()
+            .next()
+            .unwrap();
+        let top = session.presented_frame().viewports[&grid].topline;
+        session.frame_tick(500);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        let mut child = cx
+            .windows()
+            .into_iter()
+            .map(|w| gpui::VisualTestContext::from_window(w, cx))
+            .find_map(|mut c| {
+                (c.window_title().as_deref() == Some("Nina · External window")).then_some(c)
+            })
+            .unwrap();
+        let h = cx.update(|_, cx| {
+            view.read(cx)
+                .scene
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .metrics
+                .line_height
+        });
+        let pos = |row: f32| point(px(2.0), px(30.0 + row * h));
+        let mods = gpui::Modifiers::default();
+        let half_row = |touch_phase| ScrollEvent {
+            position: pos(2.75),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-h * 0.5))),
+            touch_phase,
+            ..Default::default()
+        };
+        child.simulate_event(half_row(gpui::TouchPhase::Started));
+        child.simulate_mouse_down(pos(2.75), MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            let hit = &view.pointer_gesture.as_ref().unwrap().last;
+            assert_eq!((hit.grid, hit.row), (grid, 3));
+        });
+        child.simulate_mouse_up(pos(2.75), MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(timeout, |s| {
+                let viewport = &s.presented_frame().viewports[&grid];
+                viewport.topline == top && viewport.curline == top + 2
+            }));
+        });
+        child.simulate_event(half_row(gpui::TouchPhase::Moved));
+        view.update(cx, |view, cx| {
+            assert!(
+                view.session.wait_until(timeout, |s| {
+                    s.presented_frame().viewports[&grid].topline == top + 1
+                }),
+                "two half rows send one wheel step to the external grid"
+            );
+            cx.notify();
+        });
+        child.run_until_parked();
+        cx.update(|_, cx| {
+            let painted = view.read(cx).session.core().grid_paint(grid).unwrap();
+            assert_eq!(painted.viewports[&grid].topline, top + 1);
+            assert!(
+                painted
+                    .scroll
+                    .get(&grid)
+                    .and_then(|motion| motion.outgoing())
+                    .is_none(),
+                "wheel acknowledgement must not start a glide"
+            );
+        });
+        child.simulate_event(ScrollEvent {
+            position: pos(-0.5),
+            touch_phase: gpui::TouchPhase::Cancelled,
+            ..Default::default()
+        });
+        view.update(cx, |view, cx| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: "<C-E>".into(),
+            });
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame().viewports[&grid].topline == top + 2
+            }));
+            cx.notify();
+        });
+        child.run_until_parked();
+        child.simulate_mouse_down(pos(1.25), MouseButton::Left, mods);
+        assert!(
+            cx.update(|_, cx| view.read(cx).pointer_gesture.is_none()),
+            "outgoing strip rejects clicks"
+        );
+        child.simulate_mouse_up(pos(1.25), MouseButton::Left, mods);
+        view.update(cx, |view, cx| {
+            view.session.frame_tick(120);
+            cx.notify();
+        });
+        child.run_until_parked();
+        child.simulate_mouse_down(pos(1.25), MouseButton::Left, mods);
+        assert!(cx.update(|_, cx| {
+            view.read(cx)
+                .pointer_gesture
+                .as_ref()
+                .is_some_and(|gesture| (gesture.last.grid, gesture.last.row) == (grid, 1))
+        }));
+        child.simulate_mouse_up(pos(1.25), MouseButton::Left, mods);
         let _ = std::fs::remove_dir_all(dir);
     }
 
