@@ -1261,14 +1261,14 @@ fn paint_scene(
                 clippy::cast_precision_loss,
                 reason = "popupmenu row count <= 10 fits cleanly in f32"
             )]
-            let row_y = pum_surf.rect.y + 4.0 + (row_idx as f32) * scene.metrics.line_height;
+            let row_y = pum_surf.rect.y + 4.0 + (row_idx as f32) * pum_surf.row_height_px;
             if is_selected {
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
                         size: size(
                             px((pum_surf.rect.width - 8.0).max(0.0)),
-                            px(scene.metrics.line_height),
+                            px(pum_surf.row_height_px),
                         ),
                     },
                     rgb_to_hsla(pum_surf.selected_background, 1.0),
@@ -1285,7 +1285,7 @@ fn paint_scene(
                 origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
                 size: size(
                     px((pum_surf.rect.width - 8.0).max(0.0)),
-                    px(scene.metrics.line_height),
+                    px(pum_surf.row_height_px),
                 ),
             };
             window.with_content_mask(Some(gpui::ContentMask { bounds: row_bounds }), |window| {
@@ -1295,7 +1295,7 @@ fn paint_scene(
                     &item.word,
                     pum_surf.rect.x + 12.0,
                     row_y,
-                    scene.metrics.line_height,
+                    pum_surf.row_height_px,
                     item_font.clone(),
                     pum_text_px,
                     rgb_to_hsla(fg, 1.0),
@@ -1311,9 +1311,9 @@ fn paint_scene(
                         window,
                         cx,
                         &item.kind,
-                        right - menu_w - kind_w - scene.metrics.cell_width,
+                        right - menu_w - kind_w - pum_surf.cell_width_px,
                         row_y,
-                        scene.metrics.line_height,
+                        pum_surf.row_height_px,
                         item_font.clone(),
                         pum_text_px,
                         metadata,
@@ -1326,7 +1326,7 @@ fn paint_scene(
                         &item.menu,
                         right - menu_w,
                         row_y,
-                        scene.metrics.line_height,
+                        pum_surf.row_height_px,
                         item_font.clone(),
                         pum_text_px,
                         metadata,
@@ -1379,7 +1379,7 @@ fn paint_scene(
             window.with_content_mask(Some(panel), |window| {
                 let mut y = info_rect.y + 4.0;
                 for line in item.info.lines() {
-                    if y + scene.metrics.line_height > info_rect.y + info_rect.height {
+                    if y + pum_surf.row_height_px > info_rect.y + info_rect.height {
                         break;
                     }
                     let _ = paint_text_line(
@@ -1388,12 +1388,12 @@ fn paint_scene(
                         line,
                         info_rect.x + 8.0,
                         y,
-                        scene.metrics.line_height,
+                        pum_surf.row_height_px,
                         item_font.clone(),
                         pum_text_px,
                         rgb_to_hsla(pum_surf.foreground, 1.0),
                     );
-                    y += scene.metrics.line_height;
+                    y += pum_surf.row_height_px;
                 }
             });
         }

@@ -230,6 +230,8 @@ pub struct PresentationMemory {
     arena: Bump,
     cached_sidebar: Option<(SidebarCacheKey, Arc<SidebarLayout>)>,
     pum_widest_px: f32,
+    /// Popup scale the remembered width was measured at; a change starts a new measurement.
+    pum_scale: f32,
     role_handles: BTreeMap<u32, i64>,
     scroll_offsets_px: BTreeMap<u64, f32>,
     last_bell_count: u64,
@@ -241,6 +243,7 @@ impl Default for PresentationMemory {
             arena: Bump::with_capacity(8 * 1024),
             cached_sidebar: None,
             pum_widest_px: 0.0,
+            pum_scale: 1.0,
             role_handles: BTreeMap::new(),
             scroll_offsets_px: BTreeMap::new(),
             last_bell_count: 0,
@@ -254,6 +257,7 @@ impl Clone for PresentationMemory {
             arena: Bump::with_capacity(8 * 1024),
             cached_sidebar: self.cached_sidebar.clone(),
             pum_widest_px: self.pum_widest_px,
+            pum_scale: self.pum_scale,
             role_handles: self.role_handles.clone(),
             scroll_offsets_px: self.scroll_offsets_px.clone(),
             last_bell_count: self.last_bell_count,
@@ -490,6 +494,10 @@ pub struct PopupmenuSurface {
     pub visible_rows: usize,
     /// Whether a scrollbar is shown (`items.len() > MAX_PUM_ROWS`).
     pub has_scrollbar: bool,
+    /// Height of one entry in logical pixels, including the popup scale.
+    pub row_height_px: f32,
+    /// Width of one character cell in logical pixels, including the popup scale.
+    pub cell_width_px: f32,
     /// Background RGB (`Pmenu`).
     pub background: Rgb,
     /// Selected row background RGB (`PmenuSel`).
@@ -974,8 +982,11 @@ impl PresentationScene {
             frame,
             memory,
             &command_area,
-            editor_rect,
-            params.metrics,
+            PopupGeometry {
+                editor_rect,
+                metrics: params.metrics,
+                popup_scale: popup_scale(params.tuning),
+            },
             default_ink,
             default_canvas,
             panel_bg,
@@ -1206,16 +1217,25 @@ fn layout_command_box(
     (rect, scroll_start)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pure layout helper taking resolved frame theme and geometry without global state"
-)]
+/// Where a popupmenu is laid out: the editor it is anchored in and the cell geometry of its
+/// own text, which scales with the popup override while the anchor stays in editor cells.
+#[derive(Clone, Copy)]
+struct PopupGeometry {
+    editor_rect: Rect,
+    metrics: CellMetrics,
+    popup_scale: f32,
+}
+
+/// Popup scale relative to the built-in value, which the layout and the painter both use.
+fn popup_scale(tuning: Option<Tuning>) -> f32 {
+    tuning.map_or(1.0, |tuning| tuning.popupmenu_scale) / Tuning::default().popupmenu_scale
+}
+
 fn layout_popupmenu(
     frame: &PresentedFrame,
     memory: &mut PresentationMemory,
     command_area: &CommandAreaSummary,
-    editor_rect: Rect,
-    metrics: CellMetrics,
+    geometry: PopupGeometry,
     default_ink: Rgb,
     default_canvas: Rgb,
     panel_bg: Rgb,
@@ -1229,11 +1249,25 @@ fn layout_popupmenu(
         return None;
     }
 
+    let PopupGeometry {
+        editor_rect,
+        metrics,
+        popup_scale,
+    } = geometry;
+    // The popup font scales with the override, so its rows and columns scale with it too;
+    // anchoring stays in editor cells, because that is where Nvim placed the menu.
+    let row_height = metrics.line_height * popup_scale;
+    let cell_width = metrics.cell_width * popup_scale;
+    if (memory.pum_scale - popup_scale).abs() > f32::EPSILON {
+        memory.pum_widest_px = 0.0;
+        memory.pum_scale = popup_scale;
+    }
+
     // Never taller than the viewport: a window shorter than ten rows plus padding still shows
     // the selected entry, because the row count shrinks and scrolling takes over.
     let rows_fit = usize::try_from(px_to_index(
-        (editor_rect.height - 8.0).max(metrics.line_height),
-        metrics.line_height,
+        (editor_rect.height - 8.0).max(row_height),
+        row_height,
     ))
     .unwrap_or(1)
     .max(1);
@@ -1252,16 +1286,10 @@ fn layout_popupmenu(
         .map(|it| it.word.chars().count() + it.kind.chars().count() + it.menu.chars().count() + 4)
         .max()
         .unwrap_or(8);
-    let raw_w = col_px(
-        u32::try_from(max_item_chars).unwrap_or(80),
-        metrics.cell_width,
-    ) + 28.0;
+    let raw_w = col_px(u32::try_from(max_item_chars).unwrap_or(80), cell_width) + 28.0;
     memory.pum_widest_px = memory.pum_widest_px.max(raw_w);
     let pw = memory.pum_widest_px.min(editor_rect.width);
-    let ph = row_px(
-        u32::try_from(visible_rows).unwrap_or(1),
-        metrics.line_height,
-    ) + 8.0;
+    let ph = row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + 8.0;
 
     let is_cmd_pum = pum.grid == -1
         || (command_area.active_grid.is_some()
@@ -1305,8 +1333,8 @@ fn layout_popupmenu(
 
     // Fixed-size info panel attached ONLY when at least one item provides non-empty info.
     let info_rect = if pum.items.iter().any(|it| !it.info.trim().is_empty()) {
-        let info_w = (col_px(36, metrics.cell_width)).min((editor_rect.width - pw).max(0.0));
-        if info_w >= metrics.cell_width * 8.0 {
+        let info_w = (col_px(36, cell_width)).min((editor_rect.width - pw).max(0.0));
+        if info_w >= cell_width * 8.0 {
             let ix = if rect.x + rect.width + info_w <= editor_rect.x + editor_rect.width {
                 rect.x + rect.width
             } else {
@@ -1343,6 +1371,8 @@ fn layout_popupmenu(
         scroll_top,
         visible_rows,
         has_scrollbar,
+        row_height_px: row_height,
+        cell_width_px: cell_width,
         background: bg,
         selected_background,
         foreground: fg,
@@ -2065,6 +2095,98 @@ mod tests {
                 .windows
                 .iter()
                 .all(|w| w.rect.x >= scene.editor_rect.x)
+        );
+    }
+
+    /// The popup override scales the font the painter uses; rows and columns have to scale
+    /// with it, or a larger popup draws clipped and overlapping text.
+    #[test]
+    fn popupmenu_rows_and_columns_scale_with_the_override() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuShow {
+                    items: (0..15)
+                        .map(|i| PopupmenuItem {
+                            word: format!("cmd_{i}"),
+                            kind: "f".into(),
+                            menu: String::new(),
+                            info: String::new(),
+                        })
+                        .collect(),
+                    selected: 0,
+                    row: 1,
+                    col: 1,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let params = default_params();
+        let built = |scale: f32| {
+            let mut memory = PresentationMemory::new();
+            let scene = PresentationScene::build(
+                frame,
+                &mut memory,
+                params.with_tuning(Tuning {
+                    popupmenu_scale: scale,
+                    ..Tuning::default()
+                }),
+            );
+            scene.popupmenu.expect("popupmenu")
+        };
+        let baseline_scale = Tuning::default().popupmenu_scale;
+        let plain = built(baseline_scale);
+        let doubled = built(baseline_scale * 2.0);
+        assert!((plain.row_height_px - params.metrics.line_height).abs() < f32::EPSILON);
+        assert!(
+            (doubled.row_height_px - params.metrics.line_height * 2.0).abs() < f32::EPSILON,
+            "row height follows the override"
+        );
+        assert!(
+            (doubled.cell_width_px - params.metrics.cell_width * 2.0).abs() < f32::EPSILON,
+            "column width follows the override"
+        );
+        assert!(
+            doubled.rect.width > plain.rect.width && doubled.rect.height > plain.rect.height,
+            "the menu grows with its text: {:?} vs {:?}",
+            doubled.rect,
+            plain.rect
+        );
+        // The painter clips each entry to `row_height_px`, so the menu height must be the
+        // rows it shows at that height.
+        #[expect(clippy::cast_precision_loss, reason = "row counts are tiny")]
+        let rows = doubled.visible_rows as f32;
+        assert!((doubled.rect.height - (rows * doubled.row_height_px + 8.0)).abs() < f32::EPSILON);
+        // Fewer rows fit at double height, and the remembered width is measured again.
+        assert!(doubled.visible_rows <= plain.visible_rows);
+        let mut memory = PresentationMemory::new();
+        let wide = PresentationScene::build(
+            frame,
+            &mut memory,
+            params.with_tuning(Tuning {
+                popupmenu_scale: baseline_scale * 2.0,
+                ..Tuning::default()
+            }),
+        )
+        .popupmenu
+        .expect("popupmenu");
+        let narrow = PresentationScene::build(
+            frame,
+            &mut memory,
+            params.with_tuning(Tuning {
+                popupmenu_scale: baseline_scale,
+                ..Tuning::default()
+            }),
+        )
+        .popupmenu
+        .expect("popupmenu");
+        assert!(
+            narrow.rect.width <= plain.rect.width + f32::EPSILON,
+            "a smaller override must not keep the wider measurement: {:?} vs {:?}",
+            narrow.rect,
+            wide.rect
         );
     }
 
