@@ -549,6 +549,11 @@ impl LiveSession {
         });
     }
 
+    /// Record the remainder of a wheel gesture for deterministic pixel scrolling.
+    pub fn wheel_offset(&mut self, grid: u64, win: i64, rows: f32) {
+        self.feed_core_input(CoreInput::WheelOffset { grid, win, rows });
+    }
+
     /// Pin the current flush for scene-relative input. Repainting the same grid
     /// contents with different layout metrics does not need another capture step.
     pub fn mark_frame_painted(&mut self) {

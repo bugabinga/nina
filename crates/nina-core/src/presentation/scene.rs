@@ -418,6 +418,8 @@ pub struct TiledWindowSurface {
     pub focused: bool,
     /// Whether focus dimming applies to this inactive window.
     pub dimmed: bool,
+    /// Rows outside this pixel band (winbar, status margins) stay stationary.
+    pub scroll_rect: Rect,
     /// Fractional vertical scroll shift in pixels (0 when aligned).
     pub scroll_frac_px: f32,
 }
@@ -903,8 +905,26 @@ impl PresentationScene {
                     col_px(p.width, params.metrics.cell_width),
                     row_px(p.height, params.metrics.line_height),
                 );
-                let scroll_frac_px =
-                    scroll_offset_frac_px(&memory.scroll_offsets_px, frame, p.grid, params.metrics);
+                let margins = frame
+                    .viewport_margins
+                    .get(&p.grid)
+                    .copied()
+                    .unwrap_or_default();
+                let top = row_px(margins.top.min(p.height), params.metrics.line_height);
+                let height = row_px(
+                    p.height
+                        .saturating_sub(margins.top)
+                        .saturating_sub(margins.bottom),
+                    params.metrics.line_height,
+                );
+                let scroll_rect = Rect::new(rect.x, rect.y + top, rect.width, height);
+                let scroll_frac_px = if !out.feedback.interactive_motion {
+                    0.0
+                } else if let Some(motion) = frame.scroll.get(&p.grid) {
+                    motion.offset(frame, p.grid, params.metrics.line_height)
+                } else {
+                    scroll_offset_frac_px(&memory.scroll_offsets_px, frame, p.grid, params.metrics)
+                };
                 out.windows.push(TiledWindowSurface {
                     grid: p.grid,
                     win: p.win,
@@ -914,6 +934,7 @@ impl PresentationScene {
                         && out.feedback.focus_dim
                         && multi_window
                         && !focused,
+                    scroll_rect,
                     scroll_frac_px,
                 });
             }
@@ -1129,10 +1150,17 @@ impl PresentationScene {
                 && let Some(grid) = frame.grids.get(&win.grid)
             {
                 let col = px_to_index(x - win.rect.x, self.metrics.cell_width);
-                let row = px_to_index(
-                    (y - win.rect.y + win.scroll_frac_px).max(0.0),
-                    self.metrics.line_height,
-                );
+                let source_y = if win.scroll_rect.contains(x, y) {
+                    let source = y + win.scroll_frac_px;
+                    if !win.scroll_rect.contains(x, source) {
+                        // A spring gap contains no editor cell. Never fall through to grid 1.
+                        return None;
+                    }
+                    source
+                } else {
+                    y
+                };
+                let row = px_to_index(source_y - win.rect.y, self.metrics.line_height);
                 if let Some(cell) = grid.cell(row, col) {
                     let is_wide_continuation = cell.text.is_empty()
                         && col > 0
@@ -1470,9 +1498,15 @@ fn compute_cursor_rect(
         );
     }
     if let Some(w) = windows.iter().find(|w| w.grid == cursor.grid) {
+        let y = w.rect.y + row_px(cursor.row, metrics.line_height);
+        let shift = if w.scroll_rect.contains(w.rect.x, y) {
+            w.scroll_frac_px
+        } else {
+            0.0
+        };
         return Rect::new(
             w.rect.x + col_px(cursor.col, metrics.cell_width),
-            w.rect.y + row_px(cursor.row, metrics.line_height) - w.scroll_frac_px,
+            y - shift,
             metrics.cell_width,
             metrics.line_height,
         );
@@ -2121,6 +2155,98 @@ mod tests {
             )),
             "{resolved:?}"
         );
+    }
+
+    #[test]
+    fn scroll_pixels_move_cursor_and_hit_as_one_without_replaying_wheel_acknowledgement() {
+        let mut core = active_core();
+        let viewport = |topline, delta| RedrawEvent::WinViewport {
+            grid: 3,
+            win: 31,
+            topline,
+            botline: topline + 6,
+            curline: topline + 2,
+            curcol: 0,
+            line_count: Some(20),
+            scroll_delta: Some(delta),
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        core.step(redraw(vec![
+            RedrawEvent::GridResize {
+                grid: 3,
+                width: 10,
+                height: 8,
+            },
+            RedrawEvent::WinPos {
+                grid: 3,
+                win: 31,
+                start_row: 0,
+                start_col: 0,
+                width: 10,
+                height: 8,
+            },
+            RedrawEvent::WinViewportMargins {
+                grid: 3,
+                win: 31,
+                top: 1,
+                bottom: 1,
+                left: 0,
+                right: 0,
+            },
+            RedrawEvent::GridCursorGoto {
+                grid: 3,
+                row: 3,
+                col: 0,
+            },
+            viewport(2, 0),
+            RedrawEvent::Flush,
+        ]));
+        let wheel = CoreInput::WheelOffset {
+            grid: 3,
+            win: 31,
+            rows: 0.5,
+        };
+        core.step(wheel.clone());
+        let build = |core: &SessionCore| {
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                default_params(),
+            )
+        };
+        let scene = build(&core);
+        let h = scene.metrics.line_height;
+        let x = scene.editor_rect.x + 1.0;
+        assert_eq!(scene.cursor_rect.unwrap().y, 2.5 * h);
+        let at = |y| scene.hit_test_px(core.presented_frame(), x, y * h);
+        assert!(matches!(at(0.9), Some(SceneHit::EditorCell(hit)) if hit.row == 0));
+        assert!(matches!(at(2.6), Some(SceneHit::EditorCell(hit)) if hit.row == 3));
+        assert_eq!(at(6.8), None);
+        assert!(matches!(at(7.1), Some(SceneHit::EditorCell(hit)) if hit.row == 7));
+        core.step(redraw(vec![viewport(5, 3), RedrawEvent::Flush]));
+        assert_eq!(build(&core).windows[0].scroll_frac_px, h * 0.5);
+        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        assert!(!core.motion_active());
+        core.step(redraw(vec![viewport(6, 1), RedrawEvent::Flush]));
+        assert_eq!(build(&core).windows[0].scroll_frac_px, -h);
+        core.step(CoreInput::FrameTick { delta_ms: 60 });
+        assert_eq!(build(&core).windows[0].scroll_frac_px, -h / 8.0);
+        core.step(redraw(vec![RedrawEvent::Flush]));
+        assert_eq!(build(&core).windows[0].scroll_frac_px, -h / 8.0);
+        core.step(redraw(vec![viewport(14, 8), RedrawEvent::Flush]));
+        core.step(wheel.clone());
+        assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
+        core.step(redraw(vec![
+            viewport(3, -11),
+            RedrawEvent::GridCursorGoto {
+                grid: 3,
+                row: 1,
+                col: 0,
+            },
+            RedrawEvent::Flush,
+        ]));
+        core.step(wheel);
+        assert_eq!(build(&core).cursor_rect.unwrap().y, h);
     }
 
     #[test]

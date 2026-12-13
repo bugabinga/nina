@@ -6,6 +6,7 @@
 //! every external observation enters via [`CoreInput`], and every requested side effect
 //! leaves as a [`CoreEffect`].
 
+use crate::presentation::scroll::ScrollMotion;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -610,6 +611,9 @@ pub struct PresentedFrame {
     /// Built-in highlight group name to attribute ID map (`TabLine`, `Pmenu`, `NormalFloat`, ...).
     #[serde(default)]
     pub hl_groups: Arc<BTreeMap<String, u64>>,
+    /// Current visual displacements keyed by grid. Empty when settled.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scroll: BTreeMap<u64, ScrollMotion>,
     /// Per-grid viewport state from `win_viewport`.
     #[serde(default)]
     pub viewports: Arc<BTreeMap<u64, ViewportState>>,
@@ -951,6 +955,15 @@ pub enum CoreInput {
     /// The host used the current flush for its scene. Pin its cells for pointer input
     /// until the next scene, even if several new redraws arrive in between.
     FramePainted,
+    /// Host wheel displacement left after whole mouse actions, in fractions of a row.
+    WheelOffset {
+        /// Tiled grid under the pointer.
+        grid: u64,
+        /// Window identity at hit time.
+        win: i64,
+        /// Fraction of a line, positive toward the end of the buffer.
+        rows: f32,
+    },
     /// Deterministic virtual frame tick (never wall clock).
     FrameTick {
         /// Elapsed milliseconds since previous tick.
@@ -1134,6 +1147,7 @@ struct PendingWorkspace {
     bell_count: u64,
     visual_bell_count: u64,
     scrolled_rows: BTreeSet<(u64, u32)>,
+    viewport_updates: BTreeSet<u64>,
     changed_cells: Vec<(u64, u32, u32)>,
     ime: ImeState,
     sidebar_focus: SidebarFocus,
@@ -1167,6 +1181,7 @@ impl PendingWorkspace {
             bell_count: 0,
             visual_bell_count: 0,
             scrolled_rows: BTreeSet::new(),
+            viewport_updates: BTreeSet::new(),
             changed_cells: Vec::new(),
             ime: ImeState::default(),
             sidebar_focus: SidebarFocus::default(),
@@ -1363,6 +1378,7 @@ impl SessionCore {
             default_colors: None,
             hl_attrs: Arc::clone(&pending.hl_attrs),
             hl_groups: Arc::clone(&pending.hl_groups),
+            scroll: BTreeMap::new(),
             viewports: Arc::clone(&pending.viewports),
             viewport_margins: Arc::clone(&pending.viewport_margins),
             external_windows: Arc::clone(&pending.external_windows),
@@ -1491,7 +1507,8 @@ impl SessionCore {
 
     /// Whether a decorative transition is still running and needs another frame tick.
     pub fn motion_active(&self) -> bool {
-        self.menu_shown_at_ms.is_some() && self.menu_alpha() < 1.0
+        !self.presented.scroll.is_empty()
+            || (self.menu_shown_at_ms.is_some() && self.menu_alpha() < 1.0)
     }
 
     /// Applies the current opacity to the retained frame and ends a finished transition.
@@ -1568,7 +1585,25 @@ impl SessionCore {
             CoreInput::FramePainted => {
                 self.painted = Some(self.presented_frame_arc());
             }
+            CoreInput::WheelOffset { grid, win, rows } => {
+                if self.lifecycle.accepts_input()
+                    && self.presented.mouse_enabled
+                    && rows.is_finite()
+                    && self
+                        .presented
+                        .placements
+                        .get(&grid)
+                        .is_some_and(|p| !p.floating && p.win == win)
+                {
+                    Arc::make_mut(&mut self.presented)
+                        .scroll
+                        .insert(grid, ScrollMotion::wheel(win, rows));
+                }
+            }
             CoreInput::FrameTick { delta_ms } => {
+                Arc::make_mut(&mut self.presented)
+                    .scroll
+                    .retain(|_, motion| motion.tick(delta_ms));
                 self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
                 self.refresh_motion();
             }
@@ -1894,6 +1929,7 @@ impl SessionCore {
                 line_count,
                 scroll_delta,
             } => {
+                self.pending.viewport_updates.insert(grid);
                 Arc::make_mut(&mut self.pending.viewports).insert(
                     grid,
                     ViewportState {
@@ -2129,7 +2165,23 @@ impl SessionCore {
                 } else if self.pending.popupmenu.is_none() {
                     self.menu_shown_at_ms = None;
                 }
+                let mut scroll = self.presented.scroll.clone();
+                for &grid in &self.pending.viewport_updates {
+                    if let Some(&next) = self.pending.viewports.get(&grid)
+                        && let Some(motion) = ScrollMotion::viewport(&self.presented, grid, next)
+                    {
+                        scroll.insert(grid, motion);
+                    }
+                }
+                self.pending.viewport_updates.clear();
+                scroll.retain(|grid, motion| {
+                    self.pending
+                        .placements
+                        .get(grid)
+                        .is_some_and(|p| !p.floating && motion.matches(p.win))
+                });
                 let next_frame = Arc::new(PresentedFrame {
+                    scroll,
                     menu_alpha: self.menu_alpha(),
                     tuning: self.environment.tuning,
                     source_palette: high_contrast.then(|| SourcePalette {

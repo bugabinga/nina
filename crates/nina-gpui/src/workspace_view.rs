@@ -800,7 +800,7 @@ impl NinaWorkspaceView {
     }
 
     /// Handles wheel and trackpad scrolling over the sidebar (Nina-owned offset) or the editor
-    /// (forwarded to Nvim, which owns scroll position; pixel-level presentation is unchanged).
+    /// (Nvim owns whole actions; the fractional remainder shifts the painted viewport).
     fn handle_scroll_wheel(
         &mut self,
         event: &ScrollEvent,
@@ -844,10 +844,23 @@ impl NinaWorkspaceView {
                     ),
                     ScrollDelta::Lines(l) => (-l.x, -l.y),
                 };
-                ScrollOutcome::Editor {
-                    target,
-                    actions: self.wheel.push(dx, dy),
+                let owner = (target.grid, target.win);
+                if self.wheel.owner != Some(owner) {
+                    self.wheel = WheelAccumulator {
+                        owner: Some(owner),
+                        ..WheelAccumulator::default()
+                    };
                 }
+                let actions = self.wheel.push(dx, dy);
+                if dy.is_finite()
+                    && dy != 0.0
+                    && let Some(win) = target.win
+                {
+                    self.session
+                        .wheel_offset(target.grid, win, self.wheel.vertical_rest);
+                    cx.notify();
+                }
+                ScrollOutcome::Editor { target, actions }
             }
         };
         match outcome {
@@ -1303,7 +1316,7 @@ fn paint_scene(
             grid1,
             scene.editor_rect,
             0,
-            0.0,
+            None,
             scene.metrics,
             font_family,
             font_size_px,
@@ -1322,13 +1335,56 @@ fn paint_scene(
         ));
         if let Some(grid) = frame.grids.get(&win.grid) {
             let alpha = if win.dimmed { 0.72 } else { 1.0 };
+            let shift = win.scroll_frac_px;
+            if shift != 0.0
+                && let Some((old, rows)) = frame
+                    .scroll
+                    .get(&win.grid)
+                    .and_then(|motion| motion.outgoing())
+                && (old.width, old.height) == (grid.width, grid.height)
+            {
+                let r = win.scroll_rect;
+                let height = shift.abs().min(r.height);
+                let top = if shift < 0.0 {
+                    r.y
+                } else {
+                    r.y + r.height - height
+                };
+                let strip = Rect::new(r.x, top, r.width, height);
+                let previous = Rect {
+                    y: win.rect.y + rows * scene.metrics.line_height - shift,
+                    ..win.rect
+                };
+                window.with_content_mask(
+                    Some(gpui::ContentMask {
+                        bounds: rect_to_bounds(strip),
+                    }),
+                    |window| {
+                        paint_grid(
+                            window,
+                            glyph_cache,
+                            old,
+                            previous,
+                            0,
+                            None,
+                            scene.metrics,
+                            font_family,
+                            font_size_px,
+                            scene.default_fg,
+                            scene.default_bg,
+                            alpha,
+                            &frame.hl_attrs,
+                        );
+                    },
+                );
+            }
             paint_grid(
                 window,
                 glyph_cache,
                 grid,
                 win.rect,
                 0,
-                win.scroll_frac_px,
+                Some(win),
                 scene.metrics,
                 font_family,
                 font_size_px,
@@ -1337,6 +1393,21 @@ fn paint_scene(
                 alpha,
                 &frame.hl_attrs,
             );
+            if scene.feedback.scroll_fade && win.scroll_frac_px != 0.0 && !frame.high_contrast {
+                let r = win.scroll_rect;
+                let depth = (scene.metrics.line_height * 0.65).min(r.height * 0.5);
+                for i in 0..8_u8 {
+                    let inset = depth * f32::from(i) / 8.0;
+                    let band = depth / 8.0;
+                    let ink = rgb_to_hsla(scene.default_bg, 0.55 * (1.0 - f32::from(i) / 8.0));
+                    for y in [r.y + inset, r.y + r.height - inset - band] {
+                        window.paint_quad(fill(
+                            rect_to_bounds(Rect::new(r.x, y, r.width, band)),
+                            ink,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1366,7 +1437,7 @@ fn paint_scene(
                 grid,
                 inset_rect,
                 fl.scroll_col_start,
-                0.0,
+                None,
                 scene.metrics,
                 font_family,
                 font_size_px,
@@ -2167,6 +2238,7 @@ const MAX_WHEEL_ACTIONS_PER_AXIS: usize = 16;
 /// still accumulates to a click instead of being rounded away event by event.
 #[derive(Debug, Default)]
 struct WheelAccumulator {
+    owner: Option<(u64, Option<i64>)>,
     horizontal_rest: f32,
     vertical_rest: f32,
 }
