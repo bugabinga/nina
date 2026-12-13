@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `3f8b6f9abd063acc88b32f486f1a1b4a41730d17`
+Main: `b560caf2a9afe81b07869c76b53835e768855d00`
 
 ## Breaking
 
@@ -19,6 +19,7 @@ None.
 - Present the Nvim workspace in a real window with a keyboard\-reachable sidebar ([#13](https://github.com/bugabinga/nina/pull/13))
 - Let 'guifont' size the sidebar and status chrome ([#18](https://github.com/bugabinga/nina/pull/18))
 - Make the editor accessible beyond the pixels ([#23](https://github.com/bugabinga/nina/pull/23))
+- Show what Nina drew, why, and what a change would do ([#24](https://github.com/bugabinga/nina/pull/24))
 
 ## Fix
 

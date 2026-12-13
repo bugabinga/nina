@@ -11,84 +11,74 @@
 import argparse
 import json
 import sys
-import time
 
+# Set before importing siblings so a one-shot call never writes bytecode beside the sources.
+sys.dont_write_bytecode = True
 
-def adapter(pid):
-    sys.dont_write_bytecode = True
-    if sys.platform == "linux":
-        from linux_atspi import Driver
-    elif sys.platform == "darwin":
-        from mac_ax import Driver
-    elif sys.platform == "win32":
-        from windows_uia import Driver
-    else:
-        raise RuntimeError("unsupported operating system")
-    return Driver(pid)
-
-
-def snapshot(driver):
-    # Never decide uniqueness on a truncated traversal.
-    pending = [(str(i), root) for i, root in enumerate(driver.roots())][::-1]
-    nodes = []
-    while pending:
-        path, obj = pending.pop()
-        if len(nodes) >= 2000 or path.count(".") > 64:
-            raise RuntimeError("incomplete tree: traversal limit exceeded")
-        nodes.append((path, driver.describe(obj)))
-        children = driver.children(obj)
-        pending.extend(
-            (f"{path}.{i}", children[i]) for i in reversed(range(len(children)))
-        )
-    return nodes
+from session import Stale, act, adapter, observe, read_styles, read_text, snapshot
 
 
 def execute(driver, args):
-    deadline = time.monotonic() + args.timeout
-    while True:
-        nodes = snapshot(driver)
-        matches = [
-            (p, n)
-            for p, n in nodes
-            if (args.role is None or n.role == args.role)
-            and (args.name is None or n.name == args.name)
-            and (args.path is None or p == args.path)
-        ]
-        if not nodes:
-            error = "no accessible root for PID; check process, session and accessibility permissions"
-        elif not matches:
-            error = "no matching node"
-        elif args.command == "tree":
-            return [n.describe(p) for p, n in matches]
-        elif len(matches) > 1:
-            raise RuntimeError(f"ambiguous selector: {len(matches)} matches")
-        else:
-            path, node = matches[0]
-            result = node.describe(path)
-            if args.command == "act":
-                if args.action not in node.actions:
-                    raise RuntimeError(f"unsupported action: {args.action}")
-                if not node.actions[args.action]():
-                    raise RuntimeError(
-                        "native action rejected; inspect again before retrying"
-                    )
-                return {"dispatched": args.action, "verified": False, "before": result}
-            if args.command == "styles":
-                if node.styles is None:
-                    raise RuntimeError(
-                        "native text attributes unavailable or protected"
-                    )
-                return node.styles(args.offset)
-            if args.command == "text":
-                if node.read is None:
-                    raise RuntimeError("text unavailable or protected")
-                return {"text": node.read()}
-            if not args.state or args.state in node.states:
-                return result
-            error = f"state not observed: {args.state}"
-        if args.command != "wait" or time.monotonic() >= deadline:
-            raise RuntimeError(error)
-        time.sleep(0.1)
+    """One observation: waits up to `args.timeout` for the selector, then acts at most once."""
+    try:
+        nodes, matches = observe(
+            driver,
+            role=args.role,
+            name=args.name,
+            path=args.path,
+            state=args.state if args.command == "wait" else None,
+            timeout=args.timeout if args.command == "wait" else 0.0,
+        )
+    except Stale:
+        raise
+    except RuntimeError as exc:
+        # `observe` reports a bare outcome; one more snapshot tells the reader what exists.
+        raise missing(snapshot(driver), args, cause=str(exc)) from exc
+    if args.command == "tree":
+        return [n.describe(p) for p, n in matches]
+    if len(matches) > 1:
+        raise ambiguous(matches)
+    if not matches:
+        raise missing(nodes, args)
+    path, node = matches[0]
+    result = node.describe(path)
+    if args.command == "act":
+        if args.action not in node.actions:
+            raise RuntimeError(
+                f"unsupported action: {args.action}; advertised: {list(node.actions)}"
+            )
+        act(node, args.action)
+        return {"dispatched": args.action, "verified": False, "before": result}
+    if args.command == "styles":
+        return read_styles(node, args.offset)
+    if args.command == "text":
+        return {"text": read_text(node)}
+    return result
+
+
+def ambiguous(matches):
+    """Names every match so the reader can pick a `--path`."""
+    listed = ", ".join(f"{p} {n.role} {n.name!r}" for p, n in matches[:12])
+    more = " …" if len(matches) > 12 else ""
+    return RuntimeError(f"ambiguous selector: {len(matches)} matches: {listed}{more}")
+
+
+def missing(nodes, args, cause=None):
+    """Says what shared the role or the name in the same snapshot, so the error teaches."""
+    near = [
+        (p, n.role, n.name, list(n.actions))
+        for p, n in nodes
+        if (args.role is not None and n.role == args.role)
+        or (args.name is not None and n.name == args.name)
+    ]
+    if not near:
+        return RuntimeError(
+            f"no matching node ({cause})" if cause else "no matching node"
+        )
+    listed = ", ".join(
+        f"{p} {r} {name!r} {actions}" for p, r, name, actions in near[:12]
+    )
+    return RuntimeError(f"no matching node; similar: {listed}")
 
 
 def main():

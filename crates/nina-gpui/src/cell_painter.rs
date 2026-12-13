@@ -618,7 +618,7 @@ mod tests {
     use gpui::TestAppContext;
     use nina_core::config::LaunchMode;
     use nina_core::presentation::scene::{
-        EffectsConfig, MotionMode, PresentationMemory, PresentationScene, SceneHit, SceneParams,
+        PresentationMemory, PresentationScene, SceneHit, SceneParams,
     };
     use nina_core::presentation::sidebar::SIDEBAR_WIDTH_PX;
     use nina_core::protocol::{GridLineCell, NvimVersion, RedrawEvent, Ui2ProbeStatus};
@@ -732,18 +732,7 @@ mod tests {
             let scene = PresentationScene::build(
                 &frame,
                 &mut memory,
-                SceneParams {
-                    viewport_width_px: 1200.0,
-                    viewport_height_px: 700.0,
-                    metrics,
-                    font_size_px: nina_core::font::DEFAULT_FONT_SIZE_PX,
-                    sidebar_scroll_px: 0.0,
-                    motion_mode: MotionMode::Auto,
-                    os_reduce_motion: false,
-                    effects: EffectsConfig::default(),
-                    pending_redraw_backlog: 0,
-                    font_resizing: false,
-                },
+                SceneParams::baseline(1200.0, 700.0, metrics),
             );
 
             let split4 = scene.windows.iter().find(|w| w.grid == 4).unwrap();

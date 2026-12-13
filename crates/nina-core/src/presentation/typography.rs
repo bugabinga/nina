@@ -54,6 +54,17 @@ impl Default for TypeScale {
 pub const MIN_CHROME_SIZE_PX: f32 = 8.0;
 
 impl TypeScale {
+    /// Scale factor for `role`, before the minimum chrome size applies.
+    pub const fn factor(&self, role: ChromeRole) -> f32 {
+        match role {
+            ChromeRole::Title => self.title,
+            ChromeRole::Label => self.label,
+            ChromeRole::Header => self.header,
+            ChromeRole::Status => self.status,
+            ChromeRole::Popupmenu => self.popupmenu,
+        }
+    }
+
     /// Size of `role` in logical pixels for an editor font of `base_font_px`.
     pub fn size_px(&self, base_font_px: f32, role: ChromeRole) -> f32 {
         let factor = match role {

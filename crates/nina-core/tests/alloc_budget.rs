@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nina_core::config::LaunchMode;
 use nina_core::presentation::scene::{
-    CellMetrics, EffectsConfig, MotionMode, PresentationMemory, PresentationScene, SceneParams,
+    CellMetrics, PresentationMemory, PresentationScene, SceneParams,
 };
 use nina_core::protocol::{
     BufferEntry, GridLineCell, NvimVersion, RedrawEvent, TabEntry, Ui2ProbeStatus,
@@ -119,18 +119,7 @@ fn steady_state_scene_and_single_line_flush_stay_within_mechanical_sympathy_budg
     // 1. Steady-state PresentationScene::build_into with 14 tabs & 60 buffers (warm cache +
     // bump arena + reusable scene buffers) must perform ZERO heap allocations!
     let frame = core.presented_frame_arc();
-    let params = SceneParams {
-        viewport_width_px: 1920.0,
-        viewport_height_px: 1080.0,
-        metrics: CellMetrics::default(),
-        font_size_px: nina_core::font::DEFAULT_FONT_SIZE_PX,
-        sidebar_scroll_px: 0.0,
-        motion_mode: MotionMode::Auto,
-        os_reduce_motion: false,
-        effects: EffectsConfig::default(),
-        pending_redraw_backlog: 0,
-        font_resizing: false,
-    };
+    let params = SceneParams::baseline(1920.0, 1080.0, CellMetrics::default());
     let mut memory = PresentationMemory::new();
     let mut scene = PresentationScene::build(&frame, &mut memory, params);
 

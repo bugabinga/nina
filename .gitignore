@@ -4,3 +4,6 @@ reference/
 /.dictator/
 
 
+
+# Python bytecode: the ui-driver scripts are small enough that caching buys nothing.
+__pycache__/

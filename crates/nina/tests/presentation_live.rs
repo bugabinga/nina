@@ -13,8 +13,7 @@ use std::time::Duration;
 use nina::session::{LiveSession, SpawnEnv};
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
 use nina_core::presentation::scene::{
-    CellMetrics, EffectsConfig, MotionMode, PresentationMemory, PresentationScene, SceneHit,
-    SceneParams,
+    CellMetrics, PresentationMemory, PresentationScene, SceneHit, SceneParams,
 };
 use nina_core::presentation::sidebar::{
     MIN_CONTRAST_BASE, MIN_CONTRAST_DISTINGUISHING, MIN_CONTRAST_REMAINING, SidebarTarget,
@@ -87,18 +86,7 @@ fn clean_spawn_env(root: &Path) -> SpawnEnv {
 }
 
 fn scene_params() -> SceneParams {
-    SceneParams {
-        viewport_width_px: 1280.0,
-        viewport_height_px: 720.0,
-        metrics: CellMetrics::default(),
-        font_size_px: nina_core::font::DEFAULT_FONT_SIZE_PX,
-        sidebar_scroll_px: 0.0,
-        motion_mode: MotionMode::Auto,
-        os_reduce_motion: false,
-        effects: EffectsConfig::default(),
-        pending_redraw_backlog: 0,
-        font_resizing: false,
-    }
+    SceneParams::baseline(1280.0, 720.0, CellMetrics::default())
 }
 
 #[test]

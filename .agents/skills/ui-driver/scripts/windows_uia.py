@@ -51,5 +51,11 @@ class Driver:
             actions["activate"] = invoke.Invoke
         value = None if obj.IsPassword else obj.GetPattern(uia.PatternId.ValuePattern)
         return Element(
-            role, obj.Name, states, actions, (lambda: value.Value) if value else None
+            role,
+            obj.Name,
+            states,
+            actions,
+            (lambda: value.Value) if value else None,
+            None,
+            lambda: self.describe(obj),
         )
