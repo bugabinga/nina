@@ -64,6 +64,9 @@ pub struct Object {
     pub role: String,
     /// Resolved rectangle in viewport logical pixels, if the object has geometry here.
     pub rect: Option<Rect>,
+    /// A painted panel that belongs to this object but is not its main rectangle, such as the
+    /// completion information panel. It is pickable; geometry comparisons use `rect` alone.
+    pub panel_rect: Option<Rect>,
     /// Grid handle if the object shows grid cells.
     pub grid: Option<u64>,
     /// Neovim window handle when reported.
@@ -122,6 +125,7 @@ impl Inspection {
                 win: None,
                 anchor_cell: None,
                 anchor_point: None,
+                panel_rect: None,
                 rect_source: Provenance::Layout,
                 cells_source: None,
                 role_source: Provenance::Layout,
@@ -147,6 +151,7 @@ impl Inspection {
                 win: None,
                 anchor_cell: None,
                 anchor_point: None,
+                panel_rect: None,
                 rect_source: Provenance::Layout,
                 cells_source: None,
                 role_source: Provenance::Layout,
@@ -172,6 +177,7 @@ impl Inspection {
                 win: Some(window.win),
                 anchor_cell: Some((placement.screen_row, placement.screen_col)),
                 anchor_point: None,
+                panel_rect: None,
                 rect_source: Provenance::Layout,
                 cells_source: Some(Provenance::Reported),
                 role_source: Provenance::Reported,
@@ -212,6 +218,7 @@ impl Inspection {
                 win: Some(float.win),
                 anchor_cell,
                 anchor_point: float.anchor_stem,
+                panel_rect: None,
                 rect_source: Provenance::Layout,
                 cells_source: Some(Provenance::Reported),
                 role_source,
@@ -257,6 +264,7 @@ impl Inspection {
                 id: ObjectId::Popupmenu,
                 role: "Completion menu".into(),
                 rect: Some(menu.rect),
+                panel_rect: menu.info_rect,
                 grid: None,
                 win: None,
                 anchor_cell: anchor,
@@ -315,6 +323,7 @@ impl Inspection {
                 win: frame.external_windows.get(&cursor.grid).copied(),
                 anchor_cell: Some((cursor.row, cursor.col)),
                 anchor_point: None,
+                panel_rect: None,
                 rect_source: Provenance::Layout,
                 cells_source: Some(Provenance::Reported),
                 role_source: Provenance::Reported,
@@ -340,10 +349,10 @@ impl Inspection {
         if !self.viewport.contains(x, y) {
             return None;
         }
-        self.objects
-            .iter()
-            .rev()
-            .find(|object| object.rect.is_some_and(|rect| rect.contains(x, y)))
+        self.objects.iter().rev().find(|object| {
+            object.rect.is_some_and(|rect| rect.contains(x, y))
+                || object.panel_rect.is_some_and(|rect| rect.contains(x, y))
+        })
     }
 
     /// Object whose rect contains the sidebar target's hit area.
@@ -491,6 +500,56 @@ mod tests {
     /// reported cells, so a presentation override moves it while the cell evidence stays put.
     /// Sidebar rows are painted at `y - scroll_offset_px`; the pickable rectangle has to be
     /// where the row is painted, or a click lands on a different row than the lab reports.
+    /// The information panel is painted beside the menu and belongs to it, so a click there
+    /// must select the completion surface and not the editor window underneath.
+    #[test]
+    fn the_completion_info_panel_is_pickable() {
+        use crate::protocol::{PopupmenuItem, RedrawEvent};
+
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuShow {
+                    items: vec![PopupmenuItem {
+                        word: "read".into(),
+                        kind: "f".into(),
+                        menu: String::new(),
+                        info: "read({file})".into(),
+                    }],
+                    selected: 0,
+                    row: 2,
+                    col: 4,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame().clone();
+        let scene = PresentationScene::build(
+            &frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(1200.0, 700.0, CellMetrics::default()),
+        );
+        let inspection = Inspection::build(&frame, &scene);
+        let menu = inspection
+            .get(ObjectId::Popupmenu)
+            .expect("completion menu");
+        let panel = menu.panel_rect.expect("information panel");
+        assert!(
+            !menu
+                .rect
+                .expect("menu rect")
+                .contains(panel.x + panel.width * 0.5, panel.y + panel.height * 0.5),
+            "the panel is painted outside the menu rectangle"
+        );
+        assert_eq!(
+            inspection
+                .pick(panel.x + panel.width * 0.5, panel.y + panel.height * 0.5)
+                .map(|object| object.id),
+            Some(ObjectId::Popupmenu)
+        );
+    }
+
     #[test]
     fn sidebar_rectangles_follow_the_scroll_offset() {
         use crate::protocol::{BufferEntry, RedrawEvent, TabEntry};
