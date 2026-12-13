@@ -25,6 +25,9 @@ impl Pulse {
     }
 }
 
+/// Virtual time from publishing a new floating window to its settled bounds.
+pub(crate) const FLOAT_OPEN_MS: u16 = 160;
+
 /// A bounded set of presentation-only transients. Never changes the input cursor.
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackClock {
@@ -40,6 +43,9 @@ pub struct FeedbackClock {
     pub sweep_ms: u16,
     /// Localized changed cells or typed cells, in publication order.
     pub cells: Vec<Pulse>,
+    /// Grid and elapsed milliseconds for each newly published floating window.
+    #[serde(default)]
+    pub opening: Vec<(u64, u16)>,
 }
 
 impl FeedbackClock {
@@ -81,6 +87,26 @@ impl FeedbackClock {
             || frame.high_contrast
         {
             return;
+        }
+        if previous.flush_index != 0 {
+            for p in frame.placements.values().filter(|p| p.floating) {
+                if previous
+                    .placements
+                    .get(&p.grid)
+                    .is_some_and(|old| old.floating && old.win == p.win)
+                {
+                    if let Some(age) = previous
+                        .feedback
+                        .opening
+                        .iter()
+                        .find(|(grid, _)| *grid == p.grid)
+                    {
+                        clock.opening.push(*age);
+                    }
+                } else {
+                    clock.opening.push((p.grid, 0));
+                }
+            }
         }
         if frame.busy && effects.busy_shimmer {
             clock.sweep_ms = previous.feedback.sweep_ms;
@@ -133,6 +159,10 @@ impl FeedbackClock {
 
     pub(crate) fn tick(&mut self, delta_ms: u64, busy: bool, insert: bool) {
         let delta = u16::try_from(delta_ms).unwrap_or(u16::MAX);
+        self.opening.retain_mut(|(_, age)| {
+            *age = age.saturating_add(delta);
+            *age < FLOAT_OPEN_MS
+        });
         let advance = |p: &mut Pulse, duration| {
             p.age_ms = p.age_ms.saturating_add(delta);
             p.age_ms < duration

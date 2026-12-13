@@ -440,6 +440,9 @@ pub struct FloatingSurface {
     pub scroll_row_start: u32,
     /// First column visible after revealing the focused cell.
     pub scroll_col_start: u32,
+    /// Remaining entrance displacement (zero once settled).
+    #[serde(default)]
+    pub entrance: f32,
     /// Whether the workspace behind this surface should dim (true for Dialog).
     pub dim_workspace: bool,
     /// Whether this surface currently holds focus (relevant for Pager accent vs peek dim).
@@ -1049,6 +1052,7 @@ impl PresentationScene {
                     rect,
                     scroll_col_start: 0,
                     scroll_row_start: 0,
+                    entrance: 0.0,
                     dialog_extent,
                     dim_workspace,
                     focused: active_grid == Some(p.grid),
@@ -1066,6 +1070,41 @@ impl PresentationScene {
                     || (editor_rect.height - reserved_bottom_px).max(0.0),
                     |cmd| cmd.y,
                 );
+            }
+            if out.feedback.decorative_motion
+                && !out.feedback.effects_shed
+                && !params.font_resizing
+                && !frame.high_contrast
+                && let Some(&(_, age)) = frame
+                    .feedback
+                    .opening
+                    .iter()
+                    .find(|(grid, _)| *grid == surface.grid)
+            {
+                let elapsed = f32::from(age) / f32::from(super::feedback::FLOAT_OPEN_MS);
+                surface.entrance = (1.0 - elapsed).powi(3);
+                let r = &mut surface.rect;
+                match surface.role {
+                    FloatRole::Pager => {
+                        let shift = (r.width * 0.24).min(96.0) * surface.entrance;
+                        r.x += shift;
+                        r.width -= shift;
+                    }
+                    FloatRole::Message => r.y -= r.y * surface.entrance,
+                    FloatRole::Dialog => {
+                        // Scale the surround, never crop a question just to animate it.
+                        let (w, h) = surface.dialog_extent.unwrap_or_default();
+                        let dx =
+                            (r.width * 0.06).min((r.width - w).max(0.0) * 0.5) * surface.entrance;
+                        let dy =
+                            (r.height * 0.06).min((r.height - h).max(0.0) * 0.5) * surface.entrance;
+                        r.x += dx;
+                        r.y += dy;
+                        r.width -= 2.0 * dx;
+                        r.height -= 2.0 * dy;
+                    }
+                    _ => {}
+                }
             }
             if let Some(cursor) = frame.cursor.filter(|c| c.grid == surface.grid) {
                 let content = surface.content_rect(cmdheight, params.metrics);
@@ -2821,6 +2860,62 @@ mod tests {
         let s2 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
         let replaced = s2.floats.iter().find(|f| f.grid == 29).unwrap();
         assert_eq!(replaced.role, FloatRole::UnknownFloat);
+    }
+
+    #[test]
+    fn opening_pager_tracks_ticks_across_flushes_without_moving_the_hit_target_off_its_cells() {
+        let mut core = active_core();
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        core.step(redraw(vec![
+            RedrawEvent::OptionSet {
+                name: "ext_messages".into(),
+                value: OptionValue::Bool(true),
+            },
+            RedrawEvent::Flush,
+        ]));
+        core.step(CoreInput::FramePainted);
+        core.step(redraw(vec![
+            RedrawEvent::GridResize {
+                grid: 21,
+                width: 40,
+                height: 10,
+            },
+            RedrawEvent::WinFloatPos {
+                grid: 21,
+                win: 3001,
+                anchor: "SE".into(),
+                anchor_grid: 1,
+                anchor_row: 0.0,
+                anchor_col: 0.0,
+                focusable: true,
+                zindex: 197,
+                compindex: Some(1),
+                screen_row: Some(0),
+                screen_col: Some(40),
+            },
+            RedrawEvent::Flush,
+        ]));
+        let build = |core: &SessionCore| {
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                default_params(),
+            )
+        };
+        let first = build(&core);
+        assert!(core.motion_active());
+        core.step(CoreInput::FrameTick { delta_ms: 60 });
+        let mid = build(&core);
+        let r = mid.floats[0].content_rect(0, mid.metrics);
+        let hit = mid.hit_test_px(core.presented_frame(), r.x + 1.0, r.y + 1.0);
+        assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if (t.grid,t.row,t.col)==(21,0,0)));
+        core.step(redraw(vec![RedrawEvent::Flush]));
+        assert_eq!(build(&core).floats[0].rect, mid.floats[0].rect);
+        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        let last = build(&core);
+        assert!(first.floats[0].rect.x > mid.floats[0].rect.x);
+        assert!(mid.floats[0].rect.x > last.floats[0].rect.x);
+        assert!(!core.motion_active());
     }
 
     #[test]

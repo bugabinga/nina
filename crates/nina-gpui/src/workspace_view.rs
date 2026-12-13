@@ -377,9 +377,7 @@ impl NinaWorkspaceView {
         .detach();
     }
 
-    /// Feeds virtual frame ticks while a decorative transition runs, so a fade advances on the
-    /// core's clock and a capture reproduces it. Nothing waits for it: the transition only
-    /// changes opacity, and a menu is presented to accessibility and input from the first frame.
+    /// Advance transitions on the recorded clock. Input never waits for a tick.
     fn arm_motion_ticks(&mut self, cx: &mut Context<'_, Self>) {
         if self.motion_timer_armed || !self.session.motion_active() {
             return;
@@ -1506,7 +1504,7 @@ fn paint_scene(
         if scene.feedback.elevation
             && !(fl.role == FloatRole::Command && scene.command_area.cmdheight > 0)
         {
-            paint_shadow(window, fl.rect, 1.0);
+            paint_shadow(window, fl.rect, 1.0 - fl.entrance);
         }
         // The frame sits outside the cell mask. Nvim may have drawn its own
         // border as text; no margin or highlight authorizes dropping cells.
@@ -1519,7 +1517,9 @@ fn paint_scene(
                 gpui::BorderStyle::default(),
             ));
         }
-        let panel_alpha = if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
+        let panel_alpha = if fl.role == FloatRole::Message {
+            1.0 - fl.entrance
+        } else if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
             0.85
         } else {
             1.0

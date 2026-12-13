@@ -1549,6 +1549,7 @@ impl SessionCore {
             && !f.high_contrast
             && motion.backlog < crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD;
         (f.busy && f.tuning.effects.busy_shimmer && decorative && self.lifecycle.accepts_input())
+            || !motion.opening.is_empty()
             || motion.jump.is_some()
             || motion.bell.is_some()
             || !motion.cells.is_empty()
