@@ -2124,6 +2124,59 @@ mod tests {
     }
 
     #[test]
+    fn mouse_mode_changes_at_flush_and_does_not_strand_a_pressed_button() {
+        let mut core = active_core();
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        core.step(redraw(vec![
+            RedrawEvent::GridResize {
+                grid: 1,
+                width: 10,
+                height: 4,
+            },
+            RedrawEvent::MouseOn,
+            RedrawEvent::Flush,
+            RedrawEvent::MouseOff,
+        ]));
+        let click = |action: &str| CoreInput::UserAction {
+            action: UserAction::PointerCellClick {
+                button: "right".into(),
+                action: action.into(),
+                modifier: String::new(),
+                grid: 1,
+                row: 0,
+                col: 0,
+            },
+        };
+        assert!(matches!(
+            core.step(click("press")).as_slice(),
+            [CoreEffect::SendMouse { .. }]
+        ));
+        core.step(redraw(vec![RedrawEvent::Flush]));
+        assert!(matches!(
+            core.step(click("release")).as_slice(),
+            [CoreEffect::SendMouse { .. }]
+        ));
+        assert!(core.step(click("press")).is_empty());
+        assert!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::PointerClick {
+                    button: "right".into(),
+                    action: "press".into(),
+                    modifier: String::new(),
+                    screen_col: 0,
+                    screen_row: 0,
+                },
+            })
+            .is_empty()
+        );
+        core.step(redraw(vec![RedrawEvent::MouseOn, RedrawEvent::Flush]));
+        assert!(matches!(
+            core.step(click("press")).as_slice(),
+            [CoreEffect::SendMouse { .. }]
+        ));
+    }
+
+    #[test]
     fn editor_starts_at_the_scaled_sidebar_edge_and_uses_the_remaining_width() {
         let core = active_core();
         let mut large = default_params();

@@ -651,6 +651,9 @@ impl NinaWorkspaceView {
                     .send_user_action(UserAction::SelectBuffer { buffer });
             }
             SceneHit::EditorCell(target) => {
+                if !frame.mouse_enabled || self.pointer_gesture.is_some() {
+                    return;
+                }
                 let Some(button) = mouse_button_name(event.button) else {
                     return;
                 };
@@ -683,6 +686,9 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.pointer_gesture.as_ref().map(|g| g.button) != mouse_button_name(event.button) {
+            return;
+        }
         let Some(gesture) = self.pointer_gesture.take() else {
             return;
         };
@@ -783,6 +789,9 @@ impl NinaWorkspaceView {
                     tracing::trace!(x, y, "wheel event outside the editor grid; ignored");
                     return;
                 };
+                if !frame.mouse_enabled {
+                    return;
+                }
                 let (dx, dy) = match event.delta {
                     ScrollDelta::Pixels(p) => (
                         -f32::from(p.x) / scene.metrics.cell_width,

@@ -2170,6 +2170,10 @@ impl SessionCore {
 
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
         match action {
+            // Finish a gesture even if the press changed Nvim's mode and disabled the mouse.
+            UserAction::PointerClick { ref action, .. }
+            | UserAction::PointerCellClick { ref action, .. }
+                if !self.presented.mouse_enabled && action != "release" => {}
             UserAction::KeyInput { keys } => {
                 if self.lifecycle.accepts_input() {
                     effects.push(CoreEffect::SendInput { keys });
