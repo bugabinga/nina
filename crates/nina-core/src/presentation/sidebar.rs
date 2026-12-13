@@ -447,7 +447,7 @@ pub fn disambiguate_label(
     max_dir_chars: usize,
 ) -> DisambiguatedLabel {
     if let Some((scheme, rest)) = parse_uri(name) {
-        let (basename, base_truncated) = middle_ellipsize(rest, max_basename_chars);
+        let (basename, base_truncated) = middle_ellipsize(rest, max_basename_chars, None);
         return DisambiguatedLabel {
             full_name: name.to_string(),
             basename,
@@ -503,7 +503,8 @@ pub fn disambiguate_label(
         }
     }
 
-    let (basename, base_truncated) = middle_ellipsize(base_raw, max_basename_chars);
+    let (basename, base_truncated) =
+        middle_ellipsize(base_raw, max_basename_chars, base_raw.rfind('.'));
 
     let mut parts: Vec<PathSegment> = segs
         .into_iter()
@@ -564,32 +565,25 @@ fn parse_uri(name: &str) -> Option<(&str, &str)> {
     Some((scheme, rest))
 }
 
-fn middle_ellipsize(name: &str, max_chars: usize) -> (String, bool) {
+fn middle_ellipsize(
+    name: &str,
+    max_chars: usize,
+    extension_start: Option<usize>,
+) -> (String, bool) {
     let total_chars = name.chars().count();
     if total_chars <= max_chars || max_chars < 4 {
         return (name.to_string(), total_chars > max_chars);
     }
 
-    // Preserve a short extension (`.rs`, `.lua`, `.toml`, etc., up to 6 chars including dot).
-    let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 && name[dot..].chars().count() <= 6 => (&name[..dot], &name[dot..]),
+    // Keep the extension whenever there is also room for an ellipsis and both ends of the stem.
+    let (stem, ext) = match extension_start {
+        Some(dot) if dot > 0 && name[dot..].chars().count() + 3 <= max_chars => name.split_at(dot),
         _ => (name, ""),
     };
-    let ext_chars = ext.chars().count();
     let stem_chars: Vec<char> = stem.chars().collect();
-    if ext_chars + 3 >= max_chars || stem_chars.len() <= 2 {
-        let keep = max_chars.saturating_sub(1);
-        let head = keep.div_ceil(2);
-        let tail = keep / 2;
-        let all: Vec<char> = name.chars().collect();
-        let left: String = all[..head].iter().collect();
-        let right: String = all[all.len().saturating_sub(tail)..].iter().collect();
-        return (format!("{left}…{right}"), true);
-    }
-
-    let avail = max_chars.saturating_sub(ext_chars + 1);
-    let left_len = avail.div_ceil(2).min(stem_chars.len());
-    let right_len = (avail / 2).min(stem_chars.len().saturating_sub(left_len));
+    let avail = max_chars - ext.chars().count() - 1;
+    let left_len = avail.div_ceil(2);
+    let right_len = avail / 2;
     let left: String = stem_chars[..left_len].iter().collect();
     let right: String = stem_chars[stem_chars.len() - right_len..].iter().collect();
     (format!("{left}…{right}{ext}"), true)
@@ -943,6 +937,8 @@ mod tests {
 
         let opaque = disambiguate_label("oil://host/a//", &[], 40, 20);
         assert_eq!(opaque.basename, "host/a//");
+        let dotted = disambiguate_label("oil://host/これは長い名前です.typescript", &[], 14, 20);
+        assert_eq!(dotted.basename, "host/これ…script");
 
         let peers = ["one/shared/deep/file", "two/shared/deep/file"].map(String::from);
         let tight = disambiguate_label(&peers[0], &peers, 10, 4);
@@ -970,6 +966,14 @@ mod tests {
         );
         assert!(uni.basename.contains('…'), "got {}", uni.basename);
         assert!(uni.basename.chars().count() <= 10, "got {}", uni.basename);
+    }
+
+    #[test]
+    fn ellipsized_unicode_basename_keeps_a_long_extension_that_fits() {
+        let label = disambiguate_label("src/これは長い名前です.typescript", &[], 14, 18);
+        assert_eq!(label.basename, "こ…す.typescript");
+        assert_eq!(label.full_name, "src/これは長い名前です.typescript");
+        assert!(label.truncated);
     }
 
     #[test]

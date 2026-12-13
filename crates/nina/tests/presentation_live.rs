@@ -16,13 +16,21 @@ use nina_core::presentation::scene::{
     CellMetrics, PresentationMemory, PresentationScene, SceneHit, SceneParams,
 };
 use nina_core::presentation::sidebar::{
-    MIN_CONTRAST_BASE, MIN_CONTRAST_DISTINGUISHING, MIN_CONTRAST_REMAINING, SidebarTarget,
-    TAB_CARD_HEIGHT_PX,
+    BUFFER_ROW_HEIGHT_PX, MIN_CONTRAST_BASE, MIN_CONTRAST_DISTINGUISHING, MIN_CONTRAST_REMAINING,
+    SIDEBAR_WIDTH_PX, SidebarTarget, TAB_CARD_HEIGHT_PX, TITLE_BAND_HEIGHT_PX,
 };
 use nina_core::protocol::OptionValue;
 use nina_core::state::{SessionLifecycle, UserAction};
 
-fn fresh_temp_dir(label: &str) -> PathBuf {
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fresh_temp_dir(label: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!(
         "nina-pres-{label}-{}-{}",
         std::process::id(),
@@ -31,8 +39,8 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    std::fs::create_dir(&dir).unwrap();
+    TempDir(dir)
 }
 
 fn resolve_real_nvim_path() -> PathBuf {
@@ -93,7 +101,7 @@ fn scene_params() -> SceneParams {
 fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("live-pres");
-    let init = dir.join("init-pres.lua");
+    let init = dir.0.join("init-pres.lua");
     std::fs::write(
         &init,
         "vim.o.showtabline = 2\n\
@@ -115,26 +123,7 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
     )
     .unwrap();
 
-    let cfg = resolve_launch_config_from_parts(
-        &CliConfigOverrides {
-            nvim_args: Some(vec![
-                "--clean".into(),
-                "-u".into(),
-                init.display().to_string(),
-            ]),
-            ..Default::default()
-        },
-        &BTreeMap::new(),
-        None,
-    )
-    .unwrap();
-
-    let mut session = LiveSession::start(cfg, clean_spawn_env(&dir), None);
-    assert_eq!(
-        session.wait_for_eligibility(Duration::from_secs(5)),
-        SessionLifecycle::Active
-    );
-
+    let mut session = start_presentation_session(&dir.0, &init);
     assert!(session.wait_until(Duration::from_secs(5), |s| {
         let f = s.presented_frame();
         f.tabline.tabs.len() >= 14
@@ -146,7 +135,7 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
     let frame1 = session.presented_frame().clone();
     let scene1 = PresentationScene::build(&frame1, &mut memory, scene_params());
 
-    // 14+ tabs & 60+ buffers: fixed card heights, scrollable sidebar, WCAG contrast floors met.
+    // Fixed card heights, scrollable sidebar, WCAG contrast floors met.
     assert!(scene1.sidebar.tabs.len() >= 14);
     assert!(scene1.sidebar.buffers.len() >= 60);
     assert!(scene1.sidebar.overflows());
@@ -246,6 +235,325 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
         }
         other => panic!("expected EditorCell('Z') at col 6, got {other:?}"),
     }
+}
 
-    let _ = std::fs::remove_dir_all(&dir);
+#[test]
+fn live_nvim_sidebar_switches_duplicate_unicode_and_uri_buffers_and_remembers_tabs() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("sidebar");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r#"
+vim.o.showtabline = 2
+vim.o.cmdheight = 0
+vim.api.nvim_create_autocmd('UIEnter', {
+  once = true,
+  callback = function() require('vim._core.ui2').enable({}) end,
+})
+
+function PopulateSidebar()
+  local api = vim.api
+  for _ = 1, 13 do vim.cmd.tabnew() end
+  api.nvim_set_current_line('KEEP')
+  vim.bo.modified = false
+  vim.cmd.tabfirst()
+  for i = 1, 47 do
+    api.nvim_buf_set_name(api.nvim_create_buf(true, false), 'pkg' .. i .. '/mod.rs')
+  end
+  for _, item in ipairs({
+    {'long-workspace-directory/東/shared/同名.rs', 'A'},
+    {'long-workspace-directory/西/shared/同名.rs', 'BB'},
+    {'oil://host/界//', 'URI'},
+  }) do
+    local buf = api.nvim_create_buf(true, false)
+    api.nvim_buf_set_name(buf, item[1])
+    api.nvim_buf_set_lines(buf, 0, -1, false, {item[2]})
+    vim.bo[buf].modified = false
+  end
+end
+"#,
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    let mut memory = PresentationMemory::new();
+    let mut params = scene_params();
+    assert!(session.wait_until(timeout, |s| s.presented_frame().tabline.tabs.len() == 1));
+    let small = PresentationScene::build(session.presented_frame(), &mut memory, params);
+    assert!(!small.sidebar.overflows());
+
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":lua PopulateSidebar()<CR>".into(),
+    });
+    assert!(
+        session.wait_until(timeout, |s| {
+            let tabline = &s.presented_frame().tabline;
+            tabline.tabs.len() == 14 && tabline.buffers.len() >= 60
+        }),
+        "fixture did not publish 14 tabs and at least 60 listed buffers"
+    );
+
+    let crowded = PresentationScene::build(session.presented_frame(), &mut memory, params);
+    let sidebar = &crowded.sidebar;
+    assert!(sidebar.overflows());
+    assert_eq!(sidebar.width_px, SIDEBAR_WIDTH_PX);
+    assert_eq!(sidebar.width_px, small.sidebar.width_px);
+    assert_eq!(crowded.editor_rect.x, sidebar.width_px);
+    assert_eq!(sidebar.title_band_height_px(), TITLE_BAND_HEIGHT_PX);
+    assert_eq!(
+        sidebar.title_band_height_px(),
+        small.sidebar.title_band_height_px()
+    );
+    assert_eq!(sidebar.tabs[0].y, small.sidebar.tabs[0].y);
+    assert!(
+        sidebar
+            .tabs
+            .iter()
+            .all(|card| card.height == TAB_CARD_HEIGHT_PX)
+    );
+    assert!(
+        sidebar
+            .buffers
+            .iter()
+            .all(|row| row.height == BUFFER_ROW_HEIGHT_PX)
+    );
+    let first = &sidebar.tabs[0];
+    let last = &sidebar.tabs[13];
+    assert_eq!(first.index_label, " 1");
+    assert_eq!(last.index_label, "14");
+    assert_eq!(first.label.full_name, last.label.full_name);
+    assert_eq!(
+        sidebar.buffers.last().unwrap().label.full_name,
+        "oil://host/界//"
+    );
+    assert!(first.active && first.snapshot.is_some());
+    assert!(
+        sidebar.tabs[1..]
+            .iter()
+            .all(|card| !card.active && card.snapshot.is_none())
+    );
+
+    let last_tab_target = SidebarTarget::Tab(last.tab);
+    let y = click_sidebar(&mut session, &mut memory, &mut params, last_tab_target);
+    let tab_scroll = params.sidebar_scroll_px;
+    assert!(tab_scroll > 0.0);
+    assert!(
+        session.wait_until(timeout, |s| s.presented_frame().tabline.current_tab
+            == last.tab)
+    );
+    let frame = session.presented_frame();
+    let selected = PresentationScene::build(frame, &mut memory, params);
+    assert_eq!(selected.sidebar.scroll_offset_px, tab_scroll);
+    assert_eq!(
+        selected.hit_test_px(frame, 40.0, y),
+        Some(SceneHit::Sidebar(last_tab_target))
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":vsplit<CR>".into(),
+    });
+    assert!(
+        session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame
+                .placements
+                .values()
+                .filter(|p| !p.floating && frame.cell_text(p.grid, 0, 0) == Some("K"))
+                .count()
+                == 2
+        }),
+        "the last tab must present both splits before switching buffers"
+    );
+    let active_grid = session.presented_frame().cursor.unwrap().grid;
+    let sibling_grid = session
+        .presented_frame()
+        .placements
+        .values()
+        .find(|p| !p.floating && p.grid != active_grid)
+        .unwrap()
+        .grid;
+
+    for (path, ink, already_visible) in [
+        ("東/shared/同名.rs", "A", false),
+        ("西/shared/同名.rs", "B", false),
+        ("oil://host/界//", "U", false),
+        ("東/shared/同名.rs", "A", true),
+        ("oil://host/界//", "U", true),
+    ] {
+        let row = sidebar
+            .buffers
+            .iter()
+            .find(|row| row.label.full_name.ends_with(path))
+            .unwrap();
+        assert_eq!(row.index_label, format!("{:>4}", row.buffer));
+        if ink == "U" {
+            assert!(row.label.is_uri);
+            assert_eq!(row.label.basename, "host/界//");
+            assert_eq!(row.label.segments.len(), 1);
+            assert_eq!(row.label.segments[0].text, "oil:");
+        } else {
+            let distinguishing = path.split_once('/').unwrap().0;
+            assert_eq!(row.label.basename, "同名.rs");
+            assert!(
+                row.label
+                    .segments
+                    .iter()
+                    .any(|p| p.distinguishing && p.text == format!("{distinguishing}/"))
+            );
+        }
+        let scroll_before = params.sidebar_scroll_px;
+        let target = SidebarTarget::Buffer(row.buffer);
+        let y = click_sidebar(&mut session, &mut memory, &mut params, target);
+        if already_visible {
+            assert_eq!(params.sidebar_scroll_px, scroll_before);
+        }
+        assert!(
+            session.wait_until(timeout, |s| {
+                let f = s.presented_frame();
+                f.tabline.current_buffer == row.buffer
+                    && f.cell_text(active_grid, 0, 0) == Some(ink)
+            }),
+            "buffer selection did not update the current split: {path}"
+        );
+        let frame = session.presented_frame();
+        assert_eq!(frame.tabline.current_tab, last.tab);
+        assert_eq!(frame.cursor.unwrap().grid, active_grid);
+        assert_eq!(frame.cell_text(sibling_grid, 0, 0), Some("K"));
+        let scene = PresentationScene::build(frame, &mut memory, params);
+        assert_eq!(scene.sidebar.scroll_offset_px, params.sidebar_scroll_px);
+        assert_eq!(
+            scene.hit_test_px(frame, 40.0, y),
+            Some(SceneHit::Sidebar(target))
+        );
+        let selected = scene.sidebar.buffers.iter().find(|row| row.active).unwrap();
+        assert_eq!(selected.buffer, row.buffer);
+        assert_eq!(selected.label, row.label);
+        assert_eq!((selected.y, selected.height), (row.y, row.height));
+    }
+
+    let visited = PresentationScene::build(session.presented_frame(), &mut memory, params);
+    let uri_buffer = visited
+        .sidebar
+        .buffers
+        .iter()
+        .find(|row| row.active)
+        .unwrap()
+        .buffer;
+    let snapshot = visited.sidebar.tabs[13].snapshot.as_ref().unwrap();
+    assert!(visited.sidebar.tabs[13].active);
+    assert_eq!(snapshot.windows.len(), 2);
+    for (grid, len) in [(active_grid, 3), (sibling_grid, 4)] {
+        let window = snapshot.windows.iter().find(|w| w.grid == grid).unwrap();
+        assert!(
+            window
+                .spans
+                .iter()
+                .any(|s| s.row == 0 && s.col == 0 && s.len == len)
+        );
+    }
+
+    let buffer_scroll = visited.sidebar.scroll_offset_px;
+    assert!(buffer_scroll > tab_scroll);
+    let first_tab_target = SidebarTarget::Tab(first.tab);
+    let y = click_sidebar(&mut session, &mut memory, &mut params, first_tab_target);
+    assert!(params.sidebar_scroll_px < tab_scroll);
+    assert!(
+        session.wait_until(timeout, |s| s.presented_frame().tabline.current_tab
+            == first.tab)
+    );
+    // Change the visible tab's canvas without revisiting the hidden split.
+    let new_bg = if snapshot.bg_rgb == 0x112233 {
+        0x332211
+    } else {
+        0x112233
+    };
+    session.send_user_action(UserAction::KeyInput {
+        keys: format!(":highlight Normal guibg=#{new_bg:06x}<CR>"),
+    });
+    assert!(
+        session.wait_until(timeout, |s| {
+            s.presented_frame()
+                .default_colors
+                .is_some_and(|(_, bg, _)| bg == new_bg)
+        }),
+        "fixture did not publish the changed canvas color"
+    );
+    let frame = session.presented_frame();
+    let returned = PresentationScene::build(frame, &mut memory, params);
+    assert_eq!(returned.sidebar.scroll_offset_px, params.sidebar_scroll_px);
+    assert_eq!(
+        returned.hit_test_px(frame, 40.0, y),
+        Some(SceneHit::Sidebar(first_tab_target))
+    );
+    let remembered = &returned.sidebar.tabs[13];
+    assert!(!remembered.active);
+    let historical = remembered.snapshot.as_ref().unwrap();
+    assert_eq!(historical.bg_rgb, snapshot.bg_rgb);
+    assert_eq!(historical.windows, snapshot.windows);
+    assert_eq!(remembered.y, last.y);
+    assert_eq!(remembered.height, last.height);
+    assert!(
+        returned.sidebar.tabs[1..13]
+            .iter()
+            .all(|card| card.snapshot.is_none())
+    );
+
+    click_sidebar(&mut session, &mut memory, &mut params, last_tab_target);
+    assert!(
+        session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame.tabline.current_tab == last.tab
+                && frame.tabline.current_buffer == uri_buffer
+                && frame.cell_text(active_grid, 0, 0) == Some("U")
+        }),
+        "revisiting the remembered tab did not restore its selected URI buffer"
+    );
+}
+
+fn click_sidebar(
+    session: &mut LiveSession,
+    memory: &mut PresentationMemory,
+    params: &mut SceneParams,
+    target: SidebarTarget,
+) -> f32 {
+    let frame = session.presented_frame();
+    let scene = PresentationScene::build(frame, memory, *params);
+    let index = scene.sidebar.index_of(&target).unwrap();
+    params.sidebar_scroll_px = scene.sidebar.scroll_to_reveal(index);
+    let scrolled = PresentationScene::build(frame, memory, *params);
+    let (_, y, height) = scrolled.sidebar.items().nth(index).unwrap();
+    let y = y - scrolled.sidebar.scroll_offset_px;
+    assert!(y >= 0.0 && y + height <= params.viewport_height_px);
+    let center = y + height / 2.0;
+    let hit = scrolled.hit_test_px(frame, 40.0, center);
+    assert_eq!(hit, Some(SceneHit::Sidebar(target)));
+    session.send_user_action(match hit.unwrap() {
+        SceneHit::Sidebar(SidebarTarget::Tab(tab)) => UserAction::SelectTab { tab },
+        SceneHit::Sidebar(SidebarTarget::Buffer(buffer)) => UserAction::SelectBuffer { buffer },
+        _ => unreachable!(),
+    });
+    center
+}
+
+fn start_presentation_session(root: &Path, init: &Path) -> LiveSession {
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+
+    let mut session = LiveSession::start(cfg, clean_spawn_env(root), None);
+    assert_eq!(
+        session.wait_for_eligibility(Duration::from_secs(5)),
+        SessionLifecycle::Active
+    );
+    session
 }
