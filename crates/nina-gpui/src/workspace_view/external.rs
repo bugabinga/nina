@@ -190,7 +190,9 @@ impl External {
 
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
-            if let Some(hit) = self.hit(view, e.position) {
+            if view.begin_scroll_event(e.touch_phase, cx)
+                && let Some(hit) = self.hit(view, e.position)
+            {
                 view.scroll_cell(e, &hit, self.metrics, cx);
             }
         });

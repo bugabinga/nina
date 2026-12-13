@@ -843,6 +843,19 @@ impl NinaWorkspaceView {
         cx.notify();
     }
 
+    // A cancelled gesture may end outside a grid. Unwind it before hit-testing.
+    fn begin_scroll_event(&mut self, phase: gpui::TouchPhase, cx: &mut Context<'_, Self>) -> bool {
+        let cancelled = phase == gpui::TouchPhase::Cancelled;
+        if cancelled || phase == gpui::TouchPhase::Started {
+            self.wheel = WheelAccumulator::default();
+            if !self.session.presented_frame().scroll.is_empty() {
+                self.session.send_user_action(UserAction::CancelWheel);
+                cx.notify();
+            }
+        }
+        !cancelled
+    }
+
     /// Handles wheel and trackpad scrolling over the sidebar (Nina-owned offset) or the editor
     /// (Nvim owns whole actions; the fractional remainder shifts the painted viewport).
     fn handle_scroll_wheel(
@@ -851,6 +864,9 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.begin_scroll_event(event.touch_phase, cx) {
+            return;
+        }
         let Some(frame) = self.session.core().painted_frame() else {
             return;
         };
@@ -2664,6 +2680,106 @@ mod tests {
                 ])
             );
         });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn trackpad_click_uses_painted_row_and_cancel_discards_partial_input(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-trackpad-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let _ = painted_window_rect(&view, cx);
+        view.update(cx, |view, _| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: concat!(
+                    ":set mouse=a scrolloff=3<CR>",
+                    ":call setline(1,map(range(1,500),'string(v:val)'))<CR>250Gzz"
+                )
+                .into(),
+            });
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .viewports
+                    .values()
+                    .any(|v| v.curline == 249 && v.topline > 0)
+            }));
+            view.session.frame_tick(500);
+        });
+        let rect = painted_window_rect(&view, cx);
+        let (grid, h) = cx.update(|_, cx| {
+            let scene = view.read(cx).scene.borrow();
+            let scene = scene.as_ref().unwrap();
+            (scene.windows[0].grid, scene.metrics.line_height)
+        });
+        let top =
+            cx.update(|_, cx| view.read(cx).session.presented_frame().viewports[&grid].topline);
+        let pos = point(px(rect.x + 2.0), px(rect.y + 2.75 * h));
+        let scroll = |phase, rows: f32| ScrollEvent {
+            position: pos,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-h * rows))),
+            touch_phase: phase,
+            ..Default::default()
+        };
+        let offset = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                view.read(cx).scene.borrow().as_ref().unwrap().windows[0].scroll_frac_px
+            })
+        };
+        cx.simulate_event(scroll(gpui::TouchPhase::Started, 0.5));
+        assert_eq!(offset(cx), h * 0.5);
+        cx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::default());
+        view.update(cx, |view, _| {
+            let hit = &view.pointer_gesture.as_ref().unwrap().last;
+            assert_eq!((hit.grid, hit.row, hit.cell_text.as_str()), (grid, 3, "2"));
+        });
+        cx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_event(ScrollEvent {
+            position: point(px(30.0), px(60.0)),
+            ..scroll(gpui::TouchPhase::Cancelled, 0.0)
+        });
+        assert_eq!(offset(cx), 0.0);
+        cx.simulate_event(scroll(gpui::TouchPhase::Moved, 0.5));
+        assert_eq!(offset(cx), h * 0.5);
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().viewports[&grid].curline
+                        == top + 3)
+            );
+            view.session
+                .send_user_action(UserAction::KeyInput { keys: "G".into() });
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().viewports[&grid].curline
+                        == 499)
+            );
+            view.session.frame_tick(500);
+        });
+        let _ = painted_window_rect(&view, cx);
+        cx.simulate_event(scroll(gpui::TouchPhase::Started, 0.5));
+        assert_eq!(
+            offset(cx),
+            0.0,
+            "no downward displacement past the last line"
+        );
+        cx.update(|_, cx| {
+            let scene = view.read(cx).scene.borrow();
+            let scene = scene.as_ref().unwrap();
+            let cursor = scene.cursor_rect.unwrap();
+            let viewport = scene.windows[0].scroll_rect;
+            assert!(
+                cursor.y >= viewport.y && cursor.y + cursor.height <= viewport.y + viewport.height
+            );
+        });
+        drop(view);
         let _ = std::fs::remove_dir_all(dir);
     }
 
