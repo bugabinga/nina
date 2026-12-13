@@ -131,13 +131,19 @@ class Scenario:
     ) -> dict:
         """Fresh snapshot; returns the one matching node's description (with `path`)."""
         deadline = time.monotonic() + timeout
-        path = (within["path"] + ".") if within else None
+        prefix = (within["path"] + ".") if within else ""
         while True:
-            matches = self._find(role, name, path, action, None)
+            matches = [
+                n
+                for n in self._find(role, name, None, action, None)
+                if n["path"].startswith(prefix)
+            ]
             if len(matches) == 1:
                 return matches[0]
             if time.monotonic() >= deadline:
-                self._selector_error(role, name, path, action, None, matches)
+                self._selector_error(
+                    role, name, prefix.rstrip(".") or None, action, None, matches
+                )
             time.sleep(0.1)
 
     def wait(self, role=None, name=None, path=None, state=None, timeout=8.0) -> dict:
@@ -155,6 +161,14 @@ class Scenario:
             if time.monotonic() >= deadline:
                 self._selector_error(role, name, path, None, state, matches)
             time.sleep(0.1)
+
+    def control(self, container: dict, role=None, name=None, action=None) -> dict:
+        """Resolves one child of an observed `container` and returns it with its `path`.
+
+        Containers (a settings row, a toolbar) repeat control names, so the parent scopes the
+        selector. The result is from a fresh snapshot, so act on it right away.
+        """
+        return self.resolve(role=role, name=name, within=container, action=action)
 
     def absent(self, role=None, name=None, timeout=0.0) -> list[dict]:
         """Asserts no node matches; returns what shares the role or name instead.

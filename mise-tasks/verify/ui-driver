@@ -36,155 +36,22 @@ def stop(process):
             process.wait()
 
 
-def tune_experiment(drive, capture):
-    """Steps one value, resets only it, then steps two and resets the whole experiment."""
-
-    def control(row_name, button_name):
-        """Resolves a row's button through a fresh snapshot; paths are snapshot-local."""
-        tree = drive("tree")
-        (row,) = [n for n in tree if n["role"] == "panel" and n["name"] == row_name]
-        (button,) = [
-            n
-            for n in tree
-            if n["role"] == "button"
-            and n["path"].startswith(row["path"] + ".")
-            and n["name"] == button_name
-        ]
-        drive(
-            "act",
-            "activate",
-            "--role",
-            "button",
-            "--name",
-            button_name,
-            "--path",
-            button["path"],
-        )
-
-    drive("wait", "--role", "label", "--name", "0.80 · baseline 0.80")
-    control("Header scale", "+")
-    drive("wait", "--role", "label", "--name", "0.85 · baseline 0.80")
-    drive("wait", "--role", "label", "--name", "Overrides active")
-    control("Header scale", "Reset")
-    drive("wait", "--role", "label", "--name", "0.80 · baseline 0.80")
-    drive("wait", "--role", "label", "--name", "Baseline")
-    for name in ("Header scale", "Contrast floor · base"):
-        control(name, "+")
-    drive("wait", "--role", "label", "--name", "5.0:1 · baseline 4.5:1")
-    capture("experiment")
-    drive("act", "activate", "--role", "button", "--name", "Reset experiment")
-    drive("wait", "--role", "label", "--name", "0.80 · baseline 0.80")
-    drive("wait", "--role", "label", "--name", "4.5:1 · baseline 4.5:1")
-    drive("wait", "--role", "label", "--name", "Baseline")
-
-
-def overlay_comparison(drive, capture):
-    """A geometric override moves the selected object away from its baseline rect."""
-    tree = drive("tree", "--role", "button")
-    (tab,) = [n for n in tree if n["name"] == "Tab card · tab 1"]
-    drive(
-        "act",
-        "activate",
-        "--role",
-        "button",
-        "--name",
-        tab["name"],
-        "--path",
-        tab["path"],
-    )
-    displayed = [
-        n["name"]
-        for n in drive("tree", "--role", "label")
-        if n["name"].startswith("Displayed   x ")
-    ]
-    baseline = [
-        n["name"]
-        for n in drive("tree", "--role", "label")
-        if n["name"].startswith("Baseline    x ")
-    ]
-    if (
-        not displayed
-        or displayed[0][len("Displayed   ") :] != baseline[0][len("Baseline    ") :]
-    ):
-        raise RuntimeError(
-            f"untuned object must match its baseline: {displayed} vs {baseline}"
-        )
-    tree = drive("tree")
-    (row,) = [n for n in tree if n["role"] == "panel" and n["name"] == "Sidebar scale"]
-    (plus,) = [
-        n
-        for n in tree
-        if n["role"] == "button"
-        and n["path"].startswith(row["path"] + ".")
-        and n["name"] == "+"
-    ]
-    for _ in range(4):
-        drive(
-            "act", "activate", "--role", "button", "--name", "+", "--path", plus["path"]
-        )
-    drive("wait", "--role", "label", "--name", "1.20 · baseline 1.00")
-    capture("overlay")
-    moved = [
-        n["name"]
-        for n in drive("tree", "--role", "label")
-        if n["name"].startswith("Displayed   x ")
-    ]
-    if moved == displayed:
-        raise RuntimeError("sidebar scale must move the selected tab card")
-    drive("act", "activate", "--role", "button", "--name", "Reset experiment")
-    drive(
-        "wait",
-        "--role",
-        "label",
-        "--name",
-        "Overrides active",
-        reject="no matching node",
-    )
-    tree = drive("tree")
-    (row,) = [n for n in tree if n["role"] == "panel" and n["name"] == "Sidebar scale"]
-    if not any(
-        n["path"].startswith(row["path"] + ".") and n["name"] == "1.00 · baseline 1.00"
-        for n in tree
-    ):
-        raise RuntimeError("reset experiment must restore the sidebar scale")
-
-
-def inspect_objects(drive, capture):
-    """Selects a presented object, checks its evidence, and arms picking without input."""
-    window = "Editor window · focused · grid"
-    tree = drive("tree", "--role", "button")
-    (row,) = [n for n in tree if n["name"].startswith(window)]
-    drive(
-        "act",
-        "activate",
-        "--role",
-        "button",
-        "--name",
-        row["name"],
-        "--path",
-        row["path"],
-    )
-    drive("wait", "--role", "label", "--name", "Geometry · reported by Nvim")
-    labels = [n["name"] for n in drive("tree", "--role", "label")]
-    if not any(name.startswith("Displayed   x ") for name in labels):
-        raise RuntimeError(f"selected object missing displayed rect: {labels}")
-    if not any(name.startswith("Baseline    x ") for name in labels):
-        raise RuntimeError("selected object missing baseline rect")
-    capture("object-selected")
-    overlay_comparison(drive, capture)
-    drive("act", "activate", "--role", "button", "--name", "Pick in editor")
-    drive(
-        "wait",
-        "--role",
-        "label",
-        "--name",
-        "armed · next click selects, nothing reaches Nvim",
-    )
-    before = drive("text", "--role", "entry", "--name", "alpha.txt")["text"]
-    drive("act", "activate", "--role", "button", "--name", "Cancel pick")
-    drive("wait", "--role", "label", "--name", "idle")
-    if drive("text", "--role", "entry", "--name", "alpha.txt")["text"] != before:
-        raise RuntimeError("arming the inspector changed the editor rows")
+def verify(pid, capture, inspector, high_contrast):
+    """Runs the persisted scenarios against the live fixture; the harness only stages."""
+    failures = 0
+    entry = "high_contrast" if high_contrast else "run"
+    capture("01-initial")
+    failures += run_one(pid, "generic/actionable-controls")
+    failures += run_one(pid, "nina/accessibility", entry)
+    capture("02-workspace")
+    if inspector:
+        failures += run_one(pid, "nina/frame-lab")
+        capture("03-frame-lab")
+        if failures == 0:
+            run_one(pid, "nina/frame-lab", "end_session")
+    if failures:
+        raise RuntimeError(f"{failures} scenario(s) failed")
+    print("AT-SPI: scenarios verified against the live workspace.")
 
 
 def drive_ok(pid, *args):
@@ -196,173 +63,6 @@ def drive_ok(pid, *args):
         timeout=20,
     )
     return not run.returncode
-
-
-def verify(pid, capture, inspector, high_contrast):
-    def drive(*args, reject=None):
-        run = sp.run(
-            ["uv", "run", "--no-project", "--script", SKILL, "--pid", str(pid), *args],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if reject:
-            if not run.returncode or reject not in run.stderr:
-                raise RuntimeError(f"expected driver rejection: {reject}")
-            return None
-        if run.returncode:
-            raise RuntimeError(run.stderr.strip())
-        return json.loads(run.stdout)
-
-    def selected(role, name, path=None):
-        drive(
-            "wait",
-            "--role",
-            role,
-            "--name",
-            name,
-            *(["--path", path] if path else []),
-            "--state",
-            "selected",
-            "--timeout",
-            "8",
-        )
-        rows = drive("tree", "--role", role)
-        if [row["name"] for row in rows if "selected" in row["states"]] != [name]:
-            raise RuntimeError(f"expected one selected {role}")
-
-    selected("tab", "beta.txt")
-    if inspector:
-        drive("wait", "--role", "window", "--name", "Nina · Frame lab")
-    else:
-        drive("tree", "--name", "Frame lab", reject="no matching node")
-    drive("act", "activate", "--role", "tab", reject="ambiguous selector")
-    drive(
-        "act",
-        "activate",
-        "--role",
-        "tab",
-        "--name",
-        "missing",
-        reject="no matching node",
-    )
-    selected("tab", "beta.txt")
-    capture("01-initial")
-    drive("act", "activate", "--role", "tab", "--name", "alpha.txt")
-    selected("tab", "alpha.txt")
-    selected("item", "alpha.txt")
-    drive(
-        "act",
-        "activate",
-        "--role",
-        "entry",
-        "--name",
-        "alpha.txt",
-        reject="unsupported action",
-    )
-    drive("wait", "--role", "dialog", "--name", "Command")
-    command = ["--role", "entry", "--name", "Command contents"]
-    if not drive("text", *command)["text"]:
-        raise RuntimeError("command grid missing native text")
-    drive("styles", *command, "--offset", "0")
-    # A virtual seat does not guarantee keyboard focus.
-    tree = drive("tree")
-    (cursor,) = [
-        n for n in tree if n["role"] == "label" and n["name"] == "Row 1, column 1"
-    ]
-    active = any(
-        n["role"] == "window" and n["name"] == "Nina" and "active" in n["states"]
-        for n in tree
-    )
-    if ("focused" in cursor["states"]) != active:
-        raise RuntimeError("cursor focus disagrees with desktop window activation")
-    content = drive("text", "--role", "entry", "--name", "alpha.txt")["text"]
-    if [row.rstrip() for row in content.splitlines()[:2]] != ["A界Z", "second"]:
-        raise RuntimeError(
-            "visible rows or wide character did not survive native text access"
-        )
-    for offset, expected in [
-        (
-            1,
-            {
-                "fg-color": "18,171,52",
-                "bg-color": "18,35,52",
-                "weight": "700",
-                "style": "italic",
-            },
-        ),
-        (
-            2,
-            {
-                "fg-color": "171,205,239",
-                "bg-color": "33,50,67",
-                "underline": "single",
-                "strikethrough": "true",
-            },
-        ),
-    ]:
-        if high_contrast:
-            expected.update({"fg-color": "0,255,255", "bg-color": "0,32,80"})
-        run = drive(
-            "styles", "--role", "entry", "--name", "alpha.txt", "--offset", str(offset)
-        )
-        if (run["start"], run["end"]) != (
-            offset,
-            offset + 1,
-        ) or not expected.items() <= run["attributes"].items():
-            raise RuntimeError(f"wrong native style at {offset}: {run}")
-    if inspector:
-        palette = (
-            "High contrast · override"
-            if high_contrast
-            else "Editor palette · no override"
-        )
-        for _ in range(80):
-            names = [n["name"] for n in drive("tree", "--role", "label")]
-            if any(
-                name.startswith("Live · flush") and name.endswith(palette)
-                for name in names
-            ):
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError(f"inspector missing {palette}")
-        drive("act", "activate", "--role", "button", "--name", "Next style")
-        drive("wait", "--role", "label", "--name", "Bold · Italic")
-        labels = [n["name"] for n in drive("tree", "--role", "label")]
-        shown = "#00FFFF / #002050" if high_contrast else "#12AB34 / #122334"
-        for prefix in ("Requested   #12AB34 / #122334", f"Displayed   {shown}"):
-            if not any(name.startswith(prefix) for name in labels):
-                raise RuntimeError(f"inspector missing {prefix}")
-        if drive("text", "--role", "entry", "--name", "alpha.txt")["text"] != content:
-            raise RuntimeError("inspection changed the editor rows")
-    if inspector:
-        tune_experiment(drive, capture)
-        inspect_objects(drive, capture)
-    capture("02-tab-activated")
-    drive("act", "activate", "--role", "item", "--name", "beta.txt")
-    selected("item", "beta.txt")
-    content = drive("text", "--role", "entry", "--name", "beta.txt")["text"]
-    if content.splitlines()[0].rstrip() != "Beta":
-        raise RuntimeError("buffer switch left stale accessible text")
-    if inspector:
-        drive("wait", "--role", "label", "--name", "Regular")
-    capture("03-buffer-activated")
-
-    # Both tabs now show the same buffer. A name alone cannot identify either.
-    tabs = drive("tree", "--role", "tab", "--name", "beta.txt")
-    if len(tabs) != 2 or "selected" not in tabs[0]["states"]:
-        raise RuntimeError("expected two same-name tabs with the first selected")
-    target = tabs[1]["path"]
-    selector = ["--role", "tab", "--name", "beta.txt"]
-    drive("act", "activate", *selector, reject="ambiguous selector")
-    drive("act", "activate", *selector, "--path", target)
-    selected("tab", "beta.txt", target)
-    capture("04-same-name-tab")
-    print(
-        "AT-SPI: verified target guards, tab and buffer activation, cursor, visible text and style runs."
-    )
 
 
 def split_capture(source, target):
@@ -378,7 +78,10 @@ def split_capture(source, target):
             {"input": "RedrawBatch", "events": events[-1:]},
         ]
         target.write_text(json.dumps(capture))
-        print(f"Split capture: {len(capture['inputs'])} steps, split at {index}", flush=True)
+        print(
+            f"Split capture: {len(capture['inputs'])} steps, split at {index}",
+            flush=True,
+        )
         return
     raise RuntimeError("no batch carries events and a flush together")
 
@@ -436,9 +139,10 @@ def run_scenarios(pid, scenario, high_contrast, inspector):
         timeout=120,
     )
     names = json.loads(listed.stdout)
-    # The replay scenario needs `nina-gpui --inspect`, which the harness drives separately.
+    # Lab scenarios need `NINA_DEV`; the replay scenario needs `nina-gpui --inspect`.
+    live = [n for n in names if n not in ("nina/frame-lab-replay", "nina/frame-lab")]
     requested = (
-        [scenario] if scenario else [n for n in names if n != "nina/frame-lab-replay"]
+        [scenario] if scenario else (live + ["nina/frame-lab"] if inspector else live)
     )
     failures = 0
     for name in requested:
@@ -610,23 +314,7 @@ end})
             return
         verify(app.pid, capture, inspector, high_contrast)
         if inspector:
-            # End through the inspector: SIGTERM would skip capture finalization.
-            end = [
-                "uv",
-                "run",
-                "--no-project",
-                "--script",
-                SKILL,
-                "--pid",
-                str(app.pid),
-                "act",
-                "activate",
-                "--role",
-                "button",
-                "--name",
-                "End session",
-            ]
-            sp.run(end, check=True, capture_output=True, timeout=20)
+            # The lab scenario ended the session; SIGTERM would skip capture finalization.
             app.wait(15)
             for _ in range(100):
                 if (work / "capture.json").is_file():
