@@ -978,6 +978,11 @@ pub enum CoreInput {
     /// The host used the current flush for its scene. Pin its cells for pointer input
     /// until the next scene, even if several new redraws arrive in between.
     FramePainted,
+    /// Main frame painted with scrolled floating grids.
+    ScrolledFramePainted {
+        /// First visible cell for each grid with a nonzero offset.
+        origins: Vec<CursorPosition>,
+    },
     /// An independent native surface painted the current flush.
     ExternalFramePainted {
         /// Grid owned by that surface.
@@ -1629,8 +1634,16 @@ impl SessionCore {
             CoreInput::UserAction { action } => {
                 self.apply_user_action(action, &mut effects);
             }
-            CoreInput::FramePainted => {
-                self.painted = Some(self.presented_frame_arc());
+            CoreInput::FramePainted | CoreInput::ScrolledFramePainted { .. } => {
+                let mut painted = self.presented_frame_arc();
+                let origins = match input {
+                    CoreInput::ScrolledFramePainted { origins } => origins,
+                    _ => Vec::new(),
+                };
+                if painted.feedback.origins != origins {
+                    Arc::make_mut(&mut painted).feedback.origins = origins;
+                }
+                self.painted = Some(painted);
             }
             CoreInput::ExternalFramePainted { grid } => {
                 if self.presented.external_windows.contains_key(&grid) {

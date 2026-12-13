@@ -1136,6 +1136,19 @@ impl PresentationScene {
                 let rows = px_to_index(content.height, params.metrics.line_height);
                 surface.scroll_col_start = cursor.col.saturating_sub(cols.saturating_sub(1));
                 surface.scroll_row_start = cursor.row.saturating_sub(rows.saturating_sub(1));
+            } else if surface.role == FloatRole::Pager
+                && let Some(origin) = frame
+                    .feedback
+                    .origins
+                    .iter()
+                    .find(|c| c.grid == surface.grid)
+                && let Some(grid) = frame.grids.get(&surface.grid)
+            {
+                let content = surface.content_rect(cmdheight, params.metrics);
+                let cols = px_to_index(content.width, params.metrics.cell_width).max(1);
+                let rows = px_to_index(content.height, params.metrics.line_height).max(1);
+                surface.scroll_row_start = origin.row.min(grid.height.saturating_sub(rows));
+                surface.scroll_col_start = origin.col.min(grid.width.saturating_sub(cols));
             }
         }
 
@@ -3008,7 +3021,13 @@ mod tests {
         assert_eq!(last.floats[0].rect.y, 6.0 * m.line_height);
 
         // Only content from a painted grid may linger, never an unseen update.
-        core.step(CoreInput::FramePainted);
+        core.step(CoreInput::ScrolledFramePainted {
+            origins: vec![CursorPosition {
+                grid: 5,
+                row: 1,
+                col: 3,
+            }],
+        });
         core.step(CoreInput::RedrawBatch {
             events: vec![
                 RedrawEvent::GridLine {
@@ -3036,6 +3055,7 @@ mod tests {
                 .text,
             " "
         );
+        assert_eq!(core.presented_frame().feedback.fading[0].start, (1, 3));
         assert_eq!(closed.floats, []);
         assert!(
             matches!(closed.hit_test_px(core.presented_frame(),last.floats[0].rect.x+1.0,
@@ -3100,6 +3120,33 @@ mod tests {
         assert_eq!(first.floats[0].rect.width, last.floats[0].rect.width);
         assert!(first.floats[0].rect.x < mid.floats[0].rect.x);
         assert!(mid.floats[0].rect.x < last.floats[0].rect.x);
+        core.step(CoreInput::ScrolledFramePainted {
+            origins: vec![CursorPosition {
+                grid: 21,
+                row: 2,
+                col: 5,
+            }],
+        });
+        core.step(redraw(vec![
+            RedrawEvent::GridCursorGoto {
+                grid: 1,
+                row: 0,
+                col: 0,
+            },
+            RedrawEvent::Flush,
+        ]));
+        let peek = PresentationScene::build(
+            core.presented_frame(),
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(560.0, 110.0, CellMetrics::default()),
+        );
+        assert_eq!(
+            (
+                peek.floats[0].scroll_row_start,
+                peek.floats[0].scroll_col_start
+            ),
+            (2, 5)
+        );
         assert!(!core.motion_active());
     }
 

@@ -39,6 +39,8 @@ pub(crate) const FLOAT_OPEN_MS: u16 = 160;
 pub struct FadingFloat {
     /// Last painted geometry in protocol cells.
     pub placement: GridPlacement,
+    /// First painted row and column of this grid.
+    pub start: (u32, u32),
     /// Only this grid survives dismissal, never a chain of complete frames.
     pub cells: Arc<Grid>,
     /// Original highlight definitions, unaffected by later theme changes.
@@ -76,6 +78,9 @@ pub struct FeedbackClock {
     /// Retired cells that still need a paint, ordered back to front.
     #[serde(default)]
     pub fading: Vec<FadingFloat>,
+    /// Nonzero origins of floating grids from the last paint, keyed by grid.
+    #[serde(default)]
+    pub origins: Vec<CursorPosition>,
 }
 
 impl FeedbackClock {
@@ -94,6 +99,19 @@ impl FeedbackClock {
         frame: &mut PresentedFrame,
     ) {
         let clock = &mut frame.feedback;
+        if let Some(painted) = painted {
+            clock
+                .origins
+                .extend(painted.feedback.origins.iter().copied().filter(|origin| {
+                    frame.placements.get(&origin.grid).is_some_and(|p| {
+                        p.floating
+                            && painted
+                                .placements
+                                .get(&origin.grid)
+                                .is_some_and(|old| old.win == p.win)
+                    })
+                }));
+        }
         let mode = frame.tuning.motion_mode;
         let effects = frame.tuning.effects;
         let same_window = |c: CursorPosition| {
@@ -146,6 +164,12 @@ impl FeedbackClock {
                 {
                     clock.fading.push(FadingFloat {
                         placement: p.clone(),
+                        start: painted
+                            .feedback
+                            .origins
+                            .iter()
+                            .find(|c| c.grid == p.grid)
+                            .map_or((0, 0), |c| (c.row, c.col)),
                         cells: Arc::clone(cells),
                         attrs: Arc::clone(&painted.hl_attrs),
                         colors: super::scene::float_colors(painted),

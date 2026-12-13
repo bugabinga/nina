@@ -1138,7 +1138,9 @@ impl Render for NinaWorkspaceView {
         {
             self.last_tile = Some(tile.win);
         }
-        self.session.mark_frame_painted();
+        if let Some(scene) = self.scene.borrow().as_ref() {
+            self.session.mark_frame_painted(&scene.floats);
+        }
         self.sync_external_windows(&frame, metrics, cx);
         self.arm_motion_ticks(cx);
 
@@ -1505,7 +1507,7 @@ fn paint_scene(
                 glyph_cache,
                 &old.cells,
                 rect,
-                (0, 0),
+                old.start,
                 None,
                 scene.metrics,
                 font_family,
