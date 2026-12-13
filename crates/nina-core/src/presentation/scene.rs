@@ -504,7 +504,7 @@ pub struct CompletionWord {
     pub start: u32,
     /// Exclusive cursor column after the completed text.
     pub end: u32,
-    /// Menu background used in place of the default cell background.
+    /// Menu background for completed cells except reverse-video highlights.
     pub background: Rgb,
 }
 

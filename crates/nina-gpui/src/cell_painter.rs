@@ -358,8 +358,8 @@ pub fn paint_grid_row(
             reason = "grid column indices fit cleanly in exact f32 integer range"
         )]
         let cell_x = row_origin_x + (rel_idx as f32) * metrics.cell_width;
-        let is_wide = slice
-            .get(rel_idx + 1)
+        let is_wide = row
+            .get(start_idx + rel_idx + 1)
             .is_some_and(|next| next.text.is_empty());
         let span_w = if is_wide {
             metrics.cell_width * 2.0
@@ -369,7 +369,16 @@ pub fn paint_grid_row(
 
         let attr = hl_attrs.get(&cell.hl_id);
         let (fg_rgb, bg_opt) = resolve_cell_colors(attr, default_ink, default_canvas);
-        if let Some(bg_rgb) = bg_opt {
+        let background = match paint {
+            GridPaint::Completing(word)
+                if (word.start as usize..word.end as usize).contains(&(start_idx + rel_idx))
+                    && !attr.is_some_and(|a| a.reverse) =>
+            {
+                Some(word.background)
+            }
+            _ => bg_opt,
+        };
+        if let Some(bg_rgb) = background {
             window.paint_quad(fill(
                 Bounds {
                     origin: point(px(cell_x), px(row_origin_y)),
@@ -593,24 +602,14 @@ pub fn paint_grid(
                 continue;
             }
             let mut paint = |window: &mut Window| {
-                if let GridPaint::Completing(word) = style
-                    && usize::try_from(word.row.saturating_sub(row_start)) == Ok(row_idx)
-                    && word.row >= row_start
-                {
-                    let x = |col: u32| {
-                        rect.x
-                            + f32::from(
-                                u16::try_from(col.saturating_sub(col_start)).unwrap_or(u16::MAX),
-                            ) * metrics.cell_width
-                    };
-                    let r = Rect::new(
-                        x(word.start),
-                        row_y,
-                        x(word.end) - x(word.start),
-                        metrics.line_height,
-                    );
-                    window.paint_quad(fill(rect_to_bounds(r), rgb_to_hsla(word.background, 1.0)));
-                }
+                let style = match style {
+                    GridPaint::Completing(word)
+                        if word.row.checked_sub(row_start).map(|r| r as usize) != Some(row_idx) =>
+                    {
+                        GridPaint::Opacity(1.0)
+                    }
+                    _ => style,
+                };
                 paint_grid_row(
                     window,
                     glyph_cache,

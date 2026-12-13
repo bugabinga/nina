@@ -150,7 +150,7 @@ impl Node {
                 }
                 let background = span
                     .filter(|w| (w.start as usize..w.end as usize).contains(&col))
-                    .map_or(clip.background, |w| w.background);
+                    .map(|w| w.background);
                 let start = self.value.len();
                 self.value.push_str(&cell.text);
                 if let Some(last) = self.styles.last_mut()
@@ -167,10 +167,12 @@ impl Node {
                     attributes.italic = face.italic;
                     attributes.foreground.get_or_insert(scene.default_fg.0);
                     previous_background = Some(background);
-                    attributes.background.get_or_insert(background.0);
+                    attributes.background.get_or_insert(clip.background.0);
                     if attributes.reverse {
                         std::mem::swap(&mut attributes.foreground, &mut attributes.background);
                         attributes.reverse = false;
+                    } else if let Some(bg) = background {
+                        attributes.background = Some(bg.0);
                     }
                     if clip.dimmed {
                         let dim = |rgb| Rgb(rgb).inactive(scene.default_bg).0;
