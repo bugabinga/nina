@@ -32,27 +32,40 @@ def snapshot(driver):
     Reading one level at a time lets adapters batch native requests across siblings.
     A failed request invalidates the entire snapshot.
     """
-    frontier = [(str(i), root) for i, root in enumerate(driver.roots())]
-    nodes = []
+    frontier = driver.roots()
+    root_count = len(frontier)
+    levels = []
+    count = 0
     while frontier:
-        if len(nodes) + len(frontier) > 2000 or frontier[0][0].count(".") > 64:
+        count += len(frontier)
+        if count > 2000 or len(levels) > 64:
             raise RuntimeError("incomplete tree: traversal limit exceeded")
         try:
-            read = driver.read([obj for _, obj in frontier])
+            rows = driver.read(frontier)
         except RuntimeError as exc:
-            # A node that vanished, went defunct or was rebuilt mid-walk invalidates this
-            # snapshot only. Any failed request on a node is that kind of change: the node was
-            # described while the application was replacing the tree around it.
             if "defunct" in str(exc) or "AT-SPI request failed" in str(exc):
                 raise Stale(str(exc)) from exc
             raise
-        deeper = []
-        for (path, _), (described, children) in zip(frontier, read, strict=True):
-            nodes.append((path, described))
-            deeper.extend((f"{path}.{i}", child) for i, child in enumerate(children))
-        frontier = deeper
-    # Levels come breadth-first; paths sort back into the pre-order a reader expects.
-    return sorted(nodes, key=lambda node: tuple(map(int, node[0].split("."))))
+        if len(rows) != len(frontier):
+            raise ValueError(
+                "incomplete tree: adapter returned the wrong number of nodes"
+            )
+        levels.append(iter(rows))
+        frontier = [child for _, children in rows for child in children]
+
+    nodes = []
+    _preorder(levels, nodes, root_count)
+    return nodes
+
+
+def _preorder(levels, nodes, siblings, depth=0, prefix=""):
+    # Breadth-first and pre-order visit each depth in the same left-to-right order.
+    for i in range(siblings):
+        node, children = next(levels[depth])
+        path = prefix + str(i)
+        nodes.append((path, node))
+        if children:
+            _preorder(levels, nodes, len(children), depth + 1, path + ".")
 
 
 def settled(driver, timeout=2.0):
