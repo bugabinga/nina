@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `b17551b278caa097e83056e4b5f909543523a96a`
+Main: `02df1aaef6d0ceb15ed5d6039bf0fd527ddbf95e`
 
 ## Breaking
 
@@ -26,6 +26,7 @@ None.
 
 - Type each key once and use the first installed 'guifont' candidate ([#17](https://github.com/bugabinga/nina/pull/17))
 - Protect unsaved edits when closing a split workspace ([#26](https://github.com/bugabinga/nina/pull/26))
+- Keep prompts and completions readable in small windows ([#28](https://github.com/bugabinga/nina/pull/28))
 
 ## Audit (not release notes)
 

@@ -440,7 +440,7 @@ pub fn paint_text_line(
     width
 }
 
-/// Paints a grid clipped to its bounds, moving only rows inside the tiled viewport.
+/// Paints a grid from the first visible `(row, column)`, moving only rows inside the tiled viewport.
 #[expect(
     clippy::too_many_arguments,
     reason = "immediate-mode grid painter passing explicit clip rect, theme, and scroll"
@@ -450,7 +450,7 @@ pub fn paint_grid(
     glyph_cache: &mut GlyphCache,
     grid: &Grid,
     rect: Rect,
-    col_start: u32,
+    (row_start, col_start): (u32, u32),
     tile: Option<&nina_core::presentation::scene::TiledWindowSurface>,
     metrics: CellMetrics,
     font_family: &str,
@@ -475,7 +475,7 @@ pub fn paint_grid(
         bounds: rect_to_bounds(rect),
     };
     window.with_content_mask(Some(mask), |window| {
-        for (row_idx, row) in grid.rows_iter().enumerate() {
+        for (row_idx, row) in grid.rows_iter().skip(row_start as usize).enumerate() {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "row indices fit cleanly in exact f32 integer range"

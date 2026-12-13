@@ -566,15 +566,29 @@ impl LiveSession {
         self.feed_core_input(CoreInput::WheelOffset { grid, win, rows });
     }
 
-    /// Pin the current flush for scene-relative input. Repainting the same grid
-    /// contents with different layout metrics does not need another capture step.
-    pub fn mark_frame_painted(&mut self) {
-        if self
-            .core
-            .painted_frame()
-            .is_none_or(|frame| frame.flush_index != self.presented_frame().flush_index)
-        {
-            self.feed_core_input(CoreInput::FramePainted);
+    /// Pin the current flush and visible float origins, including changes caused by resizing.
+    pub fn mark_frame_painted(
+        &mut self,
+        floats: &[nina_core::presentation::scene::FloatingSurface],
+    ) {
+        let origins: Vec<_> = floats
+            .iter()
+            .filter(|f| f.scroll_row_start != 0 || f.scroll_col_start != 0)
+            .map(|f| nina_core::state::CursorPosition {
+                grid: f.grid,
+                row: f.scroll_row_start,
+                col: f.scroll_col_start,
+            })
+            .collect();
+        if self.core.painted_frame().is_none_or(|frame| {
+            frame.flush_index != self.presented_frame().flush_index
+                || frame.feedback.origins != origins
+        }) {
+            self.feed_core_input(if origins.is_empty() {
+                CoreInput::FramePainted
+            } else {
+                CoreInput::ScrolledFramePainted { origins }
+            });
         }
     }
 
