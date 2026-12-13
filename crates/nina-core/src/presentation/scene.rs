@@ -542,6 +542,21 @@ pub struct PopupmenuSurface {
     pub selected_foreground: Rgb,
 }
 
+impl PopupmenuSurface {
+    /// Paint bounds during an insert-menu entrance. Grow away from the word
+    /// without reflowing entries or delaying selection or accessible content.
+    pub fn reveal(&self, progress: f32) -> Rect {
+        let mut r = self.rect;
+        if self.word.is_some() {
+            r.height *= progress.clamp(0.0, 1.0);
+            if self.flipped_above {
+                r.y += self.rect.height - r.height;
+            }
+        }
+        r
+    }
+}
+
 /// Resolved command area reservation and active command geometry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandAreaSummary {
@@ -2737,6 +2752,13 @@ mod tests {
         assert_eq!(grid, 10);
         assert_eq!(menu.rect.x, 3.0 * scene.metrics.cell_width);
         assert_eq!(menu.rect.y, 2.0 * scene.metrics.line_height);
+        assert_eq!(menu.reveal(0.5).y, menu.rect.y);
+        assert_eq!(menu.reveal(0.5).height, menu.rect.height * 0.5);
+        let mut above = menu;
+        above.flipped_above = true;
+        let half = above.reveal(0.5);
+        assert_eq!(half.y + half.height, above.rect.y + above.rect.height);
+        assert_eq!(above.reveal(1.0), above.rect);
     }
 
     #[test]

@@ -1649,7 +1649,7 @@ fn paint_scene(
     if scene.feedback.elevation
         && let Some(menu) = &scene.popupmenu
     {
-        paint_shadow(window, menu.rect, frame.menu_alpha);
+        paint_shadow(window, menu.reveal(frame.menu_alpha), frame.menu_alpha);
     }
     paint_completion(
         window,
@@ -1749,6 +1749,40 @@ fn cursor_bounds(cur: Rect, shape: CursorShape) -> Bounds<Pixels> {
 }
 
 fn paint_completion(
+    window: &mut Window,
+    cx: &mut App,
+    glyph_cache: &mut GlyphCache,
+    layout: Option<&nina_core::presentation::scene::PopupmenuSurface>,
+    frame: &PresentedFrame,
+    font_family: &str,
+    pum_text_px: f32,
+) {
+    let clip = layout
+        .filter(|menu| menu.word.is_some() && frame.menu_alpha < 1.0)
+        .map(|menu| {
+            let mut r = menu.reveal(frame.menu_alpha);
+            if let Some(info) = menu.info_rect {
+                r.x = r.x.min(info.x);
+                r.width += info.width;
+            }
+            gpui::ContentMask {
+                bounds: rect_to_bounds(r),
+            }
+        });
+    window.with_content_mask(clip, |window| {
+        paint_completion_rows(
+            window,
+            cx,
+            glyph_cache,
+            layout,
+            frame,
+            font_family,
+            pum_text_px,
+        );
+    });
+}
+
+fn paint_completion_rows(
     window: &mut Window,
     cx: &mut App,
     glyph_cache: &mut GlyphCache,

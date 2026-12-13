@@ -405,7 +405,11 @@ impl Render for External {
                             &frame.hl_attrs,
                         );
                         if elevation && let Some(layout) = &menu {
-                            super::paint_shadow(window, layout.rect, frame.menu_alpha);
+                            super::paint_shadow(
+                                window,
+                                layout.reveal(frame.menu_alpha),
+                                frame.menu_alpha,
+                            );
                         }
                         super::paint_completion(
                             window,
