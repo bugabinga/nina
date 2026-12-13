@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `9516c6dcf807cf16dbf5a8d0c3afe3c1d3b6dc27`
+Main: `ec375fe004ad422e1bf9ef052ee4a6e5ae08c96c`
 
 ## Breaking
 
@@ -28,6 +28,7 @@ None.
 - Protect unsaved edits when closing a split workspace ([#26](https://github.com/bugabinga/nina/pull/26))
 - Keep prompts and completions readable in small windows ([#28](https://github.com/bugabinga/nina/pull/28))
 - Keep text and clicks aligned while editing and scrolling ([#29](https://github.com/bugabinga/nina/pull/29))
+- Keep sidebar keystrokes out of the editor and preserve Neovim mappings ([#30](https://github.com/bugabinga/nina/pull/30))
 
 ## Audit (not release notes)
 

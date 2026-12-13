@@ -2419,6 +2419,16 @@ impl SessionCore {
         }
     }
 
+    fn set_sidebar_focus(&mut self, target: Option<SidebarTarget>) {
+        let frame = Arc::make_mut(&mut self.presented);
+        self.pending.sidebar_focus.focused = target;
+        frame.sidebar_focus.focused = target;
+        if target.is_some() {
+            self.pending.ime.preedit = None;
+            frame.ime.preedit = None;
+        }
+    }
+
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
         // Clicking an editor or opening a sidebar item directly returns key handling
         // to the editor. Merely focusing a sidebar item must not activate it.
@@ -2620,15 +2630,11 @@ impl SessionCore {
                     tracing::debug!(focus = ?first, "sidebar keyboard focus entered");
                     first
                 };
-                self.pending.sidebar_focus.focused = next;
-                Arc::make_mut(&mut self.presented).sidebar_focus =
-                    self.pending.sidebar_focus.clone();
+                self.set_sidebar_focus(next);
             }
             UserAction::SidebarFocusItem { target } => {
                 if self.lifecycle.accepts_input() && self.sidebar_items().contains(&target) {
-                    self.pending.sidebar_focus.focused = Some(target);
-                    Arc::make_mut(&mut self.presented).sidebar_focus =
-                        self.pending.sidebar_focus.clone();
+                    self.set_sidebar_focus(Some(target));
                 }
             }
             UserAction::SidebarMove { delta } => {
@@ -2651,9 +2657,7 @@ impl SessionCore {
                 };
                 let target = items[moved];
                 tracing::debug!(focus = ?target, "sidebar keyboard focus moved");
-                self.pending.sidebar_focus.focused = Some(target);
-                Arc::make_mut(&mut self.presented).sidebar_focus =
-                    self.pending.sidebar_focus.clone();
+                self.set_sidebar_focus(Some(target));
             }
             UserAction::SidebarJump { to_first } => {
                 if !self.lifecycle.accepts_input() {
@@ -2669,9 +2673,7 @@ impl SessionCore {
                     return;
                 };
                 tracing::debug!(focus = ?target, "sidebar keyboard focus jumped");
-                self.pending.sidebar_focus.focused = Some(target);
-                Arc::make_mut(&mut self.presented).sidebar_focus =
-                    self.pending.sidebar_focus.clone();
+                self.set_sidebar_focus(Some(target));
             }
             UserAction::SidebarActivate => {
                 if !self.lifecycle.accepts_input() {
