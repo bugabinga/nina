@@ -2,10 +2,10 @@
 	"schemaVersion": 0,
 	"items": {
 		"NINA-SPEC-XA8JNXMP": {
-			"state": "todo",
+			"state": "done",
 			"source": "agent",
-			"updatedAt": "2026-12-12T22:48:19.714Z",
-			"note": "51 tests pass incl. live split → tree replay, divergence, speech coalescing, contrast. Weston inspected. Mixed native styles, inspector UI outstanding; screen reader unverified."
+			"updatedAt": "2026-12-13T02:01:18.706Z",
+			"note": "Native AT-SPI (mise qa:ui) verifies tab/buffer activation, cursor, visible text, style ranges across a wide glyph, high contrast, and Frame lab live+replay; 56 tests green"
 		}
 	}
 }
