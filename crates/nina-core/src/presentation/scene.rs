@@ -3239,6 +3239,35 @@ mod tests {
         );
         core.step(CoreInput::FrameTick { delta_ms: 100 });
         assert_eq!(core.presented_frame().feedback.cells.len(), 1);
+        // A single publication can carry a whole word in arbitrary redraw order.
+        core.step(redraw(vec![
+            change(15, "Z"),
+            change(14, ""),
+            change(13, "界"),
+            change(12, "A"),
+            cursor(16),
+            RedrawEvent::Flush,
+        ]));
+        core.step(redraw(vec![
+            change(16, "!"),
+            cursor(17),
+            RedrawEvent::Flush,
+        ]));
+        core.step(CoreInput::FrameTick { delta_ms: 100 });
+        let cells = &core.presented_frame().feedback.cells;
+        let ghost = |col| {
+            cells
+                .iter()
+                .find(|p| p.origin.col == col)
+                .unwrap()
+                .remaining(190)
+        };
+        assert!(ghost(12) < ghost(13));
+        assert_eq!(ghost(13), ghost(14));
+        assert!(ghost(14) < ghost(15));
+        assert!(ghost(15) <= ghost(16));
+        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        assert!(!core.motion_active());
         core.step(CoreInput::EnvironmentChange {
             scale_factor_milli: 1000,
             focused: true,

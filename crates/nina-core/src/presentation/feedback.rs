@@ -16,13 +16,20 @@ use crate::state::{CursorPosition, PresentedFrame};
 pub struct Pulse {
     /// Original editor cell, not a sampled pixel position.
     pub origin: CursorPosition,
-    /// Elapsed milliseconds since publication.
+    /// Elapsed milliseconds of the effect after its optional typing delay.
     pub age_ms: u16,
+    /// Time left before this cell starts returning to its normal color.
+    #[serde(default)]
+    pub delay_ms: u16,
 }
 
 impl Pulse {
     fn new(origin: CursorPosition) -> Self {
-        Self { origin, age_ms: 0 }
+        Self {
+            origin,
+            age_ms: 0,
+            delay_ms: 0,
+        }
     }
 
     /// Fraction remaining for a positive duration, clamped to the unit interval.
@@ -230,20 +237,36 @@ impl FeedbackClock {
                     .filter(|p| same_window(p.origin)),
             );
         }
+        // A later flush may arrive before the first tick of the previous burst.
+        let pending = clock.cells.iter().map(|p| p.delay_ms).max().unwrap_or(0);
         for &(grid, row, col) in &frame.changed_cells {
             let origin = CursorPosition { grid, row, col };
             if !same_window(origin) {
                 continue;
             }
             clock.cells.retain(|p| p.origin != origin);
-            if insert
-                && !moved.is_some_and(|(a, b)| {
+            let mut pulse = Pulse::new(origin);
+            if insert {
+                let Some((a, b)) = moved.filter(|(a, b)| {
                     a.grid == grid && a.row == row && b.row == row && (a.col..b.col).contains(&col)
-                })
-            {
-                continue;
+                }) else {
+                    continue;
+                };
+                // Stagger a coalesced advance by column, not grid_line arrival order.
+                // Both halves of a wide glyph share the leading cell's clock.
+                let continuation = frame
+                    .grids
+                    .get(&grid)
+                    .and_then(|g| g.cell(row, col))
+                    .is_some_and(|cell| cell.text.is_empty());
+                let index = (col - a.col).saturating_sub(u32::from(continuation));
+                let span = b.col - a.col;
+                let sweep = span.saturating_mul(16).min(100);
+                let stagger = u16::try_from(u64::from(index) * u64::from(sweep) / u64::from(span))
+                    .unwrap_or(100);
+                pulse.delay_ms = pending.saturating_add(stagger).min(100);
             }
-            clock.cells.push(Pulse::new(origin));
+            clock.cells.push(pulse);
         }
         if clock.cells.len() > BULK_REDRAW_CELL_THRESHOLD {
             clock.cells.clear();
@@ -261,7 +284,9 @@ impl FeedbackClock {
             *age < FLOAT_OPEN_MS
         });
         let advance = |p: &mut Pulse, duration| {
-            p.age_ms = p.age_ms.saturating_add(delta);
+            let hold = p.delay_ms.min(delta);
+            p.delay_ms -= hold;
+            p.age_ms = p.age_ms.saturating_add(delta - hold);
             p.age_ms < duration
         };
         if busy {
