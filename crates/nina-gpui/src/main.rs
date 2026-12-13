@@ -26,6 +26,15 @@ fn main() -> ExitCode {
     #[cfg(feature = "dhat-heap")]
     let _dhat = dhat::Profiler::new_heap();
 
+    if std::env::args_os().skip(1).eq(["--font-licenses"]) {
+        println!(
+            "{}\n{}",
+            include_str!("../fonts/JetBrainsMono-LICENSE"),
+            include_str!("../fonts/SymbolsNerdFontMono-LICENSE")
+        );
+        return ExitCode::SUCCESS;
+    }
+
     // Development-only: scrub a recorded capture in the Frame lab without Nvim or a session.
     let mut args = std::env::args().skip(1);
     if let Some(flag) = args.next()
@@ -58,6 +67,7 @@ fn main() -> ExitCode {
         gpui_platform::application()
             .with_quit_mode(QuitMode::LastWindowClosed)
             .run(move |cx| {
+                nina_gpui::cell_painter::install_fonts(cx.text_system());
                 if let Err(err) = nina_gpui::inspector::open_replay(&capture, cx) {
                     eprintln!("{err}");
                     cx.quit();
@@ -81,6 +91,7 @@ fn main() -> ExitCode {
         }
         Command::Help => {
             print!("{}", usage_text());
+            println!("  --font-licenses    Show bundled font licenses");
             ExitCode::SUCCESS
         }
         Command::PrintConfig { overrides } => {
@@ -145,6 +156,7 @@ fn main() -> ExitCode {
             gpui_platform::application()
                 .with_quit_mode(QuitMode::LastWindowClosed)
                 .run(move |cx| {
+                    nina_gpui::cell_painter::install_fonts(cx.text_system());
                     let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
                     let opening = cx.open_window(
                         WindowOptions {
