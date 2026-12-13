@@ -59,13 +59,13 @@ STATES = {
     25: "showing",
     30: "visible",
 }
-NODE_REQUESTS = (
+ELEMENT_REQUESTS = (
     (ATSPI + "Accessible", "GetRole", None, ()),
     (ATSPI + "Accessible", "GetInterfaces", None, ()),
     (ATSPI + "Accessible", "GetState", None, ()),
     (DBUS + ".Properties", "Get", "ss", (ATSPI + "Accessible", "Name")),
-    (ATSPI + "Accessible", "GetChildren", None, ()),
 )
+TREE_REQUESTS = (*ELEMENT_REQUESTS, (ATSPI + "Accessible", "GetChildren", None, ()))
 ACTION_REQUESTS = ((ATSPI + "Action", "GetActions", None, ()),)
 # Nodes per exchange. Both socket buffers are finite: a larger batch can fill the sender's
 # buffer with requests while the replies it cannot read yet fill the receiver's.
@@ -120,11 +120,7 @@ class Driver:
         out = []
         for start in range(0, len(objs), READ_CHUNK):
             rows = [(obj, {}) for obj in objs[start : start + READ_CHUNK]]
-            self._exchange(rows, NODE_REQUESTS)
-            actionable = [
-                row for row in rows if ATSPI + "Action" in row[1]["GetInterfaces"]
-            ]
-            self._exchange(actionable, ACTION_REQUESTS)
+            self._query(rows, TREE_REQUESTS)
             for obj, result in rows:
                 children = [
                     (owner or obj[0], path)
@@ -133,6 +129,19 @@ class Driver:
                 ]
                 out.append((self._element(obj, result), children))
         return out
+
+    def _refresh(self, obj):
+        """Revalidate the dispatch target without traversing its children."""
+        result = {}
+        self._query([(obj, result)], ELEMENT_REQUESTS)
+        return self._element(obj, result)
+
+    def _query(self, rows, requests):
+        self._exchange(rows, requests)
+        actionable = [
+            row for row in rows if ATSPI + "Action" in row[1]["GetInterfaces"]
+        ]
+        self._exchange(actionable, ACTION_REQUESTS)
 
     def _exchange(self, rows, requests):
         pending = {}
@@ -195,7 +204,7 @@ class Driver:
             actions,
             read,
             partial(self.styles, obj) if read else None,
-            lambda: self.read([obj])[0][0],
+            partial(self._refresh, obj),
         )
 
     def styles(self, obj, offset):
