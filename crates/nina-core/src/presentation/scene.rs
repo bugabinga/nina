@@ -205,6 +205,7 @@ pub enum FloatRole {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SidebarCacheKey {
+    high_contrast: bool,
     tabline_epoch: u64,
     buffer_metadata_version: u64,
     snapshot_flush_max: usize,
@@ -709,7 +710,10 @@ impl PresentationScene {
                     win: p.win,
                     rect,
                     focused,
-                    dimmed: out.feedback.focus_dim && multi_window && !focused,
+                    dimmed: !frame.high_contrast
+                        && out.feedback.focus_dim
+                        && multi_window
+                        && !focused,
                     scroll_frac_px,
                 });
             }
@@ -1186,6 +1190,11 @@ fn layout_popupmenu(
     let selected_background =
         group_bg(frame, "PmenuSel").unwrap_or_else(|| default_ink.mix(default_canvas, 0.18));
     let selected_foreground = group_fg(frame, "PmenuSel").unwrap_or(default_ink);
+    let (bg, fg, selected_background, selected_foreground) = if frame.high_contrast {
+        (default_canvas, default_ink, default_ink, default_canvas)
+    } else {
+        (bg, fg, selected_background, selected_foreground)
+    };
 
     Some(PopupmenuSurface {
         rect,
@@ -1305,6 +1314,7 @@ fn resolve_cached_sidebar(
         return Arc::clone(cached_layout);
     }
     let key = SidebarCacheKey {
+        high_contrast: frame.high_contrast,
         tabline_epoch: frame.tabline.epoch,
         buffer_metadata_version: frame.buffer_metadata_version,
         snapshot_flush_max,
@@ -1420,6 +1430,168 @@ mod tests {
             pending_redraw_backlog: 0,
             font_resizing: false,
         }
+    }
+
+    #[test]
+    fn chrome_keeps_handle_identity_through_rename_and_rejects_vanished_targets() {
+        use crate::accessibility::{Announcements, Id, tree};
+        use crate::protocol::{BufferEntry, TabEntry};
+        use crate::state::{CoreEffect, UserAction};
+        let mut core = active_core();
+        let mut memory = PresentationMemory::new();
+        let mut announcements = Announcements::default();
+        let mut project = |frame: &PresentedFrame| {
+            tree(
+                frame,
+                &PresentationScene::build(frame, &mut memory, default_params()),
+                None,
+            )
+        };
+        let listed = |name: &str| RedrawEvent::TablineUpdate {
+            current_tab: 42,
+            tabs: vec![TabEntry {
+                tab: 42,
+                name: name.into(),
+            }],
+            current_buffer: 7,
+            buffers: vec![BufferEntry {
+                buffer: 7,
+                name: name.into(),
+            }],
+        };
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                listed("first"),
+                RedrawEvent::GridResize {
+                    grid: 10,
+                    width: 20,
+                    height: 3,
+                },
+                RedrawEvent::WinExternalPos {
+                    grid: 10,
+                    win: 1001,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 10,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarFocusToggle,
+        });
+        let first = project(core.presented_frame());
+        assert_eq!(first.children[0].active, Some(Id::Tab(42)));
+        let win = core.presented_frame().active_external_window().unwrap();
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::CloseExternalWindow { win }
+            }),
+            [CoreEffect::CloseWindow { win: 1001 }]
+        );
+        core.step(CoreInput::RedrawBatch {
+            events: vec![listed("second"), RedrawEvent::Flush],
+        });
+        let renamed = project(core.presented_frame());
+        for (i, key) in [Id::Tab(42), Id::Buffer(7)].into_iter().enumerate() {
+            let before = &first.children[i].children[0];
+            let after = &renamed.children[i].children[0];
+            assert_eq!(before.id, key);
+            assert_eq!(after.id, key);
+            assert_eq!(before.name, "first");
+            assert_eq!(after.name, "second");
+        }
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 0,
+                    tabs: vec![],
+                    current_buffer: 0,
+                    buffers: vec![],
+                },
+                RedrawEvent::WinClose { grid: 10 },
+                RedrawEvent::Flush,
+            ],
+        });
+        let closed = project(core.presented_frame());
+        assert_eq!(closed.children[0].children, Vec::new());
+        assert_eq!(closed.children[1].children, Vec::new());
+        assert_eq!(
+            announcements.update(core.presented_frame(), &closed, false),
+            ["Focused item closed. Nothing activated."]
+        );
+        for action in [
+            UserAction::SidebarActivate,
+            UserAction::CloseExternalWindow { win },
+        ] {
+            assert_eq!(core.step(CoreInput::UserAction { action }), Vec::new());
+        }
+    }
+
+    #[test]
+    fn spoken_changes_are_coalesced_across_surfaces_and_silent_while_busy() {
+        use crate::accessibility::{Announcements, Id, tree};
+        let mut core = active_core();
+        let mut events = vec![RedrawEvent::OptionSet {
+            name: "ext_messages".into(),
+            value: OptionValue::Bool(true),
+        }];
+        for (grid, win, zindex) in [(12, 112, 199), (13, 113, 198)] {
+            events.extend([
+                RedrawEvent::GridResize {
+                    grid,
+                    width: 12,
+                    height: 1,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid,
+                    win,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 0.0,
+                    anchor_col: 0.0,
+                    focusable: false,
+                    zindex,
+                    compindex: Some(1),
+                    screen_row: Some(0),
+                    screen_col: Some(0),
+                },
+            ]);
+        }
+        events.extend([
+            RedrawEvent::PopupmenuShow {
+                items: vec![PopupmenuItem {
+                    word: "open".into(),
+                    kind: "f".into(),
+                    menu: "io".into(),
+                    info: String::new(),
+                }],
+                selected: 0,
+                row: 0,
+                col: 0,
+                grid: 1,
+            },
+            RedrawEvent::Flush,
+        ]);
+        core.step(CoreInput::RedrawBatch { events });
+        let mut frame = core.presented_frame().clone();
+        let scene =
+            PresentationScene::build(&frame, &mut PresentationMemory::new(), default_params());
+        let root = tree(&frame, &scene, None);
+        let mut changes = Announcements::default();
+        let speech = changes.update(&frame, &root, false);
+        assert_eq!(speech, ["Message", "Dialog", "Completion, 1 items"]);
+        let completion = root.children.last().unwrap();
+        assert_eq!(completion.active, Some(Id::Item(0)));
+        assert_eq!(completion.children[0].name, "open, f, io");
+        assert_eq!(changes.update(&frame, &root, false), Vec::<String>::new());
+        frame.busy = true;
+        let mut muted = Announcements::default();
+        assert_eq!(muted.update(&frame, &root, true), Vec::<String>::new());
+        frame.busy = false;
+        assert_eq!(muted.update(&frame, &root, true), ["Ready"]);
     }
 
     #[test]

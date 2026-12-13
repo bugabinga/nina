@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `d7954e16f5fbc4ff415b9e89babf000503437974`
+Main: `3f8b6f9abd063acc88b32f486f1a1b4a41730d17`
 
 ## Breaking
 
@@ -18,6 +18,7 @@ None.
 - Connect Nina to Neovim 0\.13 and replay sessions offline ([#10](https://github.com/bugabinga/nina/pull/10))
 - Present the Nvim workspace in a real window with a keyboard\-reachable sidebar ([#13](https://github.com/bugabinga/nina/pull/13))
 - Let 'guifont' size the sidebar and status chrome ([#18](https://github.com/bugabinga/nina/pull/18))
+- Make the editor accessible beyond the pixels ([#23](https://github.com/bugabinga/nina/pull/23))
 
 ## Fix
 

@@ -155,6 +155,11 @@ impl LiveSession {
         session
     }
 
+    /// Records a user-selected palette change for the next published frame.
+    pub fn set_high_contrast(&mut self, enabled: bool) {
+        self.feed_core_input(CoreInput::HighContrast { enabled });
+    }
+
     /// Registers an event-driven waker invoked by the RPC reader thread whenever Neovim
     /// sends redraws, async replies, or disconnects (eliminating polling timers).
     pub fn set_waker(&mut self, waker: RpcWaker) {

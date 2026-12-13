@@ -11,8 +11,8 @@ use std::time::Instant;
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, InputHandler, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, UTF16Selection,
-    WeakEntity, Window, canvas, div, fill, point, px, size,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, UTF16Selection, WeakEntity, Window, canvas, div, fill, point, px, size,
 };
 use nina::session::LiveSession;
 use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
@@ -33,6 +33,8 @@ use crate::cell_painter::{
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
 pub struct NinaWorkspaceView {
     session: LiveSession,
+    inspector: Option<WeakEntity<crate::inspector::Inspector>>,
+    announcements: nina_core::accessibility::Announcements,
     memory: PresentationMemory,
     glyph_cache: Rc<RefCell<GlyphCache>>,
     focus_handle: FocusHandle,
@@ -60,6 +62,12 @@ pub struct NinaWorkspaceView {
 }
 
 impl NinaWorkspaceView {
+    /// Opens a detached developer window observing only painted workspace frames.
+    /// Call only for an explicitly opted-in development session.
+    pub fn open_inspector(&mut self, cx: &mut Context<'_, Self>) {
+        self.inspector = Some(crate::inspector::open(cx));
+    }
+
     /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session with event-driven
     /// RPC wakeup (zero polling timers) and a deadline-driven wakeup for deferred `ui2` probes.
     ///
@@ -126,6 +134,8 @@ impl NinaWorkspaceView {
 
         let mut view = Self {
             session,
+            inspector: None,
+            announcements: nina_core::accessibility::Announcements::default(),
             memory: PresentationMemory::new(),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
             focus_handle,
@@ -338,7 +348,25 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if !self.handle_sidebar_key(event, cx)
+        let ks = &event.keystroke;
+        if matches!(
+            self.session.lifecycle(),
+            SessionLifecycle::Disconnected { .. }
+        ) && ks.key == "r"
+            && ks.modifiers.control
+            && ks.modifiers.shift
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && !event.is_held
+        {
+            self.last_grid_size = (
+                self.session.config().columns.value,
+                self.session.config().lines.value,
+            );
+            self.session.send_user_action(UserAction::RequestRetry);
+            self.session.poll();
+            cx.notify();
+        } else if !self.handle_sidebar_key(event, cx)
             && let Some(keys) = translate_keystroke(event)
         {
             tracing::trace!(key_bytes = keys.len(), "forwarding key input");
@@ -402,6 +430,16 @@ impl NinaWorkspaceView {
                 self.session.send_user_action(UserAction::SidebarJump {
                     to_first: ks.key == "home",
                 });
+                true
+            }
+            // Only Nina chrome owns this chord. Never intercept editor Ctrl+W.
+            "w" if mods.control && !mods.alt && !mods.shift && !mods.platform => {
+                if !event.is_held
+                    && let Some(win) = self.session.presented_frame().active_external_window()
+                {
+                    self.session
+                        .send_user_action(UserAction::CloseExternalWindow { win });
+                }
                 true
             }
             "enter" => {
@@ -802,18 +840,86 @@ impl Render for NinaWorkspaceView {
             });
         }
 
-        let refusal_banner = match self.session.lifecycle() {
+        let banner = match self.session.lifecycle() {
             SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
-            _ => None,
+            _ => frame
+                .disconnected
+                .as_ref()
+                .map(nina_core::accessibility::disconnect_banner),
         };
+        let tree = self
+            .scene
+            .borrow()
+            .as_ref()
+            .filter(|_| window.is_a11y_active())
+            .map(|scene| nina_core::accessibility::tree(&frame, scene, banner.as_deref()));
         let font_family = self.font_family.clone();
         let font_size_px = self.font_size_px;
         let glyph_cache = Rc::clone(&self.glyph_cache);
         let scene_ref = Rc::clone(&self.scene);
+        let inspector = self.inspector.clone();
         let input_focus = self.focus_handle.clone();
         let input_view = cx.entity().downgrade();
 
-        div()
+        let mut workspace = div().id("workspace").role(gpui::Role::Application);
+        if let Some(tree) = tree {
+            let speech = self
+                .announcements
+                .update(
+                    &frame,
+                    &tree,
+                    matches!(
+                        self.session.lifecycle(),
+                        SessionLifecycle::Active | SessionLifecycle::QuitPending
+                    ),
+                )
+                .join(". ");
+            let live = div()
+                .absolute()
+                .id("announcements")
+                .role(gpui::Role::Status)
+                .aria_label(speech)
+                .a11y_synthetic_children(|builder| {
+                    builder
+                        .parent_node()
+                        .set_live(gpui::accesskit::Live::Polite);
+                    builder.parent_node().set_live_atomic();
+                });
+            let view = cx.entity().downgrade();
+            let activate = move |target: SidebarTarget, cx: &mut App| {
+                let _ = view.update(cx, |view, cx| {
+                    let frame = view.session.presented_frame();
+                    if !frame.editable {
+                        return;
+                    }
+                    let action = match target {
+                        SidebarTarget::Tab(tab)
+                            if frame.tabline.tabs.iter().any(|t| t.tab == tab) =>
+                        {
+                            UserAction::SelectTab { tab }
+                        }
+                        SidebarTarget::Buffer(buffer)
+                            if frame.tabline.buffers.iter().any(|b| b.buffer == buffer) =>
+                        {
+                            UserAction::SelectBuffer { buffer }
+                        }
+                        _ => return,
+                    };
+                    view.session.send_user_action(action);
+                    view.after_sidebar_action(cx);
+                });
+            };
+            workspace = workspace.child(live).aria_label(tree.name).children(
+                tree.children.into_iter().map(|node| {
+                    crate::accessibility::surface(
+                        node,
+                        tree.active,
+                        frame.editable.then_some(&activate),
+                    )
+                }),
+            );
+        }
+        workspace
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -846,10 +952,20 @@ impl Render for NinaWorkspaceView {
                                 &mut cache,
                                 scene,
                                 &frame,
-                                refusal_banner.as_deref(),
+                                banner.as_deref(),
                                 &font_family,
                                 font_size_px,
                             );
+                            if let Some(inspector) = &inspector {
+                                crate::inspector::publish(
+                                    inspector,
+                                    &frame,
+                                    scene,
+                                    &font_family,
+                                    font_size_px,
+                                    cx,
+                                );
+                            }
                         }
                     },
                 )
@@ -936,7 +1052,7 @@ fn paint_scene(
                 gpui::hsla(0.0, 0.0, 0.0, 0.25),
             ));
         }
-        let panel_alpha = if fl.role == FloatRole::Pager && !fl.focused {
+        let panel_alpha = if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
             0.85
         } else {
             1.0
@@ -1166,15 +1282,7 @@ fn paint_scene(
     );
 
     // 9. Visibly disconnected or refused read-only banner.
-    let status_banner = refusal_banner.map(str::to_string).or_else(|| {
-        frame.disconnected.as_ref().map(|info| {
-            format!(
-                "DISCONNECTED ({}): read-only retained frame",
-                info.session_id
-            )
-        })
-    });
-    if let Some(msg) = status_banner {
+    if let Some(msg) = refusal_banner {
         let s = font_size_px / DEFAULT_FONT_SIZE_PX;
         let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
         window.paint_quad(fill(
@@ -1184,7 +1292,7 @@ fn paint_scene(
         let _ = paint_text_line(
             window,
             cx,
-            &msg,
+            msg,
             banner.x + 12.0 * s,
             banner.y + 4.0 * s,
             20.0 * s,

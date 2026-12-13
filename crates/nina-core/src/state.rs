@@ -421,6 +421,9 @@ pub struct PopupmenuState {
 /// Presentation environment inputs supplied explicitly for deterministic replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvironmentState {
+    /// Explicit high-contrast palette preference.
+    #[serde(default)]
+    pub high_contrast: bool,
     /// Display scale factor in thousandths (e.g., `1000` = 1.0x, `2000` = 2.0x).
     pub scale_factor_milli: u32,
     /// Whether the native window currently has focus.
@@ -527,11 +530,26 @@ pub struct SidebarFocus {
     pub focused: Option<SidebarTarget>,
 }
 
+/// Original highlight definitions retained when a presentation override replaces them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcePalette {
+    /// Editor defaults (foreground, background, special) when reported.
+    pub defaults: Option<(u32, u32, u32)>,
+    /// Unmodified definitions from this flush, never a later pending palette.
+    pub attrs: Arc<BTreeMap<u64, HlAttr>>,
+}
+
 /// Atomic presented frame published on `RedrawEvent::Flush` (and disconnect/refusal transitions).
 ///
 /// Unflushed redraw updates remain in pending workspace state and never leak here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresentedFrame {
+    /// Original palette when overridden; otherwise the frame colors are already original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_palette: Option<SourcePalette>,
+    /// True when Nina substituted the high-contrast palette at publication.
+    #[serde(default)]
+    pub high_contrast: bool,
     /// Sequential flush number (`0` before the first flush).
     pub flush_index: usize,
     /// Deterministic map of copy-on-write live grids by handle (`Arc` avoids cloning unchanged grids).
@@ -612,6 +630,11 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    /// External window under the editor cursor, if still presented.
+    pub fn active_external_window(&self) -> Option<i64> {
+        self.external_windows.get(&self.cursor?.grid).copied()
+    }
+
     /// Looks up a cell's text in `grid` at `(row, col)`.
     pub fn cell_text(&self, grid: u64, row: u32, col: u32) -> Option<&str> {
         self.grids
@@ -901,6 +924,11 @@ pub enum CoreInput {
     FrameTick {
         /// Elapsed milliseconds since previous tick.
         delta_ms: u64,
+    },
+    /// Explicit host palette choice, effective at the next flush.
+    HighContrast {
+        /// False restores the original editor palette.
+        enabled: bool,
     },
     /// Explicit host environment update.
     EnvironmentChange {
@@ -1217,6 +1245,7 @@ pub struct SessionCore {
     launch_mode: LaunchMode,
     lifecycle: SessionLifecycle,
     environment: EnvironmentState,
+    contrast_attrs: Option<Arc<BTreeMap<u64, HlAttr>>>,
     virtual_time_ms: u64,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
@@ -1240,6 +1269,7 @@ impl SessionCore {
     /// Call [`SessionCore::begin_launch`] to emit the initial [`CoreEffect::AttachUi`] effect.
     pub fn new(launch_mode: LaunchMode, initial_columns: u16, initial_lines: u16) -> Self {
         let environment = EnvironmentState {
+            high_contrast: false,
             scale_factor_milli: 1000,
             focused: true,
             reduce_motion: false,
@@ -1249,6 +1279,8 @@ impl SessionCore {
         let pending = PendingWorkspace::new();
         let buffer_metadata = Arc::new(BTreeMap::new());
         let presented = Arc::new(PresentedFrame {
+            source_palette: None,
+            high_contrast: false,
             flush_index: 0,
             grids: Arc::clone(&pending.grids),
             placements: Arc::clone(&pending.placements),
@@ -1284,6 +1316,7 @@ impl SessionCore {
             launch_mode,
             lifecycle: SessionLifecycle::Starting,
             environment,
+            contrast_attrs: None,
             virtual_time_ms: 0,
             resources: BTreeMap::new(),
             pending,
@@ -1416,6 +1449,9 @@ impl SessionCore {
             }
             CoreInput::FrameTick { delta_ms } => {
                 self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
+            }
+            CoreInput::HighContrast { enabled } => {
+                self.environment.high_contrast = enabled;
             }
             CoreInput::EnvironmentChange {
                 scale_factor_milli,
@@ -1749,6 +1785,7 @@ impl SessionCore {
                 );
             }
             RedrawEvent::HlAttrDefine { id, rgb_attr } => {
+                self.contrast_attrs = None;
                 Arc::make_mut(&mut self.pending.hl_attrs)
                     .insert(id, HlAttr::from_rgb_map(&rgb_attr));
             }
@@ -1788,6 +1825,7 @@ impl SessionCore {
                 Arc::make_mut(&mut self.pending.options).insert(name, value);
             }
             RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
+                self.contrast_attrs = None;
                 self.pending.default_colors = Some((fg, bg, sp));
             }
             RedrawEvent::ModeChange { mode, mode_idx } => {
@@ -1905,7 +1943,46 @@ impl SessionCore {
                 let changed_cells = std::mem::take(&mut self.pending.changed_cells);
                 self.pending.scrolled_rows.clear();
                 let changed_count = changed_cells.len();
+                let high_contrast = self.environment.high_contrast;
+                let (default_colors, hl_attrs) = if high_contrast {
+                    let attrs = self.contrast_attrs.get_or_insert_with(|| {
+                        let mut attrs = (*self.pending.hl_attrs).clone();
+                        for attr in attrs.values_mut() {
+                            attr.foreground = Some(
+                                if attr.foreground.is_some()
+                                    && attr.foreground != self.pending.default_colors.map(|c| c.0)
+                                {
+                                    0x0000_ffff
+                                } else {
+                                    0x00ff_ffff
+                                },
+                            );
+                            attr.background = Some(
+                                if attr.background.is_some()
+                                    && attr.background != self.pending.default_colors.map(|c| c.1)
+                                {
+                                    0x0000_2050
+                                } else {
+                                    0
+                                },
+                            );
+                            attr.special = Some(0x00ff_ff00);
+                        }
+                        Arc::new(attrs)
+                    });
+                    (Some((0x00ff_ffff, 0, 0x00ff_ff00)), Arc::clone(attrs))
+                } else {
+                    (
+                        self.pending.default_colors,
+                        Arc::clone(&self.pending.hl_attrs),
+                    )
+                };
                 let next_frame = Arc::new(PresentedFrame {
+                    source_palette: high_contrast.then(|| SourcePalette {
+                        defaults: self.pending.default_colors,
+                        attrs: Arc::clone(&self.pending.hl_attrs),
+                    }),
+                    high_contrast,
                     flush_index: next_flush,
                     grids: Arc::clone(&self.pending.grids),
                     placements: Arc::clone(&self.pending.placements),
@@ -1920,8 +1997,8 @@ impl SessionCore {
                     tab_snapshots: Arc::clone(&self.pending.tab_snapshots),
                     popupmenu: self.pending.popupmenu.clone(),
                     options: Arc::clone(&self.pending.options),
-                    default_colors: self.pending.default_colors,
-                    hl_attrs: Arc::clone(&self.pending.hl_attrs),
+                    default_colors,
+                    hl_attrs,
                     hl_groups: Arc::clone(&self.pending.hl_groups),
                     viewports: Arc::clone(&self.pending.viewports),
                     viewport_margins: Arc::clone(&self.pending.viewport_margins),
@@ -2091,7 +2168,13 @@ impl SessionCore {
                 }
             }
             UserAction::CloseExternalWindow { win } => {
-                if self.lifecycle.accepts_input() {
+                if self.lifecycle.accepts_input()
+                    && self
+                        .presented
+                        .external_windows
+                        .values()
+                        .any(|&handle| handle == win)
+                {
                     tracing::debug!(win, "closing external window");
                     effects.push(CoreEffect::CloseWindow { win });
                 }
@@ -2256,6 +2339,7 @@ impl SessionCore {
                     );
                     // Reset pending/presented state cleanly; never replay stale input or claim saved edits.
                     self.pending = PendingWorkspace::new();
+                    self.contrast_attrs = None;
                     self.buffer_metadata = Arc::new(BTreeMap::new());
                     self.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
                     self.in_flight_metadata.clear();

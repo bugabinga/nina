@@ -5,5 +5,7 @@
 //! fallback glyphs (CJK wide characters, emoji, Nerd Font icons) never shift subsequent cells
 //! or hit-test targets.
 
+mod accessibility;
 pub mod cell_painter;
+mod inspector;
 pub mod workspace_view;

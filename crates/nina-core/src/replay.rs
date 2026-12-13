@@ -149,6 +149,15 @@ pub enum Expectation {
         /// Expected flush count.
         expected: usize,
     },
+    /// Assert a node in presentation order, using a fixed headless viewport.
+    AccessibleNode {
+        /// One-based published frame number.
+        flush: usize,
+        /// Child indices starting at the application root (empty for root).
+        path: Vec<usize>,
+        /// Expected role, identity, state and complete subtree.
+        expected: Box<crate::accessibility::Node>,
+    },
     /// Assert cell text at a specific 1-based flush index, grid, row, and column.
     CellEquals {
         /// 1-based flush number.
@@ -338,6 +347,17 @@ pub fn verify_expectations(
                     });
                 }
             }
+            Expectation::AccessibleNode {
+                flush,
+                path,
+                expected,
+            } => {
+                let root = accessible_tree(run, *flush)?;
+                let actual = path
+                    .iter()
+                    .try_fold(&root, |parent, &index| parent.children.get(index));
+                compare_node(*flush, &mut path.clone(), Some(expected), actual)?;
+            }
             Expectation::CellEquals {
                 flush,
                 grid,
@@ -470,6 +490,110 @@ pub fn verify_expectations(
         }
     }
     Ok(())
+}
+
+fn compare_node(
+    flush: usize,
+    path: &mut Vec<usize>,
+    expected: Option<&crate::accessibility::Node>,
+    actual: Option<&crate::accessibility::Node>,
+) -> Result<(), FirstDivergence> {
+    let id = expected.or(actual).map(|node| node.id);
+    let mismatch = |field: &str, expected: String, actual: String| FirstDivergence {
+        step_index: None,
+        flush_index: Some(flush),
+        subject: format!("accessibility node {path:?} {id:?}: {field}"),
+        expected,
+        actual,
+    };
+    let (Some(left), Some(right)) = (expected, actual) else {
+        return Err(mismatch(
+            "presence",
+            expected.is_some().to_string(),
+            actual.is_some().to_string(),
+        ));
+    };
+    macro_rules! fields {
+        ($($field:ident),+) => {$(
+            if left.$field != right.$field {
+                return Err(mismatch(
+                    stringify!($field),
+                    format!("{:?}", left.$field),
+                    format!("{:?}", right.$field),
+                ));
+            }
+        )+};
+    }
+    fields!(
+        id,
+        role,
+        name,
+        selected,
+        modified,
+        count,
+        active,
+        omitted_cells
+    );
+    if left.value != right.value {
+        let offset = left
+            .value
+            .bytes()
+            .zip(right.value.bytes())
+            .position(|(a, b)| a != b)
+            .unwrap_or(left.value.len().min(right.value.len()));
+        return Err(mismatch(
+            &format!("text at byte {offset}"),
+            "matching text".into(),
+            "different text".into(),
+        ));
+    }
+    if left.styles != right.styles {
+        return Err(mismatch(
+            "styles",
+            "matching ranges".into(),
+            "different ranges".into(),
+        ));
+    }
+    for i in 0..left.children.len().max(right.children.len()) {
+        path.push(i);
+        compare_node(flush, path, left.children.get(i), right.children.get(i))?;
+        path.pop();
+    }
+    Ok(())
+}
+
+/// Rebuilds the semantic tree at a one-based flush with fixed 1200 × 700 logical pixels
+/// and default metrics.
+///
+/// # Errors
+/// Returns a divergence for a missing flush.
+pub fn accessible_tree(
+    run: &ReplayRun,
+    flush: usize,
+) -> Result<crate::accessibility::Node, FirstDivergence> {
+    use crate::presentation::scene::{
+        MotionMode, PresentationMemory, PresentationScene, SceneParams,
+    };
+    let frame = get_flush(run, flush)?;
+    let params = SceneParams {
+        viewport_width_px: 1200.0,
+        viewport_height_px: 700.0,
+        metrics: crate::presentation::scene::CellMetrics::default(),
+        font_size_px: crate::font::DEFAULT_FONT_SIZE_PX,
+        sidebar_scroll_px: 0.0,
+        motion_mode: MotionMode::Auto,
+        os_reduce_motion: false,
+        effects: crate::presentation::scene::EffectsConfig::default(),
+        pending_redraw_backlog: 0,
+        font_resizing: false,
+    };
+    // Float classification pins the first observed handle for each ui2 role.
+    let mut memory = PresentationMemory::new();
+    let mut scene = PresentationScene::build(&run.published_frames[0], &mut memory, params);
+    for previous in &run.published_frames[1..flush] {
+        PresentationScene::build_into(previous, &mut memory, params, &mut scene);
+    }
+    Ok(crate::accessibility::tree(frame, &scene, None))
 }
 
 fn get_flush(run: &ReplayRun, flush: usize) -> Result<&PresentedFrame, FirstDivergence> {
@@ -792,6 +916,88 @@ mod tests {
     }
 
     #[test]
+    fn captured_contrast_overrides_colors_only_until_disabled() {
+        use crate::presentation::sidebar::SidebarTheme;
+        use crate::protocol::OptionValue;
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "contrast",
+            "palette roundtrip",
+        );
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::DefaultColorsSet {
+                    fg: 23,
+                    bg: 24,
+                    sp: 25,
+                },
+                RedrawEvent::HlAttrDefine {
+                    id: 1,
+                    rgb_attr: [
+                        ("foreground".into(), OptionValue::Int(31)),
+                        ("background".into(), OptionValue::Int(32)),
+                        ("bold".into(), OptionValue::Bool(true)),
+                        ("italic".into(), OptionValue::Bool(true)),
+                        ("underline".into(), OptionValue::Bool(true)),
+                        ("strikethrough".into(), OptionValue::Bool(true)),
+                    ]
+                    .into(),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        for enabled in [true, false] {
+            recorder.record(CoreInput::HighContrast { enabled });
+            recorder.record(CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::Flush],
+            });
+        }
+        let bytes = serde_json::to_vec(recorder.capture()).unwrap();
+        let run =
+            verify_determinism_and_rebatch_invariance(&serde_json::from_slice(&bytes).unwrap())
+                .unwrap();
+        let frames = &run.published_frames;
+        assert_eq!(frames[0].default_colors, Some((23, 24, 25)));
+        assert_eq!(frames[0].hl_attrs, frames[2].hl_attrs);
+        assert_eq!(frames[0].default_colors, frames[2].default_colors);
+        assert_eq!(
+            frames[1].default_colors,
+            Some((0x00ff_ffff, 0, 0x00ff_ff00))
+        );
+        let attr = &frames[1].hl_attrs[&1];
+        assert_eq!(
+            (attr.foreground, attr.background),
+            (Some(0x0000_ffff), Some(0x0000_2050))
+        );
+        assert!(attr.bold && attr.italic && attr.underline && attr.strikethrough);
+        for (i, frame) in frames.iter().enumerate() {
+            let theme = SidebarTheme::resolve(frame);
+            assert_eq!(theme.high_contrast, i == 1);
+            let floors = if i == 1 {
+                [7.0, 4.5, 3.0]
+            } else {
+                [4.5, 3.0, 1.8]
+            };
+            for row in [theme.active, theme.inactive] {
+                for (color, floor) in [row.base, row.distinguishing, row.remaining]
+                    .into_iter()
+                    .zip(floors)
+                {
+                    assert!(color.contrast_ratio(row.background) >= floor);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn canonical_research_fixture_replays_deterministically_and_detects_first_divergence() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.system/research")
@@ -979,6 +1185,11 @@ mod tests {
 
         let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
 
+        let root = accessible_tree(&run, 1).unwrap();
+        let right = &root.children[3];
+        assert_eq!(right.id, crate::accessibility::Id::Window(1001));
+        assert_eq!(right.role, crate::accessibility::Role::MultilineText);
+        assert_eq!(right.value.lines().next().unwrap().trim_end(), "n界Z");
         // Both repeated 'x' keys and the click on grid 4, row 0, col 3 ('Z') must appear in exact order.
         let key_and_mouse: Vec<&CoreEffect> = run
             .all_effects
@@ -1027,6 +1238,7 @@ mod tests {
 
     #[test]
     fn metadata_never_blocks_modal_prompt_and_late_or_failed_reply_cannot_corrupt_other_rows() {
+        use crate::accessibility::{Id, Node, Role};
         let mut inputs = active_owned_prefix();
         inputs.extend([
             // Tabline lists buffers 1 and 2 -> core emits QueryMetadata (request_id 1 for buf 1, 2 for buf 2).
@@ -1164,6 +1376,37 @@ mod tests {
 
         let run = replay_capture(&capture);
 
+        let check = |name: &str| Expectation::AccessibleNode {
+            flush: 1,
+            path: vec![1, 0],
+            expected: Box::new(Node {
+                id: Id::Buffer(1),
+                role: Role::Option,
+                name: name.into(),
+                selected: Some(true),
+                modified: None,
+                active: None,
+                count: None,
+                value: String::new(),
+                styles: vec![],
+                omitted_cells: 0,
+                children: vec![],
+            }),
+        };
+        verify_expectations(&run, &[check("a.rs")]).unwrap();
+        let err = verify_expectations(&run, &[check("wrong")]).unwrap_err();
+        assert_eq!(err.flush_index, Some(1));
+        assert!(err.subject.contains("Buffer(1)"));
+        let mut subtree = accessible_tree(&run, 1).unwrap();
+        subtree.children[1].children[1].id = Id::Buffer(999);
+        let wrong = Expectation::AccessibleNode {
+            flush: 1,
+            path: vec![],
+            expected: Box::new(subtree),
+        };
+        let err = verify_expectations(&run, &[wrong]).unwrap_err();
+        assert!(err.subject.contains("[1, 1]"));
+        assert_eq!(err.actual, "Buffer(2)");
         // Prompt rendered at flush 2 and accepted 'y' at step 4 BEFORE any metadata completion arrived!
         verify_expectations(
             &run,
