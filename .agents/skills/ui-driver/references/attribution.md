@@ -14,9 +14,14 @@ When the cause is not obvious, stop and attribute it before fixing anything.
    A raw call that works but `session` mishandles is a driver problem.
    A scenario that asserts the wrong thing is a scenario problem.
    Only what survives all three layers reaches the application.
-3. **Run the same check against a known-good app.** Any accessible application that is not
-   the one under development: a file manager, a text editor, a terminal. If the driver
-   misbehaves there too, the driver is at least partly guilty.
+3. **Run the same check against a control app.** Any accessible application that is not the
+   one under development and that the host already runs: a file manager, a text editor, a
+   terminal. No app is known good by reputation; establish it for the check at hand.
+   A control qualifies when the driver reads its tree, finds the same role, state and action
+   the app visibly has, and the app's own client (its screen reader or inspector, if present)
+   agrees. Then exercise the failing operation there. If the driver misbehaves on a qualified
+   control too, the driver is at least partly guilty. If no control qualifies, say so and
+   lean on layers 1, 2 and 4 instead of guessing.
 4. **Then run a known-good driver path against the app.** The one-shot CLI, or a different
    platform client (a screen reader, an inspector tool) if one is available. If those also
    fail, the app is at least partly guilty.
