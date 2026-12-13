@@ -25,6 +25,7 @@ import argparse
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import time
 import traceback
@@ -66,6 +67,9 @@ class Scenario:
         return self
 
     def _close(self, ok=True, error=None):
+        if self._current is None and error is not None:
+            # A failure before any step was opened must still fail the run, not vanish.
+            self._current = Step("scenario did not reach its first step")
         if self._current is not None:
             self._current.ok = ok
             self._current.error = error
@@ -124,7 +128,7 @@ class Scenario:
         ]
         if len(matches) == 1:
             return matches[0]
-        self._selector_error(role, name, path, action, state, matches)
+        self._selector_error(role, name, path, action, state, matches, tree)
 
     def resolve(
         self, role=None, name=None, within: dict | None = None, action=None, timeout=0.0
@@ -133,13 +137,14 @@ class Scenario:
         deadline = time.monotonic() + timeout
         prefix = (within["path"] + ".") if within else ""
         while True:
-            found, nodes = self._find(role, name, None, action, None)
-            matches = [n for n in found if n["path"].startswith(prefix)]
+            found, nodes = self._find(role, name, None, None, None)
+            scoped = [n for n in found if n["path"].startswith(prefix)]
+            matches = [n for n in scoped if action is None or action in n["actions"]]
             if len(matches) == 1:
                 return matches[0]
             if time.monotonic() >= deadline:
                 self._selector_error(
-                    role, name, prefix.rstrip(".") or None, action, None, matches, nodes
+                    role, name, prefix.rstrip(".") or None, action, None, scoped, nodes
                 )
             time.sleep(0.1)
 
@@ -248,12 +253,10 @@ class Scenario:
                 action=action,
                 advertised=node["actions"],
             )
-        if not self._dispatch(self._handle(node), action):
-            self.fail(
-                "native action rejected; inspect again before retrying",
-                node=node,
-                action=action,
-            )
+        try:
+            self._dispatch(self._handle(node), action)
+        except (RuntimeError, ConnectionError) as exc:
+            self.fail(f"{action} failed: {exc}", node=node, action=action)
         self._current.detail["dispatched"] = {"action": action, "node": node}
         return node
 
@@ -365,24 +368,26 @@ class Scenario:
     # -- assertions ------------------------------------------------------------
 
     def exited(self, timeout=10.0):
-        """Asserts the process is gone: no accessible root at all.
+        """Asserts the process is gone.
 
-        This is the only legitimate way a failure to read the tree counts as evidence.
-        Use it after an action that should end the process; never use it to prove a node
-        disappeared from a living application.
+        Two independent facts must both hold: the accessibility tree can no longer be read,
+        and the operating system no longer runs the process. A dropped bus, a hung window or
+        a traversal limit makes the first true while the application lives; only the second
+        proves the exit. Never use it to prove a node disappeared from a living application.
         """
         deadline = time.monotonic() + timeout
         while True:
             try:
-                nodes = self._all()
+                tree_readable = bool(self._all())
             except (RuntimeError, ConnectionError):
-                return
-            if not nodes:
+                tree_readable = False
+            if not tree_readable and not _process_alive(self.driver.pid):
                 return
             if time.monotonic() >= deadline:
                 self.fail(
-                    "process still exposes an accessible tree",
-                    nodes=[(n["path"], n["role"], n["name"]) for n in nodes[:8]],
+                    "process did not exit",
+                    pid=self.driver.pid,
+                    tree_readable=tree_readable,
                 )
             time.sleep(0.1)
 
@@ -421,6 +426,28 @@ class Scenario:
             "warnings": sum(len(step.warnings) for step in self.steps),
             "steps": [vars(step) for step in self.steps],
         }
+
+
+def _process_alive(pid: int) -> bool:
+    """Whether the operating system still runs `pid`; a zombie counts as gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        pass
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
 
 
 def _matches(path, node, role, name, path_=None) -> bool:

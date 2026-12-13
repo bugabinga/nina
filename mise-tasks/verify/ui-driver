@@ -335,6 +335,8 @@ end})
                 if (work / "capture.json").is_file():
                     break
                 time.sleep(0.1)
+            else:
+                raise RuntimeError("ending the session wrote no capture")
             replay = start(
                 ROOT / "target/debug/nina-gpui", "--inspect", work / "capture.json"
             )

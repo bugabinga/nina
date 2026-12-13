@@ -84,13 +84,19 @@ def run(s):
     for _ in range(4):
         control(s, "Sidebar scale", "+")
     s.wait(role="label", name="1.20 · baseline 1.00")
-    moved = [
-        n[len("Displayed   ") :]
-        for n in (x["name"] for x in s.tree(role="label"))
-        if n.startswith("Displayed   x ")
-    ]
+    labels = [x["name"] for x in s.tree(role="label")]
+    moved = [n[len("Displayed   ") :] for n in labels if n.startswith("Displayed   x ")]
+    still = [n[len("Baseline    ") :] for n in labels if n.startswith("Baseline    x ")]
+    # Exactly one of each again: a label that vanished must not let the comparison pass.
+    # The baseline itself may differ from before, because a wider sidebar gives Nvim a smaller
+    # grid and Nvim's own resize changes the cells every baseline is laid out from.
     s.check(
-        moved != displayed,
+        len(moved) == 1 and len(still) == 1,
+        "the selected object must keep exactly one displayed and one baseline rect",
+        labels=labels,
+    )
+    s.check(
+        moved[0] != displayed[0],
         "sidebar scale must move the selected tab card",
         before=displayed,
         after=moved,
