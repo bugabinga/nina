@@ -941,6 +941,9 @@ pub enum CoreInput {
         /// Action payload.
         action: UserAction,
     },
+    /// The host used the current flush for its scene. Pin its cells for pointer input
+    /// until the next scene, even if several new redraws arrive in between.
+    FramePainted,
     /// Deterministic virtual frame tick (never wall clock).
     FrameTick {
         /// Elapsed milliseconds since previous tick.
@@ -1289,6 +1292,7 @@ pub struct SessionCore {
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
+    painted: Option<Arc<PresentedFrame>>,
     grid_pool: Vec<Grid>,
     buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
     buffer_metadata_version: u64,
@@ -1366,6 +1370,7 @@ impl SessionCore {
             resources: BTreeMap::new(),
             pending,
             presented,
+            painted: None,
             grid_pool: Vec::with_capacity(MAX_POOLED_GRIDS),
             buffer_metadata,
             buffer_metadata_version: 0,
@@ -1541,6 +1546,9 @@ impl SessionCore {
             }
             CoreInput::UserAction { action } => {
                 self.apply_user_action(action, &mut effects);
+            }
+            CoreInput::FramePainted => {
+                self.painted = Some(self.presented_frame_arc());
             }
             CoreInput::FrameTick { delta_ms } => {
                 self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
@@ -2168,6 +2176,72 @@ impl SessionCore {
         }
     }
 
+    /// Last frame used by the native scene, absent before first paint or after retry.
+    #[must_use]
+    pub fn painted_frame(&self) -> Option<&PresentedFrame> {
+        self.painted.as_deref()
+    }
+
+    fn pointer_frame(&self) -> &PresentedFrame {
+        // Headless callers and older captures do not report native paint boundaries.
+        self.painted_frame().unwrap_or(&self.presented)
+    }
+
+    fn forward_pointer(
+        &mut self,
+        hit: Option<HitTarget>,
+        button: String,
+        action: String,
+        modifier: String,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        self.last_hit_target = hit;
+        if !self.lifecycle.accepts_input() {
+            if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
+                info.dropped_inputs += 1;
+                Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
+            }
+            return;
+        }
+        let Some(target) = &self.last_hit_target else {
+            return;
+        };
+        let HitTarget {
+            grid,
+            row,
+            col,
+            flush_index: flush,
+            ..
+        } = *target;
+        // Never redirect a click to a different window reusing the grid, or clamp
+        // an out-of-bounds click onto a newly resized grid.
+        if self.presented.placements.get(&grid).map(|p| p.win) != target.win
+            || self
+                .presented
+                .grids
+                .get(&grid)
+                .is_none_or(|g| g.cell(row, col).is_none())
+        {
+            tracing::debug!(
+                flush,
+                grid,
+                row,
+                col,
+                "painted pointer target no longer addressable"
+            );
+            return;
+        }
+        tracing::debug!(flush, grid, row, col, "pointer click resolved");
+        effects.push(CoreEffect::SendMouse {
+            button,
+            action,
+            modifier,
+            grid,
+            row,
+            col,
+        });
+    }
+
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
         match action {
             // Finish a gesture even if the press changed Nvim's mode and disabled the mouse.
@@ -2192,7 +2266,7 @@ impl SessionCore {
                 screen_row,
             } => {
                 self.pointer_pos = Some((screen_col, screen_row));
-                self.last_hit_target = self.presented.hit_test(screen_col, screen_row);
+                self.last_hit_target = self.pointer_frame().hit_test(screen_col, screen_row);
             }
             UserAction::PointerClick {
                 button,
@@ -2202,31 +2276,8 @@ impl SessionCore {
                 screen_row,
             } => {
                 self.pointer_pos = Some((screen_col, screen_row));
-                let hit = self.presented.hit_test(screen_col, screen_row);
-                self.last_hit_target.clone_from(&hit);
-                if self.lifecycle.accepts_input() {
-                    if let Some(target) = hit {
-                        tracing::debug!(
-                            flush = target.flush_index,
-                            grid = target.grid,
-                            row = target.row,
-                            col = target.col,
-                            wide_continuation = target.is_wide_continuation,
-                            "pointer click resolved"
-                        );
-                        effects.push(CoreEffect::SendMouse {
-                            button,
-                            action,
-                            modifier,
-                            grid: target.grid,
-                            row: target.row,
-                            col: target.col,
-                        });
-                    }
-                } else if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
-                    info.dropped_inputs += 1;
-                    Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
-                }
+                let hit = self.pointer_frame().hit_test(screen_col, screen_row);
+                self.forward_pointer(hit, button, action, modifier, effects);
             }
             UserAction::PointerCellClick {
                 button,
@@ -2236,40 +2287,8 @@ impl SessionCore {
                 row,
                 col,
             } => {
-                let Some(target) = self.presented.grid_cell_target(grid, row, col) else {
-                    tracing::warn!(
-                        grid,
-                        row,
-                        col,
-                        "dropped pointer cell click: cell not in frame"
-                    );
-                    return;
-                };
-                self.last_hit_target = Some(target);
-                if self.lifecycle.accepts_input() {
-                    tracing::debug!(
-                        flush = self.presented.flush_index,
-                        grid,
-                        row,
-                        col,
-                        "pointer cell click from presenter layout"
-                    );
-                    effects.push(CoreEffect::SendMouse {
-                        button,
-                        action,
-                        modifier,
-                        grid,
-                        row,
-                        col,
-                    });
-                } else {
-                    let lifecycle = self.lifecycle.kind();
-                    tracing::warn!(grid, row, col, ?lifecycle, "dropped pointer cell click");
-                    if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
-                        info.dropped_inputs += 1;
-                        Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
-                    }
-                }
+                let hit = self.pointer_frame().grid_cell_target(grid, row, col);
+                self.forward_pointer(hit, button, action, modifier, effects);
             }
             UserAction::Resize { columns, lines } => {
                 self.environment.columns = columns;

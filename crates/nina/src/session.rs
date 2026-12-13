@@ -541,6 +541,18 @@ impl LiveSession {
         }
     }
 
+    /// Pin the current flush for scene-relative input. Repainting the same grid
+    /// contents with different layout metrics does not need another capture step.
+    pub fn mark_frame_painted(&mut self) {
+        if self
+            .core
+            .painted_frame()
+            .is_none_or(|frame| frame.flush_index != self.presented_frame().flush_index)
+        {
+            self.feed_core_input(CoreInput::FramePainted);
+        }
+    }
+
     fn feed_core_input(&mut self, input: CoreInput) -> Vec<CoreEffect> {
         if let Some(rec) = &mut self.recorder {
             rec.record(input.clone());

@@ -2156,8 +2156,8 @@ mod tests {
             core.step(click("release")).as_slice(),
             [CoreEffect::SendMouse { .. }]
         ));
-        assert!(core.step(click("press")).is_empty());
-        assert!(
+        assert_eq!(core.step(click("press")), []);
+        assert_eq!(
             core.step(CoreInput::UserAction {
                 action: UserAction::PointerClick {
                     button: "right".into(),
@@ -2166,8 +2166,8 @@ mod tests {
                     screen_col: 0,
                     screen_row: 0,
                 },
-            })
-            .is_empty()
+            }),
+            []
         );
         core.step(redraw(vec![RedrawEvent::MouseOn, RedrawEvent::Flush]));
         assert!(matches!(

@@ -599,8 +599,11 @@ impl NinaWorkspaceView {
         window.focus(&self.focus_handle, cx);
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
-        let frame = self.session.presented_frame_arc();
+        let Some(frame) = self.session.core().painted_frame() else {
+            return;
+        };
         if self.pick_armed {
+            let frame = self.session.presented_frame_arc();
             let painted = self
                 .scene
                 .borrow()
@@ -634,7 +637,7 @@ impl NinaWorkspaceView {
                 tracing::warn!("pointer event before the first scene was built; ignored");
                 return;
             };
-            scene.hit_test_px(&frame, x, y)
+            scene.hit_test_px(frame, x, y)
         };
         let Some(hit) = hit else {
             // A click that resolves to no target is the "does nothing" symptom; leave a trace.
@@ -653,7 +656,10 @@ impl NinaWorkspaceView {
                     .send_user_action(UserAction::SelectBuffer { buffer });
             }
             SceneHit::EditorCell(target) => {
-                if !frame.mouse_enabled || self.pointer_gesture.is_some() {
+                if !frame.mouse_enabled
+                    || !self.session.presented_frame().mouse_enabled
+                    || self.pointer_gesture.is_some()
+                {
                     return;
                 }
                 let Some(button) = mouse_button_name(event.button) else {
@@ -672,9 +678,9 @@ impl NinaWorkspaceView {
 
     /// Resolves the editor cell under a window position in the frame the user saw.
     fn editor_cell_at(&self, x: f32, y: f32) -> Option<HitTarget> {
-        let frame = self.session.presented_frame_arc();
+        let frame = self.session.core().painted_frame()?;
         let guard = self.scene.borrow();
-        match guard.as_ref()?.hit_test_px(&frame, x, y) {
+        match guard.as_ref()?.hit_test_px(frame, x, y) {
             Some(SceneHit::EditorCell(target)) => Some(target),
             _ => None,
         }
@@ -766,7 +772,9 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let frame = self.session.presented_frame_arc();
+        let Some(frame) = self.session.core().painted_frame() else {
+            return;
+        };
         let outcome = {
             let guard = self.scene.borrow();
             let Some(scene) = guard.as_ref() else {
@@ -787,11 +795,11 @@ impl NinaWorkspaceView {
             } else {
                 // GPUI reports negative deltas for down and right (X11 `Down => -SCROLL_LINES`,
                 // Wayland `vertical_modifier = -1.0`), so negating yields clicks toward the end.
-                let Some(SceneHit::EditorCell(target)) = scene.hit_test_px(&frame, x, y) else {
+                let Some(SceneHit::EditorCell(target)) = scene.hit_test_px(frame, x, y) else {
                     tracing::trace!(x, y, "wheel event outside the editor grid; ignored");
                     return;
                 };
-                if !frame.mouse_enabled {
+                if !frame.mouse_enabled || !self.session.presented_frame().mouse_enabled {
                     return;
                 }
                 let (dx, dy) = match event.delta {
@@ -1016,6 +1024,7 @@ impl Render for NinaWorkspaceView {
             size: bounds,
         };
         let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
+        self.session.mark_frame_painted();
         self.arm_motion_ticks(cx);
 
         // Synchronize Neovim grid dimensions once the session accepts input so the

@@ -537,7 +537,13 @@ pub fn verify_expectations(
                 if observation.is_none_or(|obs| obs.hit_target != *expected) {
                     return Err(FirstDivergence {
                         step_index: Some(*step),
-                        flush_index: observation.map(|obs| obs.flush_index).filter(|f| *f > 0),
+                        flush_index: observation
+                            .map(|obs| {
+                                obs.hit_target
+                                    .as_ref()
+                                    .map_or(obs.flush_index, |hit| hit.flush_index)
+                            })
+                            .filter(|f| *f > 0),
                         subject: "recorded pointer hit target".into(),
                         expected: format!("{expected:?}"),
                         actual: observation.map_or_else(
@@ -2178,6 +2184,91 @@ mod tests {
             }],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn pointer_tracks_paint_not_the_latest_flush_and_never_redirects_to_a_reused_grid() {
+        let mut inputs = active_owned_prefix();
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let place = |win| RedrawEvent::WinPos {
+            grid: 4,
+            win,
+            start_row: 0,
+            start_col: 0,
+            width: 10,
+            height: 2,
+        };
+        let line = |text: &str| RedrawEvent::GridLine {
+            grid: 4,
+            row: 0,
+            col_start: 0,
+            cells: vec![GridLineCell {
+                text: text.into(),
+                hl_id: Some(0),
+                repeat: 1,
+            }],
+            wrap: false,
+        };
+        let click = CoreInput::UserAction {
+            action: UserAction::PointerCellClick {
+                button: "left".into(),
+                action: "press".into(),
+                modifier: String::new(),
+                grid: 4,
+                row: 0,
+                col: 0,
+            },
+        };
+        inputs.extend([
+            redraw(vec![
+                RedrawEvent::GridResize {
+                    grid: 4,
+                    width: 10,
+                    height: 2,
+                },
+                place(41),
+                line("A"),
+                RedrawEvent::Flush,
+            ]),
+            CoreInput::FramePainted,
+            redraw(vec![line("B"), RedrawEvent::Flush]),
+            click.clone(),
+            CoreInput::FramePainted,
+            click.clone(),
+            redraw(vec![place(42), RedrawEvent::Flush]),
+            click,
+        ]);
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "paint",
+        );
+        for input in inputs {
+            recorder.record(input);
+        }
+        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        let clicks: Vec<_> = run
+            .steps
+            .iter()
+            .filter_map(|s| {
+                s.hit_target
+                    .as_ref()
+                    .map(|h| (h.flush_index, h.cell_text.as_str(), h.win, s.effects.len()))
+            })
+            .collect();
+        assert_eq!(
+            clicks,
+            [
+                (1, "A", Some(41), 1),
+                (2, "B", Some(41), 1),
+                (2, "B", Some(41), 0)
+            ]
+        );
     }
 
     #[test]
