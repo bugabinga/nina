@@ -2454,6 +2454,19 @@ impl SessionCore {
     }
 
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
+        // Nvim can switch buffers behind a still-visible command line. Enter would
+        // then execute the pending command against a target the user cannot see.
+        if matches!(
+            action,
+            UserAction::SelectBuffer { .. }
+                | UserAction::SelectTab { .. }
+                | UserAction::SidebarActivate
+        ) && (self.presented.mode.starts_with("cmdline")
+            || self.pending.mode.starts_with("cmdline"))
+        {
+            return;
+        }
+
         // Clicking an editor or opening a sidebar item directly returns key handling
         // to the editor. Merely focusing a sidebar item must not activate it.
         if self.pending.sidebar_focus.focused.is_some()
