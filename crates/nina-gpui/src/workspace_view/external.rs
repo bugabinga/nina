@@ -14,8 +14,8 @@ use gpui::{
 use super::{
     App, Bounds, CellMetrics, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     NinaInputHandler, NinaWorkspaceView, ParentElement, PresentedFrame, Rect, Render,
-    SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas,
-    cursor_bounds, div, fill, paint_scrolling_grid, px, rect_to_bounds, rgb_to_hsla, size,
+    SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas, div,
+    paint_cursor, paint_scrolling_grid, px, rect_to_bounds, rgb_to_hsla, size,
 };
 
 const HEADER: f32 = 30.0;
@@ -247,7 +247,6 @@ impl Render for External {
                 window.resize(requested);
             }
         }
-        let shape = scene.cursor_shape;
         let elevation = scene.feedback.elevation;
         let (fg, bg) = (scene.default_fg, scene.default_bg);
         let face = scene.grid_face;
@@ -455,11 +454,16 @@ impl Render for External {
                             menu_font,
                         );
                         if let Some(cur) = cursor {
-                            if !frame.busy && !preedit_painted {
-                                window.paint_quad(fill(
-                                    cursor_bounds(cur, shape),
-                                    rgb_to_hsla(fg, 0.85),
-                                ));
+                            if !preedit_painted {
+                                paint_cursor(
+                                    window,
+                                    &mut cache.borrow_mut(),
+                                    &frame,
+                                    cur,
+                                    metrics,
+                                    grid_font,
+                                    (fg, bg),
+                                );
                             }
                             window.handle_input(
                                 &focus,

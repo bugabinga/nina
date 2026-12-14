@@ -1535,7 +1535,7 @@ impl PresentationScene {
             rect.x += (start_x - rect.x) * remaining;
             rect.y += (start_y - rect.y) * remaining;
         }
-        out.cursor_shape = frame.cursor_shape;
+        out.cursor_shape = frame.cursor_style.cursor_shape;
         out.grid_face = params.grid_face;
         out.type_scale = params.tuning.unwrap_or_default().type_scale();
         out.editable = frame.editable;
@@ -2260,6 +2260,97 @@ mod tests {
 
     fn default_params() -> SceneParams {
         SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
+    }
+
+    #[test]
+    fn cursor_blink_is_clocked_and_restarts_at_live_style_and_mode_boundaries() {
+        use crate::protocol::{CursorStyle, ModeCursorInfo};
+        let mut core = active_core();
+        let publish = |core: &mut SessionCore, events| {
+            core.step(CoreInput::RedrawBatch { events });
+        };
+        let mode = |mode: &str, mode_idx| RedrawEvent::ModeChange {
+            mode: mode.into(),
+            mode_idx,
+        };
+        let styles = |enabled, width| RedrawEvent::ModeInfoSet {
+            cursor_style_enabled: enabled,
+            modes: vec![
+                ModeCursorInfo {
+                    name: "insert".into(),
+                    style: CursorStyle {
+                        cursor_shape: CursorShape::Vertical,
+                        cell_percentage: width,
+                        blinkwait: 100,
+                        blinkon: 60,
+                        blinkoff: 40,
+                        ..CursorStyle::default()
+                    },
+                },
+                ModeCursorInfo {
+                    name: "replace".into(),
+                    style: CursorStyle {
+                        cursor_shape: CursorShape::Horizontal,
+                        cell_percentage: 20,
+                        ..CursorStyle::default()
+                    },
+                },
+            ],
+        };
+        publish(
+            &mut core,
+            vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 80,
+                    height: 24,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 1,
+                    row: 3,
+                    col: 7,
+                },
+                styles(true, 25),
+                mode("insert", 0),
+                RedrawEvent::Flush,
+            ],
+        );
+        let scene = |core: &SessionCore| {
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                default_params(),
+            )
+        };
+        let initial = scene(&core).cursor_rect.unwrap();
+        assert_eq!(scene(&core).cursor_shape, CursorShape::Vertical);
+        assert!(core.motion_active());
+        for (delta_ms, visible) in [(99, true), (1, false), (39, false), (1, true), (60, false)] {
+            core.step(CoreInput::FrameTick { delta_ms });
+            assert_eq!(core.presented_frame().cursor_visible, visible);
+            assert_eq!(
+                scene(&core).cursor_rect,
+                Some(initial),
+                "blink must not move IME geometry"
+            );
+        }
+        publish(&mut core, vec![styles(true, 75)]);
+        assert_eq!(core.presented_frame().cursor_style.cell_percentage, 25);
+        assert!(!core.presented_frame().cursor_visible);
+        publish(&mut core, vec![RedrawEvent::Flush]);
+        assert_eq!(core.presented_frame().cursor_style.cell_percentage, 75);
+        assert!(core.presented_frame().cursor_visible);
+        publish(&mut core, vec![mode("replace", 1), RedrawEvent::Flush]);
+        assert_eq!(scene(&core).cursor_shape, CursorShape::Horizontal);
+        core.step(CoreInput::FrameTick { delta_ms: 500 });
+        assert!(core.presented_frame().cursor_visible);
+        publish(
+            &mut core,
+            vec![styles(false, 75), mode("insert", 0), RedrawEvent::Flush],
+        );
+        assert_eq!(scene(&core).cursor_shape, CursorShape::Block);
+        assert_eq!(scene(&core).cursor_rect, Some(initial));
+        assert!(!core.motion_active());
     }
 
     #[test]

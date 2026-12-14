@@ -17,7 +17,7 @@ use smol_str::SmolStr;
 use crate::config::LaunchMode;
 use crate::presentation::sidebar::SidebarTarget;
 use crate::protocol::{
-    BufferEntry, CursorShape, HlAttr, ModeCursorInfo, NvimVersion, OptionValue, PopupmenuItem,
+    BufferEntry, CursorStyle, HlAttr, ModeCursorInfo, NvimVersion, OptionValue, PopupmenuItem,
     RedrawEvent, RefusalReason, TabEntry, Ui2ProbeStatus, UiAttachOptions,
 };
 
@@ -601,7 +601,9 @@ pub struct PresentedFrame {
     pub mode_idx: u64,
     /// Active cursor geometry resolved from `mode_info_set` and `mode_change`.
     #[serde(default)]
-    pub cursor_shape: CursorShape,
+    pub cursor_style: CursorStyle,
+    /// Whether the blink phase currently shows the caret. Geometry is retained for IME and hit testing.
+    pub cursor_visible: bool,
     /// Latest external tabline state (shared via `Arc` across unchanged flushes).
     pub tabline: Arc<TablineState>,
     /// Verified optional metadata keyed by listed buffer handle.
@@ -1307,20 +1309,15 @@ fn grid_mut_in<'a>(
 }
 
 impl PendingWorkspace {
-    fn resolved_cursor_shape(&self) -> CursorShape {
+    fn resolved_cursor_style(&self) -> CursorStyle {
         if self.cursor_style_enabled
             && let Ok(idx) = usize::try_from(self.mode_idx)
             && let Some(info) = self.modes.get(idx)
         {
-            return info.cursor_shape;
+            return info.style;
         }
-        if self.mode.starts_with("insert") || self.mode.starts_with("cmdline") {
-            CursorShape::Vertical
-        } else if self.mode.starts_with("replace") || self.mode.starts_with("operator") {
-            CursorShape::Horizontal
-        } else {
-            CursorShape::Block
-        }
+        // Disabled styling means the same steady, inverted block in every mode.
+        CursorStyle::default()
     }
 
     fn capture_tab_snapshot(&self, flush_index: usize) -> Option<TabSnapshot> {
@@ -1406,6 +1403,7 @@ pub struct SessionCore {
     environment: EnvironmentState,
     contrast_attrs: Option<Arc<BTreeMap<u64, HlAttr>>>,
     virtual_time_ms: u64,
+    cursor_epoch_ms: u64,
     /// Virtual time at which the completion menu last opened, while it fades in.
     menu_shown_at_ms: Option<u64>,
     /// Whether a `popupmenu_show` arrived that no flush has published yet.
@@ -1466,7 +1464,8 @@ impl SessionCore {
             last_editor_cursor: None,
             mode: SmolStr::new_static("normal"),
             mode_idx: 0,
-            cursor_shape: CursorShape::Block,
+            cursor_style: CursorStyle::default(),
+            cursor_visible: true,
             tabline: Arc::clone(&pending.tabline),
             buffer_metadata: Arc::clone(&buffer_metadata),
             buffer_metadata_version: 0,
@@ -1499,6 +1498,7 @@ impl SessionCore {
             environment,
             contrast_attrs: None,
             virtual_time_ms: 0,
+            cursor_epoch_ms: 0,
             menu_shown_at_ms: None,
             menu_opened_pending: false,
             resources: BTreeMap::new(),
@@ -1609,7 +1609,7 @@ impl SessionCore {
         f32::from(permille) / 1000.0
     }
 
-    /// Whether a decorative transition is still running and needs another frame tick.
+    /// Whether a visual transition or cursor blink needs another frame tick.
     pub fn motion_active(&self) -> bool {
         let f = &self.presented;
         let motion = &f.feedback;
@@ -1624,6 +1624,34 @@ impl SessionCore {
             || !motion.cells.is_empty()
             || !self.presented.scroll.is_empty()
             || (self.menu_shown_at_ms.is_some() && self.menu_alpha() < 1.0)
+            || self.cursor_blinks(f)
+    }
+
+    fn cursor_blinks(&self, frame: &PresentedFrame) -> bool {
+        self.environment.focused
+            && frame.editable
+            && !frame.busy
+            && frame.cursor.is_some()
+            && frame.cursor_style.blinks()
+    }
+
+    fn cursor_visible(&self, frame: &PresentedFrame) -> bool {
+        !self.cursor_blinks(frame)
+            || frame
+                .cursor_style
+                .visible_at(self.virtual_time_ms - self.cursor_epoch_ms)
+    }
+
+    fn restart_cursor_blink(&mut self) {
+        self.cursor_epoch_ms = self.virtual_time_ms;
+        Arc::make_mut(&mut self.presented).cursor_visible = true;
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        if self.environment.focused != focused {
+            self.environment.focused = focused;
+            self.restart_cursor_blink();
+        }
     }
 
     /// Applies the current opacity to the retained frame and ends a finished transition.
@@ -1739,6 +1767,8 @@ impl SessionCore {
                     .scroll
                     .retain(|_, motion| motion.tick(delta_ms));
                 self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
+                Arc::make_mut(&mut self.presented).cursor_visible =
+                    self.cursor_visible(&self.presented);
                 self.refresh_motion();
             }
             CoreInput::Presentation { layout } => {
@@ -1760,7 +1790,7 @@ impl SessionCore {
                 reduce_motion,
             } => {
                 self.environment.scale_factor_milli = scale_factor_milli;
-                self.environment.focused = focused;
+                self.set_focused(focused);
                 self.environment.reduce_motion = reduce_motion;
                 Arc::make_mut(&mut self.presented).feedback.reduce_motion = reduce_motion;
                 self.refresh_motion();
@@ -2404,7 +2434,8 @@ impl SessionCore {
                     last_editor_cursor: self.pending.last_editor_cursor,
                     mode: self.pending.mode.clone(),
                     mode_idx: self.pending.mode_idx,
-                    cursor_shape: self.pending.resolved_cursor_shape(),
+                    cursor_style: self.pending.resolved_cursor_style(),
+                    cursor_visible: true,
                     tabline: Arc::clone(&self.pending.tabline),
                     buffer_metadata: Arc::clone(&self.buffer_metadata),
                     buffer_metadata_version: self.buffer_metadata_version,
@@ -2436,6 +2467,14 @@ impl SessionCore {
                 self.external_paints.retain(|grid, old| {
                     old.external_windows.get(grid) == next_frame.external_windows.get(grid)
                 });
+                if next_frame.cursor != self.presented.cursor
+                    || next_frame.mode_idx != self.presented.mode_idx
+                    || next_frame.cursor_style != self.presented.cursor_style
+                    || next_frame.busy != self.presented.busy
+                {
+                    self.cursor_epoch_ms = self.virtual_time_ms;
+                }
+                next_frame.cursor_visible = self.cursor_visible(&next_frame);
                 FeedbackClock::publish(&self.presented, self.painted.as_deref(), &mut next_frame);
                 if let Some(request) = crate::presentation::scene::command_overflow(&next_frame)
                     && crate::presentation::scene::command_overflow(&self.presented).as_ref()
@@ -2604,6 +2643,7 @@ impl SessionCore {
                 if !self.presented.mouse_enabled && action != "release" => {}
             UserAction::KeyInput { keys } => {
                 if self.lifecycle.accepts_input() {
+                    self.restart_cursor_blink();
                     effects.push(CoreEffect::SendInput { keys });
                 } else if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
                     info.dropped_inputs += 1;
@@ -2722,6 +2762,7 @@ impl SessionCore {
                 self.pending.ime.preedit = None;
                 Arc::make_mut(&mut self.presented).ime.preedit = None;
                 if self.lifecycle.accepts_input() && !text.is_empty() {
+                    self.restart_cursor_blink();
                     // Escape `<` so literal committed text is never misparsed as key notation.
                     let escaped = text.replace('<', "<lt>");
                     effects.push(CoreEffect::SendInput { keys: escaped });
@@ -2736,7 +2777,7 @@ impl SessionCore {
             UserAction::CancelWheel => self.cancel_wheel(),
             UserAction::FocusChanged { focused } => {
                 tracing::debug!(focused, "window focus changed");
-                self.environment.focused = focused;
+                self.set_focused(focused);
                 if !focused {
                     self.cancel_wheel();
                     // Loss of focus clears active IME composition so nothing leaks across focus.

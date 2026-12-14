@@ -291,6 +291,14 @@ pub struct ModeCursorInfo {
     /// Mode short name or display name.
     #[serde(default)]
     pub name: String,
+    /// Style to apply while this mode is active.
+    #[serde(flatten)]
+    pub style: CursorStyle,
+}
+
+/// Cursor appearance and timing from `mode_info_set`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorStyle {
     /// Cursor shape for this mode.
     #[serde(default)]
     pub cursor_shape: CursorShape,
@@ -300,6 +308,30 @@ pub struct ModeCursorInfo {
     /// Highlight attribute ID for the cursor (`attr_id`).
     #[serde(default)]
     pub attr_id: u64,
+    /// Initial visible interval in milliseconds.
+    #[serde(default)]
+    pub blinkwait: u32,
+    /// Visible interval in milliseconds after the initial wait.
+    #[serde(default)]
+    pub blinkon: u32,
+    /// Hidden interval in milliseconds after the initial wait.
+    #[serde(default)]
+    pub blinkoff: u32,
+}
+
+impl CursorStyle {
+    /// Whether all three blink intervals are nonzero, as required by `guicursor`.
+    pub fn blinks(self) -> bool {
+        self.blinkwait != 0 && self.blinkon != 0 && self.blinkoff != 0
+    }
+
+    /// Whether the cursor is visible this many milliseconds after a restart.
+    pub fn visible_at(self, elapsed_ms: u64) -> bool {
+        let wait = u64::from(self.blinkwait);
+        let on = u64::from(self.blinkon);
+        let off = u64::from(self.blinkoff);
+        !self.blinks() || elapsed_ms < wait || (elapsed_ms - wait) % (off + on) >= off
+    }
 }
 
 /// Resolved RGB highlight attributes from `hl_attr_define`.
@@ -332,6 +364,9 @@ pub struct HlAttr {
     /// Swap foreground and background colors.
     #[serde(default)]
     pub reverse: bool,
+    /// Transparency percentage (`0..=100`) from `hl_attr_define`.
+    #[serde(default)]
+    pub blend: u8,
     /// Optional per-highlight GUI font family name.
     #[serde(default)]
     pub font: Option<String>,
@@ -362,6 +397,7 @@ impl HlAttr {
             undercurl: flag("undercurl"),
             strikethrough: flag("strikethrough"),
             reverse: flag("reverse"),
+            blend: color("blend").unwrap_or(0).min(100) as u8,
             font,
         }
     }

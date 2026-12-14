@@ -22,7 +22,7 @@ use nina_core::presentation::scene::{
 };
 use nina_core::presentation::sidebar::{DisambiguatedLabel, Rgb, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
-use nina_core::protocol::{CursorShape, OptionValue};
+use nina_core::protocol::{CursorShape, CursorStyle, OptionValue};
 use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
 use crate::cell_painter::{
@@ -1768,10 +1768,15 @@ fn paint_scene(
 
     // 6. Active cursor (hidden while busy or replaced by marked text).
     if let Some(cur) = scene.cursor_rect.filter(|_| !preedit_painted) {
-        window.paint_quad(fill(
-            cursor_bounds(cur, scene.cursor_shape),
-            rgb_to_hsla(scene.default_fg, 0.85),
-        ));
+        paint_cursor(
+            window,
+            glyph_cache,
+            frame,
+            cur,
+            scene.metrics,
+            grid_font,
+            (scene.default_fg, scene.default_bg),
+        );
     }
 
     crate::feedback::busy(window, scene, frame);
@@ -1880,18 +1885,99 @@ fn paint_shadow(window: &mut Window, rect: Rect, opacity: f32) {
     }
 }
 
-fn cursor_bounds(cur: Rect, shape: CursorShape) -> Bounds<Pixels> {
-    match shape {
-        CursorShape::Vertical => Bounds {
-            origin: point(px(cur.x), px(cur.y + 2.0)),
-            size: size(px(2.0), px((cur.height - 4.0).max(2.0))),
-        },
-        CursorShape::Horizontal => Bounds {
-            origin: point(px(cur.x), px(cur.y + cur.height - 2.0)),
-            size: size(px(cur.width), px(2.0)),
-        },
-        CursorShape::Block => rect_to_bounds(cur),
+fn cursor_rect(cell: Rect, style: CursorStyle, glyph_width: f32) -> Rect {
+    // Older captures may omit the percentage. Nvim sends an explicit value for bars.
+    let fraction = |default| {
+        f32::from(if style.cell_percentage == 0 {
+            default
+        } else {
+            style.cell_percentage.min(100)
+        }) / 100.0
+    };
+    match style.cursor_shape {
+        CursorShape::Vertical => Rect::new(cell.x, cell.y, cell.width * fraction(25), cell.height),
+        CursorShape::Horizontal => {
+            let height = cell.height * fraction(20);
+            Rect::new(cell.x, cell.y + cell.height - height, glyph_width, height)
+        }
+        CursorShape::Block => Rect::new(cell.x, cell.y, glyph_width, cell.height),
     }
+}
+
+fn cursor_colors(
+    frame: &PresentedFrame,
+    cell_hl: u64,
+    (default_fg, default_bg): (Rgb, Rgb),
+) -> (Rgb, Rgb, f32) {
+    use crate::cell_painter::resolve_cell_colors;
+    if let Some(attr) = (frame.cursor_style.attr_id != 0)
+        .then(|| frame.hl_attrs.get(&frame.cursor_style.attr_id))
+        .flatten()
+    {
+        let (fg, bg) = resolve_cell_colors(Some(attr), default_fg, default_bg);
+        (
+            fg,
+            bg.unwrap_or(default_bg),
+            1.0 - f32::from(attr.blend) / 100.0,
+        )
+    } else {
+        let (fg, bg) = resolve_cell_colors(frame.hl_attrs.get(&cell_hl), default_fg, default_bg);
+        (bg.unwrap_or(default_bg), fg, 1.0)
+    }
+}
+
+fn paint_cursor(
+    window: &mut Window,
+    cache: &mut GlyphCache,
+    frame: &PresentedFrame,
+    cell_rect: Rect,
+    metrics: CellMetrics,
+    grid_font: GridFont<'_>,
+    defaults: (Rgb, Rgb),
+) {
+    let Some(cursor) = frame.cursor.filter(|_| !frame.busy && frame.cursor_visible) else {
+        return;
+    };
+    let row = frame
+        .grids
+        .get(&cursor.grid)
+        .and_then(|grid| grid.row_slice(cursor.row))
+        .unwrap_or_default();
+    let cell_hl = row.get(cursor.col as usize).map_or(0, |cell| cell.hl_id);
+    let (fg, bg, alpha) = cursor_colors(frame, cell_hl, defaults);
+    if alpha == 0.0 {
+        return;
+    }
+    let wide = row
+        .get(cursor.col as usize + 1)
+        .is_some_and(|cell| cell.text.is_empty());
+    let width = if wide {
+        cell_rect.width * 2.0
+    } else {
+        cell_rect.width
+    };
+    let bounds = rect_to_bounds(cursor_rect(cell_rect, frame.cursor_style, width));
+    window.paint_quad(fill(bounds, rgb_to_hsla(bg, alpha)));
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        crate::cell_painter::paint_grid_row(
+            window,
+            cache,
+            row,
+            cell_rect.x,
+            cell_rect.y,
+            cursor.col,
+            1,
+            metrics,
+            grid_font,
+            defaults.0,
+            defaults.1,
+            GridPaint::Cursor {
+                foreground: fg,
+                alpha,
+            },
+            &frame.hl_attrs,
+        );
+    });
 }
 
 /// Overlay one marked line without moving protocol cells or covering adjacent surfaces.
@@ -2853,6 +2939,70 @@ mod tests {
             assert!(cx.debug_bounds("disconnect-reason").unwrap().top() < reason.top());
             assert_eq!(cx.debug_bounds("disconnect-recovery"), Some(recovery));
         }
+    }
+    #[test]
+    fn cursor_paint_uses_cell_proportions_and_live_highlight() {
+        use nina_core::{config::LaunchMode, protocol::HlAttr, state::SessionCore};
+
+        let cell = Rect::new(12.0, 40.0, 20.0, 32.0);
+        let mut style = CursorStyle {
+            cursor_shape: CursorShape::Vertical,
+            cell_percentage: 25,
+            ..CursorStyle::default()
+        };
+        assert_eq!(
+            cursor_rect(cell, style, 40.0),
+            Rect::new(12.0, 40.0, 5.0, 32.0)
+        );
+        style.cell_percentage = 75;
+        assert_eq!(
+            cursor_rect(cell, style, 40.0),
+            Rect::new(12.0, 40.0, 15.0, 32.0)
+        );
+        style.cursor_shape = CursorShape::Horizontal;
+        assert_eq!(
+            cursor_rect(cell, style, 40.0),
+            Rect::new(12.0, 48.0, 40.0, 24.0)
+        );
+
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        Arc::make_mut(&mut frame.hl_attrs).extend([
+            (
+                1,
+                HlAttr {
+                    foreground: Some(0xcc0022),
+                    background: Some(0x0022cc),
+                    ..HlAttr::default()
+                },
+            ),
+            (
+                2,
+                HlAttr {
+                    foreground: Some(0xffff00),
+                    background: Some(0x006600),
+                    blend: 50,
+                    ..HlAttr::default()
+                },
+            ),
+        ]);
+        let defaults = (Rgb(0xffffff), Rgb(0));
+        assert_eq!(
+            cursor_colors(&frame, 1, defaults),
+            (Rgb(0x0022cc), Rgb(0xcc0022), 1.0)
+        );
+        frame.cursor_style.attr_id = 2;
+        assert_eq!(
+            cursor_colors(&frame, 1, defaults),
+            (Rgb(0xffff00), Rgb(0x006600), 0.5)
+        );
     }
 
     #[cfg(target_os = "linux")]
