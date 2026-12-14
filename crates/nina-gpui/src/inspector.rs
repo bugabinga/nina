@@ -12,7 +12,7 @@ use nina_core::presentation::scene::{MotionMode, PresentationScene, Tuning};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::state::PresentedFrame;
 
-use crate::cell_painter::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, resolve_cell_colors};
+use crate::cell_painter::resolve_cell_colors;
 use crate::workspace_view::NinaWorkspaceView;
 
 const LIME: u32 = 0x00c8_f487;
@@ -474,14 +474,7 @@ pub(crate) struct Inspector {
 
 /// A recorded capture opened for scrubbing.
 struct Replay {
-    frames: Vec<PresentedFrame>,
-    /// Layout inputs recorded for each frame; empty for a capture that recorded none.
-    layout: Vec<nina_core::presentation::scene::LayoutParams>,
-    /// Tuning changes made between each frame and the next flush.
-    transitions: Vec<Vec<Tuning>>,
-    scenes: Vec<PresentationScene>,
-    /// One entry per recorded input: the event kinds it received and the frame it ended on.
-    steps: Vec<nina_core::replay::StepObservation>,
+    run: nina_core::replay::ReplayRun,
     tuning_inputs: Vec<usize>,
 }
 
@@ -552,14 +545,8 @@ pub(crate) fn open(
     weak
 }
 
-/// Opens the lab on a recorded capture: no Nvim, no session, only scrubbing.
-///
-/// # Errors
-/// Returns a message when the window cannot be opened.
-pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result<(), String> {
+fn attach_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> gpui::Entity<Inspector> {
     let run = nina_core::replay::replay_capture(capture);
-    let frames = run.published_frames.clone();
-    let scenes = nina_core::replay::scenes_for(&run);
     // Recorded steps that changed tuning, to mark them on the timeline. A step, not a flush:
     // an override that no flush published still belongs to the step that made it.
     let tuning_inputs: Vec<usize> = run
@@ -573,7 +560,7 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
         })
         .map(|step| step.step_index + 1)
         .collect();
-    let inspector = cx.new(|cx| Inspector {
+    cx.new(|cx| Inspector {
         focus: cx.focus_handle(),
         sample: None,
         index: 0,
@@ -583,19 +570,20 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
         selected: None,
         pick_armed: false,
         owner: None,
-        replay: Some(Replay {
-            frames,
-            layout: run.published_layout,
-            transitions: run.tuning_transitions,
-            scenes,
-            steps: run.steps,
-            tuning_inputs,
-        }),
+        replay: Some(Replay { run, tuning_inputs }),
         unpublished_tuning: None,
         flush: 0,
-    });
+    })
+}
+
+/// Opens the lab on a recorded capture: no Nvim, no session, only scrubbing.
+///
+/// # Errors
+/// Returns a message when the window cannot be opened.
+pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result<(), String> {
+    let inspector = attach_replay(capture, cx);
     inspector.update(cx, |view, cx| {
-        let last = view.replay.as_ref().map_or(0, |r| r.steps.len());
+        let last = view.replay.as_ref().map_or(0, |r| r.run.steps.len());
         view.scrub(last, cx);
     });
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
@@ -663,6 +651,107 @@ pub(crate) fn publish(
             cx.notify();
         });
     });
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use nina_core::config::LaunchMode;
+    use nina_core::presentation::scene::{CellMetrics, LayoutParams, Rect};
+    use nina_core::protocol::RedrawEvent;
+    use nina_core::replay::Recorder;
+    use nina_core::state::CoreInput;
+
+    #[gpui::test]
+    fn scrub_uses_observed_cursor_ticks_and_layout(cx: &mut TestAppContext) {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "cursor glide in a tiled split",
+        );
+        let metrics = |cell_width, line_height| CellMetrics {
+            cell_width,
+            line_height,
+            ..CellMetrics::default()
+        };
+        let layout = LayoutParams {
+            metrics: metrics(10.0, 20.0),
+            ..LayoutParams::default()
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let cursor = |col| RedrawEvent::GridCursorGoto {
+            grid: 3,
+            row: 1,
+            col,
+        };
+        for input in [
+            CoreInput::Presentation { layout },
+            CoreInput::Tuning {
+                value: Tuning::default().with_sidebar_scale(1.5),
+            },
+            redraw(vec![
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 20,
+                    height: 5,
+                },
+                RedrawEvent::WinPos {
+                    grid: 3,
+                    win: 31,
+                    start_row: 2,
+                    start_col: 2,
+                    width: 20,
+                    height: 5,
+                },
+                cursor(0),
+                RedrawEvent::Flush,
+            ]),
+            redraw(vec![cursor(10), RedrawEvent::Flush]),
+            CoreInput::FrameTick { delta_ms: 17 },
+            CoreInput::FrameTick { delta_ms: 68 },
+            redraw(vec![cursor(18)]),
+            CoreInput::Presentation {
+                layout: LayoutParams {
+                    viewport_width_px: 900.0,
+                    metrics: metrics(12.0, 24.0),
+                    ..layout
+                },
+            },
+        ] {
+            recorder.record(input);
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        // Sidebar origins: 390 tuned, 260 baseline. Split starts 2 columns and
+        // 2 rows in. The 100px jump advances 48.8px after 17 of 85ms (cubic ease-out).
+        for (step, x, baseline_x, y, w, h) in [
+            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
+            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
+            (6, 510.0, 380.0, 60.0, 10.0, 20.0),
+            (7, 510.0, 380.0, 60.0, 10.0, 20.0),
+            (8, 534.0, 404.0, 72.0, 12.0, 24.0),
+            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
+            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
+        ] {
+            lab.update(cx, |lab, cx| {
+                lab.scrub(step, cx);
+                for (inspection, expected_x) in
+                    [(&lab.objects, x), (&lab.baseline_objects, baseline_x)]
+                {
+                    let cursor = inspection.as_ref().unwrap().get(ObjectId::Cursor).unwrap();
+                    let rect = cursor.rect.unwrap();
+                    assert!((rect.x - expected_x).abs() < 0.001, "step {step}: {rect:?}");
+                    assert_eq!(rect, Rect::new(rect.x, y, w, h), "step {step}");
+                    assert_eq!(cursor.anchor_cell, Some((1, 10)), "step {step}");
+                }
+            });
+        }
+    }
 }
 
 fn label(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
@@ -786,65 +875,23 @@ impl Inspector {
         });
     }
 
-    /// Shows one recorded flush: its objects, the baseline they compare against, and its cursor row.
-    /// Shows one recorded step: the events it received, whether it flushed, and the objects
-    /// of the newest published frame. Step `0` is before any input.
+    /// Shows observed geometry and separately reports received redraws. Step `0` precedes input.
     fn scrub(&mut self, step: usize, cx: &mut Context<'_, Self>) {
-        let Some(replay) = &self.replay else {
+        let Some(Replay { run, .. }) = &self.replay else {
             return;
         };
-        let step = step.min(replay.steps.len());
-        self.flush = step;
-        let observation = step.checked_sub(1).map(|index| &replay.steps[index]);
-        let frame_index = observation.map_or(0, |s| s.flush_index);
-        self.unpublished_tuning = observation.and_then(|s| s.retained_tuning);
-        let published = frame_index
+        self.flush = step.min(run.steps.len());
+        self.unpublished_tuning = self
+            .flush
             .checked_sub(1)
-            .and_then(|index| replay.frames.get(index));
-        let Some(published) = published else {
-            self.sample = None;
+            .and_then(|i| run.steps[i].retained_tuning);
+        if let Some((frame, scene, baseline)) = nina_core::replay::scenes_at_step(run, self.flush) {
+            self.objects = Some(Inspection::build(frame, &scene));
+            self.baseline_objects = Some(Inspection::build(frame, &baseline));
+        } else {
             self.objects = None;
             self.baseline_objects = None;
-            cx.notify();
-            return;
-        };
-        // Tuning takes effect on the retained frame at once. A capture that ends before the
-        // next flush would otherwise never show the experiment it recorded.
-        let relaid = self.unpublished_tuning.and_then(|tuning| {
-            nina_core::replay::scene_with_tuning(
-                &replay.frames,
-                &replay.layout,
-                &replay.transitions,
-                frame_index,
-                tuning,
-            )
-            .map(|scene| (tuning, scene))
-        });
-        let (frame, scene) = match relaid {
-            Some((tuning, scene)) => {
-                let mut frame = published.clone();
-                frame.tuning = tuning;
-                (frame, scene)
-            }
-            None => (published.clone(), replay.scenes[frame_index - 1].clone()),
-        };
-        self.sample = Some(Sample::painted(
-            &frame,
-            &scene,
-            DEFAULT_FONT_FAMILY,
-            DEFAULT_FONT_SIZE_PX,
-        ));
-        self.objects = Some(Inspection::build(&frame, &scene));
-        // Baseline is the same frame laid out with built-in values, not the recorded overrides,
-        // and with the memory that produced `scene` so that tuning is the only difference.
-        self.baseline_objects = nina_core::replay::scene_with_tuning(
-            &replay.frames,
-            &replay.layout,
-            &replay.transitions,
-            frame_index,
-            Tuning::default(),
-        )
-        .map(|baseline| Inspection::build(&frame, &baseline));
+        }
         cx.notify();
     }
 
@@ -1142,13 +1189,13 @@ impl Inspector {
         let Some(replay) = self.replay.as_ref() else {
             return div().child("Not in replay mode").into_any_element();
         };
-        let total = replay.steps.len();
+        let total = replay.run.steps.len();
         let step = self.flush;
         let tuned_here = replay.tuning_inputs.contains(&step);
         let (received, flushed, frame_index) = if step == 0 {
             (Vec::new(), false, 0)
         } else {
-            let s = &replay.steps[step - 1];
+            let s = &replay.run.steps[step - 1];
             (s.received.clone(), s.flushed, s.flush_index)
         };
         let root = div()
@@ -1248,7 +1295,7 @@ impl Inspector {
                 ))
                 .into_any_element();
         };
-        let shown = &replay.frames[objects.flush_index - 1];
+        let shown = &replay.run.published_frames[objects.flush_index - 1];
         let tuning = self.unpublished_tuning.unwrap_or(shown.tuning);
         root.child(label(
             "state",
