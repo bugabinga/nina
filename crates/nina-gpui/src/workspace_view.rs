@@ -147,6 +147,11 @@ impl NinaWorkspaceView {
         cx.notify();
     }
 
+    /// Whether a platform shutdown would interrupt a live editor session.
+    pub fn session_active(&self) -> bool {
+        self.session.lifecycle().accepts_input()
+    }
+
     /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session with event-driven
     /// RPC wakeup (zero polling timers) and a deadline-driven wakeup for deferred `ui2` probes.
     ///
@@ -516,8 +521,15 @@ impl NinaWorkspaceView {
         {
             tracing::trace!(key_bytes = keys.len(), "forwarding key input");
             self.session.send_user_action(UserAction::KeyInput { keys });
-            self.session.poll();
-            cx.notify();
+            // Forward each key immediately, but let the RPC waker publish editor updates.
+            // Invalidating here makes GPUI draw before dispatching the next native key event.
+            if matches!(
+                self.session.lifecycle(),
+                SessionLifecycle::Disconnected { .. }
+            ) {
+                // The dropped-input counter changes locally, without an RPC wakeup.
+                cx.notify();
+            }
         }
         // Keys reach Nvim on exactly one path: this listener. GPUI would otherwise also feed
         // every printable `key_char` to the registered [`InputHandler`] (which exists for IME
@@ -2928,6 +2940,59 @@ mod tests {
                 frame.mode == "normal"
                     && row_texts(frame, 0).iter().any(|row| row.trim() == "aXYZLb")
             }));
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn key_burst_preserves_order_without_per_key_invalidations(cx: &mut TestAppContext) {
+        use std::{cell::Cell, time::Duration};
+
+        let dir = std::env::temp_dir().join(format!("nina-key-burst-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput { keys: "i".into() });
+        assert!(session.wait_until(Duration::from_secs(5), |session| {
+            session.presented_frame().mode == "insert"
+        }));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        let invalidations = Rc::new(Cell::new(0));
+        let count = Rc::clone(&invalidations);
+        let _observer = view.update(cx, |_, cx| {
+            cx.observe_self(move |_, _| count.set(count.get() + 1))
+        });
+
+        let expected = "abcde".repeat(100);
+        for key in expected
+            .chars()
+            .map(|ch| ch.to_string())
+            .chain(["escape".into()])
+        {
+            cx.update(|window, cx| {
+                let keystroke =
+                    gpui::Keystroke::parse_with_os(&key, cx.platform_info().os).unwrap();
+                window.dispatch_keystroke(keystroke, cx);
+            });
+        }
+        assert_eq!(
+            invalidations.get(),
+            0,
+            "native dispatch must not request a draw per key"
+        );
+
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                session.presented_frame().mode == "normal"
+            }));
+            let line = view
+                .session
+                .rpc_call_sync("nvim_get_current_line", vec![], Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(line, nina::msgpack::Value::Str(expected));
         });
         let _ = std::fs::remove_dir_all(dir);
     }
