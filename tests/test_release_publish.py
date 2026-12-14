@@ -16,7 +16,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("release_publish", ROOT / "scripts/release-publish.py")
+SPEC = importlib.util.spec_from_file_location("release_publish", ROOT / "mise-tasks/release/publish.py")
 release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
 
@@ -99,7 +99,7 @@ class AuthorizationTests(unittest.TestCase):
         for key, value in (("NINA_RELEASE_ENABLED", "TRUE"), ("GITHUB_EVENT_NAME", "pull_request"),
                            ("GITHUB_REF", "refs/heads/topic"), ("GITHUB_REF_PROTECTED", "false")):
             with self.subTest(key=key), patch.dict(os.environ, {**enabled, key: value}, clear=True), \
-                    patch.object(sys, "argv", ["release-publish.py", "authorize", "/unused"]), \
+                    patch.object(sys, "argv", ["publish.py", "--authorize-build"]), \
                     patch.object(release, "GitHub", side_effect=AssertionError("GitHub should not be queried")):
                 with self.assertRaises(ValueError):
                     release.main()
@@ -241,9 +241,24 @@ class PublicationGitHub(release.GitHub):
         self.starters = set()
         self.interrupt_upload = None
         self.edit_body_during_upload = False
+        self.build = {"id": RUN, "path": ".github/workflows/release-publish.yml", "event": "push",
+                      "repository": HEAD_REPO, "head_repository": HEAD_REPO, "head_branch": "main",
+                      "head_sha": REVISION, "status": "completed", "conclusion": "success"}
+        self.gate = {"name": "authorize", "run_attempt": 1, "conclusion": "success"}
 
     def api(self, path, *, paginate=False):
         match path, paginate:
+            case "actions/variables?per_page=100", True:
+                return [{"variables": [{"name": "NINA_RELEASE_ENABLED", "value": "true"},
+                                       {"name": "RELEASE_MERGER_IDS", "value": "42"}]}]
+            case "branches/main", False:
+                return {"protected": True}
+            case "immutable-releases", False:
+                return {"enabled": True}
+            case "actions/runs/209", False:
+                return self.build
+            case "actions/runs/209/jobs?filter=all&per_page=100", True:
+                return [{"jobs": [self.gate]}]
             case "actions/runs/209/artifacts?per_page=100", True:
                 return [{"artifacts": self.artifacts}]
             case "releases?per_page=100", True:
@@ -270,7 +285,7 @@ class PublicationGitHub(release.GitHub):
                 return payload
             case "POST", "releases" if self.release is None:
                 assert payload["draft"] is True and self.tag == REVISION
-                self.release = {**payload, "id": 77, "author": {"login": "nina-publisher[bot]"}}
+                self.release = {**payload, "id": 77, "author": {"id": 42, "type": "User"}}
             case "PATCH", "releases/77" if self.release["draft"] is True:
                 assert payload["draft"] is False and set(self.uploaded) == PUBLIC_FILES
                 self.release["draft"] = False
@@ -322,7 +337,46 @@ class PublicationTests(unittest.TestCase):
         release.prepare_assets(self.directory, self.select(), self.proof, REPO, RUN)
 
     def publish(self):
-        release.publish(self.gh, self.directory, self.proof, RUN, "nina-publisher")
+        release.publish(self.gh, self.directory, self.proof, RUN, 42)
+
+    def test_local_command_requires_owner_and_successful_protected_build_before_writing(self):
+        def download(artifact_id, file):
+            item, = [a for a in self.gh.artifacts if a["id"] == artifact_id]
+            shutil.copyfile(self.assets / item["name"], file)
+
+        def command(*args):
+            return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
+                    ("git", "rev-parse"): REVISION, ("git", "log"): REVISION,
+                    ("gh", "user"): '{"id":42,"type":"User"}',
+                    ("gh", "repos/bugabinga/nina"): '{"id":7}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py", str(RUN)]), \
+                patch.object(release, "GitHub", return_value=self.gh), patch.object(release, "command", command), \
+                patch.object(release, "authorize", return_value=self.proof), patch.object(self.gh, "download", download):
+            with patch.dict(os.environ, GITHUB_ACTIONS="true"), self.assertRaisesRegex(ValueError, "locally"):
+                release.main()
+            with patch.object(release, "command", side_effect=lambda *a: '{"id":99,"type":"User"}'
+                              if a[-1] == "user" else command(*a)), self.assertRaisesRegex(ValueError, "publisher"):
+                release.main()
+            for field, value in (("path", ".github/workflows/targets.yml"), ("event", "pull_request"),
+                                 ("head_sha", "b" * 40), ("conclusion", "failure")):
+                with self.subTest(field=field), patch.dict(self.gh.build, {field: value}), self.assertRaises(ValueError):
+                    release.main()
+            with patch.dict(self.gh.gate, conclusion="skipped"), self.assertRaisesRegex(ValueError, "authorized"):
+                release.main()
+            self.assertIsNone(self.gh.tag)
+            release.main()
+            self.assertEqual(set(self.gh.public), PUBLIC_FILES)
+
+    def test_refuses_another_publishers_draft(self):
+        self.prepare()
+        self.gh.interrupt_upload = "accepted"
+        with self.assertRaises(OSError):
+            self.publish()
+        self.gh.release["author"]["id"] = 99
+        with self.assertRaisesRegex(ValueError, "metadata differs"):
+            self.publish()
+        self.assertFalse(self.gh.public)
 
     def test_artifacts_cannot_come_from_another_run_commit_or_repository(self):
         for field, value in (("id", RUN + 1), ("head_sha", "b" * 40), ("head_repository_id", 8)):

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Verify and publish Nina releases from a protected main push."""
+#MISE description="Publish a verified Release build by run ID using local gh"
+"""Build in read-only CI. Publish locally from the reviewed squash."""
 
 import argparse
 import hashlib
@@ -14,6 +15,7 @@ from urllib.parse import urlencode
 from zipfile import is_zipfile
 
 
+REPOSITORY = "bugabinga/nina"
 MANAGED_BRANCH = "automation/nina-release-preview"
 BOT_ID = 41898282
 TARGET_CHECKS = ("Replay / offline CLI", "Native / Linux", "Native / macOS", "Native / Windows")
@@ -64,6 +66,13 @@ class GitHub:
         sep = "&" if "?" in path else "?"
         pages = self.api(f"{path}{sep}per_page=100", paginate=True)
         return [item for page in pages for item in (page if key is None else page[key])]
+
+    def download(self, artifact_id, file):
+        # Raw ZIP artifacts are release bytes, not containers to unpack or execute.
+        with file.open("xb") as stream:
+            result = subprocess.run(["gh", "api", "--hostname", "github.com",
+                                     f"repos/{self.repo}/actions/artifacts/{artifact_id}/zip"], stdout=stream)
+        require(result.returncode == 0, f"Could not download {file.name}")
 
     def write(self, method, path, payload):
         raw = command("gh", "api", "--hostname", "github.com", f"repos/{self.repo}/{path}",
@@ -124,7 +133,7 @@ def verify_checks(gh, head, repo_id, merged_at):
 def verify_history(gh, pr, merged):
     head = sha(pr["head"]["sha"])
     notes = "refs/notes/nina-release"
-    command("git", "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main", f"+{notes}:{notes}")
+    command("git", "fetch", "--tags", "origin", "refs/heads/main:refs/remotes/origin/main", f"{notes}:{notes}")
     chain = command("git", "rev-list", "--first-parent", "refs/remotes/origin/main").splitlines()
     require(merged in chain, "Release commit is not on first-parent main history")
     base = sha(command("git", "rev-parse", f"{merged}^1").strip())
@@ -231,8 +240,7 @@ def verify_uploaded(gh, release_id, expected):
     return uploaded
 
 
-def publish(gh, directory, proof, run_id, app_slug):
-    require(re.fullmatch(r"[a-z0-9][a-z0-9-]*", app_slug), "Missing release GitHub App identity")
+def publish(gh, directory, proof, run_id, publisher_id):
     version = proof["version"]
     require(re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version), "Invalid release version")
     tag = f"v{version}"
@@ -256,7 +264,7 @@ def publish(gh, directory, proof, run_id, app_slug):
         # GitHub ignores target_commitish when a tag already exists; the ref check is authoritative.
         current = gh.write("POST", "releases", {**metadata, "target_commitish": revision, "draft": True})
     def check_metadata(item):
-        require(item["author"]["login"] == f"{app_slug}[bot]"
+        require(item["author"]["id"] == publisher_id and item["author"]["type"] == "User"
                 and all(item[key] == value for key, value in metadata.items()),
                 "Release metadata differs from this run's managed release; refusing to change it")
 
@@ -295,37 +303,79 @@ def output(name, value):
         print(f"{name}={value}", file=file)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["authorize", "artifacts", "verify-assets", "publish"])
-    parser.add_argument("directory", type=Path)
-    args = parser.parse_args()
+def authorize_build():
     require(os.environ.get("NINA_RELEASE_ENABLED") == "true", "Release publication is disabled")
     require(os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main"
             and os.environ.get("GITHUB_REF_PROTECTED") == "true", "Release publication requires a protected main push")
     gh = GitHub(os.environ["GITHUB_REPOSITORY"])
     merged = sha(os.environ["GITHUB_SHA"])
     repo_id = identifier(int(os.environ["GITHUB_REPOSITORY_ID"]))
-    directory = args.directory
-    if args.stage == "authorize":
-        proof = authorize(gh, merged, repo_id, os.environ.get("RELEASE_MERGER_IDS", ""))
-        if proof is not None:
-            directory.mkdir(exist_ok=True)
-            write_json(directory / "proof.json", proof)
-            output("revision", merged)
-        return
-    run_id = identifier(int(os.environ["GITHUB_RUN_ID"]))
-    proof = read_json(directory / "proof.json")
-    require(proof["commit"] == merged, "Local release proof disagrees with the pushed commit")
-    if args.stage == "artifacts":
-        packages = select_artifacts(gh, merged, repo_id, run_id)
-        write_json(directory / "artifacts.json", packages)
-        output("ids", ",".join(str(p["artifact_id"]) for p in packages.values()))
-    elif args.stage == "verify-assets":
-        prepare_assets(directory, read_json(directory / "artifacts.json"), proof, gh.repo, run_id)
+    if authorize(gh, merged, repo_id, os.environ.get("RELEASE_MERGER_IDS", "")) is not None:
+        output("revision", merged)
+
+
+def verify_build(gh, run_id, merged, repo_id):
+    run = gh.api(f"actions/runs/{run_id}")
+    require(run["id"] == run_id and run["path"] == ".github/workflows/release-publish.yml"
+            and run["event"] == "push" and run["head_branch"] == "main" and run["head_sha"] == merged
+            and run["repository"]["id"] == run["head_repository"]["id"] == repo_id
+            and run["status"] == "completed" and run["conclusion"] == "success",
+            "Expected a successful Release build for this exact main commit")
+    # Skipped jobs do not fail a workflow. Require the protected-push gate to have run.
+    gates = [job for job in gh.list(f"actions/runs/{run_id}/jobs?filter=all", "jobs")
+             if job["name"] == "authorize"]
+    require(gates and max(gates, key=lambda job: job["run_attempt"])["conclusion"] == "success",
+            "Release build was not authorized")
+
+
+def publish_local(run_id):
+    require(not os.environ.get("GITHUB_ACTIONS"), "Publish locally, not from GitHub Actions")
+    require(not command("git", "status", "--porcelain"), "Publish from a clean checkout")
+    origin = command("git", "remote", "get-url", "origin").strip().removesuffix(".git")
+    require(origin in (f"git@github.com:{REPOSITORY}", f"https://github.com/{REPOSITORY}"),
+            "Expected Nina's GitHub origin")
+    merged = sha(command("git", "rev-parse", "HEAD").strip())
+    gh = GitHub(REPOSITORY)
+    variables = {v["name"]: v["value"] for v in gh.list("actions/variables", "variables")}
+    require(variables.get("NINA_RELEASE_ENABLED") == "true", "Release publication is disabled")
+    allowed = variables.get("RELEASE_MERGER_IDS", "")
+    user = json.loads(command("gh", "api", "--hostname", "github.com", "user"))
+    publisher_id = identifier(user["id"])
+    require(user["type"] == "User" and str(publisher_id) in allowed.split(","), "Unapproved publisher")
+    require(gh.api("branches/main")["protected"] is True, "main is not protected")
+    require(gh.api("immutable-releases")["enabled"] is True, "Enable immutable releases")
+    repo_id = identifier(json.loads(command("gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}"))["id"])
+    verify_build(gh, run_id, merged, repo_id)
+    # Use the repository settings for the nested candidate verifier, not shell overrides.
+    os.environ.update(NINA_RELEASE_ENABLED="true", VAR_BASELINE=variables.get("RELEASE_BASELINE_SHA", ""),
+                      VAR_VERSION=variables.get("RELEASE_BASE_VERSION", ""))
+    proof = authorize(gh, merged, repo_id, allowed)
+    require(proof is not None, "Not a managed release squash")
+    latest = command("git", "log", "origin/main", "--first-parent", "-1", "--format=%H",
+                     "--", ".github/nina-release.md").strip()
+    require(latest == merged, "A newer release candidate has already landed")
+    packages = select_artifacts(gh, merged, repo_id, run_id)
+    with tempfile.TemporaryDirectory(prefix="nina-publish-") as temp:
+        directory = Path(temp)
+        assets = directory / "assets"
+        assets.mkdir()
+        for name, package in packages.items():
+            gh.download(package["artifact_id"], assets / name)
+        prepare_assets(directory, packages, proof, gh.repo, run_id)
+        publish(gh, directory, proof, run_id, publisher_id)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--authorize-build", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("run_id", nargs="?", type=int, help="successful Release build run ID")
+    args = parser.parse_args()
+    if args.authorize_build:
+        authorize_build()
     else:
-        require(os.environ.get("GH_TOKEN"), "No release installation token")
-        publish(gh, directory, proof, run_id, os.environ.get("RELEASE_APP_SLUG", ""))
+        publish_local(identifier(args.run_id))
+
 
 if __name__ == "__main__":
     try:
