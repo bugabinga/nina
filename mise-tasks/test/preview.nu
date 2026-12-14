@@ -186,6 +186,8 @@ def --wrapped main [...args: string] {
             } else { $state }
             $live | to json -r | print
         }
+    } else if $path == 'repos/example/nina/pulls?state=open&base=main&per_page=100' {
+        [[$state]] | to json -r | print
     } else if ($path | str ends-with "/labels/automation%3Arelease") {
         if not ($env.FAKE_LABEL | path exists) { print -e "HTTP 404"; exit 1 }
         {name: "automation:release"} | to json -r | print
