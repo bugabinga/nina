@@ -38,6 +38,11 @@ enum AppError {
     #[error(transparent)]
     #[diagnostic(transparent)]
     Config(#[from] ConfigError),
+    /// Frame lab was requested outside development mode.
+    #[error(
+        "Frame lab requires development mode (NINA_DEV=1). Use `nina replay` for headless replay."
+    )]
+    DevModeRequired,
     /// Invalid log filter directive or unreadable/unwritable opt-in log file.
     #[error(transparent)]
     #[diagnostic(transparent)]
@@ -106,6 +111,7 @@ impl AppError {
         match self {
             Self::Manual(_)
             | Self::Config(_)
+            | Self::DevModeRequired
             | Self::Logging(_)
             | Self::Io { .. }
             | Self::ParseTrace { .. }
@@ -135,6 +141,10 @@ fn main() -> ExitCode {
     }
 }
 
+fn dev_mode() -> bool {
+    std::env::var_os("NINA_DEV").is_some_and(|value| value == "1")
+}
+
 fn run() -> Result<ExitCode, AppError> {
     let command = parse_args(std::env::args_os().skip(1))?;
 
@@ -149,6 +159,9 @@ fn run() -> Result<ExitCode, AppError> {
             include_str!("../fonts/SymbolsNerdFontMono-LICENSE")
         ),
         Command::Inspect(path) => {
+            if !dev_mode() {
+                return Err(AppError::DevModeRequired);
+            }
             let text = std::fs::read_to_string(&path).map_err(|source| AppError::Io {
                 path: path.clone(),
                 source,
@@ -204,8 +217,7 @@ fn run() -> Result<ExitCode, AppError> {
             if check {
                 run_live_session(resolved, capture_path.as_deref())?;
             } else {
-                let dev = env_map.get("NINA_DEV").is_some_and(|s| s == "1");
-                return Ok(desktop::launch(resolved, capture_path, dev));
+                return Ok(desktop::launch(resolved, capture_path, dev_mode()));
             }
         }
     }
