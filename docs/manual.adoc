@@ -1,0 +1,23 @@
+= Previewing the Nina manual
+
+The manual comes from the same checkout as the binaries, with the version read from the workspace `Cargo.toml`.
+You need mise and Python 3.12 or later on `PATH`, but no Nina build, Neovim, package install or web server.
+
+[source,sh]
+----
+mise run --skip-tools manual /absolute/path/to/preview
+----
+
+Use a new preview directory if you have removed or renamed a topic.
+Open `share/nina/help/index.html` below that directory in your browser.
+On Unix, open the generated man page directly:
+
+[source,sh]
+----
+man /absolute/path/to/preview/share/man/man1/nina.1
+----
+
+Edit the topic TOML files in `docs/manual/`, then rerun the same task and refresh the browser.
+Put command examples in `example` blocks so they stay verbatim.
+`reference.toml` supplies both the HTML command reference and `nina(1)`; edit it once to change both.
+Use `mise run --skip-tools test:manual` to check the generated artifacts.
