@@ -59,13 +59,25 @@ impl ScrollMotion {
         if delta == 0 || active.is_some_and(|s| s.outgoing.is_none()) {
             return active.cloned();
         }
-        // Large jumps are approximate in win_viewport. Bound the displacement, not the input.
-        let shift = i16::try_from(delta.clamp(-4, 4)).unwrap_or_default();
+        // Keep overlapping rows aligned. For jumps beyond a screen the delta
+        // is approximate; only the old viewport can supply outgoing rows.
+        let old_grid = previous.grids.get(&grid)?;
+        let margins = previous
+            .viewport_margins
+            .get(&grid)
+            .copied()
+            .unwrap_or_default();
+        let height = old_grid
+            .height
+            .saturating_sub(margins.top)
+            .saturating_sub(margins.bottom);
+        let limit = i64::from(height).min(i64::from(i16::MAX));
+        let shift = i16::try_from(delta.clamp(-limit, limit)).unwrap_or_default();
         Some(Self {
             win: next.win,
             rows: -f32::from(shift),
             age_ms: 0,
-            outgoing: Some(Arc::clone(previous.grids.get(&grid)?)),
+            outgoing: Some(Arc::clone(old_grid)),
         })
     }
 
