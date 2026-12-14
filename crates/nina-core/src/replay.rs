@@ -142,6 +142,12 @@ pub struct StepObservation {
     /// experiment that no flush ever published, instead of stopping at the last flush.
     #[serde(default)]
     pub retained_tuning: Option<crate::presentation::scene::Tuning>,
+    /// Logical frame after a non-redraw step. Redraw batches are compared at each flush instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_frame: Option<std::sync::Arc<PresentedFrame>>,
+    /// Measured layout after a non-redraw step, including changes between flushes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<crate::presentation::scene::LayoutParams>,
     /// Pointer or click hit target computed during this step, if any.
     pub hit_target: Option<HitTarget>,
     /// Virtual clock after this step.
@@ -405,6 +411,7 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
             .last()
             .filter(|published| published.tuning != core.presented_frame().tuning)
             .map(|_| core.presented_frame().tuning);
+        let non_redraw = redraw_boundaries.is_none();
         steps.push(StepObservation {
             step_index,
             lifecycle: core.lifecycle().kind(),
@@ -414,6 +421,8 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
             redraw_boundaries,
             flushed,
             retained_tuning,
+            retained_frame: non_redraw.then(|| core.presented_frame_arc()),
+            layout: non_redraw.then(|| core.layout()),
             hit_target: core.last_hit_target().cloned(),
             virtual_time_ms: core.virtual_time_ms(),
         });
@@ -1001,18 +1010,24 @@ pub fn compare_observable_runs(
                 format!("{other_effects:?}"),
             ));
         }
-        // A redraw batch can span several flushes. Its retained tuning describes
-        // only its end, not the intermediate events split out by rebatching.
-        let state = |s: &StepObservation| {
-            (
-                s.lifecycle,
-                s.virtual_time_ms,
-                s.redraw_boundaries.is_none().then_some(s.retained_tuning),
-            )
-        };
+        if before.layout != after.layout {
+            return Err(mismatch(
+                "layout",
+                format!("{:?}", before.layout),
+                format!("{:?}", after.layout),
+            ));
+        }
+        if before.retained_frame != after.retained_frame {
+            return Err(mismatch(
+                "retained frame",
+                format!("{:?}", before.retained_frame),
+                format!("{:?}", after.retained_frame),
+            ));
+        }
+        let state = |s: &StepObservation| (s.lifecycle, s.virtual_time_ms);
         if state(before) != state(after) {
             return Err(mismatch(
-                "lifecycle, clock or tuning",
+                "lifecycle or clock",
                 format!("{:?}", state(before)),
                 format!("{:?}", state(after)),
             ));
@@ -1248,6 +1263,71 @@ mod tests {
                 },
             },
         ]
+    }
+
+    #[test]
+    fn reports_transient_frame_and_layout_divergences_between_flushes() {
+        use crate::presentation::scene::LayoutParams;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "transient host observations",
+        );
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+        for (reduce_motion, width) in [(true, 321.0), (false, 640.0)] {
+            recorder.record(CoreInput::EnvironmentChange {
+                scale_factor_milli: 1000,
+                focused: true,
+                reduce_motion,
+            });
+            recorder.record(CoreInput::Presentation {
+                layout: LayoutParams {
+                    viewport_width_px: width,
+                    ..LayoutParams::default()
+                },
+            });
+        }
+        let capture = recorder.finish();
+        let expected = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        assert!(
+            expected.steps[1]
+                .retained_frame
+                .as_ref()
+                .unwrap()
+                .feedback
+                .reduce_motion
+        );
+        assert_eq!(expected.steps[2].layout.unwrap().viewport_width_px, 321.0);
+        let mut altered = capture.clone();
+        let CoreInput::EnvironmentChange { reduce_motion, .. } = &mut altered.inputs[1] else {
+            panic!("expected a host environment observation");
+        };
+        *reduce_motion = false;
+        let actual = replay_capture(&altered);
+        assert_eq!(expected.published_frames, actual.published_frames);
+        assert_eq!(expected.final_frame, actual.final_frame);
+        let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
+        assert_eq!(divergence.step_index, Some(1));
+        assert!(divergence.subject.starts_with("retained frame"));
+
+        let mut altered = capture;
+        let CoreInput::Presentation { layout } = &mut altered.inputs[2] else {
+            panic!("expected a host layout observation");
+        };
+        layout.viewport_width_px = 999.0;
+        let actual = replay_capture(&altered);
+        assert_eq!(expected.published_layout, actual.published_layout);
+        let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
+        assert_eq!(divergence.step_index, Some(2));
+        assert!(divergence.subject.starts_with("layout"));
     }
 
     #[test]
