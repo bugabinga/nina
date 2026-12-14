@@ -18,7 +18,7 @@ use crate::presentation::sidebar::{
     SidebarTarget,
 };
 use crate::presentation::typography::{ChromeRole, TypeScale};
-use crate::protocol::{CursorShape, OptionValue};
+use crate::protocol::{CursorShape, HlAttr, OptionValue};
 use crate::state::{CursorPosition, GridPlacement, HitTarget, PresentedFrame};
 
 /// Maximum visible completion rows before scrolling (`NINA-SPEC-RUIBTQWT`).
@@ -214,8 +214,8 @@ struct SidebarCacheKey {
     buffer_metadata_version: u64,
     snapshot_flush_max: usize,
     default_colors: Option<(u32, u32, u32)>,
-    hl_group_count: usize,
-    hl_attr_count: usize,
+    hl_groups: Arc<BTreeMap<String, u64>>,
+    hl_attrs: Arc<BTreeMap<u64, HlAttr>>,
     title: SmolStr,
     viewport_height_bits: u32,
     scroll_offset_bits: u32,
@@ -2130,12 +2130,13 @@ fn resolve_cached_sidebar(
         ));
     };
     if let Some((cached_key, cached_layout)) = &memory.cached_sidebar
+        && cached_key.high_contrast == frame.high_contrast
         && cached_key.tabline_epoch == frame.tabline.epoch
         && cached_key.buffer_metadata_version == frame.buffer_metadata_version
         && cached_key.snapshot_flush_max == snapshot_flush_max
         && cached_key.default_colors == frame.default_colors
-        && cached_key.hl_group_count == frame.hl_groups.len()
-        && cached_key.hl_attr_count == frame.hl_attrs.len()
+        && Arc::ptr_eq(&cached_key.hl_groups, &frame.hl_groups)
+        && Arc::ptr_eq(&cached_key.hl_attrs, &frame.hl_attrs)
         && cached_key.viewport_height_bits == viewport_height_bits
         && cached_key.scroll_offset_bits == scroll_offset_bits
         && cached_key.font_size_bits == font_size_bits
@@ -2150,8 +2151,8 @@ fn resolve_cached_sidebar(
         buffer_metadata_version: frame.buffer_metadata_version,
         snapshot_flush_max,
         default_colors: frame.default_colors,
-        hl_group_count: frame.hl_groups.len(),
-        hl_attr_count: frame.hl_attrs.len(),
+        hl_groups: Arc::clone(&frame.hl_groups),
+        hl_attrs: Arc::clone(&frame.hl_attrs),
         title: frame.title.clone(),
         viewport_height_bits,
         scroll_offset_bits,
@@ -2292,6 +2293,35 @@ mod tests {
 
     fn default_params() -> SceneParams {
         SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
+    }
+
+    #[test]
+    fn warmed_sidebar_uses_rebound_tabline_fill() {
+        let mut core = active_core();
+        let bind = |id| RedrawEvent::HlGroupSet {
+            name: "TabLineFill".into(),
+            id,
+        };
+        let define = |id, background| RedrawEvent::HlAttrDefine {
+            id,
+            rgb_attr: BTreeMap::from([("background".into(), OptionValue::Int(background))]),
+        };
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                define(10, 0x0011_2244),
+                define(11, 0x0044_2211),
+                bind(10),
+                RedrawEvent::Flush,
+            ],
+        });
+        let mut memory = PresentationMemory::new();
+        let first = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        assert_eq!(first.sidebar.theme.fill_bg, Rgb(0x0011_2244));
+        core.step(CoreInput::RedrawBatch {
+            events: vec![bind(11), RedrawEvent::Flush],
+        });
+        let next = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        assert_eq!(next.sidebar.theme.fill_bg, Rgb(0x0044_2211));
     }
 
     #[test]

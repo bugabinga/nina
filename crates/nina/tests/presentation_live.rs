@@ -191,6 +191,47 @@ fn scene_params() -> SceneParams {
 }
 
 #[test]
+fn warmed_sidebar_tracks_live_tabline_fill_link() {
+    use nina_core::presentation::sidebar::Rgb;
+
+    let dir = fresh_temp_dir("sidebar-palette");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.api.nvim_set_hl(0, 'NinaFillA', { bg = '#112244' })
+        vim.api.nvim_set_hl(0, 'NinaFillB', { bg = '#442211' })
+        vim.api.nvim_set_hl(0, 'TabLine', { link = 'NinaFillB' })
+        vim.api.nvim_set_hl(0, 'TabLineFill', { link = 'NinaFillA' })
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    let fill_received = |s: &LiveSession, expected| {
+        let f = s.presented_frame();
+        f.hl_groups
+            .get("TabLineFill")
+            .and_then(|id| f.hl_attrs.get(id))
+            .and_then(|attr| attr.background)
+            == Some(expected)
+    };
+    assert!(session.wait_until(timeout, |s| fill_received(s, 0x0011_2244)));
+    let mut memory = PresentationMemory::new();
+    let first = PresentationScene::build(session.presented_frame(), &mut memory, scene_params());
+    assert_eq!(first.sidebar.theme.fill_bg, Rgb(0x0011_2244));
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":hi! link TabLineFill NinaFillB<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| fill_received(s, 0x0044_2211)));
+    let next = PresentationScene::build(session.presented_frame(), &mut memory, scene_params());
+    assert_eq!(next.sidebar.theme.fill_bg, Rgb(0x0044_2211));
+}
+
+#[test]
 fn cursor_style_follows_live_neovim_modes_and_external_grid() {
     use nina_core::protocol::CursorShape;
 
