@@ -1310,9 +1310,32 @@ impl PresentationScene {
             }
         }
 
+        // A dialog without a cursor cannot scroll to rows we crop locally.
+        // If stacking would hide choices, borrow the sidebar for the prompt
+        // instead. Keep the dialog's entire Nvim viewport and scrolling intact.
+        if let Some(prompt) = wrapped_prompt_rect
+            && out.floats.iter().any(|f| {
+                f.role == FloatRole::Dialog && f.dialog_extent.is_some_and(|(_, h)| h > prompt.y)
+            })
+            && let Some(cmd) = out.floats.iter_mut().find(|f| f.role == FloatRole::Command)
+            && let Some(grid) = frame.grids.get(&cmd.grid)
+        {
+            let cols = px_to_index(editor_x, params.metrics.cell_width).max(1);
+            cmd.wrapped_rows = wrap_output(grid, cols, frame.cursor.filter(|c| c.grid == cmd.grid));
+            let rows = u32::try_from(cmd.wrapped_rows.len()).unwrap_or(u32::MAX);
+            let height = row_px(rows, params.metrics.line_height).min(editor_rect.height);
+            cmd.rect = Rect::new(0.0, editor_rect.height - height, editor_x, height);
+            cmd.dialog_extent = Some((editor_x, height));
+            cmd.overflow_rows =
+                rows.saturating_sub(px_to_index(height, params.metrics.line_height));
+            active_cmd_rect = Some(cmd.rect);
+            wrapped_prompt_rect = Some(cmd.rect);
+        }
+
         for surface in &mut out.floats {
             if surface.role == FloatRole::Dialog
                 && let Some(prompt) = wrapped_prompt_rect
+                && prompt.x >= editor_x
             {
                 surface.rect.height = surface.rect.height.min(prompt.y);
                 surface.rect.y = surface.rect.y.min(prompt.y - surface.rect.height);
@@ -1524,11 +1547,13 @@ impl PresentationScene {
     /// through protocol cell geometry (`col * cell_width`, `row * line_height`), so fallback
     /// glyph ink never shifts cell hit targets.
     pub fn hit_test_px(&self, frame: &PresentedFrame, x: f32, y: f32) -> Option<SceneHit> {
-        if let Some(target) = self.sidebar.hit_test(x, y) {
-            return Some(SceneHit::Sidebar(target));
-        }
-        if !self.editor_rect.contains(x, y) {
-            return None;
+        if !self.editor_rect.contains(x, y)
+            && !self
+                .command_area
+                .active_rect
+                .is_some_and(|r| r.contains(x, y))
+        {
+            return self.sidebar.hit_test(x, y).map(SceneHit::Sidebar);
         }
 
         // Front-to-back check over visible floats first. The padding band belongs to the float
@@ -2844,6 +2869,22 @@ mod tests {
             };
             assert_eq!((cell.grid, cell.row, cell.col), (20, 0, caret));
         }
+
+        // A shorter viewport still fits all six dialog rows by themselves,
+        // but stacking the prompt would hide the last choice.
+        let frame = core.presented_frame();
+        let short = SceneParams::baseline(400.0, 180.0, metrics);
+        let scene = PresentationScene::build(frame, &mut memory, short);
+        let [dialog, command] = scene.floats.as_slice() else {
+            panic!("expected both surfaces");
+        };
+        assert!(command.rect.x + command.rect.width <= dialog.rect.x);
+        let root = tree(frame, &scene, None);
+        assert!(root.children.iter().any(|n| n.value.contains("3: blue")));
+        assert!(root.children.iter().any(|n| n.value.trim_end() == prompt));
+        let cursor = scene.cursor_rect.unwrap();
+        let hit = scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0);
+        assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if t.grid == 20 && t.col == caret));
 
         let command = ":call setline(1, 'a command long enough to scroll')";
         core.step(CoreInput::RedrawBatch {
