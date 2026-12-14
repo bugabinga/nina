@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `6db2894146d79c74d9e3d756197fa9162b3fe656`
+Main: `bb1db8ccdee1bfff01100db7a9bc7cb522775bb7`
 
 ## Breaking
 
@@ -30,6 +30,7 @@ None.
 - Keep prompts and completions readable in small windows ([#28](https://github.com/bugabinga/nina/pull/28))
 - Keep text and clicks aligned while editing and scrolling ([#29](https://github.com/bugabinga/nina/pull/29))
 - Keep sidebar keystrokes out of the editor and preserve Neovim mappings ([#30](https://github.com/bugabinga/nina/pull/30))
+- Keep editing after cancelling quit and leave attached sessions intact ([#32](https://github.com/bugabinga/nina/pull/32))
 
 ## Audit (not release notes)
 
