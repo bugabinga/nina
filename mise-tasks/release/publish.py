@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-#MISE description="Publish a verified Release build by run ID using local gh"
+#MISE description="Publish the latest verified Nina release using local gh"
 """Build in read-only CI. Publish locally from the reviewed squash."""
 
 import argparse
@@ -314,9 +314,13 @@ def authorize_build():
         output("revision", merged)
 
 
-def verify_build(gh, run_id, merged, repo_id):
-    run = gh.api(f"actions/runs/{run_id}")
-    require(run["id"] == run_id and run["path"] == ".github/workflows/release-publish.yml"
+def verified_build(gh, merged, repo_id):
+    runs = gh.list(f"actions/workflows/release-publish.yml/runs?event=push&branch=main&head_sha={merged}",
+                   "workflow_runs")
+    require(len(runs) == 1, f"Expected exactly one Release build for {merged}, found {len(runs)}")
+    run = runs[0]
+    run_id = identifier(run["id"])
+    require(run["path"] == ".github/workflows/release-publish.yml"
             and run["event"] == "push" and run["head_branch"] == "main" and run["head_sha"] == merged
             and run["repository"]["id"] == run["head_repository"]["id"] == repo_id
             and run["status"] == "completed" and run["conclusion"] == "success",
@@ -326,15 +330,22 @@ def verify_build(gh, run_id, merged, repo_id):
              if job["name"] == "authorize"]
     require(gates and max(gates, key=lambda job: job["run_attempt"])["conclusion"] == "success",
             "Release build was not authorized")
+    return run_id
 
 
-def publish_local(run_id):
+def latest_release(ref):
+    commit = command("git", "log", ref, "--first-parent", "-1", "--format=%H", "--", ".github/nina-release.md")
+    require(commit.strip(), f"No managed release on {ref}")
+    return sha(commit.strip())
+
+
+def publish_local(expected_run):
     require(not os.environ.get("GITHUB_ACTIONS"), "Publish locally, not from GitHub Actions")
     require(not command("git", "status", "--porcelain"), "Publish from a clean checkout")
     origin = command("git", "remote", "get-url", "origin").strip().removesuffix(".git")
     require(origin in (f"git@github.com:{REPOSITORY}", f"https://github.com/{REPOSITORY}"),
             "Expected Nina's GitHub origin")
-    merged = sha(command("git", "rev-parse", "HEAD").strip())
+    merged = latest_release("HEAD")
     gh = GitHub(REPOSITORY)
     variables = {v["name"]: v["value"] for v in gh.list("actions/variables", "variables")}
     require(variables.get("NINA_RELEASE_ENABLED") == "true", "Release publication is disabled")
@@ -345,15 +356,14 @@ def publish_local(run_id):
     require(gh.api("branches/main")["protected"] is True, "main is not protected")
     require(gh.api("immutable-releases")["enabled"] is True, "Enable immutable releases")
     repo_id = identifier(json.loads(command("gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}"))["id"])
-    verify_build(gh, run_id, merged, repo_id)
+    run_id = verified_build(gh, merged, repo_id)
+    require(expected_run is None or expected_run == run_id, "Run ID does not match the release build")
     # Use the repository settings for the nested candidate verifier, not shell overrides.
     os.environ.update(NINA_RELEASE_ENABLED="true", VAR_BASELINE=variables.get("RELEASE_BASELINE_SHA", ""),
                       VAR_VERSION=variables.get("RELEASE_BASE_VERSION", ""))
     proof = authorize(gh, merged, repo_id, allowed)
     require(proof is not None, "Not a managed release squash")
-    latest = command("git", "log", "origin/main", "--first-parent", "-1", "--format=%H",
-                     "--", ".github/nina-release.md").strip()
-    require(latest == merged, "A newer release candidate has already landed")
+    require(latest_release("origin/main") == merged, "Checkout does not match the latest release on main")
     packages = select_artifacts(gh, merged, repo_id, run_id)
     with tempfile.TemporaryDirectory(prefix="nina-publish-") as temp:
         directory = Path(temp)
@@ -367,14 +377,14 @@ def publish_local(run_id):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group(required=True)
+    mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--authorize-build", action="store_true", help=argparse.SUPPRESS)
-    mode.add_argument("run_id", nargs="?", type=int, help="successful Release build run ID")
+    mode.add_argument("run_id", nargs="?", type=int, help="optionally require this exact build ID")
     args = parser.parse_args()
     if args.authorize_build:
         authorize_build()
     else:
-        publish_local(identifier(args.run_id))
+        publish_local(args.run_id)
 
 
 if __name__ == "__main__":

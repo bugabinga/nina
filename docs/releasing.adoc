@@ -4,22 +4,21 @@
 Never merge a preview.
 . Mark the candidate ready and squash it once all required checks pass on its exact head.
 . Wait for *Release build* on that squash to succeed.
-Copy the run ID from its URL.
-. From a clean checkout of that squash, signed into `gh` as an allowlisted administrator, publish once:
+. From a clean, up-to-date `main` checkout, signed into `gh` as an allowlisted administrator, publish once:
 
 [source,console]
 ----
-mise run release:publish RUN_ID
+mise run release:publish
 ----
 
-This creates the tag and publishes without another prompt.
+This finds the unique build for the latest release squash, creates the tag and publishes without another prompt.
 Check https://github.com/bugabinga/nina/releases/latest[the release] for three ZIPs, `SHA256SUMS`, `provenance.json` and the reviewed notes.
 
 == If interrupted
 
 * Missing candidate checks: reopen the same PR to trigger CI.
 * Failed build: rerun only failed jobs in the original run.
-* Failed publication: retry with the same account and run ID.
+* Failed publication: repeat the command with the same account.
 Do not run two publishers, retag, edit a draft or replace uploaded files.
 * Conflicting bytes, expired artifacts or changed metadata: stop and investigate.
 After a https://docs.github.com/en/rest/releases/assets[502], remove only a confirmed zero-byte `starter` asset by ID from your stopped draft after verifying the tag and commit.

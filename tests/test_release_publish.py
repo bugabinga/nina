@@ -244,6 +244,7 @@ class PublicationGitHub(release.GitHub):
         self.build = {"id": RUN, "path": ".github/workflows/release-publish.yml", "event": "push",
                       "repository": HEAD_REPO, "head_repository": HEAD_REPO, "head_branch": "main",
                       "head_sha": REVISION, "status": "completed", "conclusion": "success"}
+        self.runs = [self.build]
         self.gate = {"name": "authorize", "run_attempt": 1, "conclusion": "success"}
 
     def api(self, path, *, paginate=False):
@@ -255,8 +256,10 @@ class PublicationGitHub(release.GitHub):
                 return {"protected": True}
             case "immutable-releases", False:
                 return {"enabled": True}
-            case "actions/runs/209", False:
-                return self.build
+            case path, True if path == (
+                f"actions/workflows/release-publish.yml/runs?event=push&branch=main&head_sha={REVISION}&per_page=100"
+            ):
+                return [{"workflow_runs": self.runs}]
             case "actions/runs/209/jobs?filter=all&per_page=100", True:
                 return [{"jobs": [self.gate]}]
             case "actions/runs/209/artifacts?per_page=100", True:
@@ -346,11 +349,11 @@ class PublicationTests(unittest.TestCase):
 
         def command(*args):
             return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
-                    ("git", "rev-parse"): REVISION, ("git", "log"): REVISION,
+                    ("git", "log"): REVISION,
                     ("gh", "user"): '{"id":42,"type":"User"}',
                     ("gh", "repos/bugabinga/nina"): '{"id":7}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
 
-        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py", str(RUN)]), \
+        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py"]), \
                 patch.object(release, "GitHub", return_value=self.gh), patch.object(release, "command", command), \
                 patch.object(release, "authorize", return_value=self.proof), patch.object(self.gh, "download", download):
             with patch.dict(os.environ, GITHUB_ACTIONS="true"), self.assertRaisesRegex(ValueError, "locally"):
@@ -363,6 +366,14 @@ class PublicationTests(unittest.TestCase):
                 with self.subTest(field=field), patch.dict(self.gh.build, {field: value}), self.assertRaises(ValueError):
                     release.main()
             with patch.dict(self.gh.gate, conclusion="skipped"), self.assertRaisesRegex(ValueError, "authorized"):
+                release.main()
+            for runs in ([], [self.gh.build, dict(self.gh.build, id=RUN + 1)]):
+                with patch.object(self.gh, "runs", runs), self.assertRaisesRegex(ValueError, "exactly one"):
+                    release.main()
+            with patch.object(sys, "argv", ["publish.py", str(RUN + 1)]), self.assertRaisesRegex(ValueError, "Run ID"):
+                release.main()
+            with patch.object(release, "latest_release", side_effect=[REVISION, "d" * 40]), \
+                    self.assertRaisesRegex(ValueError, "latest release"):
                 release.main()
             self.assertIsNone(self.gh.tag)
             release.main()
