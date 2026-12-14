@@ -28,9 +28,6 @@ pub const MAX_PUM_ROWS: usize = 10;
 /// Maximum column width of the floating `cmdheight == 0` command box.
 pub const MAX_FLOATING_CMD_COLS: u32 = 84;
 
-/// Cell-change count above which `change_glow` treats an update as a bulk redraw and suppresses glow.
-pub const BULK_REDRAW_CELL_THRESHOLD: usize = 64;
-
 /// Queued redraw-batch threshold above which nonessential decorative effects are shed first.
 pub const LOAD_SHED_BACKLOG_THRESHOLD: usize = 4;
 
@@ -775,6 +772,14 @@ pub struct Tuning {
     /// Duration of decorative transitions in milliseconds; zero, the built-in value, is
     /// instant. Input and editor state never wait for it.
     pub motion_duration_ms: u32,
+    /// Time before a fractional wheel offset starts settling, in milliseconds.
+    pub scroll_hold_ms: u16,
+    /// Time for an editor scroll or released wheel offset to settle, in milliseconds.
+    pub scroll_settle_ms: u16,
+    /// Cursor glide duration in milliseconds; zero snaps to the target.
+    pub cursor_glide_ms: u16,
+    /// Maximum changed cells per update for localized glow and typing feedback.
+    pub glow_cell_limit: u16,
     /// Toggleable feedback effects.
     pub effects: EffectsConfig,
 }
@@ -794,6 +799,10 @@ impl Default for Tuning {
             contrast_remaining: MIN_CONTRAST_REMAINING,
             motion_mode: MotionMode::Auto,
             motion_duration_ms: 0,
+            scroll_hold_ms: 80,
+            scroll_settle_ms: 120,
+            cursor_glide_ms: 85,
+            glow_cell_limit: 64,
             effects: EffectsConfig::default(),
         }
     }
@@ -1570,7 +1579,8 @@ impl PresentationScene {
         {
             let start_x = from.rect.x + col_px(jump.origin.col, params.metrics.cell_width);
             let start_y = from.rect.y + row_px(jump.origin.row, params.metrics.line_height);
-            let remaining = jump.remaining(85).powi(3);
+            let duration = params.tuning.unwrap_or_default().cursor_glide_ms;
+            let remaining = jump.remaining(duration).powi(3);
             rect.x += (start_x - rect.x) * remaining;
             rect.y += (start_y - rect.y) * remaining;
         }
@@ -1701,7 +1711,8 @@ fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut 
     if decorative
         && params.tuning.unwrap_or_default().effects.change_glow
         && !is_insert
-        && frame.changed_cells.len() <= BULK_REDRAW_CELL_THRESHOLD
+        && frame.changed_cells.len()
+            <= usize::from(params.tuning.unwrap_or_default().glow_cell_limit)
     {
         out.change_glow_cells
             .extend_from_slice(&frame.changed_cells);

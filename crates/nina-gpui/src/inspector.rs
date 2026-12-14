@@ -31,7 +31,39 @@ enum Value {
     ContrastRemaining,
     Motion,
     MotionDuration,
+    Response(Response),
     Effect(Effect),
+}
+
+/// Independently tunable motion timings and the local-change cutoff.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Response {
+    ScrollHold,
+    ScrollSettle,
+    CursorGlide,
+    GlowLimit,
+}
+
+const RESPONSES: [Response; 4] = [
+    Response::ScrollHold,
+    Response::ScrollSettle,
+    Response::CursorGlide,
+    Response::GlowLimit,
+];
+
+impl Response {
+    fn field(self, tuning: &mut Tuning) -> &mut u16 {
+        match self {
+            Self::ScrollHold => &mut tuning.scroll_hold_ms,
+            Self::ScrollSettle => &mut tuning.scroll_settle_ms,
+            Self::CursorGlide => &mut tuning.cursor_glide_ms,
+            Self::GlowLimit => &mut tuning.glow_cell_limit,
+        }
+    }
+
+    fn get(self, mut tuning: Tuning) -> u16 {
+        *self.field(&mut tuning)
+    }
 }
 
 /// Toggleable feedback effects, addressable one at a time.
@@ -143,6 +175,12 @@ impl Value {
             Self::ContrastRemaining => "contrast-remaining",
             Self::Motion => "motion",
             Self::MotionDuration => "motion-duration",
+            Self::Response(response) => match response {
+                Response::ScrollHold => "scroll-hold",
+                Response::ScrollSettle => "scroll-settle",
+                Response::CursorGlide => "cursor-glide",
+                Response::GlowLimit => "glow-cell-limit",
+            },
             Self::Effect(effect) => effect.id(),
         }
     }
@@ -159,7 +197,13 @@ impl Value {
             Self::ContrastDistinguishing => "Contrast floor · distinguishing",
             Self::ContrastRemaining => "Contrast floor · remaining",
             Self::Motion => "Motion",
-            Self::MotionDuration => "Motion duration",
+            Self::MotionDuration => "Completion fade",
+            Self::Response(response) => match response {
+                Response::ScrollHold => "Wheel hold",
+                Response::ScrollSettle => "Scroll settle",
+                Response::CursorGlide => "Cursor glide",
+                Response::GlowLimit => "Change glow cutoff",
+            },
             Self::Effect(effect) => effect.title(),
         }
     }
@@ -183,6 +227,7 @@ impl Value {
             }
             Self::Motion => tuning.motion_mode != base.motion_mode,
             Self::MotionDuration => tuning.motion_duration_ms != base.motion_duration_ms,
+            Self::Response(response) => response.get(*tuning) != response.get(base),
             Self::Effect(effect) => effect.read(tuning) != effect.read(&base),
         }
     }
@@ -212,6 +257,18 @@ impl Value {
                 "{} ms · baseline {} ms",
                 tuning.motion_duration_ms, base.motion_duration_ms
             ),
+            Self::Response(response) => {
+                let unit = if response == Response::GlowLimit {
+                    "cells"
+                } else {
+                    "ms"
+                };
+                format!(
+                    "{} {unit} · baseline {} {unit}",
+                    response.get(*tuning),
+                    response.get(base)
+                )
+            }
             Self::Effect(effect) => format!(
                 "{} · baseline {}",
                 on_off(effect.read(tuning)),
@@ -259,6 +316,7 @@ impl Value {
             }
             Self::Motion => tuning.motion_mode = base.motion_mode,
             Self::MotionDuration => tuning.motion_duration_ms = base.motion_duration_ms,
+            Self::Response(response) => *response.field(tuning) = response.get(base),
             Self::Effect(effect) => effect.write(tuning, effect.read(&base)),
         }
     }
@@ -307,6 +365,16 @@ impl Value {
                     .saturating_add(step)
                     .clamp(0, 1000)
                     .cast_unsigned();
+            }
+            Self::Response(response) => {
+                let (step, max) = if response == Response::GlowLimit {
+                    (16, 256)
+                } else {
+                    (20, 1000)
+                };
+                let current = response.field(tuning);
+                *current = u16::try_from((i32::from(*current) + delta * step).clamp(0, max))
+                    .unwrap_or_default();
             }
             Self::Effect(effect) => effect.write(tuning, !effect.read(tuning)),
         }
@@ -870,6 +938,22 @@ impl Inspector {
     }
 }
 
+fn experiment_values() -> impl Iterator<Item = Value> {
+    SCALES
+        .into_iter()
+        .map(Value::Scale)
+        .chain([
+            Value::SidebarScale,
+            Value::ContrastBase,
+            Value::ContrastDistinguishing,
+            Value::ContrastRemaining,
+            Value::Motion,
+            Value::MotionDuration,
+        ])
+        .chain(RESPONSES.into_iter().map(Value::Response))
+        .chain(EFFECTS.into_iter().map(Value::Effect))
+}
+
 /// Builds one experiment row: title, current vs baseline, step controls and per-value reset.
 fn experiment_row(value: Value, tuning: &Tuning, cx: &mut Context<'_, Inspector>) -> AnyElement {
     experiment_row_inner(value, tuning, cx).into_any_element()
@@ -894,7 +978,8 @@ fn experiment_row_inner(
         | Value::ContrastBase
         | Value::ContrastDistinguishing
         | Value::ContrastRemaining
-        | Value::MotionDuration => controls
+        | Value::MotionDuration
+        | Value::Response(_) => controls
             .child(button("−", "decrement", cx, step(-1)))
             .child(button("+", "increment", cx, step(1))),
         Value::Effect(effect) => controls.child(button(
@@ -937,6 +1022,35 @@ fn experiment_row_inner(
                 )),
         )
         .child(div().pl(px(140.)).child(controls))
+}
+
+#[cfg(test)]
+#[test]
+fn response_controls_reset_only_the_selected_value() {
+    let mut tuning = Tuning::default();
+    for response in RESPONSES {
+        Value::Response(response).step(&mut tuning, 1);
+    }
+    let stepped = tuning;
+    assert_eq!(
+        (
+            stepped.scroll_hold_ms,
+            stepped.scroll_settle_ms,
+            stepped.cursor_glide_ms,
+            stepped.glow_cell_limit
+        ),
+        (100, 140, 105, 80),
+    );
+    Value::Response(Response::CursorGlide).reset(&mut tuning);
+    assert_eq!(
+        tuning,
+        Tuning {
+            cursor_glide_ms: 85,
+            ..stepped
+        }
+    );
+    assert!(!Value::Response(Response::CursorGlide).overridden(&tuning));
+    assert!(Value::Response(Response::ScrollSettle).overridden(&tuning));
 }
 
 /// Compact evidence: how many events, which kinds once each, newest last.
@@ -1277,19 +1391,7 @@ impl Inspector {
     fn render_live(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let tuning = self.tuning;
         let mut rows = Vec::new();
-        let any_override = SCALES
-            .into_iter()
-            .map(Value::Scale)
-            .chain([
-                Value::SidebarScale,
-                Value::ContrastBase,
-                Value::ContrastDistinguishing,
-                Value::ContrastRemaining,
-                Value::Motion,
-                Value::MotionDuration,
-            ])
-            .chain(EFFECTS.into_iter().map(Value::Effect))
-            .any(|value| value.overridden(&tuning));
+        let any_override = experiment_values().any(|value| value.overridden(&tuning));
         let root = div()
             .id("frame-lab")
             .role(Role::Group)
@@ -1380,19 +1482,7 @@ impl Inspector {
         } else {
             panel = panel.child("No cursor row in this frame");
         }
-        for value in SCALES
-            .into_iter()
-            .map(Value::Scale)
-            .chain([
-                Value::SidebarScale,
-                Value::ContrastBase,
-                Value::ContrastDistinguishing,
-                Value::ContrastRemaining,
-                Value::Motion,
-                Value::MotionDuration,
-            ])
-            .chain(EFFECTS.into_iter().map(Value::Effect))
-        {
+        for value in experiment_values() {
             rows.push(experiment_row(value, &tuning, cx));
         }
         let experiment = div()

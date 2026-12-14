@@ -1597,6 +1597,129 @@ mod tests {
         );
     }
 
+    #[test]
+    fn replay_applies_independent_scroll_cursor_and_glow_experiments() {
+        use crate::presentation::scene::{PresentationMemory, PresentationScene, Tuning};
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            100,
+            24,
+            "clean",
+            "motion experiments",
+        );
+        let tuned = Tuning {
+            scroll_hold_ms: 20,
+            scroll_settle_ms: 80,
+            cursor_glide_ms: 600,
+            glow_cell_limit: 80,
+            ..Tuning::default()
+        };
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        let tuning_step = recorder.capture().inputs.len();
+        recorder.record(CoreInput::Tuning { value: tuned });
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let cursor = |col| RedrawEvent::GridCursorGoto {
+            grid: 3,
+            row: 1,
+            col,
+        };
+        recorder.record(redraw(vec![
+            RedrawEvent::GridResize {
+                grid: 3,
+                width: 80,
+                height: 6,
+            },
+            RedrawEvent::WinPos {
+                grid: 3,
+                win: 31,
+                start_row: 0,
+                start_col: 0,
+                width: 80,
+                height: 6,
+            },
+            RedrawEvent::MouseOn,
+            cursor(0),
+            RedrawEvent::Flush,
+        ]));
+        recorder.record(redraw(vec![
+            cursor(8),
+            RedrawEvent::GridLine {
+                grid: 3,
+                row: 1,
+                col_start: 0,
+                wrap: false,
+                cells: vec![GridLineCell {
+                    text: "x".into(),
+                    hl_id: Some(0),
+                    repeat: 72,
+                }],
+            },
+            RedrawEvent::Flush,
+        ]));
+        let glide_tick = recorder.capture().inputs.len();
+        recorder.record(CoreInput::FrameTick { delta_ms: 300 });
+        recorder.record(CoreInput::FrameTick { delta_ms: 300 });
+        recorder.record(CoreInput::WheelOffset {
+            grid: 3,
+            win: 31,
+            rows: 0.5,
+        });
+        let wheel_tick = recorder.capture().inputs.len();
+        recorder.record(CoreInput::FrameTick { delta_ms: 60 });
+        recorder.record(CoreInput::FrameTick { delta_ms: 40 });
+
+        let captured: Capture =
+            serde_json::from_slice(&serde_json::to_vec(&recorder.finish()).unwrap()).unwrap();
+        let run = replay_capture(&captured);
+        let mut default_capture = captured.clone();
+        default_capture.inputs[tuning_step] = CoreInput::Tuning {
+            value: Tuning::default(),
+        };
+        let baseline = replay_capture(&default_capture);
+        assert_eq!(run.published_frames[1].feedback.cells.len(), 72);
+        assert!(baseline.published_frames[1].feedback.cells.is_empty());
+
+        let scene = |run: &ReplayRun, at: usize| {
+            let step = &run.steps[at];
+            PresentationScene::build(
+                step.retained_frame.as_deref().unwrap(),
+                &mut PresentationMemory::new(),
+                step.layout.unwrap().scene_params(None),
+            )
+        };
+        let gliding = scene(&run, glide_tick);
+        let cursor_x = |scene: &PresentationScene| scene.cursor_rect.unwrap().x;
+        assert_eq!(
+            cursor_x(&gliding),
+            gliding.editor_rect.x + 7.0 * gliding.metrics.cell_width
+        );
+        let settled = scene(&run, glide_tick + 1);
+        assert_eq!(
+            cursor_x(&settled),
+            settled.editor_rect.x + 8.0 * settled.metrics.cell_width
+        );
+        assert_eq!(cursor_x(&scene(&baseline, glide_tick)), cursor_x(&settled));
+
+        let wheel = scene(&run, wheel_tick);
+        assert_eq!(
+            wheel.windows[0].scroll_frac_px,
+            wheel.metrics.line_height / 16.0
+        );
+        let held = scene(&baseline, wheel_tick);
+        assert_eq!(
+            held.windows[0].scroll_frac_px,
+            held.metrics.line_height / 2.0
+        );
+        assert_eq!(scene(&run, wheel_tick + 1).windows[0].scroll_frac_px, 0.0);
+        assert_eq!(run.final_frame.tuning, tuned);
+    }
+
     /// The completion menu fades in over the motion duration on the virtual clock. The built-in
     /// duration is zero, so nothing waits for it unless a developer asks for a transition.
     #[test]
