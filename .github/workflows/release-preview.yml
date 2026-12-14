@@ -25,12 +25,12 @@ concurrency:
 
 jobs:
   preview:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: refs/heads/main
           fetch-depth: 0
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
       - name: Fetch merge snapshots if present
@@ -51,5 +51,6 @@ jobs:
           INPUT_VERSION: ${{ inputs.base_version }}
           VAR_BASELINE: ${{ vars.RELEASE_BASELINE_SHA }}
           VAR_VERSION: ${{ vars.RELEASE_BASE_VERSION }}
+          NINA_RELEASE_ENABLED: ${{ vars.NINA_RELEASE_ENABLED }}
           REPOSITORY: ${{ github.repository }}
         run: mise run release:preview --sync
