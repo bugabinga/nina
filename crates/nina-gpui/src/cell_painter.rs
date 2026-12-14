@@ -5,16 +5,17 @@
 //! (CJK wide characters, emoji, Nerd Font icons).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, PathBuilder, Pixels, Point,
-    ShapedLine, SharedString, Size, TextRun, Window, fill, point, px, size,
+    App, Bounds, Font, FontFeatures, FontId, FontStyle, FontWeight, Hsla, PathBuilder, Pixels,
+    Point, ShapedLine, SharedString, Size, TextRun, Window, fill, point, px, size,
 };
 use nina_core::font::{GridFace, GuifontCandidate};
 use nina_core::presentation::scene::{CellMetrics, Rect, TiledWindowSurface};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::protocol::HlAttr;
-use nina_core::state::{Grid, GridCell, PresentedFrame};
+use nina_core::state::{CursorPosition, Grid, GridCell, PresentedFrame};
 use smol_str::SmolStr;
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
@@ -35,11 +36,31 @@ struct CachedGlyph {
     missing: bool,
 }
 
+/// Shaping evidence from the glyphs submitted by the grid painter, not a font request.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) enum FontEvidence {
+    #[default]
+    Unknown,
+    MissingGlyph,
+    Shaped {
+        faces: Vec<(FontId, Option<SharedString>)>,
+        size: Pixels,
+    },
+}
+
+#[derive(Debug)]
+struct RowFontSample {
+    grid: Arc<Grid>,
+    row: u32,
+    evidence: Vec<FontEvidence>,
+}
+
 /// Bounded per-cell shaped-glyph cache eliminating redundant `shape_line` calls on steady frames.
 #[derive(Debug, Default)]
 pub struct GlyphCache {
     entries: HashMap<GlyphKey, CachedGlyph>,
     installed: Option<Vec<String>>,
+    row_sample: Option<RowFontSample>,
 }
 
 impl GlyphCache {
@@ -47,8 +68,27 @@ impl GlyphCache {
     pub fn new() -> Self {
         Self {
             entries: HashMap::with_capacity(512),
-            installed: None,
+            ..Self::default()
         }
+    }
+
+    /// Observes one grid row during the next paint without changing shaping policy.
+    pub(crate) fn sample_row(&mut self, frame: &PresentedFrame, target: CursorPosition) {
+        self.row_sample = frame.grids.get(&target.grid).and_then(|grid| {
+            let row = grid.row_slice(target.row)?;
+            Some(RowFontSample {
+                grid: Arc::clone(grid),
+                row: target.row,
+                evidence: vec![FontEvidence::Unknown; row.len()],
+            })
+        });
+    }
+
+    /// Ends the current observation, leaving skipped cells unknown.
+    pub(crate) fn take_font_sample(&mut self) -> Vec<FontEvidence> {
+        self.row_sample
+            .take()
+            .map_or_else(Vec::new, |sample| sample.evidence)
     }
 
     /// Returns a cached [`ShapedLine`] for plain text, shaping once on miss.
@@ -81,15 +121,7 @@ impl GlyphCache {
         is_wide: bool,
         text: &SmolStr,
     ) -> &CachedGlyph {
-        let wide = grid_font.wide.filter(|_| is_wide);
-        let family = wide.map_or(grid_font.family, |font| font.family.as_str());
-        let size = wide
-            .and_then(|font| font.height_pt)
-            .map_or(grid_font.size_px, |pt| pt * 4.0 / 3.0);
-        let face = wide.map_or(grid_font.face, |font| GridFace {
-            bold: font.bold,
-            italic: font.italic,
-        });
+        let (family, size, face) = grid_font.for_span(is_wide);
         // GPUI falls back to its own default when the requested family cannot load,
         // bypassing that family's custom cascade. Skip uninstalled highlight families.
         let highlight = attr.and_then(|attr| attr.font.as_deref()).and_then(|name| {
@@ -99,7 +131,7 @@ impl GlyphCache {
                 .find(|installed| installed.eq_ignore_ascii_case(name))
                 .map(SmolStr::new)
         });
-        let regular = wide.map(|_| grid_font.family);
+        let regular = grid_font.wide.filter(|_| is_wide).map(|_| grid_font.family);
         let (family, fallbacks) = if let Some(highlight) = highlight.as_deref() {
             (highlight, [Some(family), regular])
         } else {
@@ -252,6 +284,23 @@ pub struct GridFont<'a> {
     /// Installed wide candidate, used only for protocol cells with a continuation.
     /// It affects glyph ink, never the primary cell metrics.
     pub wide: Option<&'a GuifontCandidate>,
+}
+
+impl<'a> GridFont<'a> {
+    /// Base font request for a narrow or wide span, before highlight and fallback.
+    pub(crate) fn for_span(self, is_wide: bool) -> (&'a str, f32, GridFace) {
+        match self.wide.filter(|_| is_wide) {
+            Some(font) => (
+                font.family.as_str(),
+                font.height_pt.map_or(self.size_px, |pt| pt * 4.0 / 3.0),
+                GridFace {
+                    bold: font.bold,
+                    italic: font.italic,
+                },
+            ),
+            None => (self.family, self.size_px, self.face),
+        }
+    }
 }
 
 /// Measures primary monospace [`CellMetrics`] via GPUI's active `WindowTextSystem`.
@@ -419,6 +468,13 @@ pub fn paint_grid_row(
         return;
     };
 
+    // Match the exact grid row, not similar text in another panel or an outgoing scroll row.
+    let mut sample = glyph_cache.row_sample.take_if(|sample| {
+        sample
+            .grid
+            .row_slice(sample.row)
+            .is_some_and(|target| std::ptr::eq(row, target))
+    });
     for (rel_idx, cell) in slice.iter().enumerate() {
         if cell.text.is_empty() {
             continue;
@@ -476,6 +532,9 @@ pub fn paint_grid_row(
         let glyph =
             glyph_cache.shape_cell(window.text_system(), grid_font, attr, is_wide, &cell.text);
         if glyph.missing {
+            if let Some(sample) = &mut sample {
+                sample.record(start_idx + rel_idx, is_wide, FontEvidence::MissingGlyph);
+            }
             // Font-independent marker inside the original one- or two-column span.
             window.paint_quad(gpui::outline(
                 rect_to_bounds(Rect::new(
@@ -498,6 +557,27 @@ pub fn paint_grid_row(
             .min(span_w / advance)
             .min(metrics.line_height / height);
         let glyph_size = shaped.font_size * scale;
+        if let Some(sample) = &mut sample {
+            let mut faces = Vec::new();
+            for run in shaped.runs.iter().filter(|run| !run.glyphs.is_empty()) {
+                let id = run.font_id;
+                if !faces.iter().any(|(face, _)| *face == id) {
+                    let family = window
+                        .text_system()
+                        .get_font_for_id(id)
+                        .map(|font| font.family);
+                    faces.push((id, family));
+                }
+            }
+            sample.record(
+                start_idx + rel_idx,
+                is_wide,
+                FontEvidence::Shaped {
+                    faces,
+                    size: glyph_size,
+                },
+            );
+        }
         let extra_x = if is_wide {
             ((span_w - advance * scale) * 0.5).max(0.0)
         } else {
@@ -555,6 +635,18 @@ pub fn paint_grid_row(
         } else {
             draw(window);
         }
+    }
+    if sample.is_some() {
+        glyph_cache.row_sample = sample;
+    }
+}
+
+impl RowFontSample {
+    fn record(&mut self, col: usize, is_wide: bool, evidence: FontEvidence) {
+        if is_wide {
+            self.evidence[col + 1] = evidence.clone();
+        }
+        self.evidence[col] = evidence;
     }
 }
 

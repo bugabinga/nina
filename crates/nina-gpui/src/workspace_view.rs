@@ -1433,6 +1433,18 @@ impl Render for NinaWorkspaceView {
                         let scene_guard = scene_ref.borrow();
                         if let Some(scene) = scene_guard.as_ref() {
                             let mut cache = glyph_cache.borrow_mut();
+                            let font = GridFont {
+                                family: &font_family,
+                                size_px: font_size_px,
+                                face: scene.grid_face,
+                                wide: wide_font.as_deref(),
+                            };
+                            if inspector.is_some()
+                                && let Some(cell) =
+                                    crate::inspector::sample_cell(&frame, picked_cell)
+                            {
+                                cache.sample_row(&frame, cell);
+                            }
                             paint_scene(
                                 window,
                                 cx,
@@ -1440,23 +1452,19 @@ impl Render for NinaWorkspaceView {
                                 scene,
                                 &frame,
                                 refusal_banner.as_deref(),
-                                GridFont {
-                                    family: &font_family,
-                                    size_px: font_size_px,
-                                    face: scene.grid_face,
-                                    wide: wide_font.as_deref(),
-                                },
+                                font,
                                 overlay,
                             );
                             if let (Some(inspector), Some(baseline)) =
                                 (&inspector, baseline_scene.as_ref())
                             {
+                                let evidence = cache.take_font_sample();
                                 crate::inspector::publish(
                                     inspector,
                                     &frame,
                                     scene,
                                     baseline,
-                                    (&font_family, font_size_px),
+                                    (font, &evidence),
                                     picked_cell,
                                     cx,
                                 );

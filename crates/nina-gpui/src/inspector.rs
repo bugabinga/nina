@@ -13,7 +13,7 @@ use nina_core::presentation::sidebar::Rgb;
 use nina_core::replay::PopupmenuReceipt;
 use nina_core::state::{CursorPosition, HitTarget, PresentedFrame};
 
-use crate::cell_painter::resolve_cell_colors;
+use crate::cell_painter::{FontEvidence, GridFont, resolve_cell_colors};
 use crate::workspace_view::NinaWorkspaceView;
 
 const LIME: u32 = 0x00c8_f487;
@@ -359,7 +359,8 @@ struct Run {
     highlight: u64,
     requested: Option<(Rgb, Rgb)>,
     resolved: (Rgb, Rgb),
-    font: String,
+    font_request: String,
+    font_evidence: FontEvidence,
     styles: String,
 }
 
@@ -384,6 +385,14 @@ impl From<HitTarget> for PickedCell {
     }
 }
 
+/// The row the painter should observe for the current style sample.
+pub(crate) fn sample_cell(
+    frame: &PresentedFrame,
+    picked: Option<PickedCell>,
+) -> Option<CursorPosition> {
+    picked.map(|pick| pick.position).or(frame.cursor)
+}
+
 #[derive(PartialEq)]
 struct Sample {
     flush: usize,
@@ -398,8 +407,8 @@ impl Sample {
     fn painted(
         frame: &PresentedFrame,
         scene: &PresentationScene,
-        family: &str,
-        size: f32,
+        font: GridFont<'_>,
+        evidence: &[FontEvidence],
         picked: Option<PickedCell>,
     ) -> Self {
         let mut sample = Self {
@@ -410,7 +419,7 @@ impl Sample {
             runs: Vec::new(),
             substitutions: scene.sidebar.theme.substitutions.len(),
         };
-        let Some(target) = picked.map(|pick| pick.position).or(frame.cursor) else {
+        let Some(target) = sample_cell(frame, picked) else {
             return sample;
         };
         let Some(grid) = frame.grids.get(&target.grid) else {
@@ -436,9 +445,27 @@ impl Sample {
             return sample;
         }
         sample.target = Some(target);
+        let request_at = |col: usize| {
+            let is_wide = if row[col].text.is_empty() {
+                col > 0 && !row[col - 1].text.is_empty()
+            } else {
+                row.get(col + 1).is_some_and(|next| next.text.is_empty())
+            };
+            font.for_span(is_wide)
+        };
+        let evidence_at = |col| evidence.get(col).unwrap_or(&FontEvidence::Unknown);
         let mut first = 0;
-        for cells in row.chunk_by(|a, b| a.hl_id == b.hl_id) {
-            let highlight = cells[0].hl_id;
+        while first < row.len() {
+            let highlight = row[first].hl_id;
+            let (family, size, base_face) = request_at(first);
+            let seen = evidence_at(first);
+            let end = (first + 1..row.len())
+                .find(|&col| {
+                    row[col].hl_id != highlight
+                        || evidence_at(col) != seen
+                        || request_at(col) != (family, size, base_face)
+                })
+                .unwrap_or(row.len());
             let attr = frame.hl_attrs.get(&highlight);
             let (ink, bg) = resolve_cell_colors(attr, scene.default_fg, canvas);
             let resolved = (ink, bg.unwrap_or(canvas));
@@ -452,7 +479,7 @@ impl Sample {
                 Some(resolved)
             };
             let mut styles = Vec::new();
-            let face = scene.grid_face.highlighted(attr);
+            let face = base_face.highlighted(attr);
             if face.bold {
                 styles.push("Bold");
             }
@@ -476,18 +503,19 @@ impl Sample {
             let font = attr.and_then(|a| a.font.as_deref()).unwrap_or(family);
             sample.runs.push(Run {
                 first,
-                last: first + cells.len() - 1,
+                last: end - 1,
                 highlight,
                 requested,
                 resolved,
-                font: format!("{font} · {size:.1} px"),
+                font_request: format!("{font} · {size:.1} px"),
+                font_evidence: seen.clone(),
                 styles: if styles.is_empty() {
                     "Regular".into()
                 } else {
                     styles.join(" · ")
                 },
             });
-            first += cells.len();
+            first = end;
         }
         sample
     }
@@ -653,12 +681,12 @@ pub(crate) fn publish(
     frame: &PresentedFrame,
     scene: &PresentationScene,
     baseline: &PresentationScene,
-    (family, size): (&str, f32),
+    (font, evidence): (GridFont<'_>, &[FontEvidence]),
     picked: Option<PickedCell>,
     cx: &mut App,
 ) {
     let Some(view) = view.upgrade() else { return };
-    let sample = Sample::painted(frame, scene, family, size, picked);
+    let sample = Sample::painted(frame, scene, font, evidence, picked);
     let objects = Inspection::build(frame, scene);
     let baseline_objects = Inspection::build(frame, baseline);
     cx.defer(move |cx| {
@@ -692,6 +720,174 @@ pub(crate) fn publish(
             cx.notify();
         });
     });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn style_runs_use_painted_faces_even_with_one_highlight() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use crate::cell_painter::{
+        DEFAULT_FONT_FAMILY, GlyphCache, GridPaint, install_fonts, make_font, paint_grid,
+    };
+    use nina_core::config::LaunchMode;
+    use nina_core::presentation::scene::{CellMetrics, PresentationMemory, SceneParams};
+    use nina_core::protocol::{GridLineCell, OptionValue, RedrawEvent};
+    use nina_core::state::{CoreInput, SessionCore};
+
+    const UNAVAILABLE: &str = "Uninstalled Nina Test Family";
+    const ICON: &str = "\u{f09d1}";
+    let mut core = SessionCore::new(
+        LaunchMode::Owned {
+            executable: None,
+            args: vec![],
+        },
+        5,
+        1,
+    );
+    core.step(CoreInput::RedrawBatch {
+        events: vec![
+            RedrawEvent::HlAttrDefine {
+                id: 7,
+                rgb_attr: [("font".into(), OptionValue::String(UNAVAILABLE.into()))].into(),
+            },
+            RedrawEvent::GridResize {
+                grid: 1,
+                width: 5,
+                height: 1,
+            },
+            RedrawEvent::GridLine {
+                grid: 1,
+                row: 0,
+                col_start: 0,
+                wrap: false,
+                cells: ["A", "A", ICON, " ", "\u{10ffff}"]
+                    .map(|text| GridLineCell {
+                        text: text.into(),
+                        hl_id: Some(7),
+                        repeat: 1,
+                    })
+                    .into(),
+            },
+            RedrawEvent::GridCursorGoto {
+                grid: 1,
+                row: 0,
+                col: 2,
+            },
+            RedrawEvent::Flush,
+        ],
+    });
+
+    let backend =
+        gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
+    let mut cx = gpui::TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        Arc::new(backend),
+    );
+    install_fonts(cx.text_system());
+    struct Fixture {
+        frame: Arc<PresentedFrame>,
+        checked: Rc<Cell<bool>>,
+    }
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            let frame = self.frame.clone();
+            let checked = self.checked.clone();
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    let font = GridFont {
+                        family: DEFAULT_FONT_FAMILY,
+                        size_px: 15.0,
+                        face: Default::default(),
+                        wide: None,
+                    };
+                    let metrics = CellMetrics {
+                        cell_width: 20.0,
+                        line_height: 24.0,
+                        ..Default::default()
+                    };
+                    let scene = PresentationScene::build(
+                        &frame,
+                        &mut PresentationMemory::new(),
+                        SceneParams::baseline(1000.0, 400.0, metrics),
+                    );
+                    let mut cache = GlyphCache::new();
+                    cache.sample_row(&frame, frame.cursor.unwrap());
+                    paint_grid(
+                        window,
+                        &mut cache,
+                        &frame.grids[&1],
+                        scene.editor_rect,
+                        (0, 0),
+                        None,
+                        metrics,
+                        font,
+                        scene.default_fg,
+                        scene.default_bg,
+                        GridPaint::Opacity(1.0),
+                        &frame.hl_attrs,
+                    );
+                    let sample =
+                        Sample::painted(&frame, &scene, font, &cache.take_font_sample(), None);
+                    assert_eq!(
+                        sample
+                            .runs
+                            .iter()
+                            .map(|run| (run.first, run.last, run.highlight))
+                            .collect::<Vec<_>>(),
+                        [(0, 1, 7), (2, 2, 7), (3, 3, 7), (4, 4, 7)]
+                    );
+                    assert!(
+                        sample
+                            .runs
+                            .iter()
+                            .all(|run| run.font_request.starts_with(UNAVAILABLE))
+                    );
+
+                    // Independently ask the platform to shape these glyphs with the available cascade.
+                    let text = concat!("A", "\u{f09d1}");
+                    let line = window.text_system().shape_line(
+                        text.into(),
+                        px(15.0),
+                        &[gpui::TextRun {
+                            len: text.len(),
+                            font: make_font(DEFAULT_FONT_FAMILY, false, false),
+                            color: gpui::white(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    );
+                    assert_eq!(line.runs.len(), 2);
+                    for (run, shaped) in sample.runs.iter().zip(&line.runs) {
+                        let FontEvidence::Shaped { faces, .. } = &run.font_evidence else {
+                            panic!("expected a shaped glyph for column {}", run.first);
+                        };
+                        assert_eq!(faces.len(), 1);
+                        assert_eq!(faces[0].0, shaped.font_id);
+                        assert_ne!(faces[0].1.as_deref(), Some(UNAVAILABLE));
+                    }
+                    assert_ne!(line.runs[0].font_id, line.runs[1].font_id);
+                    assert_eq!(sample.runs[2].font_evidence, FontEvidence::Unknown);
+                    assert_eq!(sample.runs[3].font_evidence, FontEvidence::MissingGlyph);
+                    checked.set(true);
+                },
+            )
+            .size_full()
+        }
+    }
+    let checked = Rc::new(Cell::new(false));
+    let (_, cx) = cx.add_window_view(|_, _| Fixture {
+        frame: core.presented_frame_arc(),
+        checked: checked.clone(),
+    });
+    cx.run_until_parked();
+    assert!(checked.get(), "the sampled row must have been painted");
 }
 
 #[cfg(test)]
@@ -869,6 +1065,24 @@ fn label(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
         .role(Role::Label)
         .aria_value(text.clone())
         .child(text)
+}
+
+fn font_evidence_text(evidence: &FontEvidence) -> String {
+    match evidence {
+        FontEvidence::Unknown => "Resolved font · unknown (no shaped glyph observed)".into(),
+        FontEvidence::MissingGlyph => "Resolved font · none (missing-glyph marker)".into(),
+        FontEvidence::Shaped { faces, size } => {
+            let faces = faces
+                .iter()
+                .map(|(id, family)| {
+                    let family = family.as_deref().unwrap_or("unknown family");
+                    format!("{family} (face #{})", id.0)
+                })
+                .collect::<Vec<_>>()
+                .join(" + ");
+            format!("Resolved font · {faces} · {:.1} px", f32::from(*size))
+        }
+    }
 }
 
 fn colors(title: &'static str, pair: Option<(Rgb, Rgb)>) -> impl IntoElement {
@@ -1578,7 +1792,11 @@ impl Inspector {
                     ),
                 ))
                 .child(label("styles", run.styles.clone()))
-                .child(label("font", run.font.clone()))
+                .child(label(
+                    "font-request",
+                    format!("Requested font · {}", run.font_request),
+                ))
+                .child(label("font", font_evidence_text(&run.font_evidence)))
                 .child(
                     div()
                         .text_color(rgb(MUTED))
