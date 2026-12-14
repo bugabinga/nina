@@ -261,3 +261,41 @@ fn invalid_config_exits_nonzero_with_key_source_and_value() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn desktop_files_are_literal_and_never_ignored_by_attach_or_diagnostics() {
+    use nina::cli::{Command as Action, parse_args};
+    let Action::RunSession { files, check, .. } =
+        parse_args(["notes.md", "--", "-draft", "replay", "+quit", "界 = file"]).unwrap()
+    else {
+        panic!("expected desktop session")
+    };
+    assert!(!check);
+    assert_eq!(
+        files,
+        ["notes.md", "-draft", "replay", "+quit", "界 = file"]
+    );
+    assert!(parse_args(["--check", "notes.md"]).is_err());
+    assert!(parse_args(["--print-config", "notes.md"]).is_err());
+    let output = Command::new(nina_bin())
+        .env_clear()
+        .env("NINA_SERVER", "unreachable")
+        .arg("notes.md")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot open files when attaching"));
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_filename_encoding_is_diagnosed_without_starting_an_editor() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let output = Command::new(nina_bin())
+        .env_clear()
+        .arg(std::ffi::OsStr::from_bytes(b"bad-\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
+}

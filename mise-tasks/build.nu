@@ -4,7 +4,7 @@
 use ../scripts/tasks.nu [repo-root]
 
 def main [
-    crate?: string         # Optional workspace crate (e.g. nina-core, nina, nina-gpui)
+    crate?: string         # Build nina (desktop and CLI) or a workspace crate
     --release (-r)         # Build with the release profile
     --profile: string      # Explicit Cargo profile (e.g. dev, release, profiling)
     --features: string     # Optional comma-separated Cargo features (e.g. profiling-tracy)
@@ -14,7 +14,9 @@ def main [
     cd $root
 
     mut args = ['build']
-    if $crate != null {
+    if $crate == 'nina' {
+        $args = ($args | append ['-p' 'nina-gpui'])
+    } else if $crate != null {
         $args = ($args | append ['-p' $crate])
     } else {
         $args = ($args | append '--workspace')

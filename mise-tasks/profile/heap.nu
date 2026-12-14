@@ -5,7 +5,7 @@ use ../../scripts/tasks.nu [repo-root, strip-separator]
 
 def --wrapped main [
     --mode: string = 'dhat' # Heap profiler: `dhat` or `jemalloc`
-    --bin: string = 'nina'  # Binary to profile: `nina` or `nina-gpui`
+    --bin: string = 'nina'  # Binary to profile: `nina`
     --out-dir: path         # Directory for heap profile files (defaults to /tmp/nina-heap)
     ...bin_args: string     # Arguments forwarded to the binary
 ] {
@@ -19,14 +19,14 @@ def --wrapped main [
 
     match $mode {
         'dhat' => {
-            ^cargo build -p $bin --profile profiling --features dhat-heap
+            ^cargo build -p nina-gpui --bin $bin --profile profiling --features dhat-heap
             let args = $bin_args
             cd $dir
             ^$target_bin ...$args
             print $"DHAT heap profile written under ($dir)/dhat-heap.json"
         }
         'jemalloc' => {
-            ^cargo build -p $bin --profile profiling --features jemalloc-prof
+            ^cargo build -p nina-gpui --bin $bin --profile profiling --features jemalloc-prof
             let prefix = ($dir | path join $"jeprof-($bin)")
             let conf = $"prof:true,prof_final:true,lg_prof_sample:19,prof_prefix:($prefix)"
             let args = $bin_args

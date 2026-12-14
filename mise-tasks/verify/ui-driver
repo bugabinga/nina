@@ -154,7 +154,7 @@ def run_scenarios(pid, scenario, high_contrast, inspector):
         timeout=120,
     )
     names = json.loads(listed.stdout)
-    # Lab scenarios need `NINA_DEV`; the replay scenario needs `nina-gpui --inspect`.
+    # Lab scenarios need `NINA_DEV`; the replay scenario needs `nina --inspect`.
     # The external-window scenario starts with another Nvim window, not the shared fixture.
     special = {"nina/frame-lab-replay", "nina/frame-lab", "nina/external-window"}
     live = [n for n in names if n not in special]
@@ -198,7 +198,7 @@ def main():
     scenario = os.environ.get("usage_scenario") or None
     if screenshots and not shutil.which("weston-screenshooter"):
         raise SystemExit("--screenshots requires weston-screenshooter")
-    sp.run(["mise", "run", "build", "nina-gpui"], check=True)
+    sp.run(["mise", "run", "build", "nina"], check=True)
     # Every check has reported by the time cleanup runs; a sandbox that unmounts something
     # under the work directory early must not turn a passing run into a failure.
     with (
@@ -300,7 +300,6 @@ def main():
         init = work / "init.lua"
         init.write_text("""vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
   require('vim._core.ui2').enable({})
-  vim.cmd('edit alpha.txt')
   -- Make inactive rows unreadable if the renderer paints TabLineFill behind TabLine text.
   vim.api.nvim_set_hl(0, 'TabLineFill', {bg='#16181d'})
   vim.api.nvim_set_hl(0, 'TabLine', {fg='#16181d',bg='#bad6d3'})
@@ -326,11 +325,13 @@ end})
         if high_contrast:
             env["NINA_HIGH_CONTRAST"] = "1"
         app = start(
-            ROOT / "target/debug/nina-gpui",
+            ROOT / "target/debug/nina",
             *(["--capture", str(work / "capture.json")] if inspector else []),
             "--nvim-arg=--clean",
             "--nvim-arg=-u",
             f"--nvim-arg={init}",
+            "--nvim-arg=--",
+            "alpha.txt",
         )
         os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
         os.environ["AT_SPI_BUS_ADDRESS"] = env["AT_SPI_BUS_ADDRESS"]
@@ -361,7 +362,7 @@ end})
             else:
                 raise RuntimeError("ending the session wrote no capture")
             replay = start(
-                ROOT / "target/debug/nina-gpui", "--inspect", work / "capture.json"
+                ROOT / "target/debug/nina", "--inspect", work / "capture.json"
             )
             for _ in range(100):
                 if drive_ok(
@@ -387,7 +388,7 @@ end})
             # flush; the data stays Nvim's, only the batching changes, which is the variable.
             split_capture(work / "capture.json", work / "capture-split.json")
             split = start(
-                ROOT / "target/debug/nina-gpui",
+                ROOT / "target/debug/nina",
                 "--inspect",
                 work / "capture-split.json",
             )
@@ -415,7 +416,7 @@ end})
             # changes, the data stays Nvim's.
             retained_capture(work / "capture.json", work / "capture-retained.json")
             retained = start(
-                ROOT / "target/debug/nina-gpui",
+                ROOT / "target/debug/nina",
                 "--inspect",
                 work / "capture-retained.json",
             )

@@ -28,12 +28,12 @@ vim.api.nvim_create_autocmd('UIEnter', {
 [[section]]
 title = "Start a local editor"
 text = [
-  "Run nina-gpui from the directory you want Neovim to start in.",
+  "Run nina from the directory you want Neovim to start in.",
   "If it cannot find nvim, check that Neovim is on your PATH or pass its full executable path with --nvim.",
   "Use :w in Neovim to save your edit.",
 ]
 example = '''
-nina-gpui
+nina notes.md
 '''
 
 [[section]]
@@ -47,7 +47,7 @@ text = [
 ]
 example = '''
 nvim --listen 127.0.0.1:6666
-nina-gpui --server 127.0.0.1:6666
+nina --server 127.0.0.1:6666
 '''
 
 [[section]]

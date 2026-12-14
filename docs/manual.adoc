@@ -1,6 +1,6 @@
 = Previewing the Nina manual
 
-The manual comes from the same checkout as the binaries, with the version read from the workspace `Cargo.toml`.
+The manual comes from the same checkout as the executable, with the version read from the workspace `Cargo.toml`.
 You need mise and Python 3.12 or later on `PATH`, but no Nina build, Neovim, package install or web server.
 
 [source,sh]

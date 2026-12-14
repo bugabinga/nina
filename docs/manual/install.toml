@@ -5,7 +5,7 @@ title = "Get the ZIP"
 text = [
   "When a release is published, download the ZIP for your system from Latest release.",
   "Extract the whole ZIP to a new directory you own, not just the executable.",
-  "Keep bin/ beside share/: the binaries are in bin/ and the browser manual with its assets is in share/nina/help/.",
+  "Keep bin/ beside share/: the executable is in bin/ and the browser manual with its assets is in share/nina/help/.",
   "Linux and macOS also include share/man/man1/nina.1.",
 ]
 link = [
@@ -24,7 +24,7 @@ prefix="$HOME/.local/opt/nina"
 mkdir -p "$prefix"
 unzip nina-linux-x86_64.zip -d "$prefix"
 "$prefix/bin/nina" --version
-"$prefix/bin/nina-gpui" --manual
+"$prefix/bin/nina" --manual
 '''
 
 [[section]]
@@ -39,7 +39,7 @@ prefix="$HOME/Applications/Nina"
 mkdir -p "$prefix"
 unzip nina-macos-aarch64.zip -d "$prefix"
 "$prefix/bin/nina" --version
-"$prefix/bin/nina-gpui" --manual
+"$prefix/bin/nina" --manual
 '''
 
 [[section]]
@@ -53,7 +53,7 @@ example = '''
 $prefix = "$env:LOCALAPPDATA\Nina"
 Expand-Archive .\nina-windows-x86_64.zip -DestinationPath $prefix
 & "$prefix\bin\nina.exe" --version
-& "$prefix\bin\nina-gpui.exe" --manual
+& "$prefix\bin\nina.exe" --manual
 '''
 
 [[section]]
@@ -61,7 +61,7 @@ title = "Start editing"
 text = [
   "For a local editor, install Neovim 0.13 or later separately, check nvim --version, and enable its experimental ui2 in your Neovim configuration.",
   "For an existing server, these requirements apply on the server; the client does not need a local Neovim executable.",
-  "Run the same nina-gpui command as above without --manual to open the editor.",
+  "Run the same nina command as above without --manual to open the editor.",
   "Add the extracted bin directory to your user PATH if you want to use short commands.",
 ]
 link = [{ label = "Set up ui2 or attach to a server", href = "sessions.html" }]
