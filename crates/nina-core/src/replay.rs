@@ -2554,8 +2554,8 @@ mod tests {
             run.steps[4].effects,
             [CoreEffect::SelectPopupmenuItem { item: 0 }]
         );
-        assert!(run.steps[6].effects.is_empty());
-        assert!(run.steps[8].effects.is_empty());
+        assert_eq!(run.steps[6].effects, []);
+        assert_eq!(run.steps[8].effects, []);
     }
 
     #[test]
