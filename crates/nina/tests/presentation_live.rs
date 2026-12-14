@@ -93,6 +93,99 @@ fn clean_spawn_env(root: &Path) -> SpawnEnv {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn owned_disconnect_reports_only_observed_process_status() {
+    use nina_core::state::{DisconnectCause, RetryOffer};
+    use std::os::unix::fs::PermissionsExt;
+
+    let TempDir(ref dir) = fresh_temp_dir("owned-disconnect");
+    let init = dir.join("init.lua");
+    std::fs::write(
+        &init,
+        "vim.api.nvim_create_autocmd('UIEnter', {
+           once = true,
+           callback = function() require('vim._core.ui2').enable({}) end,
+         })\n",
+    )
+    .unwrap();
+    let wrapper = dir.join("nvim-wrapper");
+    let executable = wrapper.display().to_string();
+    let args = vec!["--clean".into(), "-u".into(), init.display().to_string()];
+    let config = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim: Some(executable.clone()),
+            nvim_args: Some(args.clone()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let env = clean_spawn_env(dir);
+
+    for (after_nvim, observed) in [
+        ("exec 0<&- 1>&-\nexec /bin/sleep 30", None),
+        ("exit 42", Some((Some(42), None))),
+        ("kill -TERM $$", Some((None, Some(15)))),
+    ] {
+        std::fs::write(&wrapper, format!("#!/bin/sh\nnvim \"$@\"\n{after_nvim}\n")).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut session = LiveSession::start(config.clone(), env.clone(), None);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(5)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::RequestClose);
+        assert!(
+            session.wait_until(Duration::from_secs(5), |s| {
+                matches!(s.lifecycle(), SessionLifecycle::Disconnected { .. })
+            }),
+            "unexpected lifecycle: {:?}",
+            session.lifecycle()
+        );
+        let SessionLifecycle::Disconnected { info } = session.lifecycle() else {
+            unreachable!()
+        };
+        match (&info.cause, observed) {
+            (
+                DisconnectCause::ChildStatusUnknown {
+                    executable: path,
+                    detail,
+                },
+                None,
+            ) => {
+                assert_eq!(path, &executable);
+                assert_ne!(detail, "");
+            }
+            (
+                DisconnectCause::ChildExited {
+                    executable: path,
+                    exit_code,
+                    signal,
+                },
+                Some(status),
+            ) => {
+                assert_eq!(path, &executable);
+                assert_eq!((*exit_code, *signal), status);
+            }
+            (cause, _) => panic!("{after_nvim}: unexpected disconnect cause {cause:?}"),
+        }
+        assert!(!session.presented_frame().editable);
+        assert_eq!(
+            info.retry,
+            RetryOffer::NewOwnedLaunch {
+                executable: Some(executable.clone()),
+                args: args.clone()
+            }
+        );
+        assert_eq!(
+            session.send_user_action(UserAction::KeyInput { keys: "i".into() }),
+            []
+        );
+    }
+}
+
 fn scene_params() -> SceneParams {
     SceneParams::baseline(1280.0, 720.0, CellMetrics::default())
 }

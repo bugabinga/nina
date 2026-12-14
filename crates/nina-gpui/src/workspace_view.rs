@@ -694,6 +694,9 @@ impl NinaWorkspaceView {
         };
 
         match hit {
+            SceneHit::Completion { item } => {
+                return self.press_completion(event, item, frame.flush_index, None, cx);
+            }
             SceneHit::Sidebar(_) if event.button != MouseButton::Left => return,
             SceneHit::Sidebar(SidebarTarget::Tab(tab)) => {
                 tracing::debug!(tab, "sidebar tab clicked");
@@ -710,6 +713,28 @@ impl NinaWorkspaceView {
         }
         self.session.poll();
         cx.notify();
+    }
+
+    fn press_completion(
+        &mut self,
+        event: &MouseDownEvent,
+        item: Option<usize>,
+        flush_index: usize,
+        external_grid: Option<u64>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(item) = item
+            && event.button == MouseButton::Left
+            && self.pointer_gesture.is_none()
+        {
+            self.session.send_user_action(UserAction::SelectCompletion {
+                item,
+                flush_index,
+                external_grid,
+            });
+            self.session.poll();
+            cx.notify();
+        }
     }
 
     fn press_cell(
@@ -915,7 +940,7 @@ impl NinaWorkspaceView {
                         };
                         edge
                     }
-                    Some(SceneHit::Sidebar(_)) => return,
+                    Some(SceneHit::Sidebar(_) | SceneHit::Completion { .. }) => return,
                 };
                 ScrollOutcome::Editor {
                     target,
@@ -1237,19 +1262,29 @@ impl Render for NinaWorkspaceView {
             });
         }
 
-        let banner = match self.session.lifecycle() {
+        let refusal_banner = match self.session.lifecycle() {
             SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
-            _ => frame
-                .disconnected
-                .as_ref()
-                .map(nina_core::accessibility::disconnect_banner),
+            _ => None,
         };
+        let disconnect = frame
+            .disconnected
+            .as_ref()
+            .map(nina_core::accessibility::disconnect_banner);
+        let visible_disconnect = disconnect.map(|(recovery, detail)| {
+            disconnect_panel(
+                recovery,
+                detail,
+                bounds.height,
+                self.font_family.clone(),
+                px(self.font_size_px),
+            )
+        });
         let tree = self
             .scene
             .borrow()
             .as_ref()
             .filter(|_| window.is_a11y_active())
-            .map(|scene| nina_core::accessibility::tree(&frame, scene, banner.as_deref()));
+            .map(|scene| nina_core::accessibility::tree(&frame, scene, refusal_banner.as_deref()));
         let font_family = self.font_family.clone();
         let wide_font = self.wide_font.clone();
         let font_size_px = self.font_size_px;
@@ -1416,7 +1451,7 @@ impl Render for NinaWorkspaceView {
                                 &mut cache,
                                 scene,
                                 &frame,
-                                banner.as_deref(),
+                                refusal_banner.as_deref(),
                                 GridFont {
                                     family: &font_family,
                                     size_px: font_size_px,
@@ -1444,6 +1479,7 @@ impl Render for NinaWorkspaceView {
                 .size_full(),
             )
             .children(focused_name)
+            .children(visible_disconnect)
     }
 }
 
@@ -1785,7 +1821,7 @@ fn paint_scene(
         );
     }
 
-    // 9. Visibly disconnected or refused read-only banner.
+    // 9. Refusal banner. Disconnect recovery uses a responsive overlay above the canvas.
     if let Some(msg) = refusal_banner {
         let s = font_size_px / DEFAULT_FONT_SIZE_PX;
         let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
@@ -1822,6 +1858,46 @@ fn paint_scene(
 
     #[cfg(feature = "profiling-tracy")]
     profiling::finish_frame!();
+}
+
+fn disconnect_panel(
+    recovery: &'static str,
+    detail: String,
+    height: Pixels,
+    font_family: SharedString,
+    font_size: Pixels,
+) -> gpui::Div {
+    div()
+        .occlude()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .px_3()
+        .py_1()
+        .bg(rgb_to_hsla(Rgb(0x008b_2635), 1.0))
+        .text_color(gpui::white())
+        .font_family(font_family)
+        .text_size(font_size)
+        .whitespace_normal()
+        .child(
+            div()
+                .debug_selector(|| "disconnect-recovery".to_string())
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(recovery),
+        )
+        .child(
+            div()
+                .id("disconnect-details")
+                .debug_selector(|| "disconnect-details".to_string())
+                .max_h(height * 0.5)
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .debug_selector(|| "disconnect-reason".to_string())
+                        .child(detail),
+                ),
+        )
 }
 
 fn paint_shadow(window: &mut Window, rect: Rect, opacity: f32) {
@@ -1950,6 +2026,33 @@ fn paint_completion(
     });
 }
 
+/// Budget shaped advances in priority order, positioning metadata from the right.
+fn completion_field_rects(row: Rect, gap: f32, [word, kind, menu]: [f32; 3]) -> [Rect; 3] {
+    let mut remaining = row.width - word.min(row.width);
+    let mut fit = |width: f32| {
+        if width > 0.0 && width + gap <= remaining {
+            remaining -= width + gap;
+            width
+        } else {
+            0.0
+        }
+    };
+    let kind_width = fit(kind);
+    let menu_width = if kind == 0.0 || kind_width > 0.0 {
+        fit(menu)
+    } else {
+        0.0
+    };
+    let menu_x = row.x + row.width - menu_width;
+    let kind_x = menu_x - kind_width - if menu_width > 0.0 { gap } else { 0.0 };
+    let word_end = if kind_width > 0.0 { kind_x } else { menu_x };
+    [
+        Rect::new(row.x, row.y, (word_end - row.x).max(0.0), row.height),
+        Rect::new(kind_x, row.y, kind_width, row.height),
+        Rect::new(menu_x, row.y, menu_width, row.height),
+    ]
+}
+
 fn paint_completion_rows(
     window: &mut Window,
     cx: &mut App,
@@ -1972,7 +2075,7 @@ fn paint_completion_rows(
             fade(rgb_to_hsla(pum_surf.background, 1.0)),
         ));
         let item_font = make_font(font_family, false, false);
-        let padding = (pum_surf.rect.height - pum_surf.row_height_px).min(8.0) * 0.5;
+        let start = pum_surf.first_row_y();
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -1983,7 +2086,7 @@ fn paint_completion_rows(
                 clippy::cast_precision_loss,
                 reason = "popupmenu row count <= 10 fits cleanly in f32"
             )]
-            let row_y = pum_surf.rect.y + padding + (row_idx as f32) * pum_surf.row_height_px;
+            let row_y = start + (row_idx as f32) * pum_surf.row_height_px;
             if is_selected {
                 window.paint_quad(fill(
                     Bounds {
@@ -2001,60 +2104,39 @@ fn paint_completion_rows(
             } else {
                 pum_surf.foreground
             };
-            // The word on the left; `kind` right-aligned before `menu`, dimmed, so entries that
-            // share a word stay distinguishable. All three clip to the row.
-            let row_bounds = Bounds {
-                origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
-                size: size(
-                    px((pum_surf.rect.width - 8.0).max(0.0)),
-                    px(pum_surf.row_height_px),
-                ),
-            };
-            window.with_content_mask(Some(gpui::ContentMask { bounds: row_bounds }), |window| {
-                let _ = paint_text_line(
-                    window,
-                    cx,
-                    &item.word,
-                    pum_surf.rect.x + 12.0,
-                    row_y,
-                    pum_surf.row_height_px,
-                    item_font.clone(),
-                    pum_text_px,
-                    fade(rgb_to_hsla(fg, 1.0)),
-                );
-                let metadata = fade(rgb_to_hsla(fg, 0.65));
-                let right = pum_surf.rect.x + pum_surf.rect.width - 12.0;
-                let menu_w =
-                    measure_text_width(window, glyph_cache, font_family, pum_text_px, &item.menu);
-                let kind_w =
-                    measure_text_width(window, glyph_cache, font_family, pum_text_px, &item.kind);
-                if !item.kind.is_empty() {
-                    let _ = paint_text_line(
-                        window,
-                        cx,
-                        &item.kind,
-                        right - menu_w - kind_w - pum_surf.cell_width_px,
-                        row_y,
-                        pum_surf.row_height_px,
-                        item_font.clone(),
-                        pum_text_px,
-                        metadata,
-                    );
-                }
-                if !item.menu.is_empty() {
-                    let _ = paint_text_line(
-                        window,
-                        cx,
-                        &item.menu,
-                        right - menu_w,
-                        row_y,
-                        pum_surf.row_height_px,
-                        item_font.clone(),
-                        pum_text_px,
-                        metadata,
-                    );
-                }
+            let fields = [item.word.as_str(), item.kind.as_str(), item.menu.as_str()];
+            let widths = fields.map(|text| {
+                measure_text_width(window, glyph_cache, font_family, pum_text_px, text)
             });
+            let inset = 12.0_f32.min(pum_surf.rect.width * 0.25);
+            let row = Rect::new(
+                pum_surf.rect.x + inset,
+                row_y,
+                pum_surf.rect.width - 2.0 * inset,
+                pum_surf.row_height_px,
+            );
+            let rects = completion_field_rects(row, pum_surf.cell_width_px, widths);
+            for ((text, rect), opacity) in fields.into_iter().zip(rects).zip([1.0, 0.65, 0.65]) {
+                if rect.width <= 0.0 || text.is_empty() {
+                    continue;
+                }
+                let mask = gpui::ContentMask {
+                    bounds: rect_to_bounds(rect),
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        text,
+                        rect.x,
+                        rect.y,
+                        rect.height,
+                        item_font.clone(),
+                        pum_text_px,
+                        fade(rgb_to_hsla(fg, opacity)),
+                    );
+                });
+            }
         }
         // Scrollbar once entries overflow the visible rows.
         if pum_surf.has_scrollbar
@@ -2760,6 +2842,76 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
 
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn disconnect_recovery_stays_in_view_while_long_reason_scrolls() {
+        struct Banner;
+        impl Render for Banner {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                _: &mut Context<'_, Self>,
+            ) -> impl IntoElement {
+                div().size_full().child(disconnect_panel(
+                    "DISCONNECTED (read-only) · Ctrl+Shift+R: reconnect",
+                    format!("{}: server state unknown: EOF", "x".repeat(4096)),
+                    window.viewport_size().height,
+                    DEFAULT_FONT_FAMILY.into(),
+                    px(DEFAULT_FONT_SIZE_PX),
+                ))
+            }
+        }
+
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(
+                gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+            ),
+        );
+        cx.update(|app| crate::cell_painter::install_fonts(app.text_system()));
+        let (_, cx) = cx.add_window_view(|_, _| Banner);
+        for width in [960.0, 360.0] {
+            cx.simulate_resize(size(px(width), px(600.0)));
+            cx.run_until_parked();
+            let recovery = cx.debug_bounds("disconnect-recovery").unwrap();
+            let details = cx.debug_bounds("disconnect-details").unwrap();
+            let reason = cx.debug_bounds("disconnect-reason").unwrap();
+            assert!(recovery.origin.y >= px(0.0) && recovery.bottom() <= details.top());
+            assert!(reason.right() <= px(width));
+            assert!(
+                reason.size.height > details.size.height,
+                "detail must wrap before scrolling"
+            );
+            cx.simulate_event(ScrollEvent {
+                position: details.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-180.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("disconnect-reason").unwrap().top() < reason.top());
+            assert_eq!(cx.debug_bounds("disconnect-recovery"), Some(recovery));
+        }
+    }
+
+    #[test]
+    fn completion_fields_keep_word_space_before_budgeting_metadata() {
+        let row = Rect::new(12.0, 0.0, 100.0, 20.0);
+        let [word, kind, menu] = completion_field_rects(row, 10.0, [40.0, 20.0, 20.0]);
+        assert_eq!(word, Rect::new(12.0, 0.0, 50.0, 20.0));
+        assert_eq!(kind, Rect::new(62.0, 0.0, 20.0, 20.0));
+        assert_eq!(menu, Rect::new(92.0, 0.0, 20.0, 20.0));
+
+        let [word, kind, menu] = completion_field_rects(row, 10.0, [65.0, 20.0, 20.0]);
+        assert_eq!(word, Rect::new(12.0, 0.0, 80.0, 20.0));
+        assert_eq!(kind, Rect::new(92.0, 0.0, 20.0, 20.0));
+        assert!(menu.width <= 0.0);
+
+        let [word, kind, menu] = completion_field_rects(row, 10.0, [120.0, 20.0, 20.0]);
+        assert_eq!(word, row);
+        assert!(kind.width <= 0.0 && menu.width <= 0.0);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn reported_wide_font_selects_the_first_available_candidate_and_clears_without_resize() {
@@ -3019,6 +3171,13 @@ mod tests {
 
     /// Starts a clean Nvim with the ui2 protocol enabled in an isolated HOME.
     fn ui2_session(dir: &std::path::Path) -> LiveSession {
+        ui2_session_with_recorder(dir, None)
+    }
+
+    fn ui2_session_with_recorder(
+        dir: &std::path::Path,
+        recorder: Option<nina_core::replay::Recorder>,
+    ) -> LiveSession {
         use nina::session::SpawnEnv;
         use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
         use std::collections::BTreeMap;
@@ -3057,7 +3216,7 @@ mod tests {
                 "EXINIT".into(),
             ],
         };
-        LiveSession::start(config, spawn_env, None)
+        LiveSession::start(config, spawn_env, recorder)
     }
 
     /// Pumps until the painted scene matches the flushed frame; returns the first window rect.
@@ -3304,6 +3463,151 @@ mod tests {
                     .is_none()
             );
             assert!(view.pointer_gesture.is_none());
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn completion_click_uses_the_main_surfaces_painted_rows(cx: &mut TestAppContext) {
+        click_painted_completion(cx, false);
+    }
+
+    #[gpui::test]
+    fn completion_click_uses_the_external_surfaces_painted_rows(cx: &mut TestAppContext) {
+        click_painted_completion(cx, true);
+    }
+
+    fn click_painted_completion(cx: &mut TestAppContext, external: bool) {
+        use nina_core::{
+            config::LaunchMode, presentation::scene::MotionMode, replay, state::CoreEffect,
+        };
+        use std::time::Duration;
+
+        let dir =
+            std::env::temp_dir().join(format!("nina-completion-{external}-{}", std::process::id()));
+        let recorder = replay::Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean+ui2",
+            "completion pointer routing",
+        );
+        let mut session = ui2_session_with_recorder(&dir, Some(recorder));
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        if external {
+            session.send_user_action(UserAction::KeyInput {
+                keys: concat!(
+                    ":lua vim.api.nvim_open_win(vim.api.nvim_create_buf(false,true),",
+                    "true,{external=true,width=42,height=16})<CR>"
+                )
+                .into(),
+            });
+            assert!(session.wait_until(timeout, |s| {
+                s.presented_frame().active_external_window().is_some()
+            }));
+        }
+        session.set_tuning(Tuning {
+            motion_mode: MotionMode::None,
+            ..Tuning::default()
+        });
+        session.send_user_action(UserAction::KeyInput {
+            keys: format!(
+                concat!(
+                    ":set mouse=a completeopt=menuone,noselect,noinsert<CR>",
+                    ":lua vim.keymap.set('i','<F5>',function() ",
+                    "vim.fn.complete(1,vim.tbl_map(tostring,vim.fn.range(1,16))) end)<CR>",
+                    "i<F5>{}"
+                ),
+                "<Down>".repeat(14)
+            ),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            s.presented_frame()
+                .popupmenu
+                .as_ref()
+                .is_some_and(|menu| menu.selected == 13)
+        }));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        let mut target = if external {
+            cx.windows()
+                .into_iter()
+                .map(|w| gpui::VisualTestContext::from_window(w, cx))
+                .find_map(|mut c| {
+                    (c.window_title().as_deref() == Some("Nina · External window")).then_some(c)
+                })
+                .unwrap()
+        } else {
+            cx.clone()
+        };
+        let (pos, grid) = cx.update(|_, cx| {
+            let guard = view.read(cx).scene.borrow();
+            let scene = guard.as_ref().unwrap();
+            let (menu, grid, header) = if external {
+                let (grid, menu) = scene.external_popupmenu.as_ref().unwrap();
+                (menu, Some(*grid), 30.0)
+            } else {
+                (scene.popupmenu.as_ref().unwrap(), None, 0.0)
+            };
+            assert_eq!(menu.visible_rows, 10);
+            assert_eq!(menu.scroll_top, 4);
+            // Third visible row: index 6 with painted scroll_top=4, index 2 after scrolling.
+            (
+                point(
+                    px(menu.rect.x + 6.0),
+                    px(header + menu.rect.y + 4.0 + 2.5 * menu.row_height_px),
+                ),
+                grid,
+            )
+        });
+        view.update(cx, |view, _| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: "<Up>".repeat(4),
+            });
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .popupmenu
+                    .as_ref()
+                    .is_some_and(|menu| menu.selected == 9)
+            }));
+            let core = view.session.core();
+            let painted = grid.map_or_else(|| core.painted_frame(), |grid| core.grid_paint(grid));
+            assert_eq!(painted.unwrap().popupmenu.as_ref().unwrap().selected, 13);
+        });
+        let mods = gpui::Modifiers::default();
+        target.simulate_mouse_down(pos, MouseButton::Left, mods);
+        target.simulate_mouse_up(pos, MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            assert!(view.pointer_gesture.is_none());
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .popupmenu
+                    .as_ref()
+                    .is_some_and(|menu| menu.selected == 6)
+            }));
+            let capture = view.session.snapshot_capture().unwrap();
+            let run = replay::verify_determinism_and_rebatch_invariance(&capture).unwrap();
+            let pointer_effects: Vec<_> = run
+                .all_effects
+                .into_iter()
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        CoreEffect::SelectPopupmenuItem { .. } | CoreEffect::SendMouse { .. }
+                    )
+                })
+                .collect();
+            assert_eq!(
+                pointer_effects,
+                [CoreEffect::SelectPopupmenuItem { item: 6 }]
+            );
         });
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -3,7 +3,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use nina_core::presentation::scene::TiledWindowSurface;
+use nina_core::presentation::scene::{PopupmenuSurface, SceneHit, TiledWindowSurface};
 
 use super::{HitTarget, WheelAccumulator};
 use gpui::{
@@ -25,8 +25,14 @@ struct External {
     grid: u64,
     win: i64,
     focus: FocusHandle,
-    painted: Rc<RefCell<Option<(TiledWindowSurface, CellMetrics)>>>,
+    painted: Rc<RefCell<Option<Painted>>>,
     requested: Size<Pixels>,
+}
+
+struct Painted {
+    surface: TiledWindowSurface,
+    metrics: CellMetrics,
+    menu: Option<PopupmenuSurface>,
 }
 
 fn extent(cells: u32, length: f32) -> f32 {
@@ -137,16 +143,12 @@ impl NinaWorkspaceView {
 }
 
 impl External {
-    fn hit(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<HitTarget> {
-        self.target(view, pos, false)
-    }
-
     fn target(
         &self,
         view: &NinaWorkspaceView,
         pos: Point<Pixels>,
         wheel: bool,
-    ) -> Option<HitTarget> {
+    ) -> Option<(SceneHit, usize)> {
         let frame = view.session.core().grid_paint(self.grid)?;
         if frame.external_windows.get(&self.grid) != Some(&self.win)
             || view
@@ -159,34 +161,59 @@ impl External {
             return None;
         }
         let painted = self.painted.borrow();
-        let (surface, metrics) = painted.as_ref()?;
+        let painted = painted.as_ref()?;
         let (x, y) = (pos.x.into(), pos.y.into());
-        let hit = surface.hit_test_px(frame, *metrics, x, y);
-        if wheel {
-            hit.or_else(|| surface.wheel_edge_target(frame, *metrics, x, y))
-        } else {
-            hit
+        let hit = painted
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.hit_test_px(frame, x, y))
+            .or_else(|| {
+                painted
+                    .surface
+                    .hit_test_px(frame, painted.metrics, x, y)
+                    .or_else(|| {
+                        if wheel {
+                            painted
+                                .surface
+                                .wheel_edge_target(frame, painted.metrics, x, y)
+                        } else {
+                            None
+                        }
+                    })
+                    .map(SceneHit::EditorCell)
+            })?;
+        Some((hit, frame.flush_index))
+    }
+
+    fn cell_at(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<HitTarget> {
+        match self.target(view, pos, false)? {
+            (SceneHit::EditorCell(cell), _) => Some(cell),
+            _ => None,
         }
     }
 
     fn down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
-        let _ = self.owner.update(cx, |view, cx| {
-            if let Some(hit) = self.hit(view, e.position) {
-                view.press_cell(e, hit, cx);
-            }
-        });
+        let _ = self
+            .owner
+            .update(cx, |view, cx| match self.target(view, e.position, false) {
+                Some((SceneHit::Completion { item }, flush)) => {
+                    view.press_completion(e, item, flush, Some(self.grid), cx);
+                }
+                Some((SceneHit::EditorCell(hit), _)) => view.press_cell(e, hit, cx),
+                _ => {}
+            });
     }
 
     fn up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
-            view.release_cell(e, self.hit(view, e.position), cx);
+            view.release_cell(e, self.cell_at(view, e.position), cx);
         });
     }
 
     fn drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         if e.pressed_button.is_some() {
             let _ = self.owner.update(cx, |view, cx| {
-                view.drag_cell(e, self.hit(view, e.position), cx);
+                view.drag_cell(e, self.cell_at(view, e.position), cx);
             });
         }
     }
@@ -194,10 +221,10 @@ impl External {
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
             if view.begin_scroll_event(e.touch_phase, cx)
-                && let Some(hit) = self.target(view, e.position, true)
-                && let Some((_, metrics)) = self.painted.borrow().as_ref()
+                && let Some((SceneHit::EditorCell(hit), _)) = self.target(view, e.position, true)
+                && let Some(painted) = self.painted.borrow().as_ref()
             {
-                view.scroll_cell(e, &hit, *metrics, cx);
+                view.scroll_cell(e, &hit, painted.metrics, cx);
             }
         });
     }
@@ -414,7 +441,11 @@ impl Render for External {
                                 true
                             })
                             .unwrap_or(false);
-                        painted.replace(pinned.then(|| (surface.clone(), metrics)));
+                        painted.replace(pinned.then(|| Painted {
+                            surface: surface.clone(),
+                            metrics,
+                            menu: menu.clone(),
+                        }));
                         paint_scrolling_grid(
                             window,
                             &mut cache.borrow_mut(),

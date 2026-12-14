@@ -17,9 +17,11 @@ serde_json.workspace = true
 smol_str.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+unicode-width = "0.2.3"
 
 [dev-dependencies]
 divan.workspace = true
+tracing-subscriber.workspace = true
 
 [[bench]]
 name = "presentation"
