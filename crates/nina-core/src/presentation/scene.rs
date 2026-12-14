@@ -1065,6 +1065,7 @@ impl PresentationScene {
         let mut active_cmd_rect: Option<Rect> = None;
         let mut active_cmd_grid: Option<u64> = None;
         let mut wrapped_prompt_rect: Option<Rect> = None;
+        let has_dialog;
 
         // Resolve panel colors from Neovim highlight groups.
         let panel_bg =
@@ -1138,7 +1139,7 @@ impl PresentationScene {
                 classified.push((p, role));
             }
 
-            let has_dialog = classified
+            has_dialog = classified
                 .iter()
                 .any(|&(_, role)| role == FloatRole::Dialog);
             for &(p, role) in &classified {
@@ -1400,13 +1401,30 @@ impl PresentationScene {
                             );
                             if editor_rect.contains(cell.x, cell.y) {
                                 let t = surface.entrance;
-                                r.x +=
-                                    (cell.x.min(params.viewport_width_px - r.width).max(editor_x)
-                                        - r.x)
-                                        * t;
-                                r.y += (cell.y.min(params.viewport_height_px - r.height).max(0.0)
-                                    - r.y)
-                                    * t;
+                                let (start_x, start_y, start_width) =
+                                    if frame.mode.starts_with("cmdline") && !has_dialog {
+                                        // Begin with room for the prompt and caret. Anchor the
+                                        // text, not the padded panel, to the painted editor cell.
+                                        let width = r.width.min(
+                                            2.0 * (params.metrics.cell_width
+                                                + FLOAT_CONTENT_INSET_X_PX),
+                                        );
+                                        (
+                                            cell.x - FLOAT_CONTENT_INSET_X_PX,
+                                            cell.y - COMMAND_CONTENT_INSET_Y_PX,
+                                            width,
+                                        )
+                                    } else {
+                                        (cell.x, cell.y, r.width)
+                                    };
+                                let start_x = start_x
+                                    .min(params.viewport_width_px - start_width)
+                                    .max(editor_x);
+                                let start_y =
+                                    start_y.min(params.viewport_height_px - r.height).max(0.0);
+                                r.x += (start_x - r.x) * t;
+                                r.y += (start_y - r.y) * t;
+                                r.width += (start_width - r.width) * t;
                                 active_cmd_rect = Some(*r);
                             }
                         }
@@ -2483,6 +2501,106 @@ mod tests {
         assert_eq!(muted.update(&frame, &root, true), Vec::<String>::new());
         frame.busy = false;
         assert_eq!(muted.update(&frame, &root, true), ["Ready"]);
+    }
+
+    #[test]
+    fn floating_command_grows_from_the_editor_cursor_without_shifting_its_baseline() {
+        let entry = |col| {
+            let mut core = active_core();
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::OptionSet {
+                        name: "ext_messages".into(),
+                        value: OptionValue::Bool(true),
+                    },
+                    RedrawEvent::OptionSet {
+                        name: "cmdheight".into(),
+                        value: OptionValue::Int(0),
+                    },
+                    RedrawEvent::GridResize {
+                        grid: 3,
+                        width: 90,
+                        height: 20,
+                    },
+                    RedrawEvent::WinPos {
+                        grid: 3,
+                        win: 1001,
+                        start_row: 6,
+                        start_col: 3,
+                        width: 90,
+                        height: 20,
+                    },
+                    RedrawEvent::GridCursorGoto {
+                        grid: 3,
+                        row: 5,
+                        col,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            core.step(CoreInput::FramePainted);
+            let build = |core: &SessionCore| {
+                PresentationScene::build(
+                    core.presented_frame(),
+                    &mut PresentationMemory::new(),
+                    default_params(),
+                )
+            };
+            let before = build(&core).cursor_rect.unwrap();
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 20,
+                        width: 95,
+                        height: 1,
+                    },
+                    RedrawEvent::WinFloatPos {
+                        grid: 20,
+                        win: 2000,
+                        anchor: "NW".into(),
+                        anchor_grid: 1,
+                        anchor_row: 29.0,
+                        anchor_col: 0.0,
+                        focusable: false,
+                        zindex: 200,
+                        compindex: Some(1),
+                        screen_row: Some(29),
+                        screen_col: Some(0),
+                    },
+                    RedrawEvent::ModeChange {
+                        mode: "cmdline_normal".into(),
+                        mode_idx: 1,
+                    },
+                    RedrawEvent::GridCursorGoto {
+                        grid: 20,
+                        row: 0,
+                        col: 1,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            let first = build(&core);
+            let surface = &first.floats[0];
+            let start = surface.content_rect(0, first.metrics);
+            assert_eq!((start.x, start.y), (before.x, before.y));
+            assert_eq!(first.cursor_rect.unwrap().y, before.y);
+            assert!(start.width >= 2.0 * first.metrics.cell_width);
+            core.step(CoreInput::FrameTick { delta_ms: 60 });
+            let middle = build(&core);
+            assert_eq!(middle.cursor_rect.unwrap().y, before.y);
+            core.step(CoreInput::FrameTick { delta_ms: 200 });
+            let last = build(&core);
+            let settled = last.command_area.active_rect.unwrap();
+            assert_eq!(last.cursor_rect.unwrap().y, before.y);
+            assert!(surface.rect.width < middle.floats[0].rect.width);
+            assert!(middle.floats[0].rect.width < settled.width);
+            assert_eq!(
+                settled.x + settled.width / 2.0,
+                last.editor_rect.x + last.editor_rect.width / 2.0
+            );
+            settled
+        };
+        assert_eq!(entry(6), entry(72));
     }
 
     #[test]
