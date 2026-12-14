@@ -626,6 +626,9 @@ pub struct PresentedFrame {
     pub menu_alpha: f32,
     /// Observed UI options from `option_set`.
     pub options: Arc<BTreeMap<String, OptionValue>>,
+    /// The initial Nvim `guifont` is inherited, not an explicit request to override Nina's default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited_guifont: bool,
     /// Default RGB colors `(fg, bg, sp)` if received.
     pub default_colors: Option<(u32, u32, u32)>,
     /// Defined highlight attributes keyed by highlight ID.
@@ -985,6 +988,11 @@ pub enum AsyncCompletion {
         /// Observed `(window, buffer)` pairs, or `None` if the optional query failed.
         result: Option<Vec<(i64, SplitBuffer)>>,
     },
+    /// Initial `guifont` default observed via `nvim_get_option_info2` with `was_set = false`.
+    InheritedGuifont {
+        /// The unchanged Nvim default value, to match against the reported option.
+        value: String,
+    },
     /// Non-blocking public API option read (`nvim_get_option_value`) completed.
     OptionValue {
         /// Option name (e.g., `"cmdheight"`).
@@ -1247,6 +1255,7 @@ struct PendingWorkspace {
     snapshot_dirty: bool,
     popupmenu: Option<Arc<PopupmenuState>>,
     options: Arc<BTreeMap<String, OptionValue>>,
+    inherited_guifont: bool,
     default_colors: Option<(u32, u32, u32)>,
     hl_attrs: Arc<BTreeMap<u64, HlAttr>>,
     sign_column_ids: BTreeSet<u64>,
@@ -1282,6 +1291,7 @@ impl PendingWorkspace {
             snapshot_dirty: false,
             popupmenu: None,
             options: Arc::new(BTreeMap::new()),
+            inherited_guifont: false,
             default_colors: None,
             hl_attrs: Arc::new(BTreeMap::new()),
             sign_column_ids: BTreeSet::new(),
@@ -1494,6 +1504,7 @@ impl SessionCore {
             tab_snapshots: Arc::clone(&pending.tab_snapshots),
             popupmenu: None,
             options: Arc::clone(&pending.options),
+            inherited_guifont: false,
             default_colors: None,
             hl_attrs: Arc::clone(&pending.hl_attrs),
             hl_groups: Arc::clone(&pending.hl_groups),
@@ -2234,6 +2245,9 @@ impl SessionCore {
                 ) {
                     tracing::debug!(option = %name, "Neovim UI option updated");
                 }
+                if name == "guifont" {
+                    self.pending.inherited_guifont = false;
+                }
                 Arc::make_mut(&mut self.pending.options).insert(name, value);
             }
             RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
@@ -2459,6 +2473,7 @@ impl SessionCore {
                     tab_snapshots: Arc::clone(&self.pending.tab_snapshots),
                     popupmenu: self.pending.popupmenu.clone(),
                     options: Arc::clone(&self.pending.options),
+                    inherited_guifont: self.pending.inherited_guifont,
                     default_colors,
                     hl_attrs,
                     hl_groups: Arc::clone(&self.pending.hl_groups),
@@ -3152,6 +3167,14 @@ impl SessionCore {
                     Arc::make_mut(&mut self.presented).split_buffers =
                         Arc::new(buffers.into_iter().collect());
                 }
+            }
+            AsyncCompletion::InheritedGuifont { value } => {
+                let unchanged = |options: &BTreeMap<String, OptionValue>| {
+                    options.get("guifont").and_then(OptionValue::as_str) == Some(value.as_str())
+                };
+                self.pending.inherited_guifont = unchanged(&self.pending.options);
+                Arc::make_mut(&mut self.presented).inherited_guifont =
+                    self.pending.inherited_guifont && unchanged(&self.presented.options);
             }
             AsyncCompletion::OptionValue { name, value } => {
                 tracing::debug!(option = %name, "applied public API option value");

@@ -1,0 +1,7 @@
+= Nugu Code 0.2.0
+
+The four static TTFs are unmodified files from the link:https://pkg.bugabinga.net/releases/nugu-font/eb0c9b067bb78eda4f0dfd1a1102d0146c1f6db7/nugu-font-0.2.0.zip[published archive] for the signed `v0.2.0` tag.
+The three notices come from the same archive, with whitespace normalized in the IBM notice.
+Archive SHA-256: `e08290b3f7b6dbe430834ab092be6bb319a947574d7cf61adca85b6231478370`.
+The static faces provide regular, bold, italic and bold italic without relying on variable-font axes in the rasterizer.
+Symbols Nerd Font Mono remains a separate fallback for icons outside Nugu Code's small built-in set.

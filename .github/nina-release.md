@@ -1,12 +1,12 @@
-<!-- nina-release-candidate:v1 0.1.1 -->
-# Release v0.1.1
+<!-- nina-release-candidate:v1 0.2.0 -->
+# Release v0.2.0
 
 **Merge only after the current candidate checks pass.**
 
-Proposed version: **0.1.1**
+Proposed version: **0.2.0**
 Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
 History through the baseline is excluded prehistory.
-Main: `feb90df8e6c7ce83424ad61e055ee251c1f01a16`
+Main: `d89ed0dea2e2569b4e2b262c32964ce03dd293fe`
 
 ## Breaking
 
@@ -14,7 +14,7 @@ None.
 
 ## Feature
 
-None.
+- Bundle Nugu Code and fit icons to their Neovim cells ([#88](https://github.com/bugabinga/nina/pull/88))
 
 ## Fix
 

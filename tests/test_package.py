@@ -49,7 +49,9 @@ class BundleTest(unittest.TestCase):
                         *expected,
                         "bin/nina.exe" if windows else "bin/nina",
                         "licenses/LICENSE",
-                        "licenses/JetBrainsMono-LICENSE",
+                        "licenses/IBM-Plex.txt",
+                        "licenses/OFL-1.1.txt",
+                        "licenses/Code-icons.txt",
                         "licenses/SymbolsNerdFontMono-LICENSE",
                     ])
                     for entry, content in expected.items():

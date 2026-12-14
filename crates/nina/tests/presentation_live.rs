@@ -271,7 +271,8 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
     let mut session = start_presentation_session(&dir.0, &init);
     assert!(session.wait_until(Duration::from_secs(5), |s| {
         let f = s.presented_frame();
-        f.tabline.tabs.len() >= 14
+        f.inherited_guifont
+            && f.tabline.tabs.len() >= 14
             && f.tabline.buffers.len() >= 60
             && matches!(f.options.get("cmdheight"), Some(OptionValue::Int(0)))
     }));
@@ -332,6 +333,17 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
         (scene2.command_area.reserved_bottom_px - 2.0 * scene_params().metrics.line_height).abs()
             < f32::EPSILON
     );
+
+    // Explicitly choosing the stock list is different from inheriting it.
+    let stock = session.presented_frame().options["guifont"].clone();
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":lua vim.o.guifont = vim.api.nvim_get_option_info2('guifont', {}).default<CR>"
+            .into(),
+    });
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        let f = s.presented_frame();
+        !f.inherited_guifont && f.options.get("guifont") == Some(&stock)
+    }));
 
     // Neovim reports 'guifont' and 'linespace' through option_set; Nina must resolve them into
     // the effective cell font (the accessibility zoom path) without any Nina-owned setting.
