@@ -191,6 +191,71 @@ fn scene_params() -> SceneParams {
 }
 
 #[test]
+fn external_completion_honors_startup_and_live_pumheight() {
+    let dir = fresh_temp_dir("pumheight");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.o.pumheight = 3
+        vim.o.completeopt = 'menuone,noselect'
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+        vim.keymap.set('i', '<F2>', function()
+            local items = {}
+            for i = 1, 18 do items[i] = string.format('candidate%02d', i) end
+            vim.fn.complete(vim.fn.col('.'), items)
+        end)
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    let menu = |s: &LiveSession| {
+        PresentationScene::build(
+            s.presented_frame(),
+            &mut PresentationMemory::new(),
+            scene_params(),
+        )
+        .popupmenu
+    };
+    for (keys, limit) in [("i<F2>", 3), ("<Esc>:set pumheight=6<CR>i<F2>", 6)] {
+        session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+        assert!(
+            session.wait_until(timeout, |s| {
+                menu(s).is_some_and(|m| m.visible_rows == limit)
+            }),
+            "expected {limit} visible rows, got {:?}",
+            menu(&session).map(|m| m.visible_rows)
+        );
+        assert_eq!(
+            session
+                .presented_frame()
+                .popupmenu
+                .as_ref()
+                .unwrap()
+                .items
+                .len(),
+            18
+        );
+        assert!(menu(&session).unwrap().has_scrollbar);
+        session.send_user_action(UserAction::KeyInput {
+            keys: "<C-n>".repeat(8),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            s.presented_frame()
+                .popupmenu
+                .as_ref()
+                .is_some_and(|m| m.selected == 7)
+        }));
+        let shown = menu(&session).unwrap();
+        assert_eq!(shown.visible_rows, limit);
+        assert_eq!(shown.scroll_top, 8 - limit);
+    }
+}
+
+#[test]
 fn pending_delete_stays_on_the_visible_buffer_across_sidebar_activation() {
     let dir = fresh_temp_dir("command-target");
     let init = dir.0.join("init.lua");

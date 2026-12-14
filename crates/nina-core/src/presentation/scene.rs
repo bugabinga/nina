@@ -1789,7 +1789,16 @@ fn layout_popupmenu(
     let rows_fit = usize::try_from(px_to_index(available - padding, row_height))
         .unwrap_or(1)
         .max(1);
-    let visible_rows = pum.items.len().min(MAX_PUM_ROWS).min(rows_fit);
+    let configured_rows = match frame.options.get("pumheight") {
+        Some(OptionValue::Int(rows)) if *rows > 0 => usize::try_from(*rows).unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    };
+    let visible_rows = pum
+        .items
+        .len()
+        .min(MAX_PUM_ROWS)
+        .min(rows_fit)
+        .min(configured_rows);
     let has_scrollbar = pum.items.len() > visible_rows;
     let selected = usize::try_from(pum.selected).unwrap_or(0);
     let scroll_top = if selected >= visible_rows {

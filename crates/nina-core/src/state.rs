@@ -2383,6 +2383,12 @@ impl SessionCore {
                 if self.menu_opened_pending {
                     self.menu_shown_at_ms = Some(self.virtual_time_ms);
                     self.menu_opened_pending = false;
+                    if self.pending.popupmenu.is_some() && self.lifecycle.accepts_input() {
+                        // ext_popupmenu exposes items/anchor, not the configured row limit.
+                        effects.push(CoreEffect::QueryOption {
+                            name: "pumheight".into(),
+                        });
+                    }
                 } else if self.pending.popupmenu.is_none() {
                     self.menu_shown_at_ms = None;
                 }
@@ -3108,8 +3114,9 @@ impl SessionCore {
             }
             AsyncCompletion::OptionValue { name, value } => {
                 tracing::debug!(option = %name, "applied public API option value");
-                Arc::make_mut(&mut self.pending.options).insert(name, value);
-                Arc::make_mut(&mut self.presented).options = Arc::clone(&self.pending.options);
+                Arc::make_mut(&mut self.pending.options).insert(name.clone(), value.clone());
+                // The reply is an independent observation, not a flush of pending redraw options.
+                Arc::make_mut(&mut Arc::make_mut(&mut self.presented).options).insert(name, value);
             }
             AsyncCompletion::ClipboardRead { request_id, result } => {
                 match self.in_flight_clipboard.remove(&request_id) {
