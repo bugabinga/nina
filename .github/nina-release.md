@@ -6,7 +6,7 @@
 Proposed version: **0.2.0**
 Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
 History through the baseline is excluded prehistory.
-Main: `37653a94ad2e83585683b5f2ec9c3ca74130577c`
+Main: `1e5c926890ca3a27a66269df48da49b6217c4f98`
 
 ## Breaking
 
@@ -17,6 +17,7 @@ None.
 - Bundle Nugu Code and fit icons to their Neovim cells ([#88](https://github.com/bugabinga/nina/pull/88))
 - Respect Neovim cursor styles, pointer reporting and completion limits ([#92](https://github.com/bugabinga/nina/pull/92))
 - Compare completion motion at the same recorded tick ([#90](https://github.com/bugabinga/nina/pull/90))
+- Identify Nina during Neovim startup with vim\.g\.nina ([#86](https://github.com/bugabinga/nina/pull/86))
 
 ## Fix
 
