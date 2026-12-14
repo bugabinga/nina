@@ -1,0 +1,50 @@
+name: Release publication
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+env:
+  MISE_TASK_RUN_AUTO_INSTALL: 'false'
+  NINA_RELEASE_ENABLED: ${{ vars.NINA_RELEASE_ENABLED }}
+  RELEASE_MERGER_IDS: ${{ vars.RELEASE_MERGER_IDS }}
+  VAR_BASELINE: ${{ vars.RELEASE_BASELINE_SHA }}
+  VAR_VERSION: ${{ vars.RELEASE_BASE_VERSION }}
+
+jobs:
+  authorize:
+    if: github.ref == 'refs/heads/main' && vars.NINA_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      revision: ${{ steps.gate.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          version: '2026.12.6'
+          cache: false
+          install_args: nushell
+      - name: Authorize only the squash of the checked release candidate
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: mise run --skip-tools ./scripts/release-publish.py authorize "$RUNNER_TEMP/nina-release"
+
+  build:
+    needs: authorize
+    if: needs.authorize.outputs.revision == github.sha
+    permissions:
+      contents: read
+    uses: ./.github/workflows/targets.yml
+    with:
+      revision: ${{ needs.authorize.outputs.revision }}
