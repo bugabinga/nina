@@ -168,12 +168,10 @@ impl External {
         });
     }
 
-    fn drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
-        if e.pressed_button.is_some() {
-            let _ = self.owner.update(cx, |view, cx| {
-                view.drag_cell(e, self.hit(view, e.position), cx);
-            });
-        }
+    fn pointer_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        let _ = self.owner.update(cx, |view, cx| {
+            view.move_pointer(e, self.hit(view, e.position), cx);
+        });
     }
 
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
@@ -307,7 +305,7 @@ impl Render for External {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .on_mouse_move(cx.listener(Self::drag))
+            .on_mouse_move(cx.listener(Self::pointer_move))
             .on_scroll(cx.listener(Self::scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))

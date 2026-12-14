@@ -59,6 +59,7 @@ pub struct NinaWorkspaceView {
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
+    pointer_hover: Option<(u64, Option<i64>, u32, u32)>,
     _activation_subscription: Subscription,
     last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
@@ -255,6 +256,7 @@ impl NinaWorkspaceView {
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
+            pointer_hover: None,
             _activation_subscription: activation_subscription,
             last_tile: None,
             font_candidates: Vec::new(),
@@ -791,8 +793,7 @@ impl NinaWorkspaceView {
         cx.notify();
     }
 
-    /// Forwards drags while a button is held, once per cell change, so a pixel of movement
-    /// never becomes an RPC round trip.
+    /// Resolve motion through the same painted cells as presses and wheel events.
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -800,7 +801,29 @@ impl NinaWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let target = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
-        self.drag_cell(event, target, cx);
+        self.move_pointer(event, target, cx);
+    }
+
+    fn move_pointer(
+        &mut self,
+        event: &MouseMoveEvent,
+        target: Option<HitTarget>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if event.pressed_button.is_some() {
+            self.pointer_hover = None;
+            self.drag_cell(event, target, cx);
+        } else if self.session.presented_frame().reports_mouse_move()
+            && self.pointer_gesture.is_none()
+        {
+            let next = target.as_ref().map(|t| (t.grid, t.win, t.row, t.col));
+            if self.pointer_hover != next {
+                self.pointer_hover = next;
+                if let Some(target) = target {
+                    self.send_pointer_event("move", "", event.modifiers, &target);
+                }
+            }
+        }
     }
 
     fn drag_cell(
@@ -1182,6 +1205,21 @@ impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.session.set_reduce_motion(cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
+        if !frame.reports_mouse_move() {
+            self.pointer_hover = None;
+        }
+        cx.set_cursor_hide_mode(
+            if frame
+                .options
+                .get("mousehide")
+                .and_then(OptionValue::as_bool)
+                == Some(false)
+            {
+                gpui::CursorHideMode::Never
+            } else {
+                gpui::CursorHideMode::OnTyping
+            },
+        );
         self.apply_nvim_font(&frame, window);
         let metrics = measure_cell_metrics(window, self.grid_font(), self.linespace_px);
         let bounds = window.viewport_size();
@@ -3510,6 +3548,78 @@ mod tests {
             assert!(
                 cursor.y >= viewport.y && cursor.y + cursor.height <= viewport.y + viewport.height
             );
+        });
+        drop(view);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn pointer_options_forward_hover_and_disable_typing_hide(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let _ = nina::test_logging::init_test_logging();
+        let dir = std::env::temp_dir().join(format!("nina-hover-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        let _ = painted_window_rect(&view, cx);
+        cx.update(|_, cx| assert_eq!(cx.cursor_hide_mode(), gpui::CursorHideMode::OnTyping));
+        view.update(cx, |view, cx| {
+            use nina::msgpack::Value;
+            view.session
+                .rpc_call_sync(
+                    "nvim_exec_lua",
+                    vec![
+                        Value::Str(
+                            concat!(
+                                "vim.keymap.set('n','<MouseMove>',function() ",
+                                "vim.fn.setline(1, 'hover ' .. vim.fn.getmousepos().wincol) end); ",
+                                "vim.cmd('set mouse= mousemoveevent nomousehide')"
+                            )
+                            .into(),
+                        ),
+                        Value::Array(vec![]),
+                    ],
+                    timeout,
+                )
+                .unwrap();
+            assert!(view.session.wait_until(timeout, |s| {
+                let f = s.presented_frame();
+                !f.mouse_enabled
+                    && f.reports_mouse_move()
+                    && f.options.get("mousehide") == Some(&OptionValue::Bool(false))
+            }));
+            cx.notify();
+        });
+        let rect = painted_window_rect(&view, cx);
+        let width = cx.update(|_, cx| {
+            assert_eq!(cx.cursor_hide_mode(), gpui::CursorHideMode::Never);
+            view.read(cx)
+                .scene
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .metrics
+                .cell_width
+        });
+        cx.simulate_event(MouseMoveEvent {
+            position: point(px(rect.x + 2.5 * width), px(rect.y + 2.0)),
+            pressed_button: None,
+            modifiers: gpui::Modifiers::default(),
+        });
+        view.update(cx, |view, _| {
+            assert!(
+                view.pointer_hover
+                    .is_some_and(|(_, _, row, col)| (row, col) == (0, 2))
+            );
+            assert!(view.session.wait_until(timeout, |s| {
+                row_texts(s.presented_frame(), 0)
+                    .iter()
+                    .any(|row| row.trim() == "hover 3")
+            }));
         });
         drop(view);
         let _ = std::fs::remove_dir_all(dir);

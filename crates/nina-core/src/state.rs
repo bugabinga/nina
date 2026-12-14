@@ -780,6 +780,14 @@ impl PresentedFrame {
             flush_index: self.flush_index,
         })
     }
+
+    /// Whether this frame requests unbuttoned `<MouseMove>` input independently of clicks.
+    pub fn reports_mouse_move(&self) -> bool {
+        self.options
+            .get("mousemoveevent")
+            .and_then(OptionValue::as_bool)
+            == Some(true)
+    }
 }
 
 pub(crate) fn scroll_window(
@@ -842,7 +850,7 @@ pub enum UserAction {
     /// only the presenter knows their pixel geometry. This carries the resolved grid-local cell
     /// instead of screen coordinates and skips [`PresentedFrame::hit_test`].
     PointerCellClick {
-        /// Mouse button (`"left"`, `"right"`, `"middle"`, `"wheel"`).
+        /// Mouse button (`"left"`, `"right"`, `"middle"`, `"wheel"`, `"move"`).
         button: String,
         /// Mouse action (`"press"`, `"drag"`, `"release"`, `"up"`, `"down"`, `"left"`, `"right"`).
         action: String,
@@ -2643,10 +2651,21 @@ impl SessionCore {
             Arc::make_mut(&mut self.presented).sidebar_focus.focused = None;
         }
         match action {
+            // Motion reporting has its own option and does not require click handling.
+            UserAction::PointerClick { ref button, .. }
+            | UserAction::PointerCellClick { ref button, .. }
+                if button == "move" && !self.presented.reports_mouse_move() => {}
             // Finish a gesture even if the press changed Nvim's mode and disabled the mouse.
-            UserAction::PointerClick { ref action, .. }
-            | UserAction::PointerCellClick { ref action, .. }
-                if !self.presented.mouse_enabled && action != "release" => {}
+            UserAction::PointerClick {
+                ref action,
+                ref button,
+                ..
+            }
+            | UserAction::PointerCellClick {
+                ref action,
+                ref button,
+                ..
+            } if !self.presented.mouse_enabled && action != "release" && button != "move" => {}
             UserAction::KeyInput { keys } => {
                 if self.lifecycle.accepts_input() {
                     self.restart_cursor_blink();
