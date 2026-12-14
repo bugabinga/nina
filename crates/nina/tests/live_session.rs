@@ -524,7 +524,7 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("edit-replay");
     let target_file = dir.join("edited.txt");
-    let init = write_ui2_init(&dir, "vim.o.mouse = 'a'\n");
+    let init = write_ui2_init(&dir, "vim.o.mouse = 'a'\nvim.o.splitright = false\n");
     let config_file = dir.join("config.kdl");
     std::fs::write(&config_file, "high-contrast #true\n").unwrap();
 
@@ -571,9 +571,10 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let next = launch_config();
     assert!(!next.high_contrast.value);
     assert_eq!(next.server.value.as_deref(), Some("missing.sock"));
-    // Edit text containing a double-width glyph `界` followed by `Z`, save, and split vertically.
+    // Save then split with both cursors at column zero, starting in the left split.
+    // The click must move to a different window and a different column.
     session.send_user_action(UserAction::KeyInput {
-        keys: "inina界Z<Esc>:write<CR>:vsplit<CR>".into(),
+        keys: "inina界Z<Esc>:write<CR>0:vsplit<CR>".into(),
     });
 
     // Wait until saved bytes exist on disk AND both split windows show `界` and `Z` in the presented frame.
@@ -630,6 +631,36 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
             col: 6,
         }),
         "click after wide glyph must target exact split grid and col 6 ('Z'), got {click_effects:?}"
+    );
+
+    // Emitting SendMouse is not enough: verify the real editor moved to the right split
+    // and the byte column of `Z` (four ASCII bytes and three UTF-8 bytes before it).
+    assert!(
+        session.wait_until(Duration::from_secs(5), |s| {
+            s.rpc_call_sync(
+                "nvim_exec_lua",
+                vec![
+                    Value::Str(
+                        "return { vim.api.nvim_get_current_win(), vim.api.nvim_win_get_cursor(0) }"
+                            .into(),
+                    ),
+                    Value::Array(vec![]),
+                ],
+                Duration::from_secs(2),
+            )
+            .is_ok_and(|value| {
+                let Some([win, cursor]) = value.as_array() else {
+                    return false;
+                };
+                let Some([row, col]) = cursor.as_array() else {
+                    return false;
+                };
+                win.as_i64() == Some(right_split.win)
+                    && row.as_i64() == Some(1)
+                    && col.as_i64() == Some(7)
+            })
+        }),
+        "real Nvim did not place the cursor on Z in the right split"
     );
 
     // Promote the live capture to an offline deterministic replay test (no Nvim, window, or GPU).
