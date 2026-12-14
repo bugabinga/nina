@@ -15,16 +15,21 @@ Main, command and external grids share the caret painter; blink visibility chang
 Blink timings are in recorded `FrameTick` deltas, with a new visible phase on focus, accepted key or IME input, movement, mode or effective style change.
 * `attr_id_lm`: Nvim sends the alternate ID, but `mode_change` does not announce whether language mappings are active.
 Nina currently uses the primary ID only.
-Supporting the alternate requires a separate, replayable observation of the applicable `iminsert` or `imsearch` state, including live toggles.
+https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ex_getln.c#L1721-L1744[`ex_getln.c`] toggles language mappings on Ctrl-^ by changing mode flags and buffer state directly, so watching UI options alone cannot detect all toggles.
+A complete implementation needs a replayable observation of the effective language-map state, including `imsearch=-1` inheritance and command-line kind.
 * `'mouse'`: apply `mouse_on` and `mouse_off`, not the option string; Nvim decides when click handling is active.
 Nina still finishes a drag started before `mouse_off`.
 Nvim interprets `'mousemodel'`, `'mousescroll'` and mouse mappings when it handles requests.
 * `'mousemoveevent'`: Nina sends `nvim_input_mouse('move', …)` for cell changes without a pressed button, separately from the mouse click gate.
-`win_float_pos` also carries per-float mouse enablement; routing through noninteractive floats is not audited here.
+`win_float_pos` carries the float's `mouse` flag, not its keyboard `focusable` setting.
+Nina's scene can still hit a mouse-disabled float in front of a split; https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/mouse.c#L1854-L1868[Nvim rejects an explicitly targeted mouse-disabled float grid] rather than retargeting the split behind it.
 * `'mousehide'`: Nina sets GPUI's hide-on-typing policy from `option_set`.
 Native restoration still belongs to the platform; toggling the policy off does not itself warp or move an already hidden pointer.
 * `'mousefocus'`: received but not applied.
-Hover-driven window activation needs a safe Nvim window transition, and returning the pointer to the focused split is a separate platform capability, not a feature of `nvim_input_mouse`.
+https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/api/vim.c#L407-L450[`nvim_input_mouse` encodes `move` as `KE_MOUSEMOVE`]; the https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/mouse.c#L393-L396[default mouse handler returns without activating a window].
+Using `nvim_set_current_win` on hover instead could switch tabpages and reset Visual mode across buffers; a painted grid alone does not establish that the switch is safe now.
+The reverse behavior documented for this option, moving the pointer after a keyboard-driven split change, has no GPUI platform-window API in use here.
+Nina does not synthesize clicks or silently implement only the hover half.
 * Native editor focus: Nina reports `FocusGained` and `FocusLost` via https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/api/ui.c#L298-L312[`nvim_ui_set_focus`] after session eligibility, independently of `'mousefocus'`.
 The main and owned external editor windows share one notification stream; the developer inspector is not an editor window.
 Surface blur clears active input immediately, but the notification to Nvim waits 32 ms for another editor window to activate.
@@ -36,7 +41,8 @@ Replay records the resulting focus observations, not the native timer.
 
 * `'guifont'`, `'guifontwide'`, `'linespace'`: font candidates, dedicated wide-cell faces and row spacing are UI duties delivered via `option_set`.
 Missing glyph fallback must not move Nvim's cell origins.
-Font-family and fallback behavior are outside this audit's implementation changes.
+Nina selects the first installed family, falls back to its own default for a missing primary family, and applies the wide face only to existing two-cell spans.
+The candidate parser supports height, bold and italic, not the full platform-specific syntax in `options.txt` (for example escaped commas or Win32 width and character-set modifiers).
 * `'ambiwidth'`, `'emoji'`, `'arabicshape'`: Nvim determines the grid cells, their continuations and shaped text.
 Nina must not independently reflow that grid.
 Raw UI strings, such as completion labels, are not grids; option parity for their shaping and width is unverified.
@@ -58,7 +64,8 @@ Nina reports the visible candidate count with `nvim_ui_pum_set_height` for PageU
 * `'pumwidth'` and `'pummaxwidth'`: Nina constrains the menu width in popup font columns, with the maximum taking precedence over the minimum and the menu always fitting the viewport.
 The painter still clips overflowing text rather than using the `fillchars` truncation marker.
 * `'pumborder'`: not applied by Nina to external completion.
-The same external `popupmenu_show` payload lacks border data and style, unlike actual popup grids painted by Nvim.
+External `popupmenu_show` does not carry border data.
+The https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L608-L643[internal painter] parses the border and resolves `PmenuBorder` or the two shadow groups; reading the option alone would not render it.
 * `'winborder'`, `'winhighlight'`, `'fillchars'`, `'laststatus'`, `'statusline'`, `'winbar'`, `'number'`, `'signcolumn'` and `'foldcolumn'`: Nvim applies these to its grid layout, cells and highlights.
 Nina receives float placement and cells, not a separate styling command to fabricate a buffer border; Nina-owned overlays and shadows are separate.
 * `'cmdheight'` and `'messagesopt'`: ui2 emits grids for commands and messages; Nina also queries these options to place those grids.
