@@ -196,13 +196,18 @@ fn cursor_style_follows_live_neovim_modes_and_external_grid() {
 
     let dir = fresh_temp_dir("gui-cursor");
     let init = dir.0.join("init.lua");
-    std::fs::write(&init, r"
+    std::fs::write(
+        &init,
+        r"
         vim.cmd('highlight NinaCursor guifg=#fedcba guibg=#123456')
-        vim.o.guicursor = 'n:block,i:ver25-blinkwait100-blinkoff40-blinkon60-NinaCursor,r:hor50,c-ci:ver75'
+        vim.o.guicursor = 'n:block,i:ver25-blinkwait100-blinkoff40-blinkon60-NinaCursor'
+            .. ',r:hor50,c-ci:ver75'
         vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
             require('vim._core.ui2').enable({})
         end })
-    ").unwrap();
+    ",
+    )
+    .unwrap();
     let mut session = start_presentation_session(&dir.0, &init);
     let timeout = Duration::from_secs(5);
     for (keys, mode, shape, percent) in [
