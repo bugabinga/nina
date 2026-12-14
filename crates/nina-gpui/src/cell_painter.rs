@@ -285,19 +285,19 @@ pub fn rect_to_bounds(rect: Rect) -> Bounds<Pixels> {
 
 const ICON_FAMILY: &str = "Symbols Nerd Font Mono";
 
-/// Register the bundled `JetBrains Mono` and `Symbols Nerd Font Mono` faces before opening a window.
+/// Register the bundled `Nugu Code` and `Symbols Nerd Font Mono` faces before opening a window.
 /// Installed families take precedence. A platform rejection leaves system fallback available.
 pub fn install_fonts(system: &gpui::TextSystem) {
     use std::borrow::Cow;
     let installed = system.all_font_names();
     let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
     if !installed.iter().any(|name| name == DEFAULT_FONT_FAMILY) {
-        fonts.push(Cow::Borrowed(include_bytes!(
-            "../fonts/JetBrainsMono-Regular.ttf"
-        )));
-        fonts.push(Cow::Borrowed(include_bytes!(
-            "../fonts/JetBrainsMono-Bold.ttf"
-        )));
+        fonts.extend([
+            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-Regular.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-Bold.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-Italic.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-BoldItalic.ttf").as_slice()),
+        ]);
     }
     if !installed.iter().any(|name| name == ICON_FAMILY) {
         fonts.push(Cow::Borrowed(include_bytes!(
@@ -1095,12 +1095,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn bundled_faces_shape_text_and_nerd_icons_without_system_fonts() {
-        use std::sync::Arc;
-        let platform =
-            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
-        let system = Arc::new(gpui::TextSystem::new(Arc::new(platform)));
+        let platform = Arc::new(
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+        );
+        let system = Arc::new(gpui::TextSystem::new(platform.clone()));
         install_fonts(&system);
         let text = gpui::WindowTextSystem::new(system);
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let font = make_font(DEFAULT_FONT_FAMILY, bold, italic);
+            let actual = platform
+                .font_weight_and_style(text.resolve_font(&font))
+                .unwrap();
+            assert_eq!(actual, (font.weight, font.style));
+        }
         let sample = "A\u{f09d1}Z";
         let run = TextRun {
             len: sample.len(),
@@ -1180,7 +1187,7 @@ mod tests {
         install_fonts(&system);
         // Register a second loadable text family without depending on installed host fonts.
         // GPUI's Linux backend requires a Latin 'm' in a primary face, unlike its fallback.
-        let wide_family = "Nina Wide Test";
+        let wide_family = "Wide Test";
         let utf16 = |s: &str| {
             s.encode_utf16()
                 .flat_map(u16::to_be_bytes)
@@ -1188,7 +1195,7 @@ mod tests {
         };
         let from = utf16(DEFAULT_FONT_FAMILY);
         let to = utf16(wide_family);
-        let mut bytes = include_bytes!("../fonts/JetBrainsMono-Regular.ttf").to_vec();
+        let mut bytes = include_bytes!("../fonts/nugu/NuguCode-Regular.ttf").to_vec();
         let names = bytes
             .windows(from.len())
             .enumerate()

@@ -1132,11 +1132,15 @@ impl NinaWorkspaceView {
                 Some(Rc::new(candidate))
             });
         }
-        let guifont = frame
-            .options
-            .get("guifont")
-            .and_then(OptionValue::as_str)
-            .map_or("", |s| s);
+        let guifont = if frame.inherited_guifont {
+            ""
+        } else {
+            frame
+                .options
+                .get("guifont")
+                .and_then(OptionValue::as_str)
+                .unwrap_or_default()
+        };
         let linespace = frame
             .options
             .get("linespace")
@@ -2966,7 +2970,7 @@ mod tests {
                 assert!(view.grid_font().wide.is_none());
                 for (option, height) in [
                     (
-                        "Uninstalled Nina Test Family:h40,jetbrains_mono:h30:i",
+                        "Uninstalled Nina Test Family:h40,nugu_code:h30:i",
                         Some(30.0),
                     ),
                     ("", None),
