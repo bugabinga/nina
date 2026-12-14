@@ -784,17 +784,30 @@ pub fn scene_with_tuning(
     flush: usize,
     tuning: crate::presentation::scene::Tuning,
 ) -> Option<crate::presentation::scene::PresentationScene> {
-    use crate::presentation::scene::{PresentationMemory, PresentationScene};
-    let mut memory = PresentationMemory::new();
     let count = flush.max(1).min(frames.len());
     let (last, earlier) = frames.get(..count)?.split_last()?;
+    Some(scene_for_last(
+        earlier,
+        last,
+        layout,
+        transitions,
+        Some(tuning),
+    ))
+}
+
+fn scene_for_last(
+    earlier: &[PresentedFrame],
+    last: &PresentedFrame,
+    layout: &[crate::presentation::scene::LayoutParams],
+    transitions: &[Vec<crate::presentation::scene::Tuning>],
+    tuning: Option<crate::presentation::scene::Tuning>,
+) -> crate::presentation::scene::PresentationScene {
+    use crate::presentation::scene::{PresentationMemory, PresentationScene};
+    let mut memory = PresentationMemory::new();
+    let mut params = params_for(layout, earlier.len());
+    params.tuning = tuning;
     let Some((first, rest)) = earlier.split_first() else {
-        // Only one published frame: nothing to carry.
-        return Some(PresentationScene::build(
-            last,
-            &mut memory,
-            params_for(layout, count - 1).with_tuning(tuning),
-        ));
+        return PresentationScene::build(last, &mut memory, params);
     };
     let mut scratch = PresentationScene::build(first, &mut memory, params_for(layout, 0));
     apply_transitions(first, transitions, 0, layout, &mut memory, &mut scratch);
@@ -810,15 +823,12 @@ pub fn scene_with_tuning(
             &mut scratch,
         );
     }
-    Some(PresentationScene::build(
-        last,
-        &mut memory,
-        params_for(layout, count - 1).with_tuning(tuning),
-    ))
+    PresentationScene::build_into(last, &mut memory, params, &mut scratch);
+    scratch
 }
 
-/// Rebuilds the semantic tree at a one-based flush with fixed 1200 × 700 logical pixels
-/// and default metrics.
+/// Rebuilds the semantic tree at a one-based flush using its recorded layout and presentation
+/// history. Captures without layout use the default 1200 × 700 viewport and cell metrics.
 ///
 /// # Errors
 /// Returns a divergence for a missing flush.
@@ -826,20 +836,14 @@ pub fn accessible_tree(
     run: &ReplayRun,
     flush: usize,
 ) -> Result<crate::accessibility::Node, FirstDivergence> {
-    use crate::presentation::scene::{PresentationMemory, PresentationScene, SceneParams};
     let frame = get_flush(run, flush)?;
-    let params = SceneParams::baseline(
-        1200.0,
-        700.0,
-        crate::presentation::scene::CellMetrics::default(),
-    )
-    .with_font_size(crate::font::DEFAULT_FONT_SIZE_PX);
-    // Float classification pins the first observed handle for each ui2 role.
-    let mut memory = PresentationMemory::new();
-    let mut scene = PresentationScene::build(&run.published_frames[0], &mut memory, params);
-    for previous in &run.published_frames[1..flush] {
-        PresentationScene::build_into(previous, &mut memory, params, &mut scene);
-    }
+    let scene = scene_for_last(
+        &run.published_frames[..flush - 1],
+        frame,
+        &run.published_layout,
+        &run.tuning_transitions,
+        None,
+    );
     Ok(crate::accessibility::tree(frame, &scene, None))
 }
 
@@ -1328,6 +1332,103 @@ mod tests {
         let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
         assert_eq!(divergence.step_index, Some(2));
         assert!(divergence.subject.starts_with("layout"));
+    }
+
+    #[test]
+    fn accessible_completion_matches_the_recorded_viewport() {
+        use crate::accessibility::{Id, Node, Role};
+        use crate::presentation::scene::{CellMetrics, LayoutParams};
+        use crate::protocol::PopupmenuItem;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "completion viewport regression",
+        );
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuShow {
+                    items: (0..10)
+                        .map(|index| PopupmenuItem {
+                            word: format!("choice {index}"),
+                            kind: String::new(),
+                            menu: String::new(),
+                            info: String::new(),
+                        })
+                        .collect(),
+                    selected: 8,
+                    row: 0,
+                    col: 0,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let without_layout = recorder.finish();
+        let expect_options = |visible: std::ops::Range<usize>| Expectation::AccessibleNode {
+            flush: 2,
+            path: vec![2],
+            expected: Box::new(Node {
+                id: Id::Completion,
+                role: Role::ListBox,
+                name: "Completion, 10 items".into(),
+                value: String::new(),
+                styles: vec![],
+                omitted_cells: 0,
+                selected: None,
+                modified: None,
+                count: Some(10),
+                active: Some(Id::Item(8)),
+                children: visible
+                    .map(|index| Node {
+                        id: Id::Item(index),
+                        role: Role::Option,
+                        name: format!("choice {index}"),
+                        value: String::new(),
+                        styles: vec![],
+                        omitted_cells: 0,
+                        selected: Some(index == 8),
+                        modified: None,
+                        count: None,
+                        active: None,
+                        children: vec![],
+                    })
+                    .collect(),
+            }),
+        };
+        let fallback = replay_capture(&without_layout);
+        verify_expectations(&fallback, &[expect_options(0..10)]).unwrap();
+
+        for (height, visible) in [(106.0, 6..9), (300.0, 0..10)] {
+            let mut capture = without_layout.clone();
+            let popup_step = capture.inputs.len() - 1;
+            capture.inputs.insert(
+                popup_step,
+                CoreInput::Presentation {
+                    layout: LayoutParams {
+                        viewport_height_px: height,
+                        metrics: CellMetrics {
+                            cell_width: 12.0,
+                            line_height: 24.0,
+                        },
+                        ..LayoutParams::default()
+                    },
+                },
+            );
+            let run = replay_capture(&capture);
+            verify_expectations(&run, &[expect_options(visible)]).unwrap();
+        }
     }
 
     #[test]
