@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `d3cbfb562a619e28e83fdee2061ba12d1595a897`
+Main: `3522595d47613124ffcf39b8c91b4a717eb154c0`
 
 ## Breaking
 
@@ -39,6 +39,7 @@ None.
 - Name each editor split after its displayed buffer ([#41](https://github.com/bugabinga/nina/pull/41))
 - Stop reporting empty grid padding as missing text ([#42](https://github.com/bugabinga/nina/pull/42))
 - Keep the selected tab visible when switching tabs in Neovim ([#43](https://github.com/bugabinga/nina/pull/43))
+- Start sidebar keyboard navigation on the selected tab ([#44](https://github.com/bugabinga/nina/pull/44))
 
 ## Audit (not release notes)
 

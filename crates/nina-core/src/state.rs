@@ -2754,21 +2754,21 @@ impl SessionCore {
                     tracing::debug!("sidebar keyboard focus released");
                     None
                 } else {
-                    let first = self
-                        .pending
-                        .tabline
+                    let tabline = &self.presented.tabline;
+                    let target = tabline
                         .tabs
-                        .first()
-                        .map(|t| SidebarTarget::Tab(t.tab))
+                        .iter()
+                        .find(|tab| tab.tab == tabline.current_tab)
+                        .or_else(|| tabline.tabs.first())
+                        .map(|tab| SidebarTarget::Tab(tab.tab))
                         .or_else(|| {
-                            self.pending
-                                .tabline
+                            tabline
                                 .buffers
                                 .first()
-                                .map(|b| SidebarTarget::Buffer(b.buffer))
+                                .map(|buffer| SidebarTarget::Buffer(buffer.buffer))
                         });
-                    tracing::debug!(focus = ?first, "sidebar keyboard focus entered");
-                    first
+                    tracing::debug!(focus = ?target, "sidebar keyboard focus entered");
+                    target
                 };
                 self.set_sidebar_focus(next);
             }
