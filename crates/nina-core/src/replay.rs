@@ -3032,7 +3032,7 @@ mod tests {
             [1, 2, 3]
         );
         for revision in 2..=8 {
-            assert!(queries(core.step(redraw(revision))).is_empty());
+            assert_eq!(queries(core.step(redraw(revision))), []);
         }
         let stale_metadata = BufferMetadata {
             modified: true,
@@ -3058,9 +3058,10 @@ mod tests {
                 modified: buffer == 2,
                 full_name: format!("/work/revision-8-{buffer}.rs"),
             };
-            assert!(queries(core.step(reply(request, Ok(current.clone())))).is_empty());
-            assert!(
-                queries(core.step(reply(stale_request, Ok(stale_metadata.clone())))).is_empty()
+            assert_eq!(queries(core.step(reply(request, Ok(current.clone())))), []);
+            assert_eq!(
+                queries(core.step(reply(stale_request, Ok(stale_metadata.clone())))),
+                []
             );
             assert_eq!(
                 core.presented_frame().buffer_metadata.get(&buffer),
@@ -3071,8 +3072,9 @@ mod tests {
         let fresh = queries(core.step(redraw(9)));
         assert_eq!(fresh.len(), 3);
         for (_, request, _) in fresh {
-            assert!(
-                queries(core.step(reply(request, Err("private API error text".into())))).is_empty()
+            assert_eq!(
+                queries(core.step(reply(request, Err("private API error text".into())))),
+                []
             );
         }
         assert_eq!(core.presented_frame().buffer_metadata, last_good);

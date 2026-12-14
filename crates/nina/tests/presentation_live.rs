@@ -156,7 +156,7 @@ fn owned_disconnect_reports_only_observed_process_status() {
                 None,
             ) => {
                 assert_eq!(path, &executable);
-                assert!(!detail.is_empty());
+                assert_ne!(detail, "");
             }
             (
                 DisconnectCause::ChildExited {
@@ -179,10 +179,9 @@ fn owned_disconnect_reports_only_observed_process_status() {
                 args: args.clone()
             }
         );
-        assert!(
-            session
-                .send_user_action(UserAction::KeyInput { keys: "i".into() })
-                .is_empty()
+        assert_eq!(
+            session.send_user_action(UserAction::KeyInput { keys: "i".into() }),
+            []
         );
     }
 }

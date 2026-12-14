@@ -308,8 +308,9 @@ pub fn external_window(
 /// Launch arguments are not exposed.
 pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> (&'static str, String) {
     use crate::state::{DisconnectCause, RetryOffer};
+    const NEW_SESSION: &str = "DISCONNECTED (read-only) · Ctrl+Shift+R: new session";
     let recovery = match &info.retry {
-        RetryOffer::NewOwnedLaunch { .. } => "DISCONNECTED (read-only) · Ctrl+Shift+R: new session",
+        RetryOffer::NewOwnedLaunch { .. } => NEW_SESSION,
         RetryOffer::RetryServer { .. } => "DISCONNECTED (read-only) · Ctrl+Shift+R: reconnect",
     };
     let cause = match &info.cause {
