@@ -2,14 +2,17 @@
 #MISE description="Test release publication against local Git history and mocked GitHub"
 
 import copy
+import hashlib
 import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("release_publish", ROOT / "scripts/release-publish.py")
@@ -89,6 +92,17 @@ None.
 
 
 class AuthorizationTests(unittest.TestCase):
+    def test_disabled_or_untrusted_event_cannot_reach_github(self):
+        enabled = {"NINA_RELEASE_ENABLED": "true", "GITHUB_EVENT_NAME": "push",
+                   "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true"}
+        for key, value in (("NINA_RELEASE_ENABLED", "TRUE"), ("GITHUB_EVENT_NAME", "pull_request"),
+                           ("GITHUB_REF", "refs/heads/topic"), ("GITHUB_REF_PROTECTED", "false")):
+            with self.subTest(key=key), patch.dict(os.environ, {**enabled, key: value}, clear=True), \
+                    patch.object(sys, "argv", ["release-publish.py", "authorize", "/unused"]), \
+                    patch.object(release, "GitHub", side_effect=AssertionError("GitHub should not be queried")):
+                with self.assertRaises(ValueError):
+                    release.main()
+
     def test_ordinary_pr_cannot_publish_with_label(self):
         for field in ("author", "fork", "branch"):
             with self.subTest(field=field):
@@ -150,18 +164,17 @@ class AuthorizationTests(unittest.TestCase):
             base = git("rev-parse", "HEAD")
             git("notes", "--ref=refs/notes/nina-release", "add", "-m",
                 '{"number":12,"title":"Fix display","kind":"fix","migration":""}', base)
-            gh = CandidateGitHub(base)
-            gh.pr["body"] = gh.pr["body"].replace("BASELINE", baseline)
+            body = CandidateGitHub(base).pr["body"].replace("BASELINE", baseline)
             (repo / ".github").mkdir()
-            (repo / ".github/nina-release.md").write_text(gh.pr["body"])
+            (repo / ".github/nina-release.md").write_text(body)
             (repo / "Cargo.toml").write_text(manifest.format("0.1.1"))
             (repo / "Cargo.lock").write_text(lock.format("0.1.1"))
             git("add", ".")
             git("commit", "-m", "Candidate")
             head = git("rev-parse", "HEAD")
             merged = git("commit-tree", "HEAD^{tree}", "-p", base, "-m", "Squash candidate")
-            gh2 = CandidateGitHub(base, head, merged)
-            gh2.pr["body"] = gh.pr["body"]
+            gh = CandidateGitHub(base, head, merged)
+            gh.pr["body"] = body
             git("init", "--bare", str(root / "origin.git"))
             git("remote", "add", "origin", str(root / "origin.git"))
             git("push", "origin", f"{merged}:refs/heads/main", f"{head}:refs/pull/19/head", "refs/notes/nina-release")
@@ -175,15 +188,212 @@ class AuthorizationTests(unittest.TestCase):
             try:
                 os.chdir(repo)
                 with patch.dict(os.environ, NINA_RELEASE_ENABLED="true", VAR_BASELINE=baseline, VAR_VERSION="0.1.0"):
-                    proof = gh2.authorize()
+                    proof = gh.authorize()
                     self.assertEqual(proof["version"], "0.1.1")
                     self.assertEqual(proof["commit"], merged)
                     self.assertIn("Fix display ([#12]", proof["public_notes"])
-                    gh2.pr["body"] += "Edited after merge."
+                    gh.pr["body"] += "Edited after merge."
                     with self.assertRaises(ValueError):
-                        gh2.authorize()
+                        gh.authorize()
             finally:
                 os.chdir(saved)
+
+
+REVISION = "c" * 40
+RUN = 209
+TAG = "v0.1.1"
+TRIPLES = {
+    "nina-linux-x86_64.zip": "x86_64-unknown-linux-gnu",
+    "nina-macos-aarch64.zip": "aarch64-apple-darwin",
+    "nina-windows-x86_64.zip": "x86_64-pc-windows-msvc",
+}
+PUBLIC_FILES = {*TRIPLES, "SHA256SUMS", "provenance.json"}
+
+
+class PublicationGitHub(release.GitHub):
+    def __init__(self):
+        super().__init__(REPO)
+        self.tag = None
+        self.release = None
+        self.artifacts = []
+        self.uploaded = {}
+        self.public = {}
+        self.starters = set()
+        self.interrupt_upload = None
+        self.edit_body_during_upload = False
+
+    def api(self, path, *, paginate=False):
+        match path, paginate:
+            case "actions/runs/209/artifacts?per_page=100", True:
+                return [{"artifacts": self.artifacts}]
+            case "releases?per_page=100", True:
+                return [[copy.deepcopy(self.release)] if self.release else []]
+            case "git/matching-refs/tags/v0.1.1", False:
+                return ([{"ref": f"refs/tags/{TAG}", "object": {"type": "commit", "sha": self.tag}}]
+                        if self.tag else [])
+            case "releases/77", False:
+                return copy.deepcopy(self.release)
+            case "releases/77/assets?per_page=100", True:
+                completed = [{"name": name, "state": "uploaded", "size": len(data),
+                              "digest": f"sha256:{hashlib.sha256(data).hexdigest()}"}
+                             for name, data in self.uploaded.items()]
+                return [completed + [{"name": name, "state": "starter", "size": 0, "digest": None}
+                                     for name in self.starters]]
+            case _:
+                raise AssertionError(f"Unexpected API read: {path}")
+
+    def write(self, method, path, payload):
+        match method, path:
+            case "POST", "git/refs" if self.tag is None:
+                assert payload["ref"] == f"refs/tags/{TAG}"
+                self.tag = payload["sha"]
+                return payload
+            case "POST", "releases" if self.release is None:
+                assert payload["draft"] is True and self.tag == REVISION
+                self.release = {**payload, "id": 77, "author": {"login": "nina-publisher[bot]"}}
+            case "PATCH", "releases/77" if self.release["draft"] is True:
+                assert payload["draft"] is False and set(self.uploaded) == PUBLIC_FILES
+                self.release["draft"] = False
+                self.public = self.uploaded.copy()
+            case _:
+                raise AssertionError(f"Unexpected API mutation: {method} {path}")
+        return copy.deepcopy(self.release)
+
+    def upload(self, release_id, file):
+        assert release_id == 77 and self.release["draft"] is True
+        assert file.name not in self.uploaded and file.name not in self.starters
+        if self.interrupt_upload == "starter":
+            self.starters.add(file.name)
+            raise OSError("GitHub 502 left an empty starter asset")
+        self.uploaded[file.name] = file.read_bytes()
+        if self.edit_body_during_upload:
+            self.release["body"] += "\nEdited during upload."
+        if self.interrupt_upload == "accepted":
+            raise OSError("Connection lost after GitHub accepted the asset")
+
+
+class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="nina-publication-test-")
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.assets = self.directory / "assets"
+        self.assets.mkdir()
+        self.gh = PublicationGitHub()
+        self.proof = {"commit": REVISION, "version": "0.1.1", "candidate_head": "b" * 40,
+                      "pull_request": 19, "public_notes": "## Fix\n\n- Fix display\n",
+                      "candidate_checks": {"run_id": 91, "attempt": 1}}
+        for index, name in enumerate(TRIPLES, 1):
+            file = self.assets / name
+            with ZipFile(file, "w") as archive:
+                archive.writestr("bin/nina", f"Fixture for {name}")
+            data = file.read_bytes()
+            self.gh.artifacts.append({
+                "id": 80 + index, "name": name, "expired": False, "size_in_bytes": len(data),
+                "digest": f"sha256:{hashlib.sha256(data).hexdigest()}",
+                "workflow_run": {"id": RUN, "head_sha": REVISION, "head_branch": "main",
+                                 "repository_id": 7, "head_repository_id": 7},
+            })
+
+    def select(self):
+        return release.select_artifacts(self.gh, REVISION, 7, RUN)
+
+    def prepare(self):
+        release.prepare_assets(self.directory, self.select(), self.proof, REPO, RUN)
+
+    def publish(self):
+        release.publish(self.gh, self.directory, self.proof, RUN, "nina-publisher")
+
+    def test_artifacts_cannot_come_from_another_run_commit_or_repository(self):
+        for field, value in (("id", RUN + 1), ("head_sha", "b" * 40), ("head_repository_id", 8)):
+            with self.subTest(field=field):
+                run = self.gh.artifacts[0]["workflow_run"]
+                with patch.dict(run, {field: value}):
+                    with self.assertRaisesRegex(ValueError, "not bound"):
+                        self.select()
+
+    def test_rejects_missing_duplicate_or_tampered_packages_before_any_mutation(self):
+        artifacts = self.gh.artifacts
+        for replacement in (artifacts[:-1], [artifacts[0], artifacts[0], artifacts[2]]):
+            with patch.object(self.gh, "artifacts", replacement):
+                with self.assertRaises(ValueError):
+                    self.select()
+        file = self.assets / next(iter(TRIPLES))
+        data = bytearray(file.read_bytes())
+        data[8] ^= 1  # Same length and still a ZIP, but no longer the uploaded bytes.
+        file.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "failed digest"):
+            self.prepare()
+        self.assertIsNone(self.gh.tag)
+        self.assertFalse(self.gh.public)
+
+    def test_retries_after_lost_upload_response_without_exposing_partial_draft(self):
+        self.prepare()
+        self.gh.interrupt_upload = "accepted"
+        with self.assertRaises(OSError):
+            self.publish()
+        self.assertEqual(self.gh.tag, REVISION)
+        self.assertTrue(self.gh.release["draft"])
+        self.assertFalse(self.gh.public)
+        self.assertEqual(len(self.gh.uploaded), 1)
+        self.gh.interrupt_upload = None
+        self.publish()
+        self.publish()  # A retry after an accepted publish response cannot modify the public release.
+        self.assertEqual(set(self.gh.public), PUBLIC_FILES)
+        hashes = "".join(f"{hashlib.sha256(self.gh.public[name]).hexdigest()}  {name}\n" for name in sorted(TRIPLES))
+        self.assertEqual(self.gh.public["SHA256SUMS"].decode(), hashes)
+        provenance = release.read_json(self.assets / "provenance.json")
+        self.assertEqual(provenance["source_commit"], REVISION)
+        self.assertEqual(provenance["build"]["run_id"], RUN)
+        self.assertEqual({name: p["target"] for name, p in provenance["packages"].items()}, TRIPLES)
+
+    def test_starter_blocks_publication_until_maintainer_removes_the_empty_placeholder(self):
+        self.prepare()
+        self.gh.interrupt_upload = "accepted"
+        with self.assertRaises(OSError):
+            self.publish()
+        previous = self.gh.uploaded.copy()
+        self.gh.interrupt_upload = "starter"
+        with self.assertRaises(OSError):
+            self.publish()
+        placeholder, = self.gh.starters
+        self.gh.interrupt_upload = None
+        with self.assertRaisesRegex(ValueError, "starter asset requires maintainer inspection"):
+            self.publish()
+        self.assertEqual(self.gh.starters, {placeholder})
+        self.assertEqual(self.gh.uploaded, previous)
+        self.assertTrue(self.gh.release["draft"])
+        self.assertFalse(self.gh.public)
+        self.gh.starters.remove(placeholder)  # Simulate the documented manual operation, never CI deletion.
+        self.publish()
+        self.assertEqual(set(self.gh.public), PUBLIC_FILES)
+        self.assertEqual({name: self.gh.public[name] for name in previous}, previous)
+
+    def test_rejects_draft_edited_while_uploading(self):
+        self.prepare()
+        self.gh.edit_body_during_upload = True
+        with self.assertRaisesRegex(ValueError, "Release metadata differs"):
+            self.publish()
+        self.assertEqual(set(self.gh.uploaded), PUBLIC_FILES)
+        self.assertTrue(self.gh.release["draft"])
+        self.assertFalse(self.gh.public)
+
+    def test_conflicts_never_retag_replace_assets_or_publish(self):
+        self.prepare()
+        self.gh.tag = "d" * 40
+        with self.assertRaisesRegex(ValueError, "does not directly tag"):
+            self.publish()
+        self.assertIsNone(self.gh.release)
+        self.gh.tag = None
+        self.gh.interrupt_upload = "accepted"
+        with self.assertRaises(OSError):
+            self.publish()
+        name = next(iter(self.gh.uploaded))
+        self.gh.uploaded[name] = b"conflicting bytes"
+        with self.assertRaisesRegex(ValueError, "refusing to replace"):
+            self.publish()
+        self.assertEqual(self.gh.uploaded, {name: b"conflicting bytes"})
+        self.assertFalse(self.gh.public)
 
 
 if __name__ == "__main__":
