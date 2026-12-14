@@ -29,7 +29,7 @@ jobs:
       - id: revision
         name: Require a full commit SHA
         env:
-          REVISION: ${{ toJSON(inputs.revision) == 'null' && github.event.pull_request.head.sha || inputs.revision }}
+          REVISION: ${{ inputs.revision || github.event.pull_request.head.sha }}
         shell: bash
         run: |
           if [[ ! "$REVISION" =~ ^[a-f0-9]{40}$ ]]; then
