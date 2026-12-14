@@ -47,6 +47,7 @@ pub struct NinaWorkspaceView {
     font_size_px: f32,
     linespace_px: f32,
     sidebar_scroll_px: f32,
+    last_sidebar_tab: Option<(i64, f32, f32, f32)>,
     pick_armed: bool,
     selected: Option<nina_core::inspection::ObjectId>,
     last_grid_size: (u16, u16),
@@ -238,6 +239,7 @@ impl NinaWorkspaceView {
             font_size_px: DEFAULT_FONT_SIZE_PX,
             linespace_px: 0.0,
             sidebar_scroll_px: 0.0,
+            last_sidebar_tab: None,
             pick_armed: false,
             selected: None,
             last_grid_size: initial_size,
@@ -1044,7 +1046,6 @@ impl NinaWorkspaceView {
             f32::from(bounds.size.height),
             metrics,
         );
-        self.font_changed_this_frame = false;
         let mut guard = self.scene.borrow_mut();
         if let Some(existing) = guard.as_mut() {
             PresentationScene::build_into(frame, &mut self.memory, params, existing);
@@ -1177,6 +1178,15 @@ impl Render for NinaWorkspaceView {
             size: bounds,
         };
         let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
+        let reveal = self.scene.borrow().as_ref().and_then(|scene| {
+            reveal_changed_tab(&mut self.last_sidebar_tab, &frame, &scene.sidebar)
+        });
+        if let Some(scroll) = reveal
+            && (scroll - self.sidebar_scroll_px).abs() > f32::EPSILON
+        {
+            self.sidebar_scroll_px = scroll;
+            self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
+        }
         if let Some(tile) = frame.cursor.and_then(|c| frame.placements.get(&c.grid))
             && !tile.floating
         {
@@ -1236,6 +1246,9 @@ impl Render for NinaWorkspaceView {
                 metrics,
             )
         });
+        // Tab reveal and the inspector baseline can rebuild the same frame.
+        // Suppress resize motion in all of them, not just the first layout.
+        self.font_changed_this_frame = false;
         let overlay = match (self.scene.borrow().as_ref(), baseline_scene.as_ref()) {
             (Some(scene), Some(baseline)) => baseline_overlay(&frame, scene, baseline, selected),
             _ => None,
@@ -2652,6 +2665,24 @@ enum ScrollOutcome {
     },
 }
 
+// Only react to a new valid selection; repeated paints must not undo manual scrolling.
+fn reveal_changed_tab(
+    last_tab: &mut Option<(i64, f32, f32, f32)>,
+    frame: &PresentedFrame,
+    sidebar: &nina_core::presentation::sidebar::SidebarLayout,
+) -> Option<f32> {
+    let tab = frame.tabline.current_tab;
+    let index = sidebar.index_of(&SidebarTarget::Tab(tab))?;
+    // The compositor can configure a smaller viewport after the first paint.
+    // Key by content geometry, not scroll offset, to respect manual scrolling.
+    let card = sidebar.tabs.get(index)?;
+    let selection = (tab, card.y, card.height, sidebar.viewport_height_px);
+    if last_tab.replace(selection) == Some(selection) || frame.sidebar_focus.focused.is_some() {
+        return None;
+    }
+    Some(sidebar.scroll_to_reveal(index))
+}
+
 /// Largest sidebar scroll offset that still shows content; anything past it is blank space.
 fn max_sidebar_scroll(content_height_px: f32, viewport_height_px: f32) -> f32 {
     (content_height_px - viewport_height_px).max(0.0)
@@ -2793,6 +2824,58 @@ mod tests {
             Vec::<&str>::new(),
             "the excess of a capped event must not leak into later events"
         );
+    }
+
+    #[test]
+    fn current_tab_reveal_respects_manual_scroll_and_sidebar_focus() {
+        use nina_core::config::LaunchMode;
+        use nina_core::presentation::sidebar::SidebarLayout;
+        use nina_core::protocol::TabEntry;
+        use nina_core::state::SessionCore;
+
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        let tabline = Arc::make_mut(&mut frame.tabline);
+        tabline.tabs = (1..=14)
+            .map(|tab| TabEntry {
+                tab,
+                name: format!("tab{tab}"),
+            })
+            .collect();
+        tabline.current_tab = 14;
+        let mut last = None;
+        let initial = SidebarLayout::build(&frame, 800.0, 0.0, DEFAULT_FONT_SIZE_PX);
+        let prior = reveal_changed_tab(&mut last, &frame, &initial).unwrap();
+        let layout = SidebarLayout::build(&frame, 500.0, prior, DEFAULT_FONT_SIZE_PX);
+        let scroll = reveal_changed_tab(&mut last, &frame, &layout).unwrap();
+        let card = &layout.tabs[13];
+        assert!(card.y >= scroll && card.y + card.height <= scroll + 500.0);
+        assert!(scroll > 500.0);
+
+        // A later repaint must not reverse the user's scroll back to the top.
+        assert_eq!(reveal_changed_tab(&mut last, &frame, &layout), None);
+        Arc::make_mut(&mut frame.tabline).current_tab = 13;
+        let layout = SidebarLayout::build(&frame, 500.0, 0.0, DEFAULT_FONT_SIZE_PX);
+        let scroll = reveal_changed_tab(&mut last, &frame, &layout).unwrap();
+        let card = &layout.tabs[12];
+        assert!(card.y >= scroll && card.y + card.height <= scroll + 500.0);
+
+        frame.sidebar_focus.focused = Some(SidebarTarget::Tab(1));
+        Arc::make_mut(&mut frame.tabline).current_tab = 12;
+        assert_eq!(reveal_changed_tab(&mut last, &frame, &layout), None);
+        frame.sidebar_focus.focused = None;
+        assert_eq!(reveal_changed_tab(&mut last, &frame, &layout), None);
+        Arc::make_mut(&mut frame.tabline).current_tab = 999;
+        assert_eq!(reveal_changed_tab(&mut last, &frame, &layout), None);
+        Arc::make_mut(&mut frame.tabline).current_tab = 11;
+        assert!(reveal_changed_tab(&mut last, &frame, &layout).is_some());
     }
 
     #[test]
