@@ -930,9 +930,17 @@ impl NinaWorkspaceView {
             } else {
                 // GPUI reports negative deltas for down and right (X11 `Down => -SCROLL_LINES`,
                 // Wayland `vertical_modifier = -1.0`), so negating yields clicks toward the end.
-                let Some(SceneHit::EditorCell(target)) = scene.hit_test_px(frame, x, y) else {
-                    tracing::trace!(x, y, "wheel event outside the editor grid; ignored");
-                    return;
+                let target = match scene.hit_test_px(frame, x, y) {
+                    Some(SceneHit::EditorCell(target)) => target,
+                    None => {
+                        let Some(edge) = scene.windows.iter().find_map(|window| {
+                            window.wheel_edge_target(frame, scene.metrics, x, y)
+                        }) else {
+                            return;
+                        };
+                        edge
+                    }
+                    Some(SceneHit::Sidebar(_) | SceneHit::Completion { .. }) => return,
                 };
                 ScrollOutcome::Editor {
                     target,

@@ -515,6 +515,30 @@ impl TiledWindowSurface {
         frame.grid_cell_target(self.grid, row, col)
     }
 
+    /// Resolve wheel input over the outgoing strip to the adjacent live viewport edge.
+    /// Unlike clicks, scrolling targets the window even as old rows pass under the pointer.
+    /// Never route a wheel event through a margin or to a historical grid cell.
+    pub fn wheel_edge_target(
+        &self,
+        frame: &PresentedFrame,
+        metrics: CellMetrics,
+        x: f32,
+        y: f32,
+    ) -> Option<HitTarget> {
+        if !self.scroll_rect.contains(x, y) || self.scroll_rect.contains(x, y + self.scroll_frac_px)
+        {
+            return None;
+        }
+        let edge = if self.scroll_frac_px < 0.0 {
+            self.scroll_rect.y + metrics.line_height * 0.5
+        } else {
+            self.scroll_rect.y + self.scroll_rect.height - metrics.line_height * 0.5
+        };
+        let row = px_to_index(edge - self.rect.y, metrics.line_height);
+        let col = px_to_index(x - self.rect.x, metrics.cell_width);
+        frame.grid_cell_target(self.grid, row, col)
+    }
+
     /// The painted cell rectangle, including viewport displacement but not cursor shape.
     pub fn cell_rect(&self, row: u32, col: u32, metrics: CellMetrics) -> Rect {
         let y = self.rect.y + row_px(row, metrics.line_height);
@@ -3293,6 +3317,98 @@ mod tests {
     }
 
     #[test]
+    fn half_page_and_whole_wheel_steps_glide_by_the_displayed_distance() {
+        for (delta, wheel) in [(10, false), (-10, false), (3, true), (-3, true)] {
+            let mut core = active_core();
+            let viewport = |topline, scroll_delta| RedrawEvent::WinViewport {
+                grid: 3,
+                win: 31,
+                topline,
+                botline: topline + 20,
+                curline: topline + 9,
+                curcol: 0,
+                line_count: Some(500),
+                scroll_delta: Some(scroll_delta),
+            };
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 3,
+                        width: 10,
+                        height: 20,
+                    },
+                    RedrawEvent::WinPos {
+                        grid: 3,
+                        win: 31,
+                        start_row: 0,
+                        start_col: 0,
+                        width: 10,
+                        height: 20,
+                    },
+                    RedrawEvent::GridCursorGoto {
+                        grid: 3,
+                        row: 9,
+                        col: 0,
+                    },
+                    viewport(200, 0),
+                    RedrawEvent::Flush,
+                ],
+            });
+            if wheel {
+                core.step(CoreInput::WheelOffset {
+                    grid: 3,
+                    win: 31,
+                    rows: 0.0,
+                });
+            }
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    viewport(200_u64.saturating_add_signed(delta), delta),
+                    RedrawEvent::Flush,
+                ],
+            });
+            let build = |core: &SessionCore| {
+                PresentationScene::build(
+                    core.presented_frame(),
+                    &mut PresentationMemory::new(),
+                    default_params(),
+                )
+            };
+            let scene = build(&core);
+            let h = scene.metrics.line_height;
+            let surface = &scene.windows[0];
+            let (_, rows) = core.presented_frame().scroll[&3].outgoing().unwrap();
+            assert_eq!(rows, -f32::from(i16::try_from(delta).unwrap()));
+            assert_eq!(surface.scroll_frac_px, (rows * h).min(9.0 * h));
+            let (pointer, edge) = if delta > 0 { (0.5, 0) } else { (19.5, 19) };
+            let x = surface.rect.x + 1.0;
+            let y = pointer * h;
+            let frame = core.presented_frame();
+            assert!(scene.hit_test_px(frame, x, y).is_none());
+            let target = surface
+                .wheel_edge_target(frame, scene.metrics, x, y)
+                .unwrap();
+            assert_eq!((target.grid, target.row), (3, edge));
+            core.step(CoreInput::FrameTick { delta_ms: 60 });
+            let scene = build(&core);
+            let surface = &scene.windows[0];
+            assert_eq!(surface.scroll_frac_px, rows * h / 8.0);
+            let cell = surface.cell_rect(7, 0, scene.metrics);
+            let hit = surface
+                .hit_test_px(
+                    core.presented_frame(),
+                    scene.metrics,
+                    cell.x + 1.0,
+                    cell.y + h * 0.5,
+                )
+                .unwrap();
+            assert_eq!((hit.grid, hit.row), (3, 7));
+            core.step(CoreInput::FrameTick { delta_ms: 60 });
+            assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
+        }
+    }
+
+    #[test]
     fn scroll_pixels_move_cursor_and_hit_as_one_without_replaying_wheel_acknowledgement() {
         let mut core = active_core();
         let viewport = |topline, delta| RedrawEvent::WinViewport {
@@ -3369,6 +3485,11 @@ mod tests {
         core.step(redraw(vec![RedrawEvent::Flush]));
         assert_eq!(build(&core).windows[0].scroll_frac_px, -h / 8.0);
         core.step(redraw(vec![viewport(14, 8), RedrawEvent::Flush]));
+        // Neither the winbar nor the bottom margin can slide into the outgoing strip.
+        assert_eq!(
+            core.presented_frame().scroll[&3].outgoing().unwrap().1,
+            -6.0
+        );
         core.step(wheel.clone());
         assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
         core.step(redraw(vec![
