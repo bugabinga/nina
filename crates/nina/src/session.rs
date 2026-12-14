@@ -915,7 +915,7 @@ impl LiveSession {
                             tracing::warn!("could not initialize vim.g.nina before Neovim startup");
                         }
                     }
-                    PendingRpc::InitSettings => self.apply_init_settings(result.ok()),
+                    PendingRpc::InitSettings => self.apply_init_settings(result.as_ref().ok()),
                     PendingRpc::UiAttach => match result {
                         Ok(_) => {
                             self.feed_core_input(CoreInput::AsyncCompletion {
@@ -1125,8 +1125,8 @@ impl LiveSession {
         }
     }
 
-    fn apply_init_settings(&mut self, settings: Option<Value>) {
-        let Some(entries) = settings.as_ref().and_then(Value::as_map) else {
+    fn apply_init_settings(&mut self, settings: Option<&Value>) {
+        let Some(entries) = settings.and_then(Value::as_map) else {
             tracing::warn!("ignoring vim.g.nina: expected a settings table");
             return;
         };
