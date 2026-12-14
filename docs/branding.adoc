@@ -21,7 +21,8 @@ Neither task publishes anything.
 |Landing page |`generated/site/index.html` selects Imprint for the reader’s color scheme and links a padded-for-tabs small seal as its favicon.
 |GitHub and website previews |`generated/site/brand/social-card.png` is an opaque 1280 × 640 card with the emblem and wordmark inside the downloaded template’s 80 px guides.
 |Desktop identity, when packaged |`generated/desktop/{light,dark}/nina-<size>.png` provides transparent 16–1024 px raster candidates for launcher, dock and app switcher; choose the optical source for the intended logical size when preparing high-density icons.
-|About and offline Help, when implemented |Use the matching themed `burning-tip.svg` beside the version in About and `burning-tip-small.svg` in the manual header; bundle files locally, never fetch them at runtime.
+|About and offline Help |Use the matching themed `burning-tip.svg` beside the version in About when implemented.
+The offline manual bundles the tracked small seal in its header.
 |===
 
 Paths beginning with `generated/` are relative to `assets/brand/`.
@@ -38,5 +39,7 @@ Website link previews use the same PNG via Open Graph after the site is deployed
 
 The site source lives in `site/index.html.in`.
 To stage Pages, run `mise run brand:stage-pages -- /path/to/gh-pages-worktree` against a clean checkout of this repository’s `gh-pages` branch.
-Review the diff, commit and publish through the normal Git workflow.
-Staging updates only the landing page and its assets; it does not replace other content such as a future `help/` directory.
+Staging also needs Python 3.12 or later on `PATH` to generate the manual.
+It replaces `help/` with the HTML and assets from this source checkout, but does not stage the Unix man page.
+For release documentation, stage from the same source revision as the release binaries.
+Review the diff before publishing separately; this task neither commits nor pushes.

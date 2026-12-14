@@ -11,8 +11,8 @@ Those are the kinds of UI choices I’m trying out in Nina.
 
 The target is Neovim 0.13 or later with ui2 enabled, on Linux, macOS and Windows.
 
-There is no installable release yet.
-Visit the https://bugabinga.github.io/nina/[project website] for project status.
+Read the https://bugabinga.github.io/nina/help/[User manual] for setup and usage.
+When an installable release is published, its downloads will be on the https://github.com/bugabinga/nina/releases/latest[latest release page].
 Nina is licensed under the link:LICENSE[MIT License].
 
 == For developers
@@ -32,4 +32,5 @@ mise run check
 ----
 
 Use `mise tasks` to list the other development commands.
+See how to link:docs/manual.adoc[preview the manual from this checkout] without building Nina.
 See the link:docs/debugging.adoc[debugging guide] for logs and replay, the link:docs/branding.adoc[brand guide] for artwork, and the link:CONTRIBUTING.md[contribution guide] for pull requests.
