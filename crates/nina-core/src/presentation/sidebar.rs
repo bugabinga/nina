@@ -1182,6 +1182,97 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_sidebar_focus_starts_at_current_tab_or_first_available_item() {
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: crate::protocol::NvimVersion::new(0, 13, 0, false),
+                ui2: Ui2ProbeStatus::Active,
+            },
+        });
+        let tabs = vec![
+            TabEntry {
+                tab: 10,
+                name: "a".into(),
+            },
+            TabEntry {
+                tab: 20,
+                name: "b".into(),
+            },
+        ];
+        let buffers = vec![BufferEntry {
+            buffer: 1,
+            name: "x".into(),
+        }];
+        for (current_tab, tabs, buffers, expected) in [
+            (
+                20,
+                tabs.clone(),
+                buffers.clone(),
+                Some(SidebarTarget::Tab(20)),
+            ),
+            (
+                99,
+                tabs.clone(),
+                buffers.clone(),
+                Some(SidebarTarget::Tab(10)),
+            ),
+            (0, vec![], buffers.clone(), Some(SidebarTarget::Buffer(1))),
+            (0, vec![], vec![], None),
+        ] {
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::TablineUpdate {
+                        current_tab,
+                        tabs,
+                        current_buffer: 1,
+                        buffers,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            assert_eq!(
+                core.step(CoreInput::UserAction {
+                    action: UserAction::SidebarFocusToggle
+                }),
+                Vec::new()
+            );
+            assert_eq!(core.presented_frame().sidebar_focus.focused, expected);
+            if expected == Some(SidebarTarget::Tab(20)) {
+                core.step(CoreInput::UserAction {
+                    action: UserAction::SidebarMove { delta: -2 },
+                });
+                assert_eq!(
+                    core.presented_frame().sidebar_focus.focused,
+                    Some(SidebarTarget::Buffer(1))
+                );
+                core.step(CoreInput::UserAction {
+                    action: UserAction::SidebarMove { delta: 1 },
+                });
+                assert_eq!(
+                    core.presented_frame().sidebar_focus.focused,
+                    Some(SidebarTarget::Tab(10))
+                );
+            }
+            if expected.is_some() {
+                core.step(CoreInput::UserAction {
+                    action: UserAction::SidebarFocusToggle,
+                });
+            }
+        }
+    }
+
+    #[test]
     fn keyboard_sidebar_navigation_is_handle_keyed_wraps_and_never_leaks_keys_to_nvim() {
         let mut core = SessionCore::new(
             LaunchMode::Owned {
