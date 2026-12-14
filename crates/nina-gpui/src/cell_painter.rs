@@ -471,6 +471,22 @@ impl GridPaint {
     }
 }
 
+// U+2592 is a cell-wide, 50% checker rather than a font outline. Use an even
+// number of rows so adjacent signs meet with the same pattern at any linespace.
+fn shade_tiles(cell: Rect, dpi: f32) -> impl Iterator<Item = Rect> {
+    let x = move |n: f32| ((cell.x + cell.width * (n / 4.0)) * dpi).round() / dpi;
+    let y = move |n: f32| ((cell.y + cell.height * (n / 8.0)) * dpi).round() / dpi;
+    (0_u8..8).flat_map(move |row| {
+        let col = f32::from(row % 2);
+        let top = y(f32::from(row));
+        let height = y(f32::from(row + 1)) - top;
+        [col, col + 2.0].into_iter().map(move |col| {
+            let left = x(col);
+            Rect::new(left, top, x(col + 1.0) - left, height)
+        })
+    })
+}
+
 /// Paints a single Neovim grid row directly via GPUI `paint_quad` + `paint_glyph`/`paint_emoji`,
 /// locking every cell origin strictly to `row_origin_x + col * metrics.cell_width`.
 #[expect(
@@ -556,6 +572,13 @@ pub fn paint_grid_row(
         }
 
         let color = paint.color(fg_rgb);
+        if cell.text == "▒" {
+            let bounds = Rect::new(cell_x, row_origin_y, span_w, metrics.line_height);
+            for tile in shade_tiles(bounds, dpi) {
+                window.paint_quad(fill(rect_to_bounds(tile), color));
+            }
+            continue;
+        }
         let glyph =
             glyph_cache.shape_cell(window.text_system(), grid_font, attr, is_wide, &cell.text);
         if glyph.missing {
@@ -1031,6 +1054,29 @@ mod tests {
     use nina_core::state::{AsyncCompletion, CoreInput, SessionCore};
 
     use super::*;
+
+    #[test]
+    fn medium_shade_stipples_the_full_cell_without_row_seams() {
+        let dpi = 1.25;
+        let width = 8.8;
+        for height in [19.4, 25.4] {
+            let first = Rect::new(1.6, 3.2, width, height);
+            let next = Rect::new(first.x, first.y + height, width, height);
+            let tiles: Vec<_> = shade_tiles(first, dpi).collect();
+            let next_tile = shade_tiles(next, dpi).next().unwrap();
+            assert_eq!(tiles.len(), 16, "a solid bar would lose the sign's shading");
+            assert_eq!(tiles[0].y, first.y);
+            for row in tiles.chunks_exact(2) {
+                assert!(row[0].width > 0.0 && row[1].width > 0.0);
+                assert!(row[0].x + row[0].width < row[1].x);
+                assert!(row[1].x + row[1].width <= first.x + first.width + 0.5 / dpi);
+            }
+            for i in (0..14).step_by(2) {
+                assert!((tiles[i].y + tiles[i].height - tiles[i + 2].y).abs() < 1e-5);
+            }
+            assert!((tiles[14].y + tiles[14].height - next_tile.y).abs() < 1e-5);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
