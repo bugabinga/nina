@@ -128,6 +128,9 @@ pub struct StepObservation {
     /// flush this step or a later one publishes. `flush` itself is not listed.
     #[serde(default)]
     pub received: Vec<String>,
+    /// Anchor reported for the pending menu opening, if it has not yet reached a flush.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpublished_popupmenu: Option<PopupmenuReceipt>,
     /// For redraw batches, (published flush index, cumulative effect count in this
     /// step) after each event. None for other inputs. Empty redraws have no observations.
     #[serde(default)]
@@ -152,6 +155,19 @@ pub struct StepObservation {
     pub hit_target: Option<HitTarget>,
     /// Virtual clock after this step.
     pub virtual_time_ms: u64,
+}
+
+/// Protocol evidence for a menu opening that is not yet a presented object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopupmenuReceipt {
+    /// Session-local opening number, matching the eventual published menu.
+    pub occurrence: u64,
+    /// Reported grid, or `-1` for the external command line.
+    pub grid: i64,
+    /// Reported anchor row.
+    pub row: i64,
+    /// Reported anchor column.
+    pub col: i64,
 }
 
 /// Complete deterministic output of replaying a [`Capture`] through [`SessionCore`].
@@ -476,6 +492,12 @@ fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
             flush_index: core.presented_frame().flush_index,
             effects,
             received,
+            unpublished_popupmenu: core.unpublished_popupmenu().map(|menu| PopupmenuReceipt {
+                occurrence: menu.generation,
+                grid: menu.grid,
+                row: menu.row,
+                col: menu.col,
+            }),
             redraw_boundaries,
             flushed,
             retained_tuning,
@@ -755,6 +777,75 @@ fn compare_node(
         path.pop();
     }
     Ok(())
+}
+
+/// Rebuilds the displayed and built-in scenes at a one-based input step.
+///
+/// Applies measured layouts and retained frame changes in observation order, without
+/// using the final layout of a flush or exposing redraw data that has not been published.
+/// Returns `None` before the first publication or for a step outside the run.
+#[must_use]
+pub fn scenes_at_step(
+    run: &ReplayRun,
+    step: usize,
+) -> Option<(
+    &PresentedFrame,
+    crate::presentation::scene::PresentationScene,
+    crate::presentation::scene::PresentationScene,
+)> {
+    use crate::presentation::scene::{LayoutParams, PresentationMemory, PresentationScene, Tuning};
+
+    let mut memory = PresentationMemory::new();
+    let mut layout = LayoutParams::default();
+    let mut shown = None;
+    let mut scene = None;
+    let mut published = 0;
+    let params = |frame: &PresentedFrame, layout: LayoutParams| {
+        let mut params = layout.scene_params(None);
+        params.os_reduce_motion = frame.feedback.reduce_motion;
+        params.pending_redraw_backlog = frame.feedback.backlog;
+        params
+    };
+    let mut show = |frame: &PresentedFrame, layout| {
+        let params = params(frame, layout);
+        if let Some(scene) = &mut scene {
+            PresentationScene::build_into(frame, &mut memory, params, scene);
+        } else {
+            scene = Some(PresentationScene::build(frame, &mut memory, params));
+        }
+    };
+    for observation in run.steps.get(..step)? {
+        let previous_layout = layout;
+        layout = observation.layout.unwrap_or(layout);
+        for frame in run
+            .published_frames
+            .get(published..observation.flush_index)?
+        {
+            show(frame, layout);
+            shown = Some(frame);
+        }
+        published = observation.flush_index;
+        if let Some(frame) = observation
+            .retained_frame
+            .as_deref()
+            .filter(|f| f.flush_index > 0)
+        {
+            if shown.is_none_or(|old| !std::ptr::eq(old, frame)) || layout != previous_layout {
+                show(frame, layout);
+            }
+            shown = Some(frame);
+        }
+    }
+    let frame = shown?;
+    let scene = scene?;
+    let mut baseline = scene.clone();
+    PresentationScene::build_into(
+        frame,
+        &mut memory,
+        params(frame, layout).with_tuning(Tuning::default()),
+        &mut baseline,
+    );
+    Some((frame, scene, baseline))
 }
 
 /// Scenes for every published flush of `run`, each built with the tuning recorded on that
