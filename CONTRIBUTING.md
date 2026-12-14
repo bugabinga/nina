@@ -9,7 +9,10 @@ Give each PR a title suitable for release notes and describe how you checked it.
 Before merge, choose exactly one `release:` label: `breaking`, `feature`, `fix` or `internal`.
 For breaking changes, describe the upgrade under `## Migration` in the PR body.
 Review the rendered entry in the **Classify release change** job summary before merging.
-Routine weekly Actions updates start as internal; reclassify any user-visible change.
+Review each weekly batch as one change: Cargo workspace dependencies together, GitHub Actions together.
+Both start as internal; reclassify any user-visible change.
+If a batch fails, narrow it on a temporary branch and isolate breaking migrations.
+Keep the next weekly batch together unless the failure demonstrates a lasting incompatibility.
 Urgent security updates need not wait for the weekly version-update batch.
 
 ## Maintainer setup on GitHub
