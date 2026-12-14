@@ -31,6 +31,13 @@ Check formatting, run lints and run the test suites before submitting a change:
 mise run check
 ----
 
-Use `mise tasks` to list the other development commands.
+Open Nina Workshop with `mise run dev` in a terminal at least 46 columns wide and 12 rows tall.
+Press `/` to search by task name or description, or `v` to inspect UI verification directly.
+Enter runs the displayed task unless it says “CLI only”.
+Workshop keeps the output open after the task finishes.
+Press `r` to rerun or Esc to return to the board.
+Ctrl+C interrupts the running task and exits Workshop.
+
+Use `mise tasks` for a plain list of development commands.
 See how to link:docs/manual.adoc[preview the manual from this checkout] without building Nina.
 See the link:docs/debugging.adoc[debugging guide] for logs and replay, the link:docs/branding.adoc[brand guide] for artwork, and the link:CONTRIBUTING.md[contribution guide] for pull requests.

@@ -83,6 +83,7 @@ jobs:
           cache_key_prefix: mise-nushell-v1
       - name: Install librsvg for brand kit
         run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+      - run: mise run test:workshop
       - run: mise run test:replay
       - run: mise run test:record
       - run: mise run test:preview
