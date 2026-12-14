@@ -332,6 +332,7 @@ pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> (&'static str, 
 pub struct Announcements {
     surfaces: Vec<(Id, Role)>,
     known: Vec<Id>,
+    metadata_version: u64,
     busy: bool,
     eligible: bool,
     banner: Option<String>,
@@ -359,7 +360,8 @@ impl Announcements {
             messages.push("Editor ready".into());
         }
         self.eligible = eligible;
-        if self.flush != Some(frame.flush_index) {
+        let new_flush = self.flush != Some(frame.flush_index);
+        if new_flush {
             self.flush = Some(frame.flush_index);
             let vanished = frame
                 .sidebar_focus
@@ -369,23 +371,30 @@ impl Announcements {
                 messages.push("Focused item closed. Nothing activated.".into());
             }
             self.vanished = vanished;
-            let mut surfaces = Vec::new();
+        }
+        // Metadata replies can repaint the retained frame without publishing a redraw.
+        if new_flush || self.metadata_version != frame.buffer_metadata_version {
+            self.metadata_version = frame.buffer_metadata_version;
             let mut known = Vec::new();
-            for node in &root.children {
-                if node.id == Id::Buffers {
-                    for buffer in &node.children {
-                        if let Some(modified) = buffer.modified {
-                            if !self.known.contains(&buffer.id) {
-                                messages.push(format!(
-                                    "{}: {}",
-                                    buffer.name,
-                                    if modified { "modified" } else { "unmodified" }
-                                ));
-                            }
-                            known.push(buffer.id);
+            if let Some(list) = root.children.iter().find(|node| node.id == Id::Buffers) {
+                for buffer in &list.children {
+                    if let Some(modified) = buffer.modified {
+                        if !self.known.contains(&buffer.id) {
+                            messages.push(format!(
+                                "{}: {}",
+                                buffer.name,
+                                if modified { "modified" } else { "unmodified" }
+                            ));
                         }
+                        known.push(buffer.id);
                     }
                 }
+            }
+            self.known = known;
+        }
+        if new_flush {
+            let mut surfaces = Vec::new();
+            for node in &root.children {
                 if node.id == Id::Completion
                     || matches!(node.id, Id::Window(_))
                         && matches!(node.role, Role::Dialog | Role::Alert)
@@ -402,7 +411,6 @@ impl Announcements {
                 }
             }
             self.surfaces = surfaces;
-            self.known = known;
         }
         if frame.busy {
             messages.clear();
