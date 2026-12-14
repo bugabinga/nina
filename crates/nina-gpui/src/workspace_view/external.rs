@@ -138,6 +138,15 @@ impl NinaWorkspaceView {
 
 impl External {
     fn hit(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<HitTarget> {
+        self.target(view, pos, false)
+    }
+
+    fn target(
+        &self,
+        view: &NinaWorkspaceView,
+        pos: Point<Pixels>,
+        wheel: bool,
+    ) -> Option<HitTarget> {
         let frame = view.session.core().grid_paint(self.grid)?;
         if frame.external_windows.get(&self.grid) != Some(&self.win)
             || view
@@ -151,7 +160,13 @@ impl External {
         }
         let painted = self.painted.borrow();
         let (surface, metrics) = painted.as_ref()?;
-        surface.hit_test_px(frame, *metrics, pos.x.into(), pos.y.into())
+        let (x, y) = (pos.x.into(), pos.y.into());
+        let hit = surface.hit_test_px(frame, *metrics, x, y);
+        if wheel {
+            hit.or_else(|| surface.wheel_edge_target(frame, *metrics, x, y))
+        } else {
+            hit
+        }
     }
 
     fn down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
@@ -179,7 +194,7 @@ impl External {
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
             if view.begin_scroll_event(e.touch_phase, cx)
-                && let Some(hit) = self.hit(view, e.position)
+                && let Some(hit) = self.target(view, e.position, true)
                 && let Some((_, metrics)) = self.painted.borrow().as_ref()
             {
                 view.scroll_cell(e, &hit, *metrics, cx);

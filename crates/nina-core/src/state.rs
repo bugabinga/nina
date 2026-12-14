@@ -1708,7 +1708,15 @@ impl SessionCore {
                 }
             }
             CoreInput::WheelOffset { grid, win, rows } => {
-                if self.lifecycle.accepts_input()
+                // A whole notch has not displaced any pixels yet. Let the
+                // viewport update glide unless it completes a fractional gesture.
+                let fractional = self
+                    .presented
+                    .scroll
+                    .get(&grid)
+                    .is_some_and(|motion| motion.matches(win) && motion.outgoing().is_none());
+                if (rows != 0.0 || fractional)
+                    && self.lifecycle.accepts_input()
                     && self.presented.mouse_enabled
                     && rows.is_finite()
                     && self.presented.grids.contains_key(&grid)
