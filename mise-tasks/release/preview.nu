@@ -27,8 +27,86 @@ def published [repo: string, range: record] {
     }
 }
 
-def sync [repo: string, head: string, range: record, candidate: record] {
+const RECEIPT = 'nina-release-sync-v1 '
+
+def same-tree [left: string, right: string] {
+    (git rev-parse $'($left)^{tree}') == (git rev-parse $'($right)^{tree}')
+}
+
+def snapshot-files [base: string, snapshot: record] {
+    if $snapshot.file == $MANAGED { candidate-files $base $snapshot } else { {$FILE: $snapshot.body} }
+}
+
+def metadata [snapshot: record] {
+    {title: $snapshot.title, body: (description $snapshot.body $snapshot.file)}
+}
+
+def committed-metadata [sha: string] {
+    let file = if (^git cat-file -e $'($sha):($FILE)' | complete).exit_code == 0 { $FILE } else { $MANAGED }
+    let body = (git-text $sha $file)
+    let pattern = if $file == $FILE { '^Proposed version: \*\*(?P<version>[0-9]+\.[0-9]+\.[0-9]+)\*\*$' } else { '^<!-- nina-release-candidate:v1 (?P<version>[0-9]+\.[0-9]+\.[0-9]+) -->$' }
+    let version = ($body | lines | first 6 | parse --regex $pattern | get -o 0.version)
+    if $version == null or ($file == $FILE and ($body | lines | first) != $MARKER) { fail 'Reserved branch has no managed notes.' }
+    let title = if $file == $FILE { $"Release v($version) \(preview only\)" } else { $'Release v($version)' }
+    metadata {title: $title, body: $body, file: $file}
+}
+
+def pr-metadata [pr: record] { {title: $pr.title, body: $pr.body} }
+
+def bot-pr [pr: record, repo: string] {
+    ($pr | get -o user.login) == 'github-actions[bot]' and (managed-head $pr $repo) and $pr.base.ref? == 'main'
+}
+
+def candidate-parents [base: string, previous: string] {
+    let ancestor = (^git merge-base --is-ancestor $base $previous | complete)
+    if $ancestor.exit_code not-in [0 1] { fail 'Cannot verify main ancestry.' }
+    if $ancestor.exit_code == 0 { [$previous] } else { [$previous $base] }
+}
+
+def save-pr [repo: string, pr: any, data: record] {
+    if $pr == null {
+        api $repo pulls POST ($data | merge {head: $BRANCH, base: main, draft: true})
+    } else { api $repo $'pulls/($pr.number)' PATCH $data }
+}
+
+# Only resume a push that can be reconstructed from trusted main and reviewed notes.
+# Parent 1 is the PR head whose metadata was valid before that push (or main on creation).
+def recover [repo: string, head: string, remote: string, pr: any, initial: list<string>, prior: string] {
+    let message = (git show -s --format=%B $remote | lines | last)
+    if not ($message | str starts-with $RECEIPT) { fail 'Reserved branch lacks a recoverable sync receipt.' }
+    let receipt = ($message | str replace $RECEIPT '' | from json)
+    let base = $receipt.base
+    exact-commit $base
+    if $base not-in (first-parents $head) { fail 'Interrupted sync was not based on trusted main.' }
+    let parents = (git show -s --format=%P $remote | split row ' ')
+    let previous = $parents.0
+    if $parents != (candidate-parents $base $previous) { fail 'Unexpected parents for interrupted sync.' }
+    let range = (release-range $base $repo $initial)
+    if $range.prior != $prior or ($range.records | is-empty) { fail 'Interrupted sync belongs to another release range.' }
+    if $pr == null {
+        if $receipt.pr != null or ($previous != $base and ($prior == '' or not (same-tree $previous $prior))) {
+            fail 'Reserved orphan branch does not match an interrupted PR creation.'
+        }
+    } else if $pr.draft? != true or $receipt.pr != $pr.number or (pr-metadata $pr) != (committed-metadata $previous) {
+        fail 'Managed PR title or body does not match the pre-push draft.'
+    }
+    if $receipt.candidate and not (eligible $range) { fail 'Interrupted release candidate is no longer eligible.' }
+    let snapshot = (render $range $base $repo $receipt.candidate)
+    verify-tree $base $remote (snapshot-files $base $snapshot)
     main-current $head
+    if $pr != null {
+        let live = (api $repo $'pulls/($pr.number)')
+        if not (bot-pr $live $repo) or $live.draft? != true or $live.head.sha? != $remote or (pr-metadata $live) != (pr-metadata $pr) {
+            fail 'Managed draft changed during recovery.'
+        }
+    }
+    # Restore a consistent draft first. A fresh push then uses it as the next recovery anchor.
+    save-pr $repo $pr (metadata $snapshot)
+}
+
+def sync [repo: string, head: string, range: record, candidate: record, initial: list<string>] {
+    main-current $head
+    if (^git cat-file -e $'($head):($FILE)' | complete).exit_code == 0 { fail 'Reserved preview file already exists on main.' }
     if $range.prior != '' { published $repo $range }
     if $candidate.file == $MANAGED and (git ls-remote --refs origin $'refs/tags/v($candidate.version)') != '' {
         fail 'Proposed release tag already exists.'
@@ -38,27 +116,20 @@ def sync [repo: string, head: string, range: record, candidate: record] {
     if ($prs | length) > 1 { fail 'Multiple candidate PRs.' }
     let remote = (git ls-remote --heads origin $'refs/heads/($BRANCH)')
     let remote_sha = ($remote | split row (char tab) | first)
-    let pr = if ($prs | is-empty) { null } else { $prs | first }
+    let open_pr = if ($prs | is-empty) { null } else { $prs | first }
     let parent = if $remote == '' { $head } else { $remote_sha }
     if $remote != '' { git fetch --no-tags origin $remote_sha | ignore }
-    if $pr == null {
-        if $remote != '' and ($range.prior == '' or (git rev-parse $'($remote_sha)^{tree}') != (git rev-parse $'($range.prior)^{tree}')) {
-            fail 'Reserved branch exists without managed PR or matching published release tree.'
-        }
-    } else {
-        if ($pr | get -o user.login) != 'github-actions[bot]' or $remote == '' or $pr.head.sha? != $remote_sha or not (managed-head $pr $repo) or $pr.base.ref? != 'main' {
-            fail 'Reserved branch or PR is not the expected bot-owned PR.'
-        }
-        let preview = (^git cat-file -e $'($remote_sha):($FILE)' | complete).exit_code == 0
-        let prior_file = if $preview { $FILE } else { $MANAGED }
-        let prior_body = (git-text $remote_sha $prior_file)
-        let marker = ($prior_body | lines | first)
-        if (if $preview { $marker != $MARKER } else { not ($marker =~ '^<!-- nina-release-candidate:v1 [0-9.]+ -->$') }) or $pr.body? != (description $prior_body $prior_file) {
-            fail 'Managed PR body differs from its committed notes.'
-        }
+    if $open_pr != null and ($remote == '' or $open_pr.head.sha? != $remote_sha or not (bot-pr $open_pr $repo)) {
+        fail 'Reserved branch or PR is not the expected bot-owned PR.'
     }
-    if (^git cat-file -e $'($head):($FILE)' | complete).exit_code == 0 { fail 'Reserved preview file already exists on main.' }
-    let files = if $candidate.file == $MANAGED { candidate-files $head $candidate } else { {$FILE: $candidate.body} }
+    let pr = if $open_pr == null {
+        if $remote == '' or ($range.prior != '' and (same-tree $remote_sha $range.prior)) { null } else {
+            recover $repo $head $remote_sha null $initial $range.prior
+        }
+    } else if (pr-metadata $open_pr) == (committed-metadata $remote_sha) { $open_pr } else {
+        recover $repo $head $remote_sha $open_pr $initial $range.prior
+    }
+    let files = (snapshot-files $head $candidate)
     let temp = (mktemp -d)
     try {
         with-env {GIT_INDEX_FILE: ($temp | path join index), GIT_AUTHOR_NAME: 'github-actions[bot]', GIT_AUTHOR_EMAIL: '41898282+github-actions[bot]@users.noreply.github.com', GIT_COMMITTER_NAME: 'github-actions[bot]', GIT_COMMITTER_EMAIL: '41898282+github-actions[bot]@users.noreply.github.com'} {
@@ -68,12 +139,13 @@ def sync [repo: string, head: string, range: record, candidate: record] {
                 git update-index --add --cacheinfo $'100644,($blob),($file)' | ignore
             }
             let tree = (git write-tree)
-            let ancestor = (^git merge-base --is-ancestor $head $parent | complete)
-            if $ancestor.exit_code not-in [0 1] { fail 'Cannot verify main ancestry.' }
-            if ((git rev-parse $'($parent)^{tree}') != $tree or $ancestor.exit_code == 1) {
-                let parents = if $ancestor.exit_code == 1 { ['-p' $parent '-p' $head] } else { ['-p' $parent] }
-                let commit = (checked ('Refresh draft release preview' | ^git commit-tree $tree ...$parents | complete))
-                if $candidate.file == $MANAGED { verify-candidate $head $commit $repo | ignore }
+            let parents = (candidate-parents $head $parent)
+            if ((git rev-parse $'($parent)^{tree}') != $tree or ($parents | length) != 1) {
+                let flags = ($parents | each {|sha| ['-p' $sha] } | flatten)
+                let receipt = ({base: $head, pr: $pr.number?, candidate: ($candidate.file == $MANAGED)} | to json -r)
+                let message = $"Refresh draft release preview\n\n($RECEIPT)($receipt)"
+                let commit = (checked ($message | ^git commit-tree $tree ...$flags | complete))
+                verify-tree $head $commit $files
                 main-current $head
                 if $pr != null and $pr.draft? != true {
                     checked (^gh pr ready ($pr.number | into string) --undo --repo $repo | complete) | ignore
@@ -88,11 +160,13 @@ def sync [repo: string, head: string, range: record, candidate: record] {
     } catch {|err| rm -rf $temp; error make $err }
     rm -rf $temp
     main-current $head
-    let body = (description $candidate.body $candidate.file)
-    let updated = if $pr == null {
-        api $repo pulls POST {title: $candidate.title, head: $BRANCH, base: main, body: $body, draft: true}
-    } else if $pr.title? != $candidate.title or $pr.body? != $body {
-        api $repo $'pulls/($pr.number)' PATCH {title: $candidate.title, body: $body}
+    let data = (metadata $candidate)
+    let updated = if $pr == null or (pr-metadata $pr) != $data {
+        if $pr != null {
+            let live = (api $repo $'pulls/($pr.number)')
+            if not (bot-pr $live $repo) or (pr-metadata $live) != (pr-metadata $pr) { fail 'Managed PR metadata changed during sync.' }
+        }
+        save-pr $repo $pr $data
     } else { $pr }
     let lookup = (^gh api --method GET $'repos/($repo)/labels/automation%3Arelease' | complete)
     if $lookup.exit_code != 0 {
@@ -117,5 +191,5 @@ def main [--baseline: string, --base-version: string, --head: string = 'HEAD', -
     let candidate = (render $range $resolved_head $repository (eligible $range))
     if not $sync { print -n $candidate.body } else if ($range.records | is-empty) {
         print 'No classified merges; no candidate created or refreshed.'
-    } else { sync $repository $resolved_head $range $candidate }
+    } else { sync $repository $resolved_head $range $candidate $pair }
 }

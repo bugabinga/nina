@@ -169,7 +169,13 @@ def --wrapped main [...args: string] {
             let data = (open --raw /dev/stdin | from json)
             $"($path) ($data.state) ($data.context)\n" | save --append $env.FAKE_STATUS
             print '{}'
-        } else { $state | to json -r | print }
+        } else {
+            let live = if $args.1 == '--method' {
+                let sha = (^git ls-remote --heads origin refs/heads/automation/nina-release-preview | split row (char tab) | first)
+                $state | upsert head.sha $sha
+            } else { $state }
+            $live | to json -r | print
+        }
     } else if ($path | str ends-with "/labels/automation%3Arelease") {
         if not ($env.FAKE_LABEL | path exists) { print -e "HTTP 404"; exit 1 }
         {name: "automation:release"} | to json -r | print
@@ -194,6 +200,11 @@ def --wrapped main [...args: string] {
         }
     } else {
         let data = (open --raw /dev/stdin | from json)
+        if ($env.FAKE_FAILURE | path exists) and (open --raw $env.FAKE_FAILURE) == $method {
+            rm $env.FAKE_FAILURE
+            print -e $"Injected PR ($method) failure"
+            exit 1
+        }
         if $method == "POST" {
             if $data.draft != true or $data.base != "main" or $data.head != "automation/nina-release-preview" { exit 2 }
             $state = {number: 1, user: {login: "github-actions[bot]"}, draft: true, head: {sha: "", ref: $data.head, repo: {full_name: "example/nina"}}, base: {ref: $data.base}, title: $data.title, body: $data.body}
@@ -204,7 +215,7 @@ def --wrapped main [...args: string] {
 }
 '# | str trim --left | save -f $gh
         ^chmod +x $gh
-        with-env {PATH: ($env.PATH | prepend $bin), FAKE_STATE: ($temp | path join state.json), FAKE_LABEL: ($temp | path join label), FAKE_PUBLISHED: ($temp | path join published), FAKE_STATUS: ($temp | path join statuses), GH_TOKEN: 'fixture-token'} {
+        with-env {PATH: ($env.PATH | prepend $bin), FAKE_STATE: ($temp | path join state.json), FAKE_LABEL: ($temp | path join label), FAKE_PUBLISHED: ($temp | path join published), FAKE_STATUS: ($temp | path join statuses), FAKE_FAILURE: ($temp | path join failure), GH_TOKEN: 'fixture-token'} {
             let first_run = (invoke $script $base --sync)
             check ($first_run.exit_code == 0) $first_run.stderr
             let state = (open ($temp | path join state.json))
@@ -316,9 +327,26 @@ def --wrapped main [...args: string] {
             g -c tag.gpgSign=false tag -a -m 'Fixture release' v2.0.0 $merged | ignore
             check ((enabled-preview $script $base --sync).exit_code != 0) 'Treated a tag as publication.'
             'published' | save $env.FAKE_PUBLISHED
+            'POST' | save $env.FAKE_FAILURE
+            let create_failed = (enabled-preview $script $base --sync)
+            check ($create_failed.exit_code != 0 and ($create_failed.stderr | str contains 'Injected PR POST failure')) 'Candidate creation did not reach the simulated POST failure.'
+            check (not ($env.FAKE_STATE | path exists)) 'Failed POST created a PR.'
+            let orphan = (g ls-remote origin $branch | split row (char tab) | first)
+            check ($orphan != $reviewed) 'POST failed before the candidate push.'
+            let parents = (g show -s --format=%P $orphan | split row ' ' | each {|sha| ['-p' $sha] } | flatten)
+            let wrong_tree = (g ls-tree $maintenance -- Cargo.toml | ^git mktree | str trim)
+            let forged = (g commit-tree $wrong_tree ...$parents -m (g show -s --format=%B $orphan))
+            g push -q origin $'($forged):refs/heads/forgery-fixture' | ignore
+            let bare = ($temp | path join remote.git)
+            g --git-dir $bare update-ref $branch $forged $orphan | ignore
+            let arbitrary_orphan = (enabled-preview $script $base --sync)
+            check ($arbitrary_orphan.exit_code != 0 and ($arbitrary_orphan.stderr | str contains 'unexpected paths')) $'Wrong result for a forged orphan with the right receipt but the wrong tree: ($arbitrary_orphan.stderr)'
+            check (not ($env.FAKE_STATE | path exists)) 'Rejected orphan still created a PR.'
+            g --git-dir $bare update-ref $branch $orphan $forged | ignore
             let next_release = (enabled-preview $script $base --sync)
             check ($next_release.exit_code == 0) $next_release.stderr
             let second_head = (g ls-remote origin $branch | split row "\t" | first)
+            check ($second_head == $orphan) 'POST retry did not reuse the independently verified head.'
             let maintenance_proof = (verify $verifier $base $maintenance $second_head)
             check ($maintenance_proof.exit_code == 0) $maintenance_proof.stderr
             let second_release = ($maintenance_proof.stdout | from json)
@@ -327,11 +355,28 @@ def --wrapped main [...args: string] {
             let newer = (commit newer)
             note $newer 51 'Fix after candidate review' fix
             g push -q origin main | ignore
+            'PATCH' | save $env.FAKE_FAILURE
+            let update_failed = (enabled-preview $script $base --sync)
+            check ($update_failed.exit_code != 0 and ($update_failed.stderr | str contains 'Injected PR PATCH failure')) 'Candidate refresh did not reach the simulated PATCH failure.'
+            let pending = (g ls-remote origin $branch | split row (char tab) | first)
+            let old_pr = (open $env.FAKE_STATE)
+            check ($pending != $second_head and $old_pr.draft) 'PATCH failure should leave a pushed candidate and an old draft body.'
+            $old_pr | update body {|pr| $'($pr.body) edited' } | to json -r | save -f $env.FAKE_STATE
+            let edit_during_retry = (enabled-preview $script $base --sync)
+            check ($edit_during_retry.exit_code != 0 and ($edit_during_retry.stderr | str contains 'pre-push draft')) 'Recovery overwrote tampered pre-push metadata.'
+            check ((g ls-remote origin $branch | split row (char tab) | first) == $pending) 'Ref changed on rejected recovery.'
+            $old_pr | to json -r | save -f $env.FAKE_STATE
+            let latest = (commit 'main advanced while candidate metadata was stale')
+            note $latest 52 'Another fix on main' fix
+            g push -q origin main | ignore
             let refreshed = (enabled-preview $script $base --sync)
             check ($refreshed.exit_code == 0) $refreshed.stderr
             let refreshed_head = (g ls-remote origin $branch | split row (char tab) | first)
-            check ($refreshed_head != $second_head and (open $env.FAKE_STATE).draft) 'New main did not reset the reviewed PR to draft.'
-            g merge-base --is-ancestor $newer $refreshed_head | ignore
+            check ($refreshed_head != $pending and (open $env.FAKE_STATE).draft) 'Retry did not refresh the existing draft to current main.'
+            g merge-base --is-ancestor $pending $refreshed_head | ignore
+            let recovered = (verify $verifier $base $latest $refreshed_head)
+            check ($recovered.exit_code == 0) $recovered.stderr
+            check (($recovered.stdout | from json | get public_notes) | str contains '/pull/52') 'Recovered candidate omitted changes on current main.'
         }
         note $duplicate 10 'Conflict' fix
         check ((invoke $script $base --head $duplicate).exit_code != 0) 'Conflicting snapshot accepted.'

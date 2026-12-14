@@ -186,6 +186,16 @@ export def description [body: string, file: string] {
     $"($heading)\n\nPreview exceeds the PR body limit; see `($file)` for complete notes and gaps."
 }
 
+export def verify-tree [base: string, head: string, files: record] {
+    let changes = (git diff --name-only --no-renames -z $base $head | split row (char nul) | where {|p| $p != '' } | sort)
+    if $changes != ($files | columns | sort) { fail 'Candidate changed unexpected paths or omitted required changes.' }
+    for file in ($files | columns) {
+        let blob = (checked ($files | get $file | ^git hash-object --stdin | complete))
+        let actual = (git ls-tree $head -- $file)
+        if $actual != $"100644 blob ($blob)(char tab)($file)" { fail $'Candidate ($file) differs from its reviewed inputs.' }
+    }
+}
+
 # Validate the proposal against the trusted base and immutable notes, never the PR body.
 export def verify-candidate [base: string, head: string, repo: string, merged?: string] {
     if not (enabled) { fail 'Release candidates require NINA_RELEASE_ENABLED=true.' }
@@ -196,14 +206,7 @@ export def verify-candidate [base: string, head: string, repo: string, merged?: 
     if not (eligible $range) { fail 'Candidate requires complete history and at least one reviewed change.' }
     verify-prior-tag $range
     let candidate = (render $range $base $repo true)
-    let files = (candidate-files $base $candidate)
-    let changes = (git diff --name-only --no-renames -z $base $head | split row (char nul) | where {|p| $p != '' } | sort)
-    if $changes != ($files | columns | sort) { fail 'Candidate changed unexpected paths or omitted required changes.' }
-    for file in ($files | columns) {
-        let blob = (checked ($files | get $file | ^git hash-object --stdin | complete))
-        let actual = (git ls-tree $head -- $file)
-        if $actual != $"100644 blob ($blob)(char tab)($file)" { fail $'Candidate ($file) differs from its reviewed inputs.' }
-    }
+    verify-tree $base $head (candidate-files $base $candidate)
     if $merged != null {
         exact-commit $merged
         if (git rev-list --parents -n 1 $merged) != $'($merged) ($base)' or (git rev-parse $'($merged)^{tree}') != (git rev-parse $'($head)^{tree}') {
