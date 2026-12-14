@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `bb1db8ccdee1bfff01100db7a9bc7cb522775bb7`
+Main: `3d9a22b20927cd76bb0c8fbee0ac6405bd4f26d7`
 
 ## Breaking
 
@@ -22,6 +22,7 @@ None.
 - Show what Nina drew, why, and what a change would do ([#24](https://github.com/bugabinga/nina/pull/24))
 - Keep clicks aligned with the workspace you see ([#27](https://github.com/bugabinga/nina/pull/27))
 - Show composed text and keep prompts readable in narrow windows ([#31](https://github.com/bugabinga/nina/pull/31))
+- Read the manual for your installed Nina without starting Neovim ([#33](https://github.com/bugabinga/nina/pull/33))
 
 ## Fix
 

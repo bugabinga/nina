@@ -3419,6 +3419,7 @@ dependencies = [
  "io-uring",
  "miette",
  "nina-core",
+ "open",
  "serde_json",
  "thiserror 2.0.21",
  "tikv-jemallocator",

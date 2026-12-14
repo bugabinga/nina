@@ -30,6 +30,8 @@ use thiserror::Error;
 /// Top-level CLI failure rendered via [`miette::Report`].
 #[derive(Debug, Error, Diagnostic)]
 enum AppError {
+    #[error("Nina Help: {0}")]
+    Manual(std::io::Error),
     /// Invalid CLI flag, environment variable, or KDL v2 configuration.
     #[error(transparent)]
     #[diagnostic(transparent)]
@@ -100,7 +102,8 @@ enum AppError {
 impl AppError {
     fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Config(_)
+            Self::Manual(_)
+            | Self::Config(_)
             | Self::Logging(_)
             | Self::Io { .. }
             | Self::ParseTrace { .. }
@@ -138,6 +141,7 @@ fn run() -> Result<(), AppError> {
             println!("nina {}", nina_core::VERSION);
             Ok(())
         }
+        Command::Manual => nina::cli::open_manual().map_err(AppError::Manual),
         Command::Help => {
             print!("{}", usage_text());
             Ok(())
