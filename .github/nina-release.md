@@ -6,7 +6,7 @@
 Proposed version: **0.1.1**
 Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
 History through the baseline is excluded prehistory.
-Main: `db143a01500726e2350ae1ed6fafdd51e30a8912`
+Main: `b0c07f3d8f6e59faab17392b3910c7feee2bcda5`
 
 ## Breaking
 
@@ -18,7 +18,7 @@ None.
 
 ## Fix
 
-None.
+- Keep recovery visible when the editor connection disappears ([#82](https://github.com/bugabinga/nina/pull/82))
 
 ## Audit (not release notes)
 

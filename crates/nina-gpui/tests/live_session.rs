@@ -439,7 +439,7 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
             DisconnectCause::ServerStateUnknown { endpoint, .. } => {
                 assert_eq!(endpoint, &sock.display().to_string());
             }
-            DisconnectCause::ChildExited { .. } => {
+            DisconnectCause::ChildExited { .. } | DisconnectCause::ChildStatusUnknown { .. } => {
                 panic!("expected ServerStateUnknown, got {:?}", info.cause)
             }
         },

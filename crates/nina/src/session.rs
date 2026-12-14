@@ -1056,15 +1056,19 @@ impl LiveSession {
                             });
                             return;
                         }
-                        let exit_code = status.and_then(|s| s.code());
-                        #[cfg(unix)]
-                        let signal = status.and_then(|s| s.signal());
-                        #[cfg(not(unix))]
-                        let signal = None;
-                        DisconnectCause::ChildExited {
-                            executable: executable.clone(),
-                            exit_code,
-                            signal,
+                        match status {
+                            Some(status) => DisconnectCause::ChildExited {
+                                executable: executable.clone(),
+                                exit_code: status.code(),
+                                #[cfg(unix)]
+                                signal: status.signal(),
+                                #[cfg(not(unix))]
+                                signal: None,
+                            },
+                            None => DisconnectCause::ChildStatusUnknown {
+                                executable: executable.clone(),
+                                detail,
+                            },
                         }
                     }
                     TransportHandle::Attach { endpoint, .. } => {
