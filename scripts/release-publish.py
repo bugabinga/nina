@@ -43,6 +43,8 @@ def identifier(value):
 
 def command(*args, **kwargs):
     result = subprocess.run(args, capture_output=True, check=False, **kwargs)
+    if result.returncode and args[0] == "mise":
+        raise ValueError(f"Candidate verification failed: {result.stderr.decode(errors='replace').strip()}")
     require(result.returncode == 0, f"{args[0]} {args[1]} failed (exit {result.returncode})")
     return result.stdout.decode("utf-8")
 

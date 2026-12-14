@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -195,7 +196,9 @@ class AuthorizationTests(unittest.TestCase):
             git("remote", "add", "origin", str(root / "origin.git"))
             git("push", "origin", f"{merged}:refs/heads/main", f"{head}:refs/pull/19/head", "refs/notes/nina-release")
             # Run the production Mise task and its actual Nushell implementation, not a verifier double.
-            (repo / "mise.toml").write_text("")
+            # The nested checkout cannot rely on system Nu or the parent task's PATH.
+            version = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]["nushell"]
+            (repo / "mise.toml").write_text(f'[tools]\nnushell = "{version}"\n')
             shutil.copytree(ROOT / "scripts", repo / "scripts")
             task_dir = repo / "mise-tasks/release"
             task_dir.mkdir(parents=True)
@@ -203,7 +206,8 @@ class AuthorizationTests(unittest.TestCase):
             saved = Path.cwd()
             try:
                 os.chdir(repo)
-                with patch.dict(os.environ, NINA_RELEASE_ENABLED="true", VAR_BASELINE=baseline, VAR_VERSION="0.1.0"):
+                with patch.dict(os.environ, NINA_RELEASE_ENABLED="true", VAR_BASELINE=baseline,
+                                VAR_VERSION="0.1.0", MISE_TRUSTED_CONFIG_PATHS=str(repo)):
                     proof = gh.authorize()
                     self.assertEqual(proof["version"], "0.1.1")
                     self.assertEqual(proof["commit"], merged)
