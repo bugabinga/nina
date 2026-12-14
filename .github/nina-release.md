@@ -6,7 +6,7 @@
 Proposed version: **0.2.0**
 Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
 History through the baseline is excluded prehistory.
-Main: `988a8ece90e5ad674f6dda780cb9a5160d7352fc`
+Main: `a4ab6ab455b0c3a963c20738f1c3d2b08d6d2d0e`
 
 ## Breaking
 
@@ -15,6 +15,7 @@ None.
 ## Feature
 
 - Bundle Nugu Code and fit icons to their Neovim cells ([#88](https://github.com/bugabinga/nina/pull/88))
+- Respect Neovim cursor styles, pointer reporting and completion limits ([#92](https://github.com/bugabinga/nina/pull/92))
 
 ## Fix
 

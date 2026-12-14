@@ -13,8 +13,8 @@ use std::thread;
 use std::time::Duration;
 
 use nina_core::protocol::{
-    BufferEntry, CursorShape, GridLineCell, ModeCursorInfo, OptionValue, PopupmenuItem,
-    RedrawEvent, TabEntry,
+    BufferEntry, CursorShape, CursorStyle, GridLineCell, ModeCursorInfo, OptionValue,
+    PopupmenuItem, RedrawEvent, TabEntry,
 };
 use thiserror::Error;
 
@@ -610,12 +610,18 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
                         .and_then(Value::as_u64)
                         .and_then(|v| u8::try_from(v).ok())
                         .unwrap_or(0);
-                    let attr_id = m.map_get("attr_id").and_then(Value::as_u64).unwrap_or(0);
+                    let number = |name| m.map_get(name).and_then(Value::as_u64).unwrap_or(0);
+                    let interval = |name| u32::try_from(number(name)).unwrap_or(u32::MAX);
                     modes.push(ModeCursorInfo {
                         name,
-                        cursor_shape,
-                        cell_percentage,
-                        attr_id,
+                        style: CursorStyle {
+                            cursor_shape,
+                            cell_percentage,
+                            attr_id: number("attr_id"),
+                            blinkwait: interval("blinkwait"),
+                            blinkon: interval("blinkon"),
+                            blinkoff: interval("blinkoff"),
+                        },
                     });
                 }
             }

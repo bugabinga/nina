@@ -14,8 +14,8 @@ use gpui::{
 use super::{
     App, Bounds, CellMetrics, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     NinaInputHandler, NinaWorkspaceView, ParentElement, PresentedFrame, Rect, Render,
-    SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas,
-    cursor_bounds, div, fill, paint_scrolling_grid, px, rect_to_bounds, rgb_to_hsla, size,
+    SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas, div,
+    paint_cursor, paint_scrolling_grid, px, rect_to_bounds, rgb_to_hsla, size,
 };
 
 const HEADER: f32 = 30.0;
@@ -210,12 +210,10 @@ impl External {
         });
     }
 
-    fn drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
-        if e.pressed_button.is_some() {
-            let _ = self.owner.update(cx, |view, cx| {
-                view.drag_cell(e, self.cell_at(view, e.position), cx);
-            });
-        }
+    fn pointer_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        let _ = self.owner.update(cx, |view, cx| {
+            view.move_pointer(e, self.cell_at(view, e.position), cx);
+        });
     }
 
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
@@ -289,7 +287,6 @@ impl Render for External {
                 window.resize(requested);
             }
         }
-        let shape = scene.cursor_shape;
         let elevation = scene.feedback.elevation;
         let (fg, bg) = (scene.default_fg, scene.default_bg);
         let face = scene.grid_face;
@@ -351,7 +348,7 @@ impl Render for External {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .on_mouse_move(cx.listener(Self::drag))
+            .on_mouse_move(cx.listener(Self::pointer_move))
             .on_scroll(cx.listener(Self::scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
@@ -440,6 +437,9 @@ impl Render for External {
                                     return false;
                                 }
                                 view.session.mark_external_painted(grid);
+                                if let Some(layout) = &menu {
+                                    view.session.report_popupmenu_height(layout.visible_rows);
+                                }
                                 true
                             })
                             .unwrap_or(false);
@@ -503,11 +503,16 @@ impl Render for External {
                             menu_font,
                         );
                         if let Some(cur) = cursor {
-                            if !frame.busy && !preedit_painted {
-                                window.paint_quad(fill(
-                                    cursor_bounds(cur, shape),
-                                    rgb_to_hsla(fg, 0.85),
-                                ));
+                            if !preedit_painted {
+                                paint_cursor(
+                                    window,
+                                    &mut cache.borrow_mut(),
+                                    &frame,
+                                    cur,
+                                    metrics,
+                                    grid_font,
+                                    (fg, bg),
+                                );
                             }
                             window.handle_input(
                                 &focus,
