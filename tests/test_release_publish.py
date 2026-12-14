@@ -253,7 +253,7 @@ class PublicationGitHub(release.GitHub):
                 return [{"variables": [{"name": "NINA_RELEASE_ENABLED", "value": "true"},
                                        {"name": "RELEASE_MERGER_IDS", "value": "42"}]}]
             case "branches/main", False:
-                return {"protected": True}
+                return {"protected": True, "commit": {"sha": "d" * 40}}
             case "immutable-releases", False:
                 return {"enabled": True}
             case path, True if path == (
@@ -349,7 +349,7 @@ class PublicationTests(unittest.TestCase):
 
         def command(*args):
             return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
-                    ("git", "log"): REVISION,
+                    ("git", "branch"): "main", ("git", "rev-parse"): "d" * 40, ("git", "log"): REVISION,
                     ("gh", "user"): '{"id":42,"type":"User"}',
                     ("gh", "repos/bugabinga/nina"): '{"id":7}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
 
@@ -372,8 +372,13 @@ class PublicationTests(unittest.TestCase):
                     release.main()
             with patch.object(sys, "argv", ["publish.py", str(RUN + 1)]), self.assertRaisesRegex(ValueError, "Run ID"):
                 release.main()
-            with patch.object(release, "latest_release", side_effect=[REVISION, "d" * 40]), \
-                    self.assertRaisesRegex(ValueError, "latest release"):
+            for cmd, value in (("branch", "topic"), ("branch", ""), ("status", "?? new"), ("rev-parse", REVISION)):
+                with self.subTest(cmd=cmd, value=value), patch.object(
+                    release, "command", side_effect=lambda *a: value if a[:2] == ("git", cmd) else command(*a)
+                ), self.assertRaisesRegex(ValueError, "main|clean"):
+                    release.main()
+            with patch.object(release, "checked_main", side_effect=["d" * 40, "e" * 40]), \
+                    self.assertRaisesRegex(ValueError, "changed during verification"):
                 release.main()
             self.assertIsNone(self.gh.tag)
             release.main()

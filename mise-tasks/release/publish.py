@@ -339,21 +339,31 @@ def latest_release(ref):
     return sha(commit.strip())
 
 
+def checked_main(gh):
+    require(command("git", "branch", "--show-current").strip() == "main",
+            "Publish from the main branch")
+    require(not command("git", "status", "--porcelain", "--untracked-files=all"), "Publish from a clean checkout")
+    head = sha(command("git", "rev-parse", "HEAD").strip())
+    main = gh.api("branches/main")
+    require(main["protected"] is True, "main is not protected")
+    require(head == main["commit"]["sha"], "Local main does not match GitHub main")
+    return head
+
+
 def publish_local(expected_run):
     require(not os.environ.get("GITHUB_ACTIONS"), "Publish locally, not from GitHub Actions")
-    require(not command("git", "status", "--porcelain"), "Publish from a clean checkout")
     origin = command("git", "remote", "get-url", "origin").strip().removesuffix(".git")
     require(origin in (f"git@github.com:{REPOSITORY}", f"https://github.com/{REPOSITORY}"),
             "Expected Nina's GitHub origin")
-    merged = latest_release("HEAD")
     gh = GitHub(REPOSITORY)
+    head = checked_main(gh)
+    merged = latest_release(head)
     variables = {v["name"]: v["value"] for v in gh.list("actions/variables", "variables")}
     require(variables.get("NINA_RELEASE_ENABLED") == "true", "Release publication is disabled")
     allowed = variables.get("RELEASE_MERGER_IDS", "")
     user = json.loads(command("gh", "api", "--hostname", "github.com", "user"))
     publisher_id = identifier(user["id"])
     require(user["type"] == "User" and str(publisher_id) in allowed.split(","), "Unapproved publisher")
-    require(gh.api("branches/main")["protected"] is True, "main is not protected")
     require(gh.api("immutable-releases")["enabled"] is True, "Enable immutable releases")
     repo_id = identifier(json.loads(command("gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}"))["id"])
     run_id = verified_build(gh, merged, repo_id)
@@ -363,7 +373,6 @@ def publish_local(expected_run):
                       VAR_VERSION=variables.get("RELEASE_BASE_VERSION", ""))
     proof = authorize(gh, merged, repo_id, allowed)
     require(proof is not None, "Not a managed release squash")
-    require(latest_release("origin/main") == merged, "Checkout does not match the latest release on main")
     packages = select_artifacts(gh, merged, repo_id, run_id)
     with tempfile.TemporaryDirectory(prefix="nina-publish-") as temp:
         directory = Path(temp)
@@ -372,6 +381,7 @@ def publish_local(expected_run):
         for name, package in packages.items():
             gh.download(package["artifact_id"], assets / name)
         prepare_assets(directory, packages, proof, gh.repo, run_id)
+        require(checked_main(gh) == head, "main changed during verification")
         publish(gh, directory, proof, run_id, publisher_id)
 
 
