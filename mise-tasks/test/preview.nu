@@ -31,6 +31,36 @@ def note [sha: string, number: int, title: string, kind: string, migration: stri
     g notes --ref=refs/notes/nina-release add -f -m $data $sha | ignore
 }
 
+# Use the record job's checkout depth and repository-variable wiring, not the producer's checkout.
+def run-record [temp: path, case: string, job: string, initial: string, enabled: string, pr: record] {
+    let root = ($env.FILE_PWD | path join ../.. | path expand)
+    let workflow = (open --raw ($root | path join .github/workflows/release-record.yml) | from yaml)
+    let config = ($workflow.jobs | get $job)
+    let token = ($config.steps | last | get env.GH_TOKEN)
+    check ($token == '${{ github.token }}' and ($config.permissions | get 'pull-requests') == 'read') 'Record must authenticate its PR reads.'
+    let fixture_values = {
+        '${{ vars.NINA_RELEASE_ENABLED }}': $enabled
+        '${{ vars.RELEASE_BASELINE_SHA }}': $initial
+        '${{ vars.RELEASE_BASE_VERSION }}': '1.2.3'
+    }
+    let vars = ($workflow.env | transpose key value | update value {|r| $fixture_values | get $r.value } | transpose -r -d)
+    let checkout = $config.steps.0.with
+    let depth = ($checkout.fetch-depth? | default 1)
+    let branch = ($checkout.ref | str replace 'refs/heads/' '')
+    let depth_args = if $depth == 0 { [] } else { ['--depth' ($depth | into string)] }
+    let clone = ($temp | path join $case)
+    let remote = ($temp | path join remote.git)
+    g clone --quiet --branch $branch ...$depth_args $'file://($remote)' $clone | ignore
+    let action = if $job == 'capture' { 'closed' } else { 'ready_for_review' }
+    let mode = if $job == 'capture' { 'capture' } else { 'preview-live' }
+    let event = ($clone | path join event.json)
+    {action: $action, repository: {full_name: 'example/nina'}, pull_request: $pr} | to json -r | save $event
+    cd $clone
+    with-env ($vars | merge {GH_TOKEN: 'fixture-token', GITHUB_EVENT_PATH: $event, GITHUB_REPOSITORY: 'example/nina'}) {
+        ^nu --no-config-file ($root | path join mise-tasks/release/record.nu) $mode | complete
+    }
+}
+
 def main [] {
     let script = ($env.NINA_PREVIEW_SCRIPT? | default ($env.FILE_PWD | path join ../release/preview.nu) | path expand)
     let temp = (mktemp -d)
@@ -124,11 +154,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 #!/usr/bin/env -S nu --no-config-file
 
 def --wrapped main [...args: string] {
-    let method = ($args | get 2)
-    let path = ($args | get 3)
+    if $args.0 == 'pr' {
+        if $args != ['pr' 'ready' '1' '--undo' '--repo' 'example/nina'] { exit 2 }
+        open $env.FAKE_STATE | upsert draft true | to json -r | save -f $env.FAKE_STATE
+        return
+    }
+    let method = if $args.1 == '--method' { $args.2 } else { $args.3? | default 'GET' }
+    let path = if $args.1 == '--method' { $args.3 } else { $args.1 }
     let state_path = $env.FAKE_STATE
     mut state = if ($state_path | path exists) { open $state_path } else { null }
-    if ($path | str ends-with "/labels/automation%3Arelease") {
+    if ($path | str contains '/statuses/') or ($method == 'GET' and $path == 'repos/example/nina/pulls/1') {
+        if $env.GH_TOKEN? != 'fixture-token' { exit 3 }
+        if ($path | str contains '/statuses/') {
+            let data = (open --raw /dev/stdin | from json)
+            $"($path) ($data.state) ($data.context)\n" | save --append $env.FAKE_STATUS
+            print '{}'
+        } else { $state | to json -r | print }
+    } else if ($path | str ends-with "/labels/automation%3Arelease") {
         if not ($env.FAKE_LABEL | path exists) { print -e "HTTP 404"; exit 1 }
         {name: "automation:release"} | to json -r | print
     } else if $path == "repos/example/nina/labels" {
@@ -162,7 +204,7 @@ def --wrapped main [...args: string] {
 }
 '# | str trim --left | save -f $gh
         ^chmod +x $gh
-        with-env {PATH: ($env.PATH | prepend $bin), FAKE_STATE: ($temp | path join state.json), FAKE_LABEL: ($temp | path join label), FAKE_PUBLISHED: ($temp | path join published)} {
+        with-env {PATH: ($env.PATH | prepend $bin), FAKE_STATE: ($temp | path join state.json), FAKE_LABEL: ($temp | path join label), FAKE_PUBLISHED: ($temp | path join published), FAKE_STATUS: ($temp | path join statuses), GH_TOKEN: 'fixture-token'} {
             let first_run = (invoke $script $base --sync)
             check ($first_run.exit_code == 0) $first_run.stderr
             let state = (open ($temp | path join state.json))
@@ -205,6 +247,10 @@ def --wrapped main [...args: string] {
             check ($not_eligible.exit_code == 0) $not_eligible.stderr
             check ((g ls-remote origin $branch | split row "\t" | first) == $full) 'Opt-in overlooked an unclassified change.'
             note $missing 9 'Reviewed historical change' internal
+            let opted_out = (invoke $script $base --sync)
+            check ($opted_out.exit_code == 0) $opted_out.stderr
+            let preview_head = (g ls-remote origin $branch | split row (char tab) | first)
+            check ((g diff --name-only $large $preview_head) == '.github/nina-release-preview.md') 'Complete history alone produced a release candidate.'
             let candidate = (enabled-preview $script $base --sync)
             check ($candidate.exit_code == 0) $candidate.stderr
             let state = (open $env.FAKE_STATE)
@@ -227,8 +273,41 @@ def --wrapped main [...args: string] {
             check ((verify $verifier $base $next $reviewed --merged $merged).exit_code != 0) 'Candidate accepted against the wrong base.'
             let bad_merge = (g commit-tree (g rev-parse $'($large)^{tree}') -p $large -m 'Wrong squash')
             check ((verify $verifier $base $large $reviewed --merged $bad_merge).exit_code != 0) 'Different squash tree accepted.'
+            let pr = ($state | upsert draft false | upsert state open | upsert base.repo.full_name 'example/nina' | upsert head.sha $reviewed | update labels {|r| $r.labels | each {|name| {name: $name} } })
+            $pr | to json -r | save -f $env.FAKE_STATE
+            g push -q origin $'($reviewed):refs/pull/1/head' refs/notes/nina-release | ignore
+            let live = (run-record $temp live preview $base 'true' $pr)
+            check ($live.exit_code == 0) $live.stderr
+            let statuses = (open --raw $env.FAKE_STATUS)
+            check ($statuses | str contains $'statuses/($reviewed) success nina/release-classification') 'Verified candidate did not receive success on its head.'
+            let disabled = (run-record $temp disabled preview $base 'false' $pr)
+            check ($disabled.exit_code != 0 and ($disabled.stderr | str contains 'candidates are disabled')) 'Disabled repository accepted a candidate.'
+            let edited = ($pr | update body {|r| $'($r.body) edited' })
+            $edited | to json -r | save -f $env.FAKE_STATE
+            let live_edit = (run-record $temp edited-preview preview $base 'true' $pr)
+            check ($live_edit.exit_code != 0 and ($live_edit.stderr | str contains 'body differs')) 'Edited live body passed classification.'
+            let impostor = ($pr | upsert head.ref 'feature' | upsert labels [{name: 'automation:release'} {name: 'release:fix'}])
+            $impostor | to json -r | save -f $env.FAKE_STATE
+            let label_only = (run-record $temp impostor preview $base 'true' $impostor)
+            check ($label_only.exit_code != 0 and ($label_only.stderr | str contains 'ordinary classification')) 'Label impostor passed classification.'
+            $pr | to json -r | save -f $env.FAKE_STATE
             g reset --hard $merged | ignore
             g push -q origin main | ignore
+            let stale = (run-record $temp stale preview $base 'true' $pr)
+            check ($stale.exit_code != 0 and ($stale.stderr | str contains 'supplied main base')) 'Candidate kept classification against a stale base.'
+            let closed = ($pr | upsert state closed | upsert merged true | upsert merge_commit_sha $merged)
+            let edited_closed = ($closed | update body {|r| $'($r.body) edited' })
+            $edited_closed | to json -r | save -f $env.FAKE_STATE
+            check ((verify $verifier $base $large $reviewed --merged $merged --pr-json $env.FAKE_STATE).exit_code != 0) 'Publication verifier accepted the edited body.'
+            let merge_edit = (run-record $temp edited-capture capture $base 'true' $closed)
+            check ($merge_edit.exit_code != 0 and ($merge_edit.stderr | str contains 'body differs')) 'Edited closed PR passed capture.'
+            $closed | to json -r | save -f $env.FAKE_STATE
+            let checked = (verify $verifier $base $large $reviewed --merged $merged --pr-json $env.FAKE_STATE)
+            check ($checked.exit_code == 0 and $checked.stdout == $proof.stdout) 'Publication verifier rejected trusted merged PR metadata.'
+            let notes_before = (g ls-remote origin refs/notes/nina-release)
+            let recorded = (run-record $temp captured capture $base 'true' $closed)
+            check ($recorded.exit_code == 0) $recorded.stderr
+            check ((g ls-remote origin refs/notes/nina-release) == $notes_before) 'Candidate squash created an ordinary merge note.'
             rm $env.FAKE_STATE
             let maintenance = (commit maintenance)
             note $maintenance 50 'Maintenance only' internal
@@ -244,7 +323,15 @@ def --wrapped main [...args: string] {
             check ($maintenance_proof.exit_code == 0) $maintenance_proof.stderr
             let second_release = ($maintenance_proof.stdout | from json)
             check ($second_release.version == '2.0.1' and $second_release.public_notes == "Maintenance release.\n") 'Maintenance did not cut a fresh patch release.'
-
+            open $env.FAKE_STATE | upsert draft false | upsert head.sha $second_head | to json -r | save -f $env.FAKE_STATE
+            let newer = (commit newer)
+            note $newer 51 'Fix after candidate review' fix
+            g push -q origin main | ignore
+            let refreshed = (enabled-preview $script $base --sync)
+            check ($refreshed.exit_code == 0) $refreshed.stderr
+            let refreshed_head = (g ls-remote origin $branch | split row (char tab) | first)
+            check ($refreshed_head != $second_head and (open $env.FAKE_STATE).draft) 'New main did not reset the reviewed PR to draft.'
+            g merge-base --is-ancestor $newer $refreshed_head | ignore
         }
         note $duplicate 10 'Conflict' fix
         check ((invoke $script $base --head $duplicate).exit_code != 0) 'Conflicting snapshot accepted.'

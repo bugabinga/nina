@@ -125,6 +125,13 @@ export def eligible [range: record] {
     (enabled) and (git rev-parse --is-shallow-repository) == 'false' and ($range.gaps | is-empty) and ($range.records | is-not-empty)
 }
 
+export def verify-prior-tag [range: record] {
+    if $range.prior == '' { return }
+    let tag = $'v($range.base_version)'
+    let target = (^git rev-parse --verify $'refs/tags/($tag)^{commit}' | complete)
+    if $target.exit_code != 0 or ($target.stdout | str trim) != $range.prior { fail 'Last managed version is not tagged at its release commit.' }
+}
+
 # Preserve Cargo's serialization: only checked version lines may change.
 export def candidate-files [base: string, candidate: record] {
     let raw = (git-text $base Cargo.toml)
@@ -187,6 +194,7 @@ export def verify-candidate [base: string, head: string, repo: string, merged?: 
     if (^git merge-base --is-ancestor $base $head | complete).exit_code != 0 { fail 'Candidate does not contain the supplied main base.' }
     let range = (release-range $base $repo (initial-pair))
     if not (eligible $range) { fail 'Candidate requires complete history and at least one reviewed change.' }
+    verify-prior-tag $range
     let candidate = (render $range $base $repo true)
     let files = (candidate-files $base $candidate)
     let changes = (git diff --name-only --no-renames -z $base $head | split row (char nul) | where {|p| $p != '' } | sort)
@@ -208,6 +216,27 @@ export def verify-candidate [base: string, head: string, repo: string, merged?: 
         public_notes: (if $notes == '' { "Maintenance release.\n" } else { $notes + "\n" })
         title: $candidate.title
         body: (description $candidate.body $candidate.file)
-        baseline: $range.baseline
     }
+}
+
+export def managed-head [pr: record, repo: string] {
+    $pr.head.ref? == $BRANCH and ((($pr | get -o head.repo.full_name) | default '' | str lowercase) == ($repo | str lowercase))
+}
+
+# PR provenance is separate from verifying the Git trees. Supply trusted GitHub metadata.
+export def verify-pr-identity [pr: record, repo: string, head: string, merged?: string] {
+    let number = ($pr.number? | default 0)
+    let labels = ($pr.labels | get name)
+    if not (managed-head $pr $repo) or ($pr | get -o base.repo.full_name) != $repo or $pr.base.ref? != 'main' or ($pr | get -o user.login) != 'github-actions[bot]' or $pr.head.sha? != $head or ($number | describe) != 'int' or $number <= 0 or 'automation:release' not-in $labels or ($labels | any {|label| $label | str starts-with 'release:' }) {
+        fail 'Not the managed release PR for the reviewed head.'
+    }
+    if $merged == null {
+        if $pr.state? != 'open' { fail 'Candidate PR is not open.' }
+    } else if $pr.state? != 'closed' or $pr.draft? != false or $pr.merged? != true or $pr.merge_commit_sha? != $merged {
+        fail 'PR does not identify the merged release candidate.'
+    }
+}
+
+export def verify-pr [pr: record, proof: record] {
+    if $pr.title? != $proof.title or $pr.body? != $proof.body { fail 'Managed PR title or body differs from its verified candidate.' }
 }

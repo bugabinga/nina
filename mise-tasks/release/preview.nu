@@ -19,8 +19,8 @@ def main-current [head: string] {
 }
 
 def published [repo: string, range: record] {
+    verify-prior-tag $range
     let tag = $'v($range.base_version)'
-    if (git rev-parse --verify $'refs/tags/($tag)^{commit}') != $range.prior { fail 'Last managed version is not tagged at its release commit.' }
     let release = (api $repo $'releases/tags/($tag)')
     if $release.tag_name? != $tag or $release.draft? != false or $release.prerelease? != false or $release.published_at? == null {
         fail 'Last managed release has not been published.'
@@ -30,6 +30,9 @@ def published [repo: string, range: record] {
 def sync [repo: string, head: string, range: record, candidate: record] {
     main-current $head
     if $range.prior != '' { published $repo $range }
+    if $candidate.file == $MANAGED and (git ls-remote --refs origin $'refs/tags/v($candidate.version)') != '' {
+        fail 'Proposed release tag already exists.'
+    }
     let owner = ($repo | split row '/' | first)
     let prs = (api $repo $'pulls?state=open&head=($owner)%3A($BRANCH | url encode)&base=main&per_page=100')
     if ($prs | length) > 1 { fail 'Multiple candidate PRs.' }
@@ -43,8 +46,8 @@ def sync [repo: string, head: string, range: record, candidate: record] {
             fail 'Reserved branch exists without managed PR or matching published release tree.'
         }
     } else {
-        if $pr.user.login? != 'github-actions[bot]' or $pr.draft? != true or $remote == '' or $pr.head.sha? != $remote_sha or $pr.head.ref? != $BRANCH or $pr.head.repo.full_name? != $repo or $pr.base.ref? != 'main' {
-            fail 'Reserved branch or PR is not the expected bot-owned draft.'
+        if ($pr | get -o user.login) != 'github-actions[bot]' or $remote == '' or $pr.head.sha? != $remote_sha or not (managed-head $pr $repo) or $pr.base.ref? != 'main' {
+            fail 'Reserved branch or PR is not the expected bot-owned PR.'
         }
         let preview = (^git cat-file -e $'($remote_sha):($FILE)' | complete).exit_code == 0
         let prior_file = if $preview { $FILE } else { $MANAGED }
@@ -72,6 +75,13 @@ def sync [repo: string, head: string, range: record, candidate: record] {
                 let commit = (checked ('Refresh draft release preview' | ^git commit-tree $tree ...$parents | complete))
                 if $candidate.file == $MANAGED { verify-candidate $head $commit $repo | ignore }
                 main-current $head
+                if $pr != null and $pr.draft? != true {
+                    checked (^gh pr ready ($pr.number | into string) --undo --repo $repo | complete) | ignore
+                    let draft = (api $repo $'pulls/($pr.number)')
+                    if $draft.draft? != true or $draft.head.sha? != $remote_sha or $draft.body? != $pr.body {
+                        fail 'Managed PR changed while returning it to draft.'
+                    }
+                }
                 git push origin $'($commit):refs/heads/($BRANCH)' | ignore
             }
         }

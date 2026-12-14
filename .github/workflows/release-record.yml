@@ -7,6 +7,11 @@ on:
 
 permissions: {}
 
+env:
+  NINA_RELEASE_ENABLED: ${{ vars.NINA_RELEASE_ENABLED }}
+  VAR_BASELINE: ${{ vars.RELEASE_BASELINE_SHA }}
+  VAR_VERSION: ${{ vars.RELEASE_BASE_VERSION }}
+
 jobs:
   preview:
     name: Classify release change
@@ -22,7 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: refs/heads/main
+          fetch-depth: 0
           persist-credentials: false
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
       - name: Classify live PR head
@@ -36,14 +42,16 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: refs/heads/main
           fetch-depth: 0
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
       - name: Capture reviewed metadata
         env:
+          GH_TOKEN: ${{ github.token }}
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
