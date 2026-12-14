@@ -98,6 +98,58 @@ fn scene_params() -> SceneParams {
 }
 
 #[test]
+fn pending_delete_stays_on_the_visible_buffer_across_sidebar_activation() {
+    let dir = fresh_temp_dir("command-target");
+    let init = dir.0.join("init.lua");
+    let a = dir.0.join("a.txt");
+    let b = dir.0.join("b.txt");
+    std::fs::write(&a, "first\nkeeper\n").unwrap();
+    std::fs::write(&b, "other\nkeeper\n").unwrap();
+    std::fs::write(
+        &init,
+        r"
+        local root = vim.env.HOME
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+            vim.cmd.cd(vim.fn.fnameescape(root))
+            vim.cmd('edit a.txt | badd b.txt')
+        end })
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    assert!(session.wait_until(timeout, |s| s.presented_frame().tabline.buffers.len() == 2));
+    let other = session.presented_frame().tabline.buffers[1].buffer;
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":delete".into(),
+    });
+    assert!(session.wait_until(timeout, |s| s.presented_frame().mode.starts_with("cmdline")));
+    for action in [
+        UserAction::SidebarFocusToggle,
+        UserAction::SidebarJump { to_first: false },
+        UserAction::SidebarActivate,
+        UserAction::SidebarFocusToggle,
+        UserAction::SelectBuffer { buffer: other },
+        UserAction::KeyInput {
+            keys: "<CR>:wa<CR>".into(),
+        },
+    ] {
+        session.send_user_action(action);
+    }
+    assert!(
+        session.wait_until(timeout, |_| std::fs::read(&a).unwrap_or_default()
+            == b"keeper\n")
+    );
+    assert_eq!(std::fs::read(b).unwrap(), b"other\nkeeper\n");
+    session.send_user_action(UserAction::SelectBuffer { buffer: other });
+    assert!(
+        session.wait_until(timeout, |s| s.presented_frame().tabline.current_buffer
+            == other)
+    );
+}
+
+#[test]
 fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("live-pres");
