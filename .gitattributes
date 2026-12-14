@@ -1,0 +1,4 @@
+# Packaged help and Pages copy these assets directly from the checkout.
+/docs/manual/assets/*.css text eol=lf
+/docs/manual/assets/*.svg text eol=lf
+/assets/brand/docs/seal.svg text eol=lf
