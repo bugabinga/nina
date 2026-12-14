@@ -1806,6 +1806,13 @@ impl SessionCore {
             None
         }
     }
+    /// The current menu opening received from Nvim but not yet published by a flush.
+    pub(crate) fn unpublished_popupmenu(&self) -> Option<&PopupmenuState> {
+        self.pending
+            .popupmenu
+            .as_deref()
+            .filter(|_| self.menu_opened_pending)
+    }
 
     /// Advances the state machine by one observed [`CoreInput`] and returns all outbound
     /// [`CoreEffect`] requests in deterministic order.
@@ -1865,19 +1872,24 @@ impl SessionCore {
                         grid,
                     ) == Some(win)
                 {
-                    Arc::make_mut(&mut self.presented)
-                        .scroll
-                        .insert(grid, ScrollMotion::wheel(win, rows));
+                    let frame = Arc::make_mut(&mut self.presented);
+                    let motion = ScrollMotion::wheel(win, rows);
+                    if motion.active(frame.tuning) {
+                        frame.scroll.insert(grid, motion);
+                    }
                 }
             }
             CoreInput::FrameTick { delta_ms } => {
                 let frame = Arc::make_mut(&mut self.presented);
+                frame.feedback.tick(
+                    delta_ms,
+                    frame.busy,
+                    frame.mode.starts_with("insert"),
+                    frame.tuning.cursor_glide_ms,
+                );
                 frame
-                    .feedback
-                    .tick(delta_ms, frame.busy, frame.mode.starts_with("insert"));
-                Arc::make_mut(&mut self.presented)
                     .scroll
-                    .retain(|_, motion| motion.tick(delta_ms));
+                    .retain(|_, motion| motion.tick(delta_ms, frame.tuning));
                 self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
                 Arc::make_mut(&mut self.presented).cursor_visible =
                     self.cursor_visible(&self.presented);
@@ -1896,7 +1908,12 @@ impl SessionCore {
                 self.environment.tuning = value;
                 // Presentation overrides change nothing Nvim owns, so they take effect on the
                 // retained frame at once instead of waiting for a redraw that may never come.
-                Arc::make_mut(&mut self.presented).tuning = value;
+                let frame = Arc::make_mut(&mut self.presented);
+                frame.tuning = value;
+                frame.scroll.retain(|_, motion| motion.active(value));
+                if frame.feedback.cells.len() > usize::from(value.glow_cell_limit) {
+                    frame.feedback.cells.clear();
+                }
                 self.refresh_motion();
             }
             CoreInput::EnvironmentChange {
@@ -2545,7 +2562,8 @@ impl SessionCore {
                 }
                 self.pending.viewport_updates.clear();
                 scroll.retain(|grid, motion| {
-                    self.pending.grids.contains_key(grid)
+                    motion.active(self.environment.tuning)
+                        && self.pending.grids.contains_key(grid)
                         && scroll_window(
                             &self.pending.placements,
                             &self.pending.external_windows,

@@ -343,7 +343,7 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
     // 3. Server WITH ui2 -> attach succeeds with empty PATH, edits survive detach + reattach!
     let ui2_dir = dir.join("ui2-server");
     std::fs::create_dir_all(&ui2_dir).unwrap();
-    let init = write_ui2_init(&ui2_dir, "");
+    let init = write_ui2_init(&ui2_dir, "vim.g.nina_seen_at_init = not not vim.g.nina");
     let (mut server_guard, sock) = start_headless_server(&ui2_dir, Some(&init));
 
     let cfg_attach = resolve_launch_config_from_parts(
@@ -365,6 +365,33 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         s1.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
     );
+
+    let timeout = Duration::from_secs(2);
+    assert_eq!(
+        s1.rpc_call_sync(
+            "nvim_get_var",
+            vec![Value::Str("nina_seen_at_init".into())],
+            timeout
+        )
+        .unwrap(),
+        Value::Bool(false)
+    );
+    let read_settings = || vec![Value::Str("get(g:, 'nina', v:null)".into())];
+    assert_eq!(
+        s1.rpc_call_sync("nvim_eval", read_settings(), timeout)
+            .unwrap(),
+        Value::Nil
+    );
+    let server_settings = Value::Map(vec![(
+        Value::Str("high-contrast".into()),
+        Value::Bool(true),
+    )]);
+    s1.rpc_call_sync(
+        "nvim_set_var",
+        vec![Value::Str("nina".into()), server_settings.clone()],
+        timeout,
+    )
+    .unwrap();
 
     // Make an unsaved edit.
     s1.send_user_action(UserAction::KeyInput {
@@ -390,10 +417,27 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         .as_array()
         .unwrap()[0]
         .clone();
-    // Close attached view -> detaches cleanly without killing server or losing edits.
+    let mut sibling = LiveSession::start(
+        cfg_attach.clone(),
+        isolated_spawn_env(&ui2_dir, Some("")),
+        None,
+    );
+    assert_eq!(
+        sibling.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+
+    // Close one of two attached views without disrupting the other or losing edits.
     s1.send_user_action(UserAction::RequestClose);
     assert_eq!(*s1.lifecycle(), SessionLifecycle::Detached);
     drop(s1);
+    assert_eq!(
+        sibling
+            .rpc_call_sync("nvim_eval", read_settings(), timeout)
+            .unwrap(),
+        server_settings
+    );
+    drop(sibling);
 
     // Reattach -> unsaved edits still intact!
     let mut s2 = LiveSession::start(cfg_attach, isolated_spawn_env(&ui2_dir, Some("")), None);
@@ -428,6 +472,13 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         .unwrap();
     let first_line = lines.as_array().unwrap()[0].as_str().unwrap();
     assert_eq!(first_line, "unsaved server text");
+    assert_eq!(
+        s2.rpc_call_sync("nvim_eval", read_settings(), timeout)
+            .unwrap(),
+        server_settings,
+        "attaching and detaching must preserve the server's own variable"
+    );
+    assert!(!s2.presented_frame().high_contrast);
 
     // Killing server while attached -> Disconnected with ServerStateUnknown (distinct from ChildExited).
     let _ = server_guard.child.kill();
@@ -447,6 +498,105 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
     }
     drop(s2);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn owned_init_settings_are_sampled_once_respect_explicit_config_and_replay() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("init-settings");
+    let timeout = Duration::from_secs(5);
+    let config_file = dir.join("config.kdl");
+    for (explicit, assignment, expected_palette) in [
+        (None, "true", true),
+        (Some(false), "true", false),
+        (Some(true), "false", true),
+        (None, "'true'", false),
+    ] {
+        let init = write_ui2_init(
+            &dir,
+            &format!(
+                "if vim.g.nina then
+                   local settings = vim.g.nina
+                   vim.g.nina_seed = settings['high-contrast']
+                   settings['high-contrast'] = {assignment}
+                   settings.server = 'missing.sock'
+                   vim.g.nina = settings
+                 end"
+            ),
+        );
+        let kdl = explicit.map(|enabled| format!("high-contrast #{enabled}\n"));
+        let cfg = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                nvim: Some(resolve_real_nvim_path().display().to_string()),
+                nvim_args: Some(vec![
+                    "--clean".into(),
+                    "-u".into(),
+                    init.display().to_string(),
+                ]),
+                ..Default::default()
+            },
+            &BTreeMap::new(),
+            kdl.as_deref().map(|doc| (config_file.as_path(), doc)),
+        )
+        .unwrap();
+        let recorder = Recorder::new(
+            cfg.launch_mode(),
+            cfg.columns.value,
+            cfg.lines.value,
+            "clean+ui2",
+            "live_session::owned_init_settings_are_sampled_once_respect_explicit_config_and_replay",
+        );
+        let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), Some(recorder));
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        assert_eq!(
+            session
+                .rpc_call_sync(
+                    "nvim_get_var",
+                    vec![Value::Str("nina_seed".into())],
+                    timeout
+                )
+                .unwrap(),
+            Value::Bool(explicit.unwrap_or(false)),
+            "init must see the launch value before assigning its own"
+        );
+        if expected_palette {
+            assert!(session.wait_until(timeout, |s| s.presented_frame().high_contrast));
+        }
+
+        // The init read was sent before this RPC. A late write and forced flush must
+        // neither undo a valid init override nor enable a rejected one.
+        let flush = session.presented_frame().flush_index;
+        let late_palette = !expected_palette;
+        session
+            .rpc_call_sync(
+                "nvim_exec_lua",
+                vec![
+                    Value::Str(
+                        "vim.g.nina = { ['high-contrast'] = ... }; vim.cmd('redraw!')".into(),
+                    ),
+                    Value::Array(vec![Value::Bool(late_palette)]),
+                ],
+                timeout,
+            )
+            .unwrap();
+        assert!(session.wait_until(timeout, |s| s.presented_frame().flush_index > flush));
+        assert_eq!(session.presented_frame().high_contrast, expected_palette);
+        assert!(session.config().server.value.is_none());
+        assert_eq!(
+            session.config().high_contrast.value,
+            explicit.unwrap_or(false)
+        );
+        let run =
+            verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
+        assert_eq!(
+            run.published_frames.last().unwrap().high_contrast,
+            expected_palette
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
