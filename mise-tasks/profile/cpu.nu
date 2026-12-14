@@ -1,10 +1,10 @@
 #!/usr/bin/env -S nu --no-config-file
-#MISE description="Record a release CPU profile of nina or nina-gpui with perf"
+#MISE description="Record a release CPU profile of nina with perf"
 
 use ../../scripts/tasks.nu [repo-root, require-tool, strip-separator]
 
 def --wrapped main [
-    --bin: string = 'nina' # Binary to profile: `nina` or `nina-gpui`
+    --bin: string = 'nina' # Binary to profile: `nina`
     --output (-o): path    # Output perf.data path (defaults to /tmp/nina-perf-<bin>.data)
     ...bin_args: string    # Arguments forwarded to the profiled binary
 ] {
@@ -14,7 +14,7 @@ def --wrapped main [
     require-tool 'perf'
 
     let out_path = ($output | default $"/tmp/nina-perf-($bin).data")
-    ^cargo build -p $bin --profile profiling
+    ^cargo build -p nina-gpui --bin $bin --profile profiling
     let target_bin = ($root | path join 'target' 'profiling' $bin)
     ^perf record -g --call-graph dwarf -o $out_path -- $target_bin ...$bin_args
     print $"Recorded CPU profile: ($out_path)"

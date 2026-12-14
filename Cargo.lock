@@ -3415,14 +3415,11 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 name = "nina"
 version = "0.1.0-dev"
 dependencies = [
- "dhat",
  "io-uring",
  "miette",
  "nina-core",
  "open",
- "serde_json",
  "thiserror 2.0.21",
- "tikv-jemallocator",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -3459,6 +3456,7 @@ dependencies = [
  "profiling",
  "serde_json",
  "smol_str",
+ "thiserror 2.0.21",
  "tikv-jemallocator",
  "tracing",
 ]

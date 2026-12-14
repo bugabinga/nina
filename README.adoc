@@ -17,11 +17,11 @@ Nina is licensed under the link:LICENSE[MIT License].
 
 == For developers
 
-To launch the desktop prototype from a trusted checkout, use https://mise.jdx.dev/[mise]:
+To launch Nina from a trusted checkout, use https://mise.jdx.dev/[mise]:
 
 [source,nu]
 ----
-mise run gui
+mise run run -- README.adoc
 ----
 
 Check formatting, run lints and run the test suites before submitting a change:

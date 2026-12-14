@@ -11,13 +11,12 @@ text = [
 [[section]]
 title = "Read the manual offline"
 text = [
-  "Run either command below from an installed copy, or open share/nina/help/index.html in your browser.",
+  "Run the command below from an installed copy, or open share/nina/help/index.html in your browser.",
   "This manual belongs to that copy of Nina and does not need Neovim or an internet connection.",
   "On Unix, the command reference is also available as share/man/man1/nina.1.",
 ]
 example = '''
 nina --manual
-nina-gpui --manual
 '''
 
 [[section]]

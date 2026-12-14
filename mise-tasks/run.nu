@@ -1,5 +1,5 @@
 #!/usr/bin/env -S nu --no-config-file
-#MISE description="Run the nina CLI binary with forwarded arguments"
+#MISE description="Run Nina with forwarded arguments"
 
 use ../scripts/tasks.nu [repo-root, strip-separator]
 
@@ -11,7 +11,7 @@ def --wrapped main [
     cd $root
     let nina_args = (strip-separator $nina_args)
 
-    mut args = ['run' '-p' 'nina']
+    mut args = ['run' '--bin' 'nina']
     if $release {
         $args = ($args | append '--release')
     }

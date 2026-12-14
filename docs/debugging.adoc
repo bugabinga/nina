@@ -27,7 +27,7 @@ Steps start at zero; flushes start at one.
 |`mise run bench` (release, latency + exact alloc counts). Compare against the previous run before changing code.
 
 |Is it slow in the live GUI (frame pacing, GPU, layout)?
-|`mise run profile:tracy --bin nina-gpui` (unified Nina + GPUI + wgpu timeline), then `profile:cpu` for a flame graph.
+|`mise run profile:tracy --bin nina` (unified Nina + GPUI + wgpu timeline), then `profile:cpu` for a flame graph.
 
 |Is memory growing or RSS too high?
 |`mise run profile:heap --mode dhat` for exact call sites, `--mode jemalloc` for low-overhead sampling on longer runs.
@@ -36,7 +36,7 @@ Steps start at zero; flushes start at one.
 |`mise run profile:syscalls --bin nina -- --version` and compare `io_uring_enter` vs `write`/`read` counts.
 
 |Native crash, hang, deadlock, or GPU/wgpu panic?
-|`mise run debug:gdb --bin nina-gpui` (last resort, only after logs and replay are exhausted).
+|`mise run debug:gdb --bin nina` (last resort, only after logs and replay are exhausted).
 |===
 
 == Capture debug logs through mise
@@ -45,21 +45,21 @@ CLI session (NDJSON to a temp file, leaving stdout clean):
 
 [source,nu]
 ----
-mise run run -- --log nina=debug,nina_core=debug --log-format json --log-file /tmp/nina.jsonl
+mise run run -- --check --log nina=debug,nina_core=debug --log-format json --log-file /tmp/nina.jsonl
 ----
 
 GPUI desktop window (compact logs on stderr):
 
 [source,nu]
 ----
-mise run gui -- --log nina=debug,nina_core=debug,nina_gpui=debug
+mise run run -- --log nina=debug,nina_core=debug,nina_gpui=debug
 ----
 
 Scoped Rust test with live debug logs (sets `NINA_LOG` and `RUST_LOG`, streams output):
 
 [source,nu]
 ----
-mise run test:rust --log nina=debug,nina_core=debug crates/nina/tests/live_session.rs
+mise run test:rust --log nina=debug,nina_core=debug crates/nina-gpui/tests/live_session.rs
 ----
 
 `--log` only streams from test binaries that call `nina::test_logging::init_test_logging()` at the start of each test (the live-session and presentation tests do).
@@ -106,14 +106,14 @@ CPU sampling with `perf`:
 
 [source,nu]
 ----
-mise run profile:cpu --bin nina-gpui
+mise run profile:cpu --bin nina
 ----
 
 Unified Tracy timeline (Nina + GPUI + `wgpu` spans, zero cost when feature is off):
 
 [source,nu]
 ----
-mise run profile:tracy --bin nina-gpui
+mise run profile:tracy --bin nina
 ----
 
 Whole-app heap profiling with DHAT (exact allocation tree in `/tmp/nina-heap/dhat-heap.json`) or `jemalloc` statistical sampling:
@@ -125,7 +125,7 @@ mise run profile:heap --mode dhat --bin nina -- --version
 
 [source,nu]
 ----
-mise run profile:heap --mode jemalloc --bin nina-gpui
+mise run profile:heap --mode jemalloc --bin nina
 ----
 
 Syscall summary (`io_uring_enter` vs `write`/`read`):
@@ -139,7 +139,7 @@ Interactive debugger (`rust-gdb`):
 
 [source,nu]
 ----
-mise run debug:gdb --bin nina-gpui
+mise run debug:gdb --bin nina
 ----
 
 == Profiling workflow

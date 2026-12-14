@@ -18,7 +18,6 @@ TARGETS = {
     ("Darwin", "arm64"): ("macos-aarch64", "aarch64-apple-darwin"),
     ("Windows", "AMD64"): ("windows-x86_64", "x86_64-pc-windows-msvc"),
 }
-BINARIES = ("nina", "nina-gpui")
 HELP = Path("share/nina/help")
 MAN = Path("share/man/man1/nina.1")
 LICENSES = (
@@ -28,7 +27,7 @@ LICENSES = (
 )
 
 
-def bundle(archive, binaries, manual, windows):
+def bundle(archive, binary, manual, windows):
     help_dir = manual / HELP
     if not (help_dir / "index.html").is_file():
         raise ValueError(f"missing manual index: {help_dir / 'index.html'}")
@@ -39,7 +38,7 @@ def bundle(archive, binaries, manual, windows):
     if not windows:
         files.append((manual / MAN, MAN.as_posix()))
     files.extend((path, f"licenses/{path.name}") for path in LICENSES)
-    files.extend((path, f"bin/{path.name}") for path in binaries)
+    files.append((binary, f"bin/{binary.name}"))
     with ZipFile(archive, "w", ZIP_DEFLATED) as output:
         for path, name in files:
             output.write(path, name)
@@ -70,20 +69,19 @@ def verify(archive, scratch, version, windows):
         env["SystemRoot"] = os.environ["SystemRoot"]
     elif "LD_LIBRARY_PATH" in os.environ:
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
-    for name in BINARIES:
-        binary = install / "bin" / (f"{name}.exe" if windows else name)
-        result = subprocess.run(
-            [binary, "--version"], cwd=home, env=env, capture_output=True, text=True, timeout=15,
+    binary = install / "bin" / ("nina.exe" if windows else "nina")
+    result = subprocess.run(
+        [binary, "--version"], cwd=home, env=env, capture_output=True, text=True, timeout=15,
+    )
+    expected = f"nina {version}\n"
+    if result.returncode or result.stdout != expected or result.stderr:
+        raise ValueError(
+            f"{binary} --version: expected {expected!r}, got exit {result.returncode}, "
+            f"stdout={result.stdout!r}, stderr={result.stderr!r}"
         )
-        expected = f"{name} {version}\n"
-        if result.returncode or result.stdout != expected or result.stderr:
-            raise ValueError(
-                f"{binary} --version: expected {expected!r}, got exit {result.returncode}, "
-                f"stdout={result.stdout!r}, stderr={result.stderr!r}"
-            )
-        if config.exists() or any(home.iterdir()):
-            raise ValueError(f"{binary} --version wrote into an isolated config path or home")
-        print(result.stdout, end="", flush=True)
+    if config.exists() or any(home.iterdir()):
+        raise ValueError(f"{binary} --version wrote into an isolated config path or home")
+    print(result.stdout, end="", flush=True)
 
 
 def main():
@@ -100,7 +98,7 @@ def main():
     version = workspace["package"]["version"]
     # Release candidates must commit the synchronized Cargo.lock along with their version bump.
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
-    for name in (*BINARIES, "nina-core"):
+    for name in ("nina", "nina-core", "nina-gpui"):
         if not any(p["name"] == name and p["version"] == version and "source" not in p for p in lock["package"]):
             raise ValueError(f"Cargo.lock does not record workspace version {version} for {name}; update and commit Cargo.lock")
 
@@ -113,13 +111,13 @@ def main():
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
         ))
         subprocess.run(
-            ["cargo", "build", "--locked", "--release", "--target", target, "--bin", "nina", "--bin", "nina-gpui"],
+            ["cargo", "build", "--locked", "--release", "--target", target, "--bin", "nina"],
             cwd=ROOT, check=True,
         )
         bin_dir = Path(metadata["target_directory"]) / target / "release"
-        binaries = [bin_dir / (f"{name}.exe" if windows else name) for name in BINARIES]
+        binary = bin_dir / ("nina.exe" if windows else "nina")
         archive = scratch / f"nina-{label}.zip"
-        bundle(archive, binaries, manual, windows)
+        bundle(archive, binary, manual, windows)
         verify(archive, scratch, version, windows)
         # Create the output only after the actual archive passes native verification.
         args.output.mkdir(parents=True, exist_ok=True)

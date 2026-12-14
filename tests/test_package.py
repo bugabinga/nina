@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-#MISE description="Check packaged layout with a stub manual and stub binaries"
+#MISE description="Check packaged layout with a stub manual and a stub executable"
 
 import runpy
 import tempfile
@@ -30,25 +30,24 @@ class BundleTest(unittest.TestCase):
             dest.write_bytes(contents)
         (self.manual / "unrelated.txt").touch()
 
-    def binaries(self, windows):
-        binaries = [self.root / (name + (".exe" if windows else "")) for name in ("nina", "nina-gpui")]
-        for path in binaries:
-            path.write_bytes(b"stub binary")
-            path.chmod(0o755)
-        return binaries
+    def binary(self, windows):
+        path = self.root / ("nina.exe" if windows else "nina")
+        path.write_bytes(b"stub binary")
+        path.chmod(0o755)
+        return path
 
     def test_extractable_layout(self):
         for windows in (False, True):
             with self.subTest(windows=windows):
-                binaries = self.binaries(windows)
-                bundle(self.archive, binaries, self.manual, windows)
+                binary = self.binary(windows)
+                bundle(self.archive, binary, self.manual, windows)
                 expected = self.manual_files.copy()
                 if windows:
                     del expected["share/man/man1/nina.1"]
                 with ZipFile(self.archive) as source:
                     self.assertCountEqual(source.namelist(), [
                         *expected,
-                        *(f"bin/{path.name}" for path in binaries),
+                        "bin/nina.exe" if windows else "bin/nina",
                         "licenses/LICENSE",
                         "licenses/JetBrainsMono-LICENSE",
                         "licenses/SymbolsNerdFontMono-LICENSE",
@@ -59,7 +58,7 @@ class BundleTest(unittest.TestCase):
     def test_incomplete_manual_cannot_be_packaged(self):
         (self.manual / "share/nina/help/assets/boxes.svg").unlink()
         with self.assertRaisesRegex(ValueError, "missing manual assets"):
-            bundle(self.archive, self.binaries(False), self.manual, False)
+            bundle(self.archive, self.binary(False), self.manual, False)
         self.assertFalse(self.archive.exists())
 
 

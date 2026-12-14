@@ -1,5 +1,6 @@
 //! Command-line argument parsing for `nina`.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use nina_core::config::{CliConfigOverrides, ConfigError, ConfigSource};
@@ -13,6 +14,10 @@ pub enum Command {
     Help,
     /// Open this installation’s offline manual without resolving editor configuration.
     Manual,
+    /// Display the licenses of the bundled fonts.
+    FontLicenses,
+    /// Inspect a recorded capture in the desktop Frame lab.
+    Inspect(PathBuf),
     /// Resolve launch configuration and print each key with its winning source.
     PrintConfig {
         /// CLI overrides to merge above environment, KDL v2 file, and defaults.
@@ -33,23 +38,39 @@ pub enum Command {
         overrides: CliConfigOverrides,
         /// Optional opt-in path to write a development session capture.
         capture_path: Option<PathBuf>,
+        /// Probe eligibility and close instead of opening a desktop window.
+        check: bool,
+        /// Literal file names appended after the resolved owned Nvim arguments.
+        files: Vec<String>,
     },
 }
 
 /// Parses command-line arguments (excluding `argv[0]`) into a [`Command`].
 ///
 /// # Errors
-/// Returns [`ConfigError`] (with `origin = ConfigSource::Cli`) for unknown flags or missing values.
+/// Returns [`ConfigError`] (with `origin = ConfigSource::Cli`) for invalid UTF-8, unknown flags or missing values.
 pub fn parse_args<I, S>(args: I) -> Result<Command, ConfigError>
 where
     I: IntoIterator<Item = S>,
-    S: Into<String>,
+    S: Into<OsString>,
 {
-    let items: Vec<String> = args.into_iter().map(Into::into).collect();
+    let items = args
+        .into_iter()
+        .map(|arg| {
+            arg.into().into_string().map_err(|_| ConfigError {
+                key: "argument".into(),
+                origin: ConfigSource::Cli,
+                value: "invalid encoding".into(),
+                reason: "Nina requires UTF-8 arguments and file names".into(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if items.first().map(String::as_str) == Some("replay") {
         return parse_replay_args(&items[1..]);
     }
     let mut overrides = CliConfigOverrides::default();
+    let mut files = Vec::new();
+    let mut check = false;
     let mut print_config = false;
     let mut capture_path: Option<PathBuf> = None;
     let mut i = 0;
@@ -59,6 +80,26 @@ where
         match arg.as_str() {
             "--version" | "-V" => return Ok(Command::Version),
             "--help" | "-h" => return Ok(Command::Help),
+            "--" => {
+                files.extend_from_slice(&items[i + 1..]);
+                break;
+            }
+            "--check" => {
+                check = true;
+                i += 1;
+            }
+            "--font-licenses" => return Ok(Command::FontLicenses),
+            "--inspect" => {
+                if i != 0 || items.len() != 2 {
+                    return Err(ConfigError {
+                        key: "inspect".into(),
+                        origin: ConfigSource::Cli,
+                        value: "arguments".into(),
+                        reason: "use nina --inspect <TRACE.json>".into(),
+                    });
+                }
+                return Ok(Command::Inspect(PathBuf::from(&items[1])));
+            }
             "--manual" => return Ok(Command::Manual),
             "--print-config" => {
                 print_config = true;
@@ -110,6 +151,10 @@ where
             "--capture" => {
                 let val = next_value(&items, &mut i, "--capture")?;
                 capture_path = Some(PathBuf::from(val));
+            }
+            file if !file.starts_with('-') => {
+                files.push(file.to_owned());
+                i += 1;
             }
             other => {
                 if let Some((flag, val)) = other.split_once('=') {
@@ -195,12 +240,22 @@ where
             reason: "session recording requires a development build".into(),
         });
     }
+    if !files.is_empty() && (check || print_config) {
+        return Err(ConfigError {
+            key: "files".into(),
+            origin: ConfigSource::Cli,
+            value: "file arguments".into(),
+            reason: "files require an owned desktop session, not --check or --print-config".into(),
+        });
+    }
     if print_config {
         Ok(Command::PrintConfig { overrides })
     } else {
         Ok(Command::RunSession {
             overrides,
             capture_path,
+            check,
+            files,
         })
     }
 }
@@ -248,12 +303,15 @@ pub fn open_manual() -> std::io::Result<()> {
 /// Returns concise CLI usage help text.
 pub fn usage_text() -> &'static str {
     "Usage:\n\
-  nina [OPTIONS]\n\
+  nina [OPTIONS] [--] [FILE ...]    Open the desktop editor\n\
+  nina --check [OPTIONS]           Check session eligibility without a window\n\
+  nina --inspect <TRACE.json>      Open a capture in Frame lab\n\
   nina replay <TRACE.json> [--expect <EXPECT.json>] [--check-rebatch]\n\
 \n\
 Options:\n\
   -V, --version            Print installed Nina version without starting an editor\n\
   -h, --help               Print this help message\n\
+      --font-licenses      Print bundled font licenses\n\
       --manual             Open this installation's offline manual in a browser\n\
       --print-config       Resolve launch config and show winning source per key\n\
       --config <PATH>      Path to per-user KDL v2 config file (env: NINA_CONFIG)\n\

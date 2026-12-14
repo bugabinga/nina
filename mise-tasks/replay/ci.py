@@ -11,7 +11,7 @@ FIXTURE = (
 )
 COMMAND = "mise run --skip-tools replay:ci"
 print(f"Replay fixture: {FIXTURE}\nReproduce from repository root: {COMMAND}", flush=True)
-result = subprocess.run(["cargo", "test", "--locked", "-p", "nina", "--test", "cli_replay", "--", "--nocapture"])
+result = subprocess.run(["cargo", "test", "--locked", "-p", "nina-gpui", "--test", "cli_replay", "--", "--nocapture"])
 if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
     status = "FAIL (see step log for first divergence or test error)" if result.returncode else "PASS"
     with Path(summary).open("a", encoding="utf-8") as output:

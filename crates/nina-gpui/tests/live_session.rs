@@ -1257,6 +1257,7 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
     // 1. Without ui2 -> refused cleanly.
     let refused = Command::new(&nina_bin)
         .args([
+            "--check",
             "--nvim",
             real_nvim.to_str().unwrap(),
             "--nvim-arg",
@@ -1278,6 +1279,7 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
     // 2. With ui2 and NO --capture -> succeeds and persists no recording file.
     let ok = Command::new(&nina_bin)
         .args([
+            "--check",
             "--nvim",
             real_nvim.to_str().unwrap(),
             "--nvim-arg",
@@ -1318,6 +1320,7 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
     let capture_path = dir.join("session-capture.json");
     let captured = Command::new(&nina_bin)
         .args([
+            "--check",
             "--nvim",
             real_nvim.to_str().unwrap(),
             "--nvim-arg",
@@ -1370,6 +1373,7 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
     let log_path = dir.join("nina.log.jsonl");
     let logged = Command::new(&nina_bin)
         .args([
+            "--check",
             "--nvim",
             real_nvim.to_str().unwrap(),
             "--nvim-arg",

@@ -6,7 +6,13 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish = false
-description = "GPUI 0.3 desktop renderer prototype for Nina workspace presentation."
+description = "Nina desktop launcher and GPUI renderer."
+
+[[bin]]
+name = "nina"
+path = "src/main.rs"
+# The session library already owns the nina rustdoc namespace.
+doc = false
 
 [features]
 default = []
@@ -15,7 +21,7 @@ profiling-tracy = [
   "dep:profiling",
   "profiling/profile-with-tracy",
 ]
-jemalloc-prof = ["nina/jemalloc-prof", "tikv-jemallocator/profiling"]
+jemalloc-prof = ["tikv-jemallocator/profiling"]
 dhat-heap = ["dep:dhat"]
 
 [dependencies]
@@ -29,6 +35,7 @@ nina-core = { path = "../nina-core" }
 profiling = { workspace = true, optional = true }
 serde_json.workspace = true
 smol_str.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]

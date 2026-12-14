@@ -1,10 +1,10 @@
 #!/usr/bin/env -S nu --no-config-file
-#MISE description="Launch rust-gdb on nina or nina-gpui with symbols"
+#MISE description="Launch rust-gdb on nina with symbols"
 
 use ../../scripts/tasks.nu [repo-root, require-tool, strip-separator]
 
 def --wrapped main [
-    --bin: string = 'nina'  # Binary to debug: `nina` or `nina-gpui`
+    --bin: string = 'nina'  # Binary to debug: `nina`
     --profile: string = 'dev' # Cargo profile (`dev` or `profiling`)
     ...bin_args: string     # Arguments forwarded to the binary under gdb
 ] {
@@ -14,7 +14,7 @@ def --wrapped main [
     require-tool 'rust-gdb'
 
     let profile_dir = if $profile == 'dev' { 'debug' } else { $profile }
-    ^cargo build -p $bin --profile $profile
+    ^cargo build -p nina-gpui --bin $bin --profile $profile
     let target_bin = ($root | path join 'target' $profile_dir $bin)
     ^rust-gdb --args $target_bin ...$bin_args
 }
