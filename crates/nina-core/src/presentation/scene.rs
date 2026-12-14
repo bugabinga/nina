@@ -405,7 +405,7 @@ fn u64_px(lines: u64, step: f32) -> f32 {
     px
 }
 
-/// Positioned tiled editor window in [`PresentationScene`].
+/// Positioned editor grid with a scrolling viewport, tiled or on its own native surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TiledWindowSurface {
     /// Grid handle.
@@ -424,6 +424,116 @@ pub struct TiledWindowSurface {
     pub scroll_frac_px: f32,
 }
 
+impl TiledWindowSurface {
+    fn new(
+        frame: &PresentedFrame,
+        grid: u64,
+        win: i64,
+        rect: Rect,
+        height: u32,
+        metrics: CellMetrics,
+        interactive: bool,
+    ) -> Self {
+        let margins = frame
+            .viewport_margins
+            .get(&grid)
+            .copied()
+            .unwrap_or_default();
+        let top = margins.top.min(height);
+        let end = height.saturating_sub(margins.bottom);
+        let scroll_rect = Rect::new(
+            rect.x,
+            rect.y + row_px(top, metrics.line_height),
+            rect.width,
+            row_px(end.saturating_sub(top), metrics.line_height),
+        );
+        let scroll_frac_px = frame
+            .scroll
+            .get(&grid)
+            .filter(|motion| interactive && motion.matches(win))
+            .map_or(0.0, |motion| {
+                motion.offset(frame, grid, top..end, metrics.line_height)
+            });
+        Self {
+            grid,
+            win,
+            rect,
+            focused: frame.cursor.is_some_and(|c| c.grid == grid),
+            dimmed: false,
+            scroll_rect,
+            scroll_frac_px,
+        }
+    }
+
+    /// Positions an external editor grid at the native content bounds, excluding window chrome.
+    /// Unlike a tiled grid, dimensions come from the grid itself, not a `win_pos` placement.
+    /// Returns `None` if the grid is no longer external or its cells have not arrived.
+    pub fn external(
+        frame: &PresentedFrame,
+        grid: u64,
+        rect: Rect,
+        metrics: CellMetrics,
+        font_resizing: bool,
+    ) -> Option<Self> {
+        let win = *frame.external_windows.get(&grid)?;
+        let height = frame.grids.get(&grid)?.height;
+        Some(Self::new(
+            frame,
+            grid,
+            win,
+            rect,
+            height,
+            metrics,
+            interactive_motion(frame.tuning, font_resizing),
+        ))
+    }
+
+    /// Resolves a pixel against this surface and its matching painted frame.
+    /// Exposed gaps and outgoing historical rows are never input targets.
+    pub fn hit_test_px(
+        &self,
+        frame: &PresentedFrame,
+        metrics: CellMetrics,
+        x: f32,
+        y: f32,
+    ) -> Option<HitTarget> {
+        if !self.rect.contains(x, y) {
+            return None;
+        }
+        let source_y = if self.scroll_rect.contains(x, y) {
+            let source = y + self.scroll_frac_px;
+            if !self.scroll_rect.contains(x, source) {
+                return None;
+            }
+            source
+        } else {
+            y
+        };
+        let row = px_to_index(source_y - self.rect.y, metrics.line_height);
+        let col = px_to_index(x - self.rect.x, metrics.cell_width);
+        frame.grid_cell_target(self.grid, row, col)
+    }
+
+    /// The painted cell rectangle, including viewport displacement but not cursor shape.
+    pub fn cell_rect(&self, row: u32, col: u32, metrics: CellMetrics) -> Rect {
+        let y = self.rect.y + row_px(row, metrics.line_height);
+        let shift = if self
+            .scroll_rect
+            .contains(self.rect.x, y + metrics.line_height * 0.5)
+        {
+            self.scroll_frac_px
+        } else {
+            0.0
+        };
+        Rect::new(
+            self.rect.x + col_px(col, metrics.cell_width),
+            y - shift,
+            metrics.cell_width,
+            metrics.line_height,
+        )
+    }
+}
+
 /// Positioned `ui2` or floating surface in [`PresentationScene`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FloatingSurface {
@@ -438,6 +548,13 @@ pub struct FloatingSurface {
     /// Unpadded dialog cells in pixels. Give these space before adding decoration.
     #[serde(default)]
     pub dialog_extent: Option<(f32, f32)>,
+    /// For wrapped dialogs and command output, each visual row's original (row, column, cell count).
+    /// Empty when the protocol rows fit intact.
+    #[serde(default)]
+    pub wrapped_rows: Vec<(u32, u32, u32)>,
+    /// Additional visual rows hidden below the command output limit.
+    #[serde(default)]
+    pub overflow_rows: u32,
     /// First row visible after revealing the focused cell in a constrained float.
     #[serde(default)]
     pub scroll_row_start: u32,
@@ -461,6 +578,15 @@ pub struct FloatingSurface {
 }
 
 impl FloatingSurface {
+    fn visual_cell(&self, cursor: CursorPosition) -> (u32, u32) {
+        for (index, &(row, start, len)) in self.wrapped_rows.iter().enumerate() {
+            if row == cursor.row && (start..start + len).contains(&cursor.col) {
+                return (u32::try_from(index).unwrap_or(u32::MAX), cursor.col - start);
+            }
+        }
+        (cursor.row, cursor.col)
+    }
+
     /// Rectangle of the text cells inside [`Self::rect`].
     ///
     /// Dialog, message and pager surfaces and the zero-`'cmdheight'` command surface are drawn
@@ -962,45 +1088,34 @@ impl PresentationScene {
             let multi_window = tiled_placements.len() >= 2;
 
             for p in &tiled_placements {
-                let focused = active_grid == Some(p.grid);
                 let rect = Rect::new(
                     editor_x + col_px(p.screen_col, params.metrics.cell_width),
                     row_px(p.screen_row, params.metrics.line_height),
                     col_px(p.width, params.metrics.cell_width),
                     row_px(p.height, params.metrics.line_height),
                 );
-                let margins = frame
-                    .viewport_margins
-                    .get(&p.grid)
-                    .copied()
-                    .unwrap_or_default();
-                let top = row_px(margins.top.min(p.height), params.metrics.line_height);
-                let height = row_px(
-                    p.height
-                        .saturating_sub(margins.top)
-                        .saturating_sub(margins.bottom),
-                    params.metrics.line_height,
-                );
-                let scroll_rect = Rect::new(rect.x, rect.y + top, rect.width, height);
-                let scroll_frac_px = if !out.feedback.interactive_motion {
-                    0.0
-                } else if let Some(motion) = frame.scroll.get(&p.grid) {
-                    motion.offset(frame, p.grid, params.metrics.line_height)
-                } else {
-                    scroll_offset_frac_px(&memory.scroll_offsets_px, frame, p.grid, params.metrics)
-                };
-                out.windows.push(TiledWindowSurface {
-                    grid: p.grid,
-                    win: p.win,
+                let mut surface = TiledWindowSurface::new(
+                    frame,
+                    p.grid,
+                    p.win,
                     rect,
-                    focused,
-                    dimmed: !frame.high_contrast
-                        && out.feedback.focus_dim
-                        && multi_window
-                        && !focused,
-                    scroll_rect,
-                    scroll_frac_px,
-                });
+                    p.height,
+                    params.metrics,
+                    out.feedback.interactive_motion,
+                );
+                surface.dimmed = !frame.high_contrast
+                    && out.feedback.focus_dim
+                    && multi_window
+                    && !surface.focused;
+                if out.feedback.interactive_motion && !frame.scroll.contains_key(&p.grid) {
+                    surface.scroll_frac_px = scroll_offset_frac_px(
+                        &memory.scroll_offsets_px,
+                        frame,
+                        p.grid,
+                        params.metrics,
+                    );
+                }
+                out.windows.push(surface);
             }
 
             // Classify and position floats / ui2 windows using bump-allocated scratch slices.
@@ -1024,10 +1139,15 @@ impl PresentationScene {
 
             for &(p, role) in &classified {
                 let grid_data = frame.grids.get(&p.grid).map(AsRef::as_ref);
-                let content_cols = grid_data.map_or(p.width.max(1), grid_content_cols);
+                let cursor = frame.cursor.filter(|c| c.grid == p.grid);
+                let content_cols = grid_data
+                    .map_or(p.width.max(1), grid_content_cols)
+                    .max(cursor.map_or(0, |c| c.col.saturating_add(1)));
                 let grid_rows = grid_data.map_or(p.height.max(1), |g| g.height.max(1));
 
                 let mut dialog_extent = None;
+                let mut wrapped_rows = Vec::new();
+                let mut overflow_rows = 0;
                 let (rect, dim_workspace, bg, border, anchor_stem) = match role {
                     FloatRole::Pager => {
                         let r = pager_rect.unwrap_or(editor_rect);
@@ -1047,7 +1167,21 @@ impl PresentationScene {
                     }
                     FloatRole::Dialog => {
                         let text_w = col_px(content_cols, params.metrics.cell_width);
-                        let text_h = row_px(grid_rows, params.metrics.line_height);
+                        if text_w > editor_width
+                            && let Some(grid) = grid_data
+                        {
+                            wrapped_rows = wrap_output(
+                                grid,
+                                px_to_index(editor_width, params.metrics.cell_width),
+                                cursor,
+                            );
+                        }
+                        let height = if wrapped_rows.is_empty() {
+                            grid_rows
+                        } else {
+                            u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX)
+                        };
+                        let text_h = row_px(height, params.metrics.line_height);
                         dialog_extent = Some((text_w, text_h));
                         let w = (text_w + 4.0 * params.metrics.cell_width).min(editor_width);
                         let h = (text_h + 28.0).min(params.viewport_height_px);
@@ -1061,13 +1195,38 @@ impl PresentationScene {
                         if !is_cmd_active && cmdheight == 0 {
                             continue;
                         }
-                        let r = layout_command_box(
-                            frame,
-                            grid_rows,
-                            cmdheight,
-                            editor_rect,
-                            params.metrics,
-                        );
+                        let layout = |rows| {
+                            layout_command_box(frame, rows, cmdheight, editor_rect, params.metrics)
+                        };
+                        let mut r = layout(grid_rows);
+                        // Input follows the cursor horizontally. Output has no caret to
+                        // follow, so wrap its protocol rows within the actual text area.
+                        if !frame.mode.starts_with("cmdline")
+                            && let Some(grid) = grid_data
+                        {
+                            let padding = if cmdheight == 0 {
+                                2.0 * FLOAT_CONTENT_INSET_X_PX
+                            } else {
+                                0.0
+                            };
+                            let cols = px_to_index(r.width - padding, params.metrics.cell_width);
+                            if content_cols > cols {
+                                wrapped_rows = wrap_output(grid, cols, cursor);
+                                let n = u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX);
+                                let limit =
+                                    command_output_limit(frame, editor_rect, params.metrics);
+                                r = layout(n.min(limit.max(grid_rows)));
+                                let inset = if cmdheight == 0 {
+                                    2.0 * COMMAND_CONTENT_INSET_Y_PX
+                                } else {
+                                    0.0
+                                };
+                                overflow_rows = n.saturating_sub(px_to_index(
+                                    r.height - inset,
+                                    params.metrics.line_height,
+                                ));
+                            }
+                        }
                         active_cmd_rect = Some(r);
                         active_cmd_grid = Some(p.grid);
                         (r, false, panel_bg, None, None)
@@ -1092,6 +1251,8 @@ impl PresentationScene {
                     scroll_row_start: 0,
                     entrance: 0.0,
                     dialog_extent,
+                    wrapped_rows,
+                    overflow_rows,
                     dim_workspace,
                     focused: active_grid == Some(p.grid),
                     background: bg,
@@ -1181,8 +1342,9 @@ impl PresentationScene {
                 let content = surface.content_rect(cmdheight, params.metrics);
                 let cols = px_to_index(content.width, params.metrics.cell_width);
                 let rows = px_to_index(content.height, params.metrics.line_height);
-                surface.scroll_col_start = cursor.col.saturating_sub(cols.saturating_sub(1));
-                surface.scroll_row_start = cursor.row.saturating_sub(rows.saturating_sub(1));
+                let (row, col) = surface.visual_cell(cursor);
+                surface.scroll_col_start = col.saturating_sub(cols.saturating_sub(1));
+                surface.scroll_row_start = row.saturating_sub(rows.saturating_sub(1));
             } else if surface.role == FloatRole::Pager
                 && let Some(origin) = frame
                     .feedback
@@ -1286,6 +1448,7 @@ impl PresentationScene {
         }
         out.cursor_rect = cursor_rect;
         if out.feedback.interactive_motion
+            && frame.ime.preedit.is_none()
             && let Some(jump) = frame.feedback.jump
             && let Some(rect) = &mut out.cursor_rect
             && let Some(from) = out.windows.iter().find(|w| w.grid == jump.origin.grid)
@@ -1329,6 +1492,17 @@ impl PresentationScene {
                 let row = px_to_index(y - content.y, self.metrics.line_height)
                     .saturating_add(float_surf.scroll_row_start)
                     .min(grid.height.saturating_sub(1));
+                let (row, col) = if float_surf.wrapped_rows.is_empty() {
+                    (row, col)
+                } else {
+                    let visual = px_to_index(y - content.y, self.metrics.line_height)
+                        .saturating_add(float_surf.scroll_row_start);
+                    let &(original, start, len) = float_surf
+                        .wrapped_rows
+                        .get(visual as usize)
+                        .or_else(|| float_surf.wrapped_rows.last())?;
+                    (original, start + col.min(len - 1))
+                };
                 if let Some(cell) = grid.cell(row, col) {
                     let is_wide_continuation = cell.text.is_empty()
                         && col > 0
@@ -1350,37 +1524,11 @@ impl PresentationScene {
 
         // Next check tiled editor windows (accounting for active fractional scroll offset).
         for win in &self.windows {
-            if win.rect.contains(x, y)
-                && let Some(grid) = frame.grids.get(&win.grid)
-            {
-                let col = px_to_index(x - win.rect.x, self.metrics.cell_width);
-                let source_y = if win.scroll_rect.contains(x, y) {
-                    let source = y + win.scroll_frac_px;
-                    if !win.scroll_rect.contains(x, source) {
-                        // A spring gap contains no editor cell. Never fall through to grid 1.
-                        return None;
-                    }
-                    source
-                } else {
-                    y
-                };
-                let row = px_to_index(source_y - win.rect.y, self.metrics.line_height);
-                if let Some(cell) = grid.cell(row, col) {
-                    let is_wide_continuation = cell.text.is_empty()
-                        && col > 0
-                        && grid
-                            .cell(row, col - 1)
-                            .is_some_and(|prev| !prev.text.is_empty());
-                    return Some(SceneHit::EditorCell(HitTarget {
-                        grid: win.grid,
-                        win: Some(win.win),
-                        row,
-                        col,
-                        cell_text: cell.text.to_string(),
-                        is_wide_continuation,
-                        flush_index: self.flush_index,
-                    }));
-                }
+            if win.rect.contains(x, y) && frame.grids.contains_key(&win.grid) {
+                // A spring gap contains no editor cell. Never fall through to grid 1.
+                return win
+                    .hit_test_px(frame, self.metrics, x, y)
+                    .map(SceneHit::EditorCell);
             }
         }
 
@@ -1393,11 +1541,13 @@ impl PresentationScene {
     }
 }
 
+fn interactive_motion(tuning: Tuning, font_resizing: bool) -> bool {
+    !font_resizing && tuning.motion_mode != MotionMode::None
+}
+
 fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut ActiveFeedback) {
-    let interactive_motion = match params.tuning.unwrap_or_default().motion_mode {
-        MotionMode::Full | MotionMode::Auto | MotionMode::Reduced => !params.font_resizing,
-        MotionMode::None => false,
-    };
+    let interactive_motion =
+        interactive_motion(params.tuning.unwrap_or_default(), params.font_resizing);
     let decorative_base = match params.tuning.unwrap_or_default().motion_mode {
         MotionMode::Full => true,
         MotionMode::Auto => !params.os_reduce_motion && !frame.feedback.reduce_motion,
@@ -1746,32 +1896,18 @@ fn compute_cursor_rect(
     cmdheight: u32,
 ) -> Rect {
     if let Some(f) = floats.iter().find(|f| f.grid == cursor.grid) {
-        let rel_col = cursor.col.saturating_sub(f.scroll_col_start);
+        let (row, col) = f.visual_cell(cursor);
+        let rel_col = col.saturating_sub(f.scroll_col_start);
         let content = f.content_rect(cmdheight, metrics);
         return Rect::new(
             content.x + col_px(rel_col, metrics.cell_width),
-            content.y
-                + row_px(
-                    cursor.row.saturating_sub(f.scroll_row_start),
-                    metrics.line_height,
-                ),
+            content.y + row_px(row.saturating_sub(f.scroll_row_start), metrics.line_height),
             metrics.cell_width,
             metrics.line_height,
         );
     }
     if let Some(w) = windows.iter().find(|w| w.grid == cursor.grid) {
-        let y = w.rect.y + row_px(cursor.row, metrics.line_height);
-        let shift = if w.scroll_rect.contains(w.rect.x, y) {
-            w.scroll_frac_px
-        } else {
-            0.0
-        };
-        return Rect::new(
-            w.rect.x + col_px(cursor.col, metrics.cell_width),
-            y - shift,
-            metrics.cell_width,
-            metrics.line_height,
-        );
+        return w.cell_rect(cursor.row, cursor.col, metrics);
     }
     Rect::new(
         editor_x + col_px(cursor.col, metrics.cell_width),
@@ -1779,6 +1915,25 @@ fn compute_cursor_rect(
         metrics.cell_width,
         metrics.line_height,
     )
+}
+
+fn command_output_limit(frame: &PresentedFrame, editor: Rect, metrics: CellMetrics) -> u32 {
+    let percent = frame
+        .options
+        .get("messagesopt")
+        .and_then(OptionValue::as_str)
+        .and_then(|options| {
+            options
+                .split(',')
+                .find_map(|s| s.strip_prefix("maxheight:")?.parse::<u32>().ok())
+        })
+        .unwrap_or(50)
+        .clamp(1, 100);
+    let lines = frame.grids.get(&1).map_or_else(
+        || px_to_index(editor.height, metrics.line_height),
+        |grid| grid.height,
+    );
+    lines.saturating_mul(percent).div_ceil(100).max(1)
 }
 
 fn extract_cmdheight(frame: &PresentedFrame) -> u32 {
@@ -1883,16 +2038,56 @@ fn grid_has_non_blank_text(grid: &crate::state::Grid) -> bool {
         .any(|c| !c.text.is_empty() && c.text != " ")
 }
 
+fn row_content_cols(row: &[crate::state::GridCell]) -> u32 {
+    // A wide continuation is part of the preceding glyph, not padding.
+    let len = row
+        .iter()
+        .rposition(|cell| cell.text != " ")
+        .map_or(1, |i| i + 1);
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
 fn grid_content_cols(grid: &crate::state::Grid) -> u32 {
-    let mut widest = 1usize;
-    for row in grid.rows_iter() {
-        let mut end = row.len();
-        while end > 0 && (row[end - 1].text == " " || row[end - 1].text.is_empty()) {
-            end -= 1;
+    grid.rows_iter().map(row_content_cols).max().unwrap_or(1)
+}
+
+fn wrap_output(
+    grid: &crate::state::Grid,
+    columns: u32,
+    cursor: Option<CursorPosition>,
+) -> Vec<(u32, u32, u32)> {
+    let mut lines = Vec::new();
+    for row in 0..grid.height {
+        let cells = grid.row_slice(row).unwrap_or_default();
+        let width = row_content_cols(cells)
+            .max(
+                cursor
+                    .filter(|c| c.row == row)
+                    .map_or(0, |c| c.col.saturating_add(1)),
+            )
+            .min(grid.width);
+        let mut start = 0u32;
+        while start < width {
+            let mut end = start.saturating_add(columns.max(2)).min(width);
+            if cells
+                .get(end as usize)
+                .is_some_and(|cell| cell.text.is_empty())
+            {
+                end -= 1;
+            }
+            // Prefer a nearby cell boundary after whitespace without dropping any cells.
+            if end < width
+                && let Some(split) = (start + (end - start) / 2..end)
+                    .rev()
+                    .find(|&col| cells[col as usize].text == " ")
+            {
+                end = split + 1;
+            }
+            lines.push((row, start, end - start));
+            start = end;
         }
-        widest = widest.max(end);
     }
-    u32::try_from(widest).unwrap_or(u32::MAX)
+    lines
 }
 
 fn col_px(cols: u32, cell_width: f32) -> f32 {
@@ -2326,6 +2521,44 @@ mod tests {
         );
         assert!(pum2.rect.y >= 0.0);
         assert!(pum2.rect.y + pum2.rect.height <= default_params().viewport_height_px);
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuHide,
+                RedrawEvent::ModeChange {
+                    mode: "normal".into(),
+                    mode_idx: 0,
+                },
+                RedrawEvent::OptionSet {
+                    name: "messagesopt".into(),
+                    value: OptionValue::String("history:500,maxheight:10".into()),
+                },
+                RedrawEvent::GridLine {
+                    grid: 20,
+                    row: 0,
+                    col_start: 0,
+                    cells: vec![GridLineCell {
+                        text: "x".into(),
+                        hl_id: Some(0),
+                        repeat: 80,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let params = SceneParams::baseline(
+            440.0,
+            440.0,
+            CellMetrics {
+                cell_width: 10.0,
+                line_height: 22.0,
+            },
+        );
+        let expanded = PresentationScene::build(core.presented_frame(), &mut memory, params);
+        let output = &expanded.floats[0];
+        assert_eq!(output.wrapped_rows.len(), 5);
+        assert_eq!(output.overflow_rows, 3);
+        assert_eq!(output.rect.height, 44.0);
     }
 
     #[test]
@@ -2387,6 +2620,38 @@ mod tests {
         assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if t.cell_text == "?"));
         let tree = crate::accessibility::tree(frame, &scene, None);
         assert!(tree.children.iter().any(|node| node.value.ends_with('?')));
+
+        // A protocol row may exceed the viewport even with all padding removed.
+        params.viewport_width_px = full.editor_rect.x + m.cell_width * 20.0;
+        params.viewport_height_px = m.line_height * 6.0;
+        let scene = PresentationScene::build(frame, &mut memory, params);
+        let content = scene.floats[0].content_rect(0, m);
+        let hit = scene.hit_test_px(
+            frame,
+            content.x + 19.5 * m.cell_width,
+            content.y + 2.5 * m.line_height,
+        );
+        assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if (t.grid,t.row,t.col)==(12,1,39)));
+        let tree = crate::accessibility::tree(frame, &scene, None);
+        assert!(tree.children.iter().any(|node| node.value.ends_with('?')));
+
+        // A cursor on trailing whitespace still owns a cell on its visual row.
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridCursorGoto {
+                    grid: 12,
+                    row: 0,
+                    col: 29,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let scene = PresentationScene::build(frame, &mut memory, params);
+        let cursor = scene.cursor_rect.unwrap();
+        assert_eq!(scene.floats[0].scroll_col_start, 0);
+        let hit = scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0);
+        assert!(matches!(hit,Some(SceneHit::EditorCell(t)) if (t.row,t.col)==(0,29)));
     }
 
     #[test]
@@ -2613,6 +2878,175 @@ mod tests {
         ]));
         core.step(wheel);
         assert_eq!(build(&core).cursor_rect.unwrap().y, h);
+    }
+
+    #[test]
+    fn external_scroll_preserves_margins_and_targets_only_live_painted_rows() {
+        let mut core = active_core();
+        let (grid, win) = (7, 71);
+        let metrics = CellMetrics {
+            cell_width: 10.0,
+            line_height: 20.0,
+        };
+        let native = Rect::new(0.0, 30.0, 50.0, 120.0);
+        let viewport = |topline, delta| RedrawEvent::WinViewport {
+            grid,
+            win,
+            topline,
+            botline: topline + 4,
+            curline: topline + 2,
+            curcol: 2,
+            line_count: Some(20),
+            scroll_delta: Some(delta),
+        };
+        let line = |row, texts: &[&str]| RedrawEvent::GridLine {
+            grid,
+            row,
+            col_start: 0,
+            cells: texts
+                .iter()
+                .map(|text| GridLineCell {
+                    text: (*text).into(),
+                    hl_id: Some(0),
+                    repeat: 1,
+                })
+                .collect(),
+            wrap: false,
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        core.step(redraw(vec![
+            RedrawEvent::GridResize {
+                grid,
+                width: 5,
+                height: 6,
+            },
+            RedrawEvent::WinExternalPos { grid, win },
+            RedrawEvent::WinViewportMargins {
+                grid,
+                win,
+                top: 1,
+                bottom: 1,
+                left: 0,
+                right: 0,
+            },
+            RedrawEvent::GridCursorGoto {
+                grid,
+                row: 3,
+                col: 2,
+            },
+            RedrawEvent::MouseOn,
+            line(1, &["old"]),
+            line(3, &["界", "", "x"]),
+            viewport(2, 0),
+            RedrawEvent::Flush,
+        ]));
+        let surface = |frame: &PresentedFrame| {
+            TiledWindowSurface::external(frame, grid, native, metrics, false).unwrap()
+        };
+        let wheel = CoreInput::WheelOffset {
+            grid,
+            win,
+            rows: 0.5,
+        };
+        core.step(wheel.clone());
+        core.step(CoreInput::ExternalFramePainted { grid });
+        let painted = core.grid_paint(grid).unwrap();
+        let window = surface(painted);
+        assert_eq!(window.scroll_rect, Rect::new(0.0, 50.0, 50.0, 80.0));
+        assert_eq!(window.cell_rect(3, 2, metrics).y, 80.0);
+        let at = |x, y| window.hit_test_px(painted, metrics, x, y);
+        assert!(at(21.0, 29.0).is_none()); // Native header.
+        assert_eq!(at(21.0, 49.0).unwrap().row, 0); // Winbar stays put.
+        assert_eq!(at(21.0, 131.0).unwrap().row, 5); // Bottom margin stays put.
+        assert!(at(21.0, 125.0).is_none()); // Fractional wheel gap.
+        let hit = at(21.0, 85.0).unwrap(); // Crosses from row 2 to row 3, after a wide glyph.
+        assert_eq!(
+            (hit.win, hit.row, hit.col, hit.cell_text.as_str()),
+            (Some(win), 3, 2, "x")
+        );
+        assert!(at(11.0, 85.0).unwrap().is_wide_continuation);
+        assert!(matches!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::PointerCellClick {
+                    button: "wheel".into(),
+                    action: "down".into(),
+                    modifier: String::new(),
+                    grid: hit.grid,
+                    row: hit.row,
+                    col: hit.col,
+                },
+            })
+            .as_slice(),
+            [CoreEffect::SendMouse {
+                grid: 7,
+                row: 3,
+                col: 2,
+                ..
+            }]
+        ));
+        core.step(redraw(vec![viewport(5, 3), RedrawEvent::Flush]));
+        let frame = core.presented_frame();
+        assert_eq!(
+            surface(frame).scroll_frac_px,
+            10.0,
+            "no second animation on wheel acknowledgement"
+        );
+        assert!(frame.scroll[&grid].outgoing().is_none());
+        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        assert_eq!(surface(core.presented_frame()).scroll_frac_px, 0.0);
+        assert_eq!(
+            surface(core.grid_paint(grid).unwrap()).scroll_frac_px,
+            10.0,
+            "ticks do not change the last painted frame"
+        );
+
+        core.step(redraw(vec![
+            line(1, &["new"]),
+            viewport(6, 1),
+            RedrawEvent::Flush,
+        ]));
+        let frame = core.presented_frame();
+        let window = surface(frame);
+        let (old, _) = frame.scroll[&grid].outgoing().unwrap();
+        assert_eq!(old.cell(1, 0).unwrap().text, "old");
+        assert_eq!(window.cell_rect(3, 2, metrics).y, 110.0);
+        assert!(
+            window.hit_test_px(frame, metrics, 1.0, 60.0).is_none(),
+            "historical strip is not clickable"
+        );
+        assert_eq!(
+            window
+                .hit_test_px(frame, metrics, 1.0, 75.0)
+                .unwrap()
+                .cell_text,
+            "new"
+        );
+        core.step(CoreInput::FrameTick { delta_ms: 60 });
+        assert_eq!(
+            surface(core.presented_frame()).cell_rect(3, 2, metrics).y,
+            92.5
+        );
+        core.step(CoreInput::FrameTick { delta_ms: 60 });
+        assert_eq!(
+            surface(core.presented_frame()).cell_rect(3, 2, metrics).y,
+            90.0
+        );
+        assert!(core.presented_frame().scroll.is_empty());
+
+        core.step(redraw(vec![viewport(16, 10), RedrawEvent::Flush]));
+        core.step(wheel.clone());
+        assert_eq!(
+            surface(core.presented_frame()).scroll_frac_px,
+            0.0,
+            "stop at EOF"
+        );
+        core.step(redraw(vec![
+            RedrawEvent::WinHide { grid },
+            RedrawEvent::Flush,
+        ]));
+        core.step(wheel);
+        assert!(core.presented_frame().scroll.is_empty());
+        assert!(core.grid_paint(grid).is_none());
     }
 
     #[test]
@@ -3299,6 +3733,16 @@ mod tests {
         assert!(start.feedback.bell_ripple);
         assert_eq!(core.presented_frame().feedback.cells.len(), 1);
         assert_eq!(start.cursor_rect.unwrap().x, start.editor_rect.x);
+        core.step(CoreInput::UserAction {
+            action: UserAction::ImePreedit { text: "に".into() },
+        });
+        assert_eq!(
+            build(&core).cursor_rect.unwrap().x,
+            start.editor_rect.x + 10.0 * start.metrics.cell_width
+        );
+        core.step(CoreInput::UserAction {
+            action: UserAction::ImeCancel,
+        });
         core.step(CoreInput::FrameTick { delta_ms: 85 });
         assert_eq!(
             build(&core).cursor_rect.unwrap().x,
@@ -3307,6 +3751,7 @@ mod tests {
         core.step(CoreInput::FrameTick { delta_ms: 815 });
         assert!(!core.motion_active());
         assert!(!build(&core).feedback.bell_ripple);
+        core.step(CoreInput::FramePainted);
 
         core.step(redraw(vec![
             RedrawEvent::ModeChange {
@@ -3363,6 +3808,7 @@ mod tests {
         assert!(ghost(15) <= ghost(16));
         core.step(CoreInput::FrameTick { delta_ms: 200 });
         assert!(!core.motion_active());
+        core.step(CoreInput::FramePainted);
         core.step(CoreInput::EnvironmentChange {
             scale_factor_milli: 1000,
             focused: true,
@@ -3405,8 +3851,6 @@ mod tests {
         let mut core = active_core();
         core.step(CoreInput::RedrawBatch {
             events: vec![
-                RedrawEvent::BusyStart,
-                RedrawEvent::Bell,
                 RedrawEvent::GridResize {
                     grid: 2,
                     width: 40,
@@ -3419,6 +3863,27 @@ mod tests {
                     start_col: 0,
                     width: 40,
                     height: 10,
+                },
+                RedrawEvent::ModeChange {
+                    mode: "insert".into(),
+                    mode_idx: 0,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::BusyStart,
+                RedrawEvent::Bell,
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 0,
+                    col: 1,
                 },
                 RedrawEvent::GridLine {
                     grid: 2,
@@ -3436,30 +3901,55 @@ mod tests {
         });
 
         let mut memory = PresentationMemory::new();
-        let mut reduced = default_params();
-        reduced.tuning = Some(Tuning {
-            motion_mode: MotionMode::Reduced,
-            ..Tuning::default()
-        });
-        let scene = PresentationScene::build(core.presented_frame(), &mut memory, reduced);
-        assert!(scene.feedback.interactive_motion);
-        assert!(!scene.feedback.decorative_motion);
-        assert_eq!(scene.feedback.busy_indicator, BusyIndicator::StaticBar);
-        assert!(!scene.feedback.bell_ripple);
-        assert!(!scene.feedback.typing_ghost);
+        let frame = core.presented_frame();
+        assert_eq!(
+            frame.feedback.cells.len(),
+            1,
+            "a real typing ghost is pending"
+        );
+        for (motion_mode, os_reduce_motion, interactive, decorative) in [
+            (MotionMode::Auto, false, true, true),
+            (MotionMode::Auto, true, true, false),
+            (MotionMode::Full, true, true, true),
+            (MotionMode::Reduced, false, true, false),
+            (MotionMode::None, false, false, false),
+        ] {
+            let mut params = default_params().with_tuning(Tuning {
+                motion_mode,
+                ..Tuning::default()
+            });
+            params.os_reduce_motion = os_reduce_motion;
+            let feedback = PresentationScene::build(frame, &mut memory, params).feedback;
+            assert_eq!(feedback.interactive_motion, interactive, "{motion_mode:?}");
+            assert_eq!(feedback.decorative_motion, decorative, "{motion_mode:?}");
+            assert_eq!(
+                feedback.busy_indicator,
+                if decorative {
+                    BusyIndicator::Shimmer
+                } else {
+                    BusyIndicator::StaticBar
+                },
+                "{motion_mode:?}"
+            );
+            assert_eq!(feedback.bell_ripple, decorative, "{motion_mode:?}");
+            assert_eq!(feedback.typing_ghost, decorative, "{motion_mode:?}");
+            assert!(feedback.elevation, "static shadows need no animation");
+        }
 
-        // Under redraw load backlog -> sheds nonessential decorative effects first!
+        // A host backlog can also shed effects on a frame that contains them.
         let mut overloaded = default_params();
         overloaded.tuning = Some(Tuning {
             motion_mode: MotionMode::Full,
             ..Tuning::default()
         });
-        overloaded.pending_redraw_backlog = LOAD_SHED_BACKLOG_THRESHOLD + 2;
+        overloaded.pending_redraw_backlog = LOAD_SHED_BACKLOG_THRESHOLD;
         let shed_scene = PresentationScene::build(core.presented_frame(), &mut memory, overloaded);
         assert!(shed_scene.feedback.effects_shed);
         assert_eq!(shed_scene.feedback.busy_indicator, BusyIndicator::StaticBar);
+        assert!(shed_scene.feedback.interactive_motion);
         assert!(!shed_scene.feedback.cursor_trail);
-        assert!(scene.feedback.elevation, "static shadows need no animation");
+        assert!(!shed_scene.feedback.bell_ripple);
+        assert!(!shed_scene.feedback.typing_ghost);
         assert!(!shed_scene.feedback.elevation);
         let mut flat = Tuning::default();
         flat.effects.elevation = false;

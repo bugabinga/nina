@@ -592,13 +592,13 @@ impl LiveSession {
         }
     }
 
-    /// Record the flush used by one external surface without advancing main-window hits.
+    /// Pin the external surface's flush and current scroll motion without advancing main-window hits.
     pub fn mark_external_painted(&mut self, grid: u64) {
-        if self
-            .core
-            .grid_paint(grid)
-            .is_none_or(|frame| frame.flush_index != self.presented_frame().flush_index)
-        {
+        let current = self.presented_frame();
+        if self.core.grid_paint(grid).is_none_or(|painted| {
+            painted.flush_index != current.flush_index
+                || painted.scroll.get(&grid) != current.scroll.get(&grid)
+        }) {
             self.feed_core_input(CoreInput::ExternalFramePainted { grid });
         }
     }

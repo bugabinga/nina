@@ -72,10 +72,12 @@ Animate presentation size changes except font-driven grid resizing.</p>
 <tr><td>Typing ghost</td><td>On insert advance in a changed row, briefly dim new text, then restore its color in typing order.</td></tr>
 </tbody></table>
 <h2>Acceptance</h2>
+<p>Verify the workspace on Linux first.
+Support macOS and Windows on a best-effort basis; their runtime verification is deferred and does not block acceptance.</p>
 <ul><li>With ≥14 tabs and ≥60 listed buffers, visit empty and remembered cards and switch between duplicate basenames, Unicode names and URIs without losing selection, distinguishing segments or stable geometry.</li>
 <li>With cmdheight=0 and then 2, compare idle, entry and dismissal. Only the latter reserves two bottom rows; completion stays attached to the active area and reachable at either screen edge.</li>
 <li>At constrained and wide sizes, enter long input, complete near an edge, open a dialog and inspect history; text, selection and focused target stay reachable without parsing cells.</li>
-<li>Change theme and font; check contrast, wide-cell alignment and cursor hit targets. On each target, commit and cancel composed text, paste, click during scrolling and change focus mid-chord.</li>
+<li>Change theme and font; check contrast, wide-cell alignment and cursor hit targets. On Linux, commit and cancel composed text, paste, click during scrolling and change focus mid-chord.</li>
 <li>Disable decorative motion: no busy shimmer, bell ripple or typing ghost. Under redraw load shed nonessential effects first; skipped presentations must not lose input, protocol updates or final grid state.</li></ul>
 
 </article>

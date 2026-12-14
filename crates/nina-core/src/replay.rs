@@ -1465,6 +1465,21 @@ mod tests {
             core
         }
 
+        let mut burst = core_with(120);
+        burst.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::Flush;
+                crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD
+            ],
+        });
+        assert_eq!(burst.presented_frame().menu_alpha, 1.0);
+        burst.step(CoreInput::FramePainted);
+        burst.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+        assert_eq!(burst.presented_frame().menu_alpha, 1.0);
+        assert!(burst.presented_frame().popupmenu.is_some());
+
         let mut core = core_with(120);
         assert_eq!(core.menu_alpha(), 0.0, "the menu starts invisible");
         assert!(core.motion_active(), "a transition needs frame ticks");
@@ -2191,6 +2206,162 @@ mod tests {
             }],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn redraw_load_sheds_feedback_but_keeps_skipped_updates_and_input_order() {
+        use crate::presentation::scene::{BusyIndicator, LOAD_SHED_BACKLOG_THRESHOLD};
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean+ui2",
+            "unit:unpainted-redraw-bursts",
+        );
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let line = |row, col_start, text: &str| RedrawEvent::GridLine {
+            grid: 2,
+            row,
+            col_start,
+            cells: vec![GridLineCell {
+                text: text.into(),
+                hl_id: Some(0),
+                repeat: 1,
+            }],
+            wrap: false,
+        };
+        let key = CoreInput::UserAction {
+            action: UserAction::KeyInput { keys: "x".into() },
+        };
+        let click = CoreInput::UserAction {
+            action: UserAction::PointerCellClick {
+                button: "left".into(),
+                action: "press".into(),
+                modifier: String::new(),
+                grid: 2,
+                row: 0,
+                col: 0,
+            },
+        };
+        let limit = LOAD_SHED_BACKLOG_THRESHOLD;
+        for input in active_owned_prefix().into_iter().chain([
+            redraw(vec![
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 10,
+                    height: 2,
+                },
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 41,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 10,
+                    height: 2,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 0,
+                    col: 0,
+                },
+                line(0, 0, "A"),
+                RedrawEvent::BusyStart,
+                RedrawEvent::Flush,
+            ]),
+            redraw(vec![RedrawEvent::Flush; limit]),
+            CoreInput::FramePainted,
+            redraw(vec![line(1, 0, "B"), RedrawEvent::Flush]),
+            key.clone(),
+            redraw(vec![
+                RedrawEvent::GridScroll {
+                    grid: 2,
+                    top: 0,
+                    bot: 2,
+                    left: 0,
+                    right: 10,
+                    rows: 1,
+                    cols: 0,
+                },
+                line(1, 0, "C"),
+                RedrawEvent::Flush,
+            ]),
+            click.clone(),
+            redraw(vec![RedrawEvent::Flush; limit - 2]),
+            key,
+            redraw(vec![
+                line(1, 1, "D"),
+                RedrawEvent::VisualBell,
+                RedrawEvent::Flush,
+            ]),
+            CoreInput::FramePainted,
+            click,
+            redraw(vec![RedrawEvent::BusyStop, RedrawEvent::Flush]),
+        ]) {
+            recorder.record(input);
+        }
+        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        let scenes = scenes_for(&run);
+        assert_eq!(
+            scenes[limit - 1].feedback.busy_indicator,
+            BusyIndicator::Shimmer
+        );
+        assert_eq!(
+            scenes[limit].feedback.busy_indicator,
+            BusyIndicator::StaticBar
+        );
+        assert!(
+            scenes[limit].feedback.effects_shed,
+            "even before the first paint"
+        );
+        assert_eq!(
+            scenes[limit + 1].feedback.busy_indicator,
+            BusyIndicator::Shimmer
+        );
+        let under_load = &scenes[2 * limit + 1].feedback;
+        assert!(under_load.effects_shed);
+        assert!(under_load.interactive_motion);
+        assert_eq!(under_load.busy_indicator, BusyIndicator::StaticBar);
+        assert!(!under_load.bell_ripple);
+        assert_eq!(
+            scenes.last().unwrap().feedback.busy_indicator,
+            BusyIndicator::Hidden
+        );
+
+        let click_targets: Vec<_> = run
+            .steps
+            .iter()
+            .filter_map(|s| s.hit_target.as_ref())
+            .map(|hit| (hit.flush_index, hit.cell_text.as_str()))
+            .collect();
+        assert_eq!(click_targets, [(limit + 1, "A"), (2 * limit + 2, "B")]);
+        let mouse = CoreEffect::SendMouse {
+            button: "left".into(),
+            action: "press".into(),
+            modifier: String::new(),
+            grid: 2,
+            row: 0,
+            col: 0,
+        };
+        let key = CoreEffect::SendInput { keys: "x".into() };
+        let input_effects: Vec<_> = run
+            .all_effects
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    CoreEffect::SendInput { .. } | CoreEffect::SendMouse { .. }
+                )
+            })
+            .collect();
+        assert_eq!(input_effects, [&key, &mouse, &key, &mouse]);
+        assert_eq!(run.final_frame.cell_text(2, 0, 0), Some("B"));
+        assert_eq!(run.final_frame.cell_text(2, 1, 0), Some("C"));
+        assert_eq!(run.final_frame.cell_text(2, 1, 1), Some("D"));
+        assert_eq!(run.final_frame.visual_bell_count, 1);
     }
 
     #[test]
