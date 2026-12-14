@@ -143,7 +143,12 @@ impl NinaWorkspaceView {
 }
 
 impl External {
-    fn hit(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<(SceneHit, usize)> {
+    fn target(
+        &self,
+        view: &NinaWorkspaceView,
+        pos: Point<Pixels>,
+        wheel: bool,
+    ) -> Option<(SceneHit, usize)> {
         let frame = view.session.core().grid_paint(self.grid)?;
         if frame.external_windows.get(&self.grid) != Some(&self.win)
             || view
@@ -166,13 +171,22 @@ impl External {
                 painted
                     .surface
                     .hit_test_px(frame, painted.metrics, x, y)
+                    .or_else(|| {
+                        if wheel {
+                            painted
+                                .surface
+                                .wheel_edge_target(frame, painted.metrics, x, y)
+                        } else {
+                            None
+                        }
+                    })
                     .map(SceneHit::EditorCell)
             })?;
         Some((hit, frame.flush_index))
     }
 
     fn cell_at(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<HitTarget> {
-        match self.hit(view, pos)? {
+        match self.target(view, pos, false)? {
             (SceneHit::EditorCell(cell), _) => Some(cell),
             _ => None,
         }
@@ -181,7 +195,7 @@ impl External {
     fn down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self
             .owner
-            .update(cx, |view, cx| match self.hit(view, e.position) {
+            .update(cx, |view, cx| match self.target(view, e.position, false) {
                 Some((SceneHit::Completion { item }, flush)) => {
                     view.press_completion(e, item, flush, Some(self.grid), cx);
                 }
@@ -205,7 +219,7 @@ impl External {
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
             if view.begin_scroll_event(e.touch_phase, cx)
-                && let Some(hit) = self.cell_at(view, e.position)
+                && let Some((SceneHit::EditorCell(hit), _)) = self.target(view, e.position, true)
                 && let Some(painted) = self.painted.borrow().as_ref()
             {
                 view.scroll_cell(e, &hit, painted.metrics, cx);

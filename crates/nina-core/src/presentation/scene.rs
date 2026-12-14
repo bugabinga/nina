@@ -515,6 +515,30 @@ impl TiledWindowSurface {
         frame.grid_cell_target(self.grid, row, col)
     }
 
+    /// Resolve wheel input over the outgoing strip to the adjacent live viewport edge.
+    /// Unlike clicks, scrolling targets the window even as old rows pass under the pointer.
+    /// Never route a wheel event through a margin or to a historical grid cell.
+    pub fn wheel_edge_target(
+        &self,
+        frame: &PresentedFrame,
+        metrics: CellMetrics,
+        x: f32,
+        y: f32,
+    ) -> Option<HitTarget> {
+        if !self.scroll_rect.contains(x, y) || self.scroll_rect.contains(x, y + self.scroll_frac_px)
+        {
+            return None;
+        }
+        let edge = if self.scroll_frac_px < 0.0 {
+            self.scroll_rect.y + metrics.line_height * 0.5
+        } else {
+            self.scroll_rect.y + self.scroll_rect.height - metrics.line_height * 0.5
+        };
+        let row = px_to_index(edge - self.rect.y, metrics.line_height);
+        let col = px_to_index(x - self.rect.x, metrics.cell_width);
+        frame.grid_cell_target(self.grid, row, col)
+    }
+
     /// The painted cell rectangle, including viewport displacement but not cursor shape.
     pub fn cell_rect(&self, row: u32, col: u32, metrics: CellMetrics) -> Rect {
         let y = self.rect.y + row_px(row, metrics.line_height);
@@ -570,10 +594,8 @@ pub struct FloatingSurface {
     pub focused: bool,
     /// Panel background RGB (`Pmenu` / `NormalFloat`).
     pub background: Rgb,
-    /// Border RGB (`FloatBorder`), if applicable.
-    pub border: Option<Rgb>,
-    /// Optional anchor stem origin `(x, y)` connecting a plugin/LSP float to its anchor cell.
-    pub anchor_stem: Option<(f32, f32)>,
+    /// Visible window-relative anchor point `(x, y)` and stem color (`FloatBorder`).
+    pub anchor_stem: Option<(f32, f32, Rgb)>,
     /// Layering z-index.
     pub zindex: u32,
 }
@@ -1197,10 +1219,10 @@ impl PresentationScene {
                 let mut dialog_extent = None;
                 let mut wrapped_rows = Vec::new();
                 let mut overflow_rows = 0;
-                let (rect, dim_workspace, bg, border, anchor_stem) = match role {
+                let (rect, dim_workspace, bg, anchor_stem) = match role {
                     FloatRole::Pager => {
                         let r = pager_rect.unwrap_or(editor_rect);
-                        (r, false, panel_bg, None, None)
+                        (r, false, panel_bg, None)
                     }
                     FloatRole::Message => {
                         let right_edge = pager_rect.map_or(params.viewport_width_px, |pr| pr.x);
@@ -1212,7 +1234,7 @@ impl PresentationScene {
                             (params.viewport_height_px - 32.0).max(params.metrics.line_height),
                         );
                         let x = (right_edge - 16.0 - w).max(editor_x + 8.0);
-                        (Rect::new(x, 16.0, w, h), false, panel_bg, None, None)
+                        (Rect::new(x, 16.0, w, h), false, panel_bg, None)
                     }
                     FloatRole::Dialog => {
                         let text_w = col_px(content_cols, params.metrics.cell_width);
@@ -1236,7 +1258,7 @@ impl PresentationScene {
                         let h = (text_h + 28.0).min(params.viewport_height_px);
                         let x = editor_x + ((editor_width - w) * 0.5).max(0.0);
                         let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
-                        (Rect::new(x, y, w, h), true, panel_bg, None, None)
+                        (Rect::new(x, y, w, h), true, panel_bg, None)
                     }
                     FloatRole::Command => {
                         let editing = frame.mode.starts_with("cmdline");
@@ -1321,16 +1343,17 @@ impl PresentationScene {
                         }
                         active_cmd_rect = Some(r);
                         active_cmd_grid = Some(p.grid);
-                        (r, false, panel_bg, None, None)
+                        (r, false, panel_bg, None)
                     }
                     FloatRole::PluginFloat | FloatRole::UnknownFloat => {
                         let bounds = plugin_bounds(p, editor_rect, params.metrics);
                         let stem = if role == FloatRole::PluginFloat {
                             anchor_stem_point(p, &out.windows, editor_rect, params.metrics)
+                                .map(|(x, y)| (x, y, float_border))
                         } else {
                             None
                         };
-                        (bounds, false, float_bg, Some(float_border), stem)
+                        (bounds, false, float_bg, stem)
                     }
                 };
 
@@ -1348,7 +1371,6 @@ impl PresentationScene {
                     dim_workspace,
                     focused: active_grid == Some(p.grid),
                     background: bg,
-                    border,
                     anchor_stem,
                     zindex: p.zindex,
                 });
@@ -1423,7 +1445,7 @@ impl PresentationScene {
                         r.height -= 2.0 * dy;
                     }
                     FloatRole::PluginFloat => {
-                        if let Some((x, y)) = surface.anchor_stem {
+                        if let Some((x, y, _)) = surface.anchor_stem {
                             let travel = 0.14 * surface.entrance;
                             r.x += (x.min(params.viewport_width_px - r.width).max(editor_x) - r.x)
                                 * travel;
@@ -2025,7 +2047,8 @@ fn anchor_stem_point(
     editor: Rect,
     metrics: CellMetrics,
 ) -> Option<(f32, f32)> {
-    let grid = placement.anchor_grid?;
+    // The global grid places editor-relative floats, not a particular window cell.
+    let grid = placement.anchor_grid.filter(|&grid| grid != 1)?;
     let row = placement.anchor_row?;
     let col = placement.anchor_col?;
     let corner = placement.anchor.as_deref()?;
@@ -2039,11 +2062,7 @@ fn anchor_stem_point(
     } else {
         col
     };
-    let bounds = if grid == 1 {
-        editor
-    } else {
-        windows.iter().find(|w| w.grid == grid)?.rect
-    };
+    let bounds = windows.iter().find(|w| w.grid == grid)?.rect;
     let cell = compute_cursor_rect(
         CursorPosition { grid, row, col },
         windows,
@@ -2364,6 +2383,7 @@ mod tests {
         };
         let define = |id, background| RedrawEvent::HlAttrDefine {
             id,
+            sign_column: false,
             rgb_attr: BTreeMap::from([("background".into(), OptionValue::Int(background))]),
         };
         core.step(CoreInput::RedrawBatch {
@@ -3454,6 +3474,98 @@ mod tests {
     }
 
     #[test]
+    fn half_page_and_whole_wheel_steps_glide_by_the_displayed_distance() {
+        for (delta, wheel) in [(10, false), (-10, false), (3, true), (-3, true)] {
+            let mut core = active_core();
+            let viewport = |topline, scroll_delta| RedrawEvent::WinViewport {
+                grid: 3,
+                win: 31,
+                topline,
+                botline: topline + 20,
+                curline: topline + 9,
+                curcol: 0,
+                line_count: Some(500),
+                scroll_delta: Some(scroll_delta),
+            };
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 3,
+                        width: 10,
+                        height: 20,
+                    },
+                    RedrawEvent::WinPos {
+                        grid: 3,
+                        win: 31,
+                        start_row: 0,
+                        start_col: 0,
+                        width: 10,
+                        height: 20,
+                    },
+                    RedrawEvent::GridCursorGoto {
+                        grid: 3,
+                        row: 9,
+                        col: 0,
+                    },
+                    viewport(200, 0),
+                    RedrawEvent::Flush,
+                ],
+            });
+            if wheel {
+                core.step(CoreInput::WheelOffset {
+                    grid: 3,
+                    win: 31,
+                    rows: 0.0,
+                });
+            }
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    viewport(200_u64.saturating_add_signed(delta), delta),
+                    RedrawEvent::Flush,
+                ],
+            });
+            let build = |core: &SessionCore| {
+                PresentationScene::build(
+                    core.presented_frame(),
+                    &mut PresentationMemory::new(),
+                    default_params(),
+                )
+            };
+            let scene = build(&core);
+            let h = scene.metrics.line_height;
+            let surface = &scene.windows[0];
+            let (_, rows) = core.presented_frame().scroll[&3].outgoing().unwrap();
+            assert_eq!(rows, -f32::from(i16::try_from(delta).unwrap()));
+            assert_eq!(surface.scroll_frac_px, (rows * h).min(9.0 * h));
+            let (pointer, edge) = if delta > 0 { (0.5, 0) } else { (19.5, 19) };
+            let x = surface.rect.x + 1.0;
+            let y = pointer * h;
+            let frame = core.presented_frame();
+            assert!(scene.hit_test_px(frame, x, y).is_none());
+            let target = surface
+                .wheel_edge_target(frame, scene.metrics, x, y)
+                .unwrap();
+            assert_eq!((target.grid, target.row), (3, edge));
+            core.step(CoreInput::FrameTick { delta_ms: 60 });
+            let scene = build(&core);
+            let surface = &scene.windows[0];
+            assert_eq!(surface.scroll_frac_px, rows * h / 8.0);
+            let cell = surface.cell_rect(7, 0, scene.metrics);
+            let hit = surface
+                .hit_test_px(
+                    core.presented_frame(),
+                    scene.metrics,
+                    cell.x + 1.0,
+                    cell.y + h * 0.5,
+                )
+                .unwrap();
+            assert_eq!((hit.grid, hit.row), (3, 7));
+            core.step(CoreInput::FrameTick { delta_ms: 60 });
+            assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
+        }
+    }
+
+    #[test]
     fn scroll_pixels_move_cursor_and_hit_as_one_without_replaying_wheel_acknowledgement() {
         let mut core = active_core();
         let viewport = |topline, delta| RedrawEvent::WinViewport {
@@ -3530,6 +3642,11 @@ mod tests {
         core.step(redraw(vec![RedrawEvent::Flush]));
         assert_eq!(build(&core).windows[0].scroll_frac_px, -h / 8.0);
         core.step(redraw(vec![viewport(14, 8), RedrawEvent::Flush]));
+        // Neither the winbar nor the bottom margin can slide into the outgoing strip.
+        assert_eq!(
+            core.presented_frame().scroll[&3].outgoing().unwrap().1,
+            -6.0
+        );
         core.step(wheel.clone());
         assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
         core.step(redraw(vec![
@@ -4252,6 +4369,68 @@ mod tests {
     }
 
     #[test]
+    fn editor_relative_plugin_floats_keep_their_cells_without_anchor_decoration() {
+        for (height, top_left) in [(3, "┌"), (1, "c")] {
+            let mut core = active_core();
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 5,
+                        width: 20,
+                        height,
+                    },
+                    RedrawEvent::WinFloatPos {
+                        grid: 5,
+                        win: 50,
+                        anchor: "NW".into(),
+                        anchor_grid: 1,
+                        anchor_row: 4.0,
+                        anchor_col: 8.0,
+                        focusable: true,
+                        zindex: 50,
+                        compindex: Some(1),
+                        screen_row: Some(4),
+                        screen_col: Some(8),
+                    },
+                    RedrawEvent::GridLine {
+                        grid: 5,
+                        row: 0,
+                        col_start: 0,
+                        cells: vec![GridLineCell {
+                            text: top_left.into(),
+                            hl_id: Some(0),
+                            repeat: 1,
+                        }],
+                        wrap: false,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            let frame = core.presented_frame();
+            let scene =
+                PresentationScene::build(frame, &mut PresentationMemory::new(), default_params());
+            let float = &scene.floats[0];
+            let m = scene.metrics;
+            assert_eq!(float.role, FloatRole::PluginFloat);
+            assert_eq!(float.anchor_stem, None);
+            assert_eq!(
+                float.rect,
+                Rect::new(
+                    scene.editor_rect.x + 8.0 * m.cell_width,
+                    4.0 * m.line_height,
+                    20.0 * m.cell_width,
+                    row_px(height, m.line_height),
+                )
+            );
+            assert_eq!(frame.grids[&5].cell(0, 0).unwrap().text, top_left);
+            assert!(matches!(
+                scene.hit_test_px(frame, float.rect.x + 1.0, float.rect.y + 1.0),
+                Some(SceneHit::EditorCell(t)) if (t.grid, t.row, t.col) == (5, 0, 0)
+            ));
+        }
+    }
+
+    #[test]
     fn plugin_float_opens_from_a_visible_cell_and_settles_at_the_reported_position() {
         let mut core = active_core();
         core.step(CoreInput::RedrawBatch {
@@ -4306,7 +4485,7 @@ mod tests {
         let m = first.metrics;
         let x = first.editor_rect.x;
         assert_eq!(
-            first.floats[0].anchor_stem,
+            first.floats[0].anchor_stem.map(|(x, y, _)| (x, y)),
             Some((x + 4.5 * m.cell_width, 4.5 * m.line_height))
         );
         core.step(CoreInput::FrameTick { delta_ms: 200 });

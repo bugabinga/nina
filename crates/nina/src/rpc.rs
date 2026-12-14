@@ -572,7 +572,20 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
                     }
                 }
             }
-            Some(RedrawEvent::HlAttrDefine { id, rgb_attr })
+            let sign_column = args.get(3).and_then(Value::as_array).is_some_and(|info| {
+                info.iter().any(|item| {
+                    item.map_get("kind").and_then(Value::as_str) == Some("ui")
+                        && matches!(
+                            item.map_get("ui_name").and_then(Value::as_str),
+                            Some("SignColumn" | "CursorLineSign")
+                        )
+                })
+            });
+            Some(RedrawEvent::HlAttrDefine {
+                id,
+                rgb_attr,
+                sign_column,
+            })
         }
         "hl_group_set" => Some(RedrawEvent::HlGroupSet {
             name: args.first()?.as_string_lossy()?,

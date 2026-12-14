@@ -165,6 +165,9 @@ pub struct UiAttachOptions {
     pub ext_linegrid: bool,
     /// Request per-window grids.
     pub ext_multigrid: bool,
+    /// Request highlight provenance so UI cells can be distinguished from buffer text.
+    #[serde(default)]
+    pub ext_hlstate: bool,
     /// Request external tabline events.
     pub ext_tabline: bool,
     /// Request external completion popupmenu events.
@@ -177,6 +180,7 @@ impl Default for UiAttachOptions {
             rgb: true,
             ext_linegrid: true,
             ext_multigrid: true,
+            ext_hlstate: true,
             ext_tabline: true,
             ext_popupmenu: true,
         }
@@ -580,6 +584,9 @@ pub enum RedrawEvent {
         id: u64,
         /// RGB attribute map.
         rgb_attr: BTreeMap<String, OptionValue>,
+        /// Whether detailed highlight state identifies the dedicated sign column.
+        #[serde(default)]
+        sign_column: bool,
     },
     /// Map a built-in highlight group name to an attribute ID.
     HlGroupSet {
