@@ -666,6 +666,12 @@ pub struct PopupmenuSurface {
     pub foreground: Rgb,
     /// Selected item foreground RGB (`PmenuSel`).
     pub selected_foreground: Rgb,
+    /// Effective transparency percentage for unselected backgrounds.
+    #[serde(default)]
+    pub background_blend: u8,
+    /// Effective transparency percentage for the selected background.
+    #[serde(default)]
+    pub selected_blend: u8,
 }
 
 impl PopupmenuSurface {
@@ -1882,6 +1888,21 @@ fn layout_popupmenu(
                 background: bg,
             })
         });
+    let default_blend = match frame.options.get("pumblend") {
+        Some(OptionValue::Int(level)) => u8::try_from((*level).clamp(0, 100)).unwrap_or(0),
+        _ => 0,
+    };
+    let blend = |group| {
+        if frame.high_contrast {
+            return 0;
+        }
+        frame
+            .hl_groups
+            .get(group)
+            .and_then(|id| frame.hl_attrs.get(id))
+            .and_then(|attr| attr.blend)
+            .unwrap_or(default_blend)
+    };
     Some(PopupmenuSurface {
         word,
         rect,
@@ -1897,6 +1918,8 @@ fn layout_popupmenu(
         selected_background,
         foreground: fg,
         selected_foreground,
+        background_blend: blend("Pmenu"),
+        selected_blend: blend("PmenuSel"),
     })
 }
 

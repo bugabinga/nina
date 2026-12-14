@@ -191,13 +191,15 @@ fn scene_params() -> SceneParams {
 }
 
 #[test]
-fn external_completion_honors_startup_and_live_pumheight() {
+fn external_completion_honors_startup_and_live_height_and_blend() {
     let dir = fresh_temp_dir("pumheight");
     let init = dir.0.join("init.lua");
     std::fs::write(
         &init,
         r"
         vim.o.pumheight = 3
+        vim.o.pumblend = 35
+        vim.cmd('highlight PmenuSel blend=0')
         vim.o.completeopt = 'menuone,noselect'
         vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
             require('vim._core.ui2').enable({})
@@ -220,7 +222,15 @@ fn external_completion_honors_startup_and_live_pumheight() {
         )
         .popupmenu
     };
-    for (keys, limit) in [("i<F2>", 3), ("<Esc>:set pumheight=6<CR>i<F2>", 6)] {
+    for (keys, limit, blend, selected_blend) in [
+        ("i<F2>", 3, 35, 0),
+        (
+            "<Esc>:set pumheight=6 pumblend=65<CR>:hi PmenuSel blend=25<CR>i<F2>",
+            6,
+            65,
+            25,
+        ),
+    ] {
         session.send_user_action(UserAction::KeyInput { keys: keys.into() });
         assert!(
             session.wait_until(timeout, |s| {
@@ -252,6 +262,10 @@ fn external_completion_honors_startup_and_live_pumheight() {
         let shown = menu(&session).unwrap();
         assert_eq!(shown.visible_rows, limit);
         assert_eq!(shown.scroll_top, 8 - limit);
+        assert_eq!(
+            (shown.background_blend, shown.selected_blend),
+            (blend, selected_blend)
+        );
     }
 }
 

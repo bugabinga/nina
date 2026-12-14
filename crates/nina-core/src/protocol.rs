@@ -364,9 +364,9 @@ pub struct HlAttr {
     /// Swap foreground and background colors.
     #[serde(default)]
     pub reverse: bool,
-    /// Transparency percentage (`0..=100`) from `hl_attr_define`.
-    #[serde(default)]
-    pub blend: u8,
+    /// Transparency percentage (`0..=100`); `None` inherits the surface setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<u8>,
     /// Optional per-highlight GUI font family name.
     #[serde(default)]
     pub font: Option<String>,
@@ -397,7 +397,7 @@ impl HlAttr {
             undercurl: flag("undercurl"),
             strikethrough: flag("strikethrough"),
             reverse: flag("reverse"),
-            blend: color("blend").unwrap_or(0).min(100) as u8,
+            blend: color("blend").and_then(|value| u8::try_from(value.min(100)).ok()),
             font,
         }
     }

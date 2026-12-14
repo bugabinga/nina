@@ -1918,7 +1918,7 @@ fn cursor_colors(
         (
             fg,
             bg.unwrap_or(default_bg),
-            1.0 - f32::from(attr.blend) / 100.0,
+            1.0 - f32::from(attr.blend.unwrap_or(0)) / 100.0,
         )
     } else {
         let (fg, bg) = resolve_cell_colors(frame.hl_attrs.get(&cell_hl), default_fg, default_bg);
@@ -2096,12 +2096,32 @@ fn paint_completion_rows(
             a: color.a * frame.menu_alpha,
             ..color
         };
-        window.paint_quad(fill(
-            rect_to_bounds(pum_surf.rect),
-            fade(rgb_to_hsla(pum_surf.background, 1.0)),
-        ));
         let item_font = make_font(font_family, false, false);
-        let padding = (pum_surf.rect.height - pum_surf.row_height_px).min(8.0) * 0.5;
+        let panel = pum_surf.rect;
+        let rows = f32::from(u16::try_from(pum_surf.visible_rows).unwrap_or(0));
+        let padding = (panel.height - rows * pum_surf.row_height_px).clamp(0.0, 8.0) * 0.5;
+        let normal_bg = fade(rgb_to_hsla(
+            pum_surf.background,
+            1.0 - f32::from(pum_surf.background_blend) / 100.0,
+        ));
+        let selected_bg = fade(rgb_to_hsla(
+            pum_surf.selected_background,
+            1.0 - f32::from(pum_surf.selected_blend) / 100.0,
+        ));
+        let paint_background = |window: &mut Window, rect: Rect, color: gpui::Hsla| {
+            if rect.width > 0.0 && rect.height > 0.0 && color.a > 0.0 {
+                window.paint_quad(fill(rect_to_bounds(rect), color));
+            }
+        };
+        // Composite each background once against the editor. A translucent selected row
+        // must not blend against an already painted Pmenu background.
+        for y in [panel.y, panel.y + panel.height - padding] {
+            paint_background(
+                window,
+                Rect::new(panel.x, y, panel.width, padding),
+                normal_bg,
+            );
+        }
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -2112,18 +2132,23 @@ fn paint_completion_rows(
                 clippy::cast_precision_loss,
                 reason = "popupmenu row count <= 10 fits cleanly in f32"
             )]
-            let row_y = pum_surf.rect.y + padding + (row_idx as f32) * pum_surf.row_height_px;
-            if is_selected {
-                window.paint_quad(fill(
-                    Bounds {
-                        origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
-                        size: size(
-                            px((pum_surf.rect.width - 8.0).max(0.0)),
-                            px(pum_surf.row_height_px),
-                        ),
-                    },
-                    fade(rgb_to_hsla(pum_surf.selected_background, 1.0)),
-                ));
+            let row_height = pum_surf.row_height_px;
+            let row_y = panel.y + padding + (row_idx as f32) * row_height;
+            if is_selected && panel.width > 8.0 {
+                for x in [panel.x, panel.x + panel.width - 4.0] {
+                    paint_background(window, Rect::new(x, row_y, 4.0, row_height), normal_bg);
+                }
+                paint_background(
+                    window,
+                    Rect::new(panel.x + 4.0, row_y, panel.width - 8.0, row_height),
+                    selected_bg,
+                );
+            } else {
+                paint_background(
+                    window,
+                    Rect::new(panel.x, row_y, panel.width, row_height),
+                    normal_bg,
+                );
             }
             let fg = if is_selected {
                 pum_surf.selected_foreground
@@ -2988,7 +3013,7 @@ mod tests {
                 HlAttr {
                     foreground: Some(0xffff00),
                     background: Some(0x006600),
-                    blend: 50,
+                    blend: Some(50),
                     ..HlAttr::default()
                 },
             ),
