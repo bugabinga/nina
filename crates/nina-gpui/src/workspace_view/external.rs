@@ -393,6 +393,9 @@ impl Render for External {
                                     return false;
                                 }
                                 view.session.mark_external_painted(grid);
+                                if let Some(layout) = &menu {
+                                    view.session.report_popupmenu_height(layout.visible_rows);
+                                }
                                 true
                             })
                             .unwrap_or(false);

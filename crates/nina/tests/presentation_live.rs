@@ -332,8 +332,8 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
         )
         .popupmenu
     };
-    for (keys, limit, columns, blend, selected_blend) in [
-        ("i<F2>", 3, 32.0, 35, 0),
+    for (keys, limit, columns, blend, selected_blend, paged_selection) in [
+        ("i<F2>", 3, 32.0, 35, 0, 10),
         (
             concat!(
                 "<Esc>:set pumheight=6 pummaxwidth=12 pumblend=65<CR>",
@@ -343,6 +343,7 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
             12.0,
             65,
             25,
+            11,
         ),
     ] {
         session.send_user_action(UserAction::KeyInput { keys: keys.into() });
@@ -383,6 +384,17 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
             (shown.background_blend, shown.selected_blend),
             (blend, selected_blend)
         );
+        session.report_popupmenu_height(shown.visible_rows);
+        session.send_user_action(UserAction::KeyInput {
+            keys: "<PageDown>".into(),
+        });
+        // A three-row page advances three entries; a six-row page keeps two rows of context.
+        assert!(session.wait_until(timeout, |s| {
+            s.presented_frame()
+                .popupmenu
+                .as_ref()
+                .is_some_and(|m| m.selected == paged_selection)
+        }));
     }
 }
 

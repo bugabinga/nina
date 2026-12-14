@@ -1256,6 +1256,9 @@ impl Render for NinaWorkspaceView {
         }
         if let Some(scene) = self.scene.borrow().as_ref() {
             self.session.mark_frame_painted(&scene.floats);
+            if let Some(menu) = &scene.popupmenu {
+                self.session.report_popupmenu_height(menu.visible_rows);
+            }
         }
         self.sync_external_windows(&frame, metrics, cx);
         self.arm_motion_ticks(cx);

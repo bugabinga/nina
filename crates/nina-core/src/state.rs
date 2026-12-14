@@ -1038,6 +1038,11 @@ pub enum CoreInput {
         /// Grid owned by that surface.
         grid: u64,
     },
+    /// The host laid out the current external completion menu for presentation.
+    PopupmenuPainted {
+        /// Number of candidate rows that fit in the displayed menu.
+        rows: u16,
+    },
     /// Host wheel displacement left after whole mouse actions, in fractions of a row.
     WheelOffset {
         /// Tiled grid under the pointer.
@@ -1168,6 +1173,11 @@ pub enum CoreEffect {
         epoch: usize,
         /// Visible tiled window handles from that layout.
         windows: Vec<i64>,
+    },
+    /// Report displayed completion rows via `nvim_ui_pum_set_height` for page navigation.
+    SetPopupmenuHeight {
+        /// Positive number of rows visible after placement and clipping.
+        rows: u16,
     },
     /// Query a public Nvim option not included in `option_set` (such as `'cmdheight'`).
     QueryOption {
@@ -1416,6 +1426,7 @@ pub struct SessionCore {
     menu_shown_at_ms: Option<u64>,
     /// Whether a `popupmenu_show` arrived that no flush has published yet.
     menu_opened_pending: bool,
+    reported_popupmenu_rows: Option<u16>,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
@@ -1509,6 +1520,7 @@ impl SessionCore {
             cursor_epoch_ms: 0,
             menu_shown_at_ms: None,
             menu_opened_pending: false,
+            reported_popupmenu_rows: None,
             resources: BTreeMap::new(),
             pending,
             presented,
@@ -1670,6 +1682,18 @@ impl SessionCore {
         Arc::make_mut(&mut self.presented).menu_alpha = self.menu_alpha();
     }
 
+    /// Whether this positive height is valid for the current menu and has not been reported yet.
+    pub fn needs_popupmenu_height(&self, rows: u16) -> bool {
+        self.lifecycle.accepts_input()
+            && rows != 0
+            && self.reported_popupmenu_rows != Some(rows)
+            && self
+                .presented
+                .popupmenu
+                .as_ref()
+                .is_some_and(|pum| usize::from(rows) <= pum.items.len())
+    }
+
     /// Returns the layout inputs the host last reported.
     pub fn layout(&self) -> crate::presentation::scene::LayoutParams {
         self.environment.layout
@@ -1748,6 +1772,12 @@ impl SessionCore {
                 if self.presented.external_windows.contains_key(&grid) {
                     self.external_paints
                         .insert(grid, self.presented_frame_arc());
+                }
+            }
+            CoreInput::PopupmenuPainted { rows } => {
+                if self.needs_popupmenu_height(rows) {
+                    self.reported_popupmenu_rows = Some(rows);
+                    effects.push(CoreEffect::SetPopupmenuHeight { rows });
                 }
             }
             CoreInput::WheelOffset { grid, win, rows } => {
@@ -2388,6 +2418,9 @@ impl SessionCore {
                     )
                 };
                 // A transition belongs to the frame that publishes it, so it starts here.
+                if self.menu_opened_pending || self.pending.popupmenu.is_none() {
+                    self.reported_popupmenu_rows = None;
+                }
                 if self.menu_opened_pending {
                     self.menu_shown_at_ms = Some(self.virtual_time_ms);
                     self.menu_opened_pending = false;
