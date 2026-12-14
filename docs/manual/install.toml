@@ -1,0 +1,77 @@
+title = "Install and update"
+
+[[section]]
+title = "Get the ZIP"
+text = [
+  "When a release is published, download the ZIP for your system from Latest release.",
+  "Extract the whole ZIP to a new directory you own, not just the executable.",
+  "Keep bin/ beside share/: the binaries are in bin/ and the browser manual with its assets is in share/nina/help/.",
+  "Linux and macOS also include share/man/man1/nina.1.",
+]
+link = [
+  { label = "Latest release (online)", href = "https://github.com/bugabinga/nina/releases/latest" },
+]
+
+[[section]]
+title = "Linux · x86-64"
+text = [
+  "Use nina-linux-x86_64.zip on 64-bit x86 Linux with glibc (the build target uses Ubuntu 24.04).",
+  "For the GUI, use a Wayland or X11 desktop with working graphics drivers and your distribution’s Fontconfig, FreeType, XKB and XCB runtime libraries.",
+  "From the download directory, run the following in a POSIX shell.",
+]
+example = '''
+prefix="$HOME/.local/opt/nina"
+mkdir -p "$prefix"
+unzip nina-linux-x86_64.zip -d "$prefix"
+"$prefix/bin/nina" --version
+"$prefix/bin/nina-gpui" --manual
+'''
+
+[[section]]
+title = "macOS · Apple silicon"
+text = [
+  "Use nina-macos-aarch64.zip on Apple silicon, not Intel (the build target uses macOS 15).",
+  "Run the following in Terminal from the download directory.",
+  "If macOS asks you to review the downloaded executable, verify its source before allowing it in System Settings → Privacy & Security.",
+]
+example = '''
+prefix="$HOME/Applications/Nina"
+mkdir -p "$prefix"
+unzip nina-macos-aarch64.zip -d "$prefix"
+"$prefix/bin/nina" --version
+"$prefix/bin/nina-gpui" --manual
+'''
+
+[[section]]
+title = "Windows · x64"
+text = [
+  "Use nina-windows-x86_64.zip on 64-bit x86 Windows, with current graphics drivers for the desktop frontend.",
+  "If Windows reports a missing MSVC runtime DLL, install Microsoft’s Visual C++ Redistributable for x64.",
+  "Run the following in PowerShell from the download directory.",
+]
+example = '''
+$prefix = "$env:LOCALAPPDATA\Nina"
+Expand-Archive .\nina-windows-x86_64.zip -DestinationPath $prefix
+& "$prefix\bin\nina.exe" --version
+& "$prefix\bin\nina-gpui.exe" --manual
+'''
+
+[[section]]
+title = "Start editing"
+text = [
+  "For a local editor, install Neovim 0.13 or later separately, check nvim --version, and enable its experimental ui2 in your Neovim configuration.",
+  "For an existing server, these requirements apply on the server; the client does not need a local Neovim executable.",
+  "Run the same nina-gpui command as above without --manual to open the editor.",
+  "Add the extracted bin directory to your user PATH if you want to use short commands.",
+]
+link = [{ label = "Set up ui2 or attach to a server", href = "sessions.html" }]
+
+[[section]]
+title = "Update without replacing your configuration"
+text = [
+  "Save your edits and close Nina.",
+  "Download the new ZIP for the same platform and extract it into a different empty directory by changing the prefix above.",
+  "Run --version and --manual from the new bin directory before switching any shortcuts or PATH entries to it.",
+  "Keep the old directory if you want to go back; its manual still documents that version.",
+  "Leave your Nina and Neovim configuration where it is: the ZIP does not replace either, and updating Nina does not update Neovim.",
+]

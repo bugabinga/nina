@@ -95,7 +95,7 @@ def generate(prefix):
     version = read_toml(ROOT / "Cargo.toml")["workspace"]["package"]["version"]
     topics = {
         path.stem: read_toml(path)
-        for path in sorted(SOURCE.glob("*.toml"), key=lambda path: (path.stem != "index", path.stem))
+        for path in sorted(SOURCE.glob("*.toml"), key=lambda path: (path.stem != "index", path.stem == "reference", path.stem))
     }
     help_dir = prefix / HELP
     shutil.copytree(SOURCE / "assets", help_dir / "assets", dirs_exist_ok=True)
