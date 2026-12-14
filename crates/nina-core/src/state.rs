@@ -932,6 +932,11 @@ pub enum UserAction {
         /// `true` when focused, `false` on blur.
         focused: bool,
     },
+    /// Focus entered or left the native editor windows belonging to this session.
+    EditorFocusChanged {
+        /// True if the main window or an owned external editor window has focus.
+        focused: bool,
+    },
     /// User requested reading the host clipboard (effect-based so replay never touches live OS clipboard).
     RequestClipboardRead,
     /// Request text from the host clipboard for one explicit user paste.
@@ -1166,6 +1171,11 @@ pub enum CoreEffect {
     Paste {
         /// Unescaped text, including any line breaks and literal angle brackets.
         text: String,
+    },
+    /// Announce an editor focus transition to the attached Nvim via `nvim_ui_set_focus`.
+    SetUiFocus {
+        /// True on gain, false on loss.
+        focused: bool,
     },
     /// Forward pointer click via `nvim_input_mouse` targeting a resolved grid cell.
     SendMouse {
@@ -1469,6 +1479,7 @@ pub struct SessionCore {
     lifecycle: SessionLifecycle,
     system_background: Option<SystemBackground>,
     environment: EnvironmentState,
+    editor_focused: bool,
     contrast_attrs: Option<Arc<BTreeMap<u64, HlAttr>>>,
     virtual_time_ms: u64,
     cursor_epoch_ms: u64,
@@ -1568,6 +1579,7 @@ impl SessionCore {
             lifecycle: SessionLifecycle::Starting,
             system_background: None,
             environment,
+            editor_focused: false,
             contrast_attrs: None,
             virtual_time_ms: 0,
             cursor_epoch_ms: 0,
@@ -3009,6 +3021,16 @@ impl SessionCore {
                     Arc::make_mut(&mut self.presented).ime.preedit = None;
                 }
             }
+            UserAction::EditorFocusChanged { focused } => {
+                if std::mem::replace(&mut self.editor_focused, focused) != focused
+                    && matches!(
+                        self.lifecycle,
+                        SessionLifecycle::Active | SessionLifecycle::QuitPending
+                    )
+                {
+                    effects.push(CoreEffect::SetUiFocus { focused });
+                }
+            }
             UserAction::RequestClipboardRead | UserAction::RequestPaste => {
                 if self.lifecycle.accepts_input() {
                     let request_id = self.alloc_request_id();
@@ -3151,6 +3173,7 @@ impl SessionCore {
                     );
                     fresh.environment = self.environment.clone();
                     fresh.system_background = self.system_background;
+                    fresh.editor_focused = self.editor_focused;
                     fresh.virtual_time_ms = self.virtual_time_ms;
                     fresh.resources = std::mem::take(&mut self.resources);
                     fresh.next_request_id = self.next_request_id;
@@ -3234,6 +3257,9 @@ impl SessionCore {
                             name: "cmdheight".to_string(),
                         });
                         self.query_split_buffers(effects);
+                        if self.editor_focused {
+                            effects.push(CoreEffect::SetUiFocus { focused: true });
+                        }
                     }
                     Ui2ProbeStatus::Inactive {
                         module_loaded,

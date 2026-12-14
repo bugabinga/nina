@@ -5,7 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use nina_core::presentation::scene::{PopupmenuSurface, SceneHit, TiledWindowSurface};
 
-use super::{HitTarget, WheelAccumulator};
+use super::HitTarget;
 use gpui::{
     AppContext as _, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
     Size, WindowBounds, WindowOptions, accesskit,
@@ -104,18 +104,24 @@ impl NinaWorkspaceView {
                         cx.observe_window_activation(window, move |this, window, cx| {
                             let focused = window.is_window_active();
                             let _ = this.owner.update(cx, |view, cx| {
-                                view.session
-                                    .send_user_action(UserAction::FocusChanged { focused });
                                 if focused {
+                                    if view.session.presented_frame().external_windows.get(&grid)
+                                        != Some(&win)
+                                    {
+                                        return;
+                                    }
                                     view.session.send_user_action(
                                         UserAction::FocusExternalWindow { grid, win },
                                     );
-                                    view.session.poll();
-                                } else {
-                                    view.end_pointer_gesture(cx);
-                                    view.wheel = WheelAccumulator::default();
                                 }
-                                cx.notify();
+                                view.editor_window_activation(
+                                    window.window_handle().window_id(),
+                                    focused,
+                                    cx,
+                                );
+                                if focused {
+                                    view.session.poll();
+                                }
                             });
                         })
                         .detach();

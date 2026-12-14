@@ -800,6 +800,12 @@ impl LiveSession {
                 CoreEffect::SendInput { keys } => {
                     staged.push(encode_notification("nvim_input", vec![Value::Str(keys)]));
                 }
+                CoreEffect::SetUiFocus { focused } => {
+                    staged.push(encode_notification(
+                        "nvim_ui_set_focus",
+                        vec![Value::Bool(focused)],
+                    ));
+                }
                 CoreEffect::SendMouse {
                     button,
                     action,
