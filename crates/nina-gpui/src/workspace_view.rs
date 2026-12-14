@@ -3957,6 +3957,7 @@ mod tests {
                 vec![
                 nina::msgpack::Value::Str(concat!(
                     "vim.o.mouse = 'a'\n",
+                    "vim.bo.swapfile = false\n",
                     "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'plain', 'first', 'second'})\n",
                     "local ns = vim.api.nvim_create_namespace('nina-pick')\n",
                     "vim.api.nvim_set_hl(0, 'NinaPickA', {fg = '#ff0000'})\n",
