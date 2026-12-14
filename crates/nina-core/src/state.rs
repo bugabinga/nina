@@ -444,6 +444,15 @@ pub struct EnvironmentState {
     pub lines: u16,
 }
 
+/// Buffer identity and name observed by reading a tiled window directly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitBuffer {
+    /// Nvim buffer handle displayed by the window.
+    pub buffer: i64,
+    /// Accessible name, empty if the buffer is unnamed.
+    pub name: String,
+}
+
 /// Viewport line range reported by `win_viewport`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewportState {
@@ -593,6 +602,9 @@ pub struct PresentedFrame {
     /// Monotonic revision bumped whenever `buffer_metadata` changes.
     #[serde(default)]
     pub buffer_metadata_version: u64,
+    /// Verified buffer associations keyed by tiled window handle, independent of cursor focus.
+    #[serde(default)]
+    pub split_buffers: Arc<BTreeMap<i64, SplitBuffer>>,
     /// Historical layout/content snapshots for visited tabs, keyed by persistent tab handle.
     #[serde(default)]
     pub tab_snapshots: Arc<BTreeMap<i64, Arc<TabSnapshot>>>,
@@ -947,6 +959,13 @@ pub enum AsyncCompletion {
         /// Resolved metadata or error string (failed reads never corrupt unrelated rows).
         result: Result<BufferMetadata, String>,
     },
+    /// Read-only metadata for the tiled windows in a published layout.
+    SplitBuffers {
+        /// Flush that invalidated the previous snapshot and prompted the query.
+        epoch: usize,
+        /// Observed `(window, buffer)` pairs, or `None` if the optional query failed.
+        result: Option<Vec<(i64, SplitBuffer)>>,
+    },
     /// Non-blocking public API option read (`nvim_get_option_value`) completed.
     OptionValue {
         /// Option name (e.g., `"cmdheight"`).
@@ -1125,6 +1144,13 @@ pub enum CoreEffect {
         target: MetadataTarget,
         /// Tabline epoch when the request was issued.
         epoch: u64,
+    },
+    /// Read the buffers displayed in these tiled windows via a single asynchronous API request.
+    QuerySplitBuffers {
+        /// Flush that invalidated the previous snapshot and prompted this query.
+        epoch: usize,
+        /// Visible tiled window handles from that layout.
+        windows: Vec<i64>,
     },
     /// Query a public Nvim option not included in `option_set` (such as `'cmdheight'`).
     QueryOption {
@@ -1386,6 +1412,9 @@ pub struct SessionCore {
     buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
     buffer_metadata_version: u64,
     in_flight_metadata: BTreeMap<u64, PendingMetadataRequest>,
+    split_buffers_epoch: usize,
+    in_flight_split_buffers: Option<usize>,
+    split_topology_dirty: bool,
     in_flight_clipboard: BTreeMap<u64, ClipboardPurpose>,
     last_clipboard_read: Option<Result<String, String>>,
     last_quit_error: Option<String>,
@@ -1434,6 +1463,7 @@ impl SessionCore {
             tabline: Arc::clone(&pending.tabline),
             buffer_metadata: Arc::clone(&buffer_metadata),
             buffer_metadata_version: 0,
+            split_buffers: Arc::default(),
             tab_snapshots: Arc::clone(&pending.tab_snapshots),
             popupmenu: None,
             options: Arc::clone(&pending.options),
@@ -1473,6 +1503,9 @@ impl SessionCore {
             buffer_metadata,
             buffer_metadata_version: 0,
             in_flight_metadata: BTreeMap::new(),
+            split_buffers_epoch: 0,
+            in_flight_split_buffers: None,
+            split_topology_dirty: false,
             in_flight_clipboard: BTreeMap::new(),
             last_clipboard_read: None,
             last_quit_error: None,
@@ -1779,6 +1812,43 @@ impl SessionCore {
         id
     }
 
+    fn note_tiled_placement(&mut self, grid: u64, new_win: Option<i64>) {
+        self.split_topology_dirty |= self
+            .pending
+            .placements
+            .get(&grid)
+            .filter(|p| !p.floating)
+            .map(|p| p.win)
+            != new_win;
+    }
+
+    fn split_metadata_invalidated(&self) -> bool {
+        // Tabline redraws can signal buffer changes even when the payload is
+        // unchanged (e.g. replacing the buffer of an inactive window).
+        self.split_topology_dirty || !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline)
+    }
+
+    fn query_split_buffers(&mut self, effects: &mut Vec<CoreEffect>) {
+        if self.lifecycle != SessionLifecycle::Active
+            || self.in_flight_split_buffers.is_some()
+            || self.split_metadata_invalidated()
+        {
+            return;
+        }
+        let windows: Vec<_> = self
+            .presented
+            .placements
+            .values()
+            .filter(|p| !p.floating)
+            .map(|p| p.win)
+            .collect();
+        if !windows.is_empty() {
+            let epoch = self.split_buffers_epoch;
+            self.in_flight_split_buffers = Some(epoch);
+            effects.push(CoreEffect::QuerySplitBuffers { epoch, windows });
+        }
+    }
+
     fn apply_redraw_event(&mut self, event: RedrawEvent, effects: &mut Vec<CoreEffect>) {
         // Ignore stale redraws after an unexpected disconnect or refusal.
         if matches!(
@@ -1817,6 +1887,7 @@ impl SessionCore {
                 }
             }
             RedrawEvent::GridDestroy { grid } => {
+                self.note_tiled_placement(grid, None);
                 self.pending.snapshot_dirty = true;
                 if let Some(removed) = Arc::make_mut(&mut self.pending.grids).remove(&grid)
                     && self.grid_pool.len() < MAX_POOLED_GRIDS
@@ -1920,6 +1991,7 @@ impl SessionCore {
                 width,
                 height,
             } => {
+                self.note_tiled_placement(grid, Some(win));
                 self.pending.snapshot_dirty = true;
                 if self.pending.external_windows.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
@@ -1957,6 +2029,7 @@ impl SessionCore {
                 screen_row,
                 screen_col,
             } => {
+                self.note_tiled_placement(grid, None);
                 let (width, height) = self
                     .pending
                     .grids
@@ -2008,10 +2081,12 @@ impl SessionCore {
                 }
             }
             RedrawEvent::WinExternalPos { grid, win } => {
+                self.note_tiled_placement(grid, None);
                 Arc::make_mut(&mut self.pending.placements).remove(&grid);
                 Arc::make_mut(&mut self.pending.external_windows).insert(grid, win);
             }
             RedrawEvent::WinHide { grid } | RedrawEvent::WinClose { grid } => {
+                self.note_tiled_placement(grid, None);
                 if self.pending.placements.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.placements).remove(&grid);
                 }
@@ -2213,6 +2288,11 @@ impl SessionCore {
             }
             RedrawEvent::Flush => {
                 let next_flush = self.presented.flush_index + 1;
+                let splits_changed = self.split_metadata_invalidated();
+                if splits_changed {
+                    self.split_buffers_epoch = next_flush;
+                    self.split_topology_dirty = false;
+                }
                 if self.pending.snapshot_dirty
                     && self.pending.tabline.current_tab != 0
                     && let Some(snap) = self.pending.capture_tab_snapshot(next_flush)
@@ -2317,6 +2397,11 @@ impl SessionCore {
                     tabline: Arc::clone(&self.pending.tabline),
                     buffer_metadata: Arc::clone(&self.buffer_metadata),
                     buffer_metadata_version: self.buffer_metadata_version,
+                    split_buffers: if splits_changed {
+                        Arc::default()
+                    } else {
+                        Arc::clone(&self.presented.split_buffers)
+                    },
                     tab_snapshots: Arc::clone(&self.pending.tab_snapshots),
                     popupmenu: self.pending.popupmenu.clone(),
                     options: Arc::clone(&self.pending.options),
@@ -2356,6 +2441,9 @@ impl SessionCore {
                     "published frame"
                 );
                 let old_frame = std::mem::replace(&mut self.presented, next_frame);
+                if splits_changed {
+                    self.query_split_buffers(effects);
+                }
                 // Reclaim uniquely owned Grid buffers from the previous frame into `grid_pool`
                 // so the next edit reuses existing cell capacity without OS malloc/free.
                 if let Ok(owned_frame) = Arc::try_unwrap(old_frame)
@@ -2868,6 +2956,7 @@ impl SessionCore {
                         effects.push(CoreEffect::QueryOption {
                             name: "cmdheight".to_string(),
                         });
+                        self.query_split_buffers(effects);
                     }
                     Ui2ProbeStatus::Inactive {
                         module_loaded,
@@ -2930,6 +3019,34 @@ impl SessionCore {
                             );
                         }
                     }
+                }
+            }
+            AsyncCompletion::SplitBuffers { epoch, result } => {
+                if self.in_flight_split_buffers != Some(epoch) {
+                    return;
+                }
+                self.in_flight_split_buffers = None;
+                if self.split_metadata_invalidated() {
+                    // The next flush will publish the changed workspace and request fresh metadata.
+                    return;
+                }
+                if self.split_buffers_epoch != epoch {
+                    self.query_split_buffers(effects);
+                } else if let Some(mut buffers) = result {
+                    let listed_names: BTreeMap<_, _> = self
+                        .presented
+                        .tabline
+                        .buffers
+                        .iter()
+                        .map(|b| (b.buffer, &b.name))
+                        .collect();
+                    for (_, entry) in &mut buffers {
+                        if let Some(name) = listed_names.get(&entry.buffer) {
+                            entry.name.clone_from(name);
+                        }
+                    }
+                    Arc::make_mut(&mut self.presented).split_buffers =
+                        Arc::new(buffers.into_iter().collect());
                 }
             }
             AsyncCompletion::OptionValue { name, value } => {

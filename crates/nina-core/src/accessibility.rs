@@ -434,10 +434,17 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
     root.children.extend([tabs, buffers]);
     for w in &scene.windows {
         let name = frame
-            .cursor
-            .filter(|c| c.grid == w.grid)
-            .and_then(|_| scene.sidebar.buffers.iter().find(|b| b.active))
-            .map_or("", |b| b.label.full_name.as_str());
+            .split_buffers
+            .get(&w.win)
+            .map(|buffer| buffer.name.as_str())
+            // The focused split already has independent tabline evidence, even
+            // while a new lookup is pending or when replaying an older capture.
+            .or_else(|| {
+                frame.cursor.filter(|c| c.grid == w.grid)?;
+                scene.sidebar.buffers.iter().find(|b| b.active)
+                    .map(|b| b.label.full_name.as_str())
+            })
+            .unwrap_or_default();
         let mut split = Node::new(Id::Window(w.win), Role::MultilineText, name);
         split.grid(
             frame,

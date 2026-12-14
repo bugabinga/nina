@@ -582,6 +582,155 @@ fn refused_sidebar_buffer_switch_displays_error_and_preserves_edit() {
     drop(session);
     let _ = std::fs::remove_dir_all(&dir);
 }
+#[test]
+fn distinct_split_buffers_keep_names_through_focus_search_and_inactive_replacement() {
+    use nina_core::accessibility::{Id, tree};
+    use nina_core::presentation::scene::{
+        CellMetrics, PresentationMemory, PresentationScene, SceneParams,
+    };
+
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("split-names");
+    for (name, text) in [
+        ("a.txt", "alpha\n"),
+        ("b.txt", "beta\n"),
+        ("c.txt", "charlie\n"),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let init = write_ui2_init(
+        &dir,
+        &format!(
+            "vim.cmd.cd({:?})\nvim.o.splitright = false\nvim.cmd.badd('c.txt')",
+            dir.display().to_string()
+        ),
+    );
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+                dir.join("a.txt").display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let recorder = Recorder::new(
+        cfg.launch_mode(),
+        cfg.columns.value,
+        cfg.lines.value,
+        "clean+ui2",
+        "distinct split names",
+    );
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    let send = |session: &mut LiveSession, keys: &str| {
+        session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+    };
+    send(&mut session, ":vsplit b.txt<CR>");
+    assert!(session.wait_until(timeout, |s| s.presented_frame().split_buffers.len() == 2));
+    let frame = session.presented_frame();
+    let right = frame
+        .placements
+        .values()
+        .filter(|p| !p.floating)
+        .max_by_key(|p| p.screen_col)
+        .unwrap()
+        .win;
+    let left = frame
+        .placements
+        .values()
+        .find(|p| !p.floating && p.win != right)
+        .unwrap()
+        .win;
+    let assert_tree = |root: &nina_core::accessibility::Node, expected_left: (&str, &str)| {
+        for (win, (name, first_row)) in [(left, expected_left), (right, ("a.txt", "alpha"))] {
+            let node = root
+                .children
+                .iter()
+                .find(|n| n.id == Id::Window(win))
+                .unwrap();
+            assert_eq!(node.name, name);
+            assert_eq!(node.value.lines().next().unwrap().trim_end(), first_row);
+        }
+    };
+    let assert_live = |session: &LiveSession, expected_left| {
+        let frame = session.presented_frame();
+        let scene = PresentationScene::build(
+            frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(1200.0, 700.0, CellMetrics::default()),
+        );
+        assert_tree(&tree(frame, &scene, None), expected_left);
+    };
+    assert_live(&session, ("b.txt", "beta"));
+    send(&mut session, "<C-w>w");
+    assert!(session.wait_until(timeout, |s| {
+        let f = s.presented_frame();
+        f.cursor
+            .and_then(|c| f.placements.get(&c.grid))
+            .map(|p| p.win)
+            == Some(right)
+            && f.split_buffers.len() == 2
+    }));
+    assert_live(&session, ("b.txt", "beta"));
+    let prompt_flushes = ["/alpha", ":echo 42"].map(|prompt| {
+        send(&mut session, prompt);
+        assert!(session.wait_until(timeout, |s| s.presented_frame().mode.starts_with("cmdline")));
+        assert_live(&session, ("b.txt", "beta"));
+        let flush = session.presented_frame().flush_index;
+        send(&mut session, "<Esc>");
+        assert!(session.wait_until(timeout, |s| s.presented_frame().mode.as_str() == "normal"));
+        flush
+    });
+
+    session
+        .rpc_call_sync(
+            "nvim_exec_lua",
+            vec![
+                Value::Str(
+                    "local win = ...; vim.api.nvim_win_set_buf(win, vim.fn.bufnr('c.txt'))".into(),
+                ),
+                Value::Array(vec![Value::Int(left)]),
+            ],
+            timeout,
+        )
+        .unwrap();
+    assert!(
+        session.wait_until(timeout, |s| s
+            .presented_frame()
+            .split_buffers
+            .get(&left)
+            .is_some_and(|b| b.name == "c.txt")),
+        "inactive split did not pick up its replacement buffer"
+    );
+    assert_live(&session, ("c.txt", "charlie"));
+    send(&mut session, "/alpha");
+    assert!(session.wait_until(timeout, |s| s.presented_frame().mode.starts_with("cmdline")));
+    let replacement_flush = session.presented_frame().flush_index;
+    let capture = serde_json::to_string(&session.finish_capture().unwrap()).unwrap();
+    let run = verify_determinism_and_rebatch_invariance(&serde_json::from_str(&capture).unwrap())
+        .unwrap();
+    for flush in prompt_flushes {
+        assert_tree(
+            &nina_core::replay::accessible_tree(&run, flush).unwrap(),
+            ("b.txt", "beta"),
+        );
+    }
+    assert_tree(
+        &nina_core::replay::accessible_tree(&run, replacement_flush).unwrap(),
+        ("c.txt", "charlie"),
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
 #[test]
 fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {

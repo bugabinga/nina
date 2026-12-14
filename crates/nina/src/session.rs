@@ -24,7 +24,7 @@ use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOp
 use nina_core::replay::{Capture, Recorder};
 use nina_core::state::{
     AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, MetadataTarget,
-    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, UserAction,
+    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SplitBuffer, UserAction,
 };
 
 use crate::msgpack::Value;
@@ -97,6 +97,19 @@ if not config.hide and config.height == rows and api.nvim_buf_line_count(ui.bufs
 end
 ";
 
+// Read only the requested windows in one Nvim event, without changing editor focus.
+const READ_SPLIT_BUFFERS_LUA: &str = "
+local api = vim.api
+local result = {}
+for _, win in ipairs(...) do
+  if api.nvim_win_is_valid(win) then
+    local buf = api.nvim_win_get_buf(win)
+    result[#result + 1] = { win, buf, api.nvim_buf_get_name(buf) }
+  end
+end
+return result
+";
+
 /// Environment overrides used when spawning an owned Nvim child process (primarily for isolated tests).
 #[derive(Debug, Default, Clone)]
 pub struct SpawnEnv {
@@ -114,6 +127,7 @@ enum PendingRpc {
     ApiInfo,
     Ui2Probe { version: NvimVersion },
     Metadata { core_request_id: u64 },
+    SplitBuffers { epoch: usize },
     OptionValue { name: String },
     Quit,
 }
@@ -767,6 +781,23 @@ impl LiveSession {
                         staged.push(encode_request(msgid, "nvim_call_atomic", vec![calls]));
                     }
                 }
+                CoreEffect::QuerySplitBuffers { epoch, windows } => {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let msgid = rpc.alloc_msgid();
+                        self.pending_rpcs
+                            .insert(msgid, PendingRpc::SplitBuffers { epoch });
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_exec_lua",
+                            vec![
+                                Value::Str(READ_SPLIT_BUFFERS_LUA.into()),
+                                Value::Array(vec![Value::Array(
+                                    windows.into_iter().map(Value::Int).collect(),
+                                )]),
+                            ],
+                        ));
+                    }
+                }
                 CoreEffect::QueryOption { name } => {
                     if let Some(rpc) = self.transport.rpc() {
                         let msgid = rpc.alloc_msgid();
@@ -964,6 +995,14 @@ impl LiveSession {
                                 },
                             });
                         }
+                    }
+                    PendingRpc::SplitBuffers { epoch } => {
+                        self.feed_core_input(CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::SplitBuffers {
+                                epoch,
+                                result: result.ok().as_ref().and_then(parse_split_buffers),
+                            },
+                        });
                     }
                     PendingRpc::OptionValue { name } => {
                         if let Ok(val) = result {
@@ -1261,6 +1300,20 @@ fn parse_ui2_probe_result(
             reason: format!("unexpected ui2 probe payload: {val:?}"),
         }),
     }
+}
+
+fn parse_split_buffers(value: &Value) -> Option<Vec<(i64, SplitBuffer)>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|value| {
+            let fields = value.as_array()?;
+            let win = fields.first()?.as_nvim_handle()?;
+            let buffer = fields.get(1)?.as_nvim_handle()?;
+            let name = fields.get(2)?.as_string_lossy()?;
+            Some((win, SplitBuffer { buffer, name }))
+        })
+        .collect()
 }
 
 fn parse_atomic_buffer_metadata(result: Result<Value, String>) -> Result<BufferMetadata, String> {

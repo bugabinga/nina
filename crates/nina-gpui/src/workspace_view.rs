@@ -2836,9 +2836,7 @@ mod tests {
                 .iter()
                 .any(|row| row.trim() == "a")
         }));
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();
         cx.simulate_keystrokes("f13 f63 cmd-j cmd-left b escape");
         view.update(cx, |view, _| {
@@ -2849,6 +2847,18 @@ mod tests {
             }));
         });
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn test_view(
+        session: LiveSession,
+        window: &mut Window,
+        cx: &mut Context<'_, NinaWorkspaceView>,
+    ) -> NinaWorkspaceView {
+        let mut view = NinaWorkspaceView::new(session, None, window, cx);
+        // Detach before the first paint. Even an optional metadata reply can
+        // otherwise wake GPUI's deterministic scheduler from the RPC thread.
+        view.session.set_waker(Arc::new(|| {}));
+        view
     }
 
     /// Starts a clean Nvim with the ui2 protocol enabled in an isolated HOME.
@@ -2939,9 +2949,7 @@ mod tests {
                 .iter()
                 .any(|row| row.trim() == "a")
         }));
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();
         // GPUI's test platform has its own in-memory clipboard.
         // GPUI reports the dedicated XF86Paste key as "paste".
@@ -2993,9 +3001,7 @@ mod tests {
             session.wait_for_eligibility(timeout),
             SessionLifecycle::Active
         );
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         let _ = painted_window_rect(&view, cx);
         view.update(cx, |view, _| {
             view.session.send_user_action(UserAction::KeyInput {
@@ -3092,9 +3098,7 @@ mod tests {
             session.wait_for_eligibility(Duration::from_secs(10)),
             SessionLifecycle::Active
         );
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         let rect = painted_window_rect(&view, cx);
         let inside = point(px(rect.x + 3.0), px(rect.y + 3.0));
         let mods = gpui::Modifiers::default();
@@ -3188,9 +3192,7 @@ mod tests {
             .unwrap();
         let top = session.presented_frame().viewports[&grid].topline;
         session.frame_tick(500);
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();
         let mut child = cx
             .windows()
@@ -3317,9 +3319,7 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(session.presented_frame().active_external_window(), None);
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();
         let mut child = cx
             .windows()
@@ -3439,9 +3439,7 @@ mod tests {
         assert!(session.wait_until(Duration::from_secs(5), |s| {
             s.presented_frame().mode == "insert" && !s.presented_frame().tabline.tabs.is_empty()
         }));
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();
         let mut handler = NinaInputHandler {
             view: view.downgrade(),
@@ -3481,9 +3479,7 @@ mod tests {
             session.wait_for_eligibility(std::time::Duration::from_secs(10)),
             SessionLifecycle::Active
         );
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.update(|window, _| window.activate_window());
         let rect = painted_window_rect(&view, cx);
         let pos = point(px(rect.x + 2.0), px(rect.y + 2.0));
@@ -3538,9 +3534,7 @@ mod tests {
             keys: "ihello".into(),
         });
 
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();
         view.update(cx, |view, _| {
             let typed = view.session.wait_until(Duration::from_secs(20), |session| {
@@ -3604,9 +3598,7 @@ mod tests {
             ),
             "the fixture session must become active"
         );
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();
         let rect = painted_window_rect(&view, cx);
 
@@ -3783,11 +3775,7 @@ mod tests {
         );
         session.send_user_action(UserAction::KeyInput { keys: "i".into() });
 
-        let (view, cx) =
-            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
-        // The RPC reader thread wakes the view from its own thread, which GPUI's deterministic
-        // test scheduler forbids; this test pumps the session explicitly instead.
-        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();
 
         // Typed keys reach Nvim exactly once: the key listener forwards them and stops
