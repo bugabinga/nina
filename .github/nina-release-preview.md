@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `bc5b9c2f7f37675cd0c94dca28c8b84ff0d66cbb`
+Main: `5bdf21240a86d8d4ed71ac68694cbd0e01b90675`
 
 ## Breaking
 
@@ -55,6 +55,8 @@ None.
 - [#22](https://github.com/bugabinga/nina/pull/22)
 - [#25](https://github.com/bugabinga/nina/pull/25)
 - [#34](https://github.com/bugabinga/nina/pull/34)
+- [#36](https://github.com/bugabinga/nina/pull/36)
+- [#35](https://github.com/bugabinga/nina/pull/35)
 - [#1](https://github.com/bugabinga/nina/pull/1) · internal setup before capture: `9a921b8e9cfdf3235641846bcc6b388ba0ae916d`
 - [#3](https://github.com/bugabinga/nina/pull/3) · internal setup before capture: `0d6845893f6747afc523639dc5c2e6ce3893c288`
 
