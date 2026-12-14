@@ -89,6 +89,13 @@ fn main() -> ExitCode {
             println!("nina-gpui {}", nina_core::VERSION);
             ExitCode::SUCCESS
         }
+        Command::Manual => match nina::cli::open_manual() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Nina Help: {error}");
+                ExitCode::from(2)
+            }
+        },
         Command::Help => {
             print!("{}", usage_text());
             println!("  --font-licenses    Show bundled font licenses");

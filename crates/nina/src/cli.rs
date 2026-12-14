@@ -11,6 +11,8 @@ pub enum Command {
     Version,
     /// Print CLI usage help and exit without starting an editor.
     Help,
+    /// Open this installation’s offline manual without resolving editor configuration.
+    Manual,
     /// Resolve launch configuration and print each key with its winning source.
     PrintConfig {
         /// CLI overrides to merge above environment, KDL v2 file, and defaults.
@@ -57,6 +59,7 @@ where
         match arg.as_str() {
             "--version" | "-V" => return Ok(Command::Version),
             "--help" | "-h" => return Ok(Command::Help),
+            "--manual" => return Ok(Command::Manual),
             "--print-config" => {
                 print_config = true;
                 i += 1;
@@ -216,6 +219,32 @@ fn next_value(items: &[String], index: &mut usize, flag: &str) -> Result<String,
     Ok(value)
 }
 
+/// Opens the HTML manual beside this installation's bin directory.
+///
+/// # Errors
+/// Returns an error if the executable cannot be located, the manual is
+/// missing, or the OS cannot dispatch the local file to a browser.
+pub fn open_manual() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let prefix = exe
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or_else(|| std::io::Error::other("cannot locate Nina installation"))?;
+    let path = prefix.join("share/nina/help/index.html");
+    if !path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("missing {}; keep bin and share together", path.display()),
+        ));
+    }
+    open::that(&path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("cannot open {}: {error}", path.display()),
+        )
+    })
+}
+
 /// Returns concise CLI usage help text.
 pub fn usage_text() -> &'static str {
     "Usage:\n\
@@ -225,6 +254,7 @@ pub fn usage_text() -> &'static str {
 Options:\n\
   -V, --version            Print installed Nina version without starting an editor\n\
   -h, --help               Print this help message\n\
+      --manual             Open this installation's offline manual in a browser\n\
       --print-config       Resolve launch config and show winning source per key\n\
       --config <PATH>      Path to per-user KDL v2 config file (env: NINA_CONFIG)\n\
       --nvim <PATH>        Explicit Nvim executable for owned launch (env: NINA_NVIM)\n\

@@ -18,6 +18,7 @@ dhat-heap = ["dep:dhat"]
 dhat = { workspace = true, optional = true }
 miette = { workspace = true, features = ["fancy"] }
 nina-core = { path = "../nina-core" }
+open.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -1,0 +1,60 @@
+title = "Start or attach"
+
+[[section]]
+title = "Choose where Neovim runs"
+text = [
+  "By default Nina starts and owns a local Neovim process.",
+  "A configured server address tells Nina to attach to an existing editor instead.",
+  "Both modes require Neovim 0.13 or later with ui2 active; Nina checks this but does not enable it for you.",
+]
+figure = { file = "sessions.svg", width = 576, height = 190, alt = "Nina branches to either a local Neovim process or an existing Neovim server. Both require Neovim 0.13 or later with ui2 active.", caption = "The editor can run elsewhere. The manual opens on the machine running Nina either way." }
+
+[[section]]
+title = "Enable ui2 in Neovim"
+text = [
+  "Add this to the init.lua for the Neovim profile you intend to use, unless that profile already enables ui2.",
+  "On a separate server, make this change on the server and start a fresh Neovim process there.",
+  "ui2 is experimental; this setup uses the module from Neovim 0.13 and may need to change with newer versions.",
+]
+example = '''
+vim.api.nvim_create_autocmd('UIEnter', {
+  once = true,
+  callback = function()
+    require('vim._core.ui2').enable({})
+  end,
+})
+'''
+
+[[section]]
+title = "Start a local editor"
+text = [
+  "Run nina-gpui from the directory you want Neovim to start in.",
+  "If it cannot find nvim, check that Neovim is on your PATH or pass its full executable path with --nvim.",
+  "Use :w in Neovim to save your edit.",
+]
+example = '''
+nina-gpui
+'''
+
+[[section]]
+title = "Attach to an existing editor"
+text = [
+  "For a local example, start the first command in one terminal and leave it running, then start Nina in another.",
+  "Keep Neovim RPC on a trusted endpoint; it gives clients control of the editor and does not authenticate them.",
+  "Do not expose the RPC port to a network.",
+  "For a server on another machine, forward a port through an authenticated tunnel bound to loopback, and give Nina the local forwarded address.",
+  "Closing Nina detaches the view; it does not stop the attached server or save its buffers.",
+]
+example = '''
+nvim --listen 127.0.0.1:6666
+nina-gpui --server 127.0.0.1:6666
+'''
+
+[[section]]
+title = "If Nina refuses the session"
+text = [
+  "Check the executable or endpoint in the error first.",
+  "If the reported version is too old or ui2 is inactive, fix the Neovim installation or profile for that session and try again.",
+  "If you did not expect to attach to a server, inspect the winning server setting with nina --print-config.",
+]
+link = [{ label = "Look up launch flags", href = "reference.html" }]

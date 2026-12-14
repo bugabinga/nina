@@ -1,0 +1,25 @@
+title = "Overview"
+
+[[section]]
+title = "Nina and Neovim"
+text = [
+  "Nina is an experimental desktop frontend for Neovim.",
+  "Neovim still owns your buffers, mappings and edits.",
+  "Nina gives you a different way to find the buffers and splits you already have open.",
+]
+
+[[section]]
+title = "Read the manual offline"
+text = [
+  "Run either command below from an installed copy, or open share/nina/help/index.html in your browser.",
+  "This manual belongs to that copy of Nina and does not need Neovim or an internet connection.",
+  "On Unix, the command reference is also available as share/man/man1/nina.1.",
+]
+example = '''
+nina --manual
+nina-gpui --manual
+'''
+
+[[section]]
+title = "Get started"
+link = [{ label = "Install or update Nina", href = "install.html" }]
