@@ -313,6 +313,9 @@ pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> String {
         } => format!(
             "child exited (code {exit_code:?}, signal {signal:?}); Ctrl+Shift+R: new session"
         ),
+        DisconnectCause::ChildStatusUnknown { detail, .. } => {
+            format!("connection lost (child status unknown): {detail}; Ctrl+Shift+R: new session")
+        }
         DisconnectCause::ServerStateUnknown { detail, .. } => {
             format!("server state unknown: {detail}; Ctrl+Shift+R: reconnect")
         }

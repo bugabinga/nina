@@ -23,7 +23,7 @@ use crate::protocol::{
 
 /// Cause of an unexpected session disconnect.
 ///
-/// Explicitly distinguishes a known owned child exit from an unknown remote server state.
+/// Distinguishes an observed child exit from transport loss without process status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum DisconnectCause {
@@ -35,6 +35,13 @@ pub enum DisconnectCause {
         exit_code: Option<i32>,
         /// Terminating signal number if killed by signal (Unix).
         signal: Option<i32>,
+    },
+    /// Owned transport dropped without observing a child exit status.
+    ChildStatusUnknown {
+        /// Executable launched for this owned session.
+        executable: String,
+        /// Transport error or EOF detail.
+        detail: String,
     },
     /// Attached server transport dropped; server state is unknown.
     ServerStateUnknown {
@@ -68,7 +75,7 @@ pub enum RetryOffer {
 pub struct DisconnectInfo {
     /// Human-readable session identifier (executable or server endpoint).
     pub session_id: String,
-    /// Known child exit versus unknown server state.
+    /// What was observed when the connection closed.
     pub cause: DisconnectCause,
     /// Explicit recovery action offered to the user.
     pub retry: RetryOffer,
