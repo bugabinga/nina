@@ -722,342 +722,6 @@ pub(crate) fn publish(
     });
 }
 
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn style_runs_use_painted_faces_even_with_one_highlight() {
-    use std::cell::Cell;
-    use std::rc::Rc;
-    use std::sync::Arc;
-
-    use crate::cell_painter::{
-        DEFAULT_FONT_FAMILY, GlyphCache, GridPaint, install_fonts, make_font, paint_grid,
-    };
-    use nina_core::config::LaunchMode;
-    use nina_core::presentation::scene::{CellMetrics, PresentationMemory, SceneParams};
-    use nina_core::protocol::{GridLineCell, OptionValue, RedrawEvent};
-    use nina_core::state::{CoreInput, SessionCore};
-
-    const UNAVAILABLE: &str = "Uninstalled Nina Test Family";
-    const ICON: &str = "\u{f09d1}";
-    let mut core = SessionCore::new(
-        LaunchMode::Owned {
-            executable: None,
-            args: vec![],
-        },
-        5,
-        1,
-    );
-    core.step(CoreInput::RedrawBatch {
-        events: vec![
-            RedrawEvent::HlAttrDefine {
-                id: 7,
-                rgb_attr: [("font".into(), OptionValue::String(UNAVAILABLE.into()))].into(),
-            },
-            RedrawEvent::GridResize {
-                grid: 1,
-                width: 5,
-                height: 1,
-            },
-            RedrawEvent::GridLine {
-                grid: 1,
-                row: 0,
-                col_start: 0,
-                wrap: false,
-                cells: ["A", "A", ICON, " ", "\u{10ffff}"]
-                    .map(|text| GridLineCell {
-                        text: text.into(),
-                        hl_id: Some(7),
-                        repeat: 1,
-                    })
-                    .into(),
-            },
-            RedrawEvent::GridCursorGoto {
-                grid: 1,
-                row: 0,
-                col: 2,
-            },
-            RedrawEvent::Flush,
-        ],
-    });
-
-    let backend =
-        gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
-    let mut cx = gpui::TestAppContext::build_with_text_system(
-        gpui::TestDispatcher::new(0),
-        None,
-        Arc::new(backend),
-    );
-    install_fonts(cx.text_system());
-    struct Fixture {
-        frame: Arc<PresentedFrame>,
-        checked: Rc<Cell<bool>>,
-    }
-    impl Render for Fixture {
-        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
-            let frame = self.frame.clone();
-            let checked = self.checked.clone();
-            gpui::canvas(
-                |_, _, _| {},
-                move |_, (), window, _| {
-                    let font = GridFont {
-                        family: DEFAULT_FONT_FAMILY,
-                        size_px: 15.0,
-                        face: Default::default(),
-                        wide: None,
-                    };
-                    let metrics = CellMetrics {
-                        cell_width: 20.0,
-                        line_height: 24.0,
-                        ..Default::default()
-                    };
-                    let scene = PresentationScene::build(
-                        &frame,
-                        &mut PresentationMemory::new(),
-                        SceneParams::baseline(1000.0, 400.0, metrics),
-                    );
-                    let mut cache = GlyphCache::new();
-                    cache.sample_row(&frame, frame.cursor.unwrap());
-                    paint_grid(
-                        window,
-                        &mut cache,
-                        &frame.grids[&1],
-                        scene.editor_rect,
-                        (0, 0),
-                        None,
-                        metrics,
-                        font,
-                        scene.default_fg,
-                        scene.default_bg,
-                        GridPaint::Opacity(1.0),
-                        &frame.hl_attrs,
-                    );
-                    let sample =
-                        Sample::painted(&frame, &scene, font, &cache.take_font_sample(), None);
-                    assert_eq!(
-                        sample
-                            .runs
-                            .iter()
-                            .map(|run| (run.first, run.last, run.highlight))
-                            .collect::<Vec<_>>(),
-                        [(0, 1, 7), (2, 2, 7), (3, 3, 7), (4, 4, 7)]
-                    );
-                    assert!(
-                        sample
-                            .runs
-                            .iter()
-                            .all(|run| run.font_request.starts_with(UNAVAILABLE))
-                    );
-
-                    // Independently ask the platform to shape these glyphs with the available cascade.
-                    let text = concat!("A", "\u{f09d1}");
-                    let line = window.text_system().shape_line(
-                        text.into(),
-                        px(15.0),
-                        &[gpui::TextRun {
-                            len: text.len(),
-                            font: make_font(DEFAULT_FONT_FAMILY, false, false),
-                            color: gpui::white(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }],
-                        None,
-                    );
-                    assert_eq!(line.runs.len(), 2);
-                    for (run, shaped) in sample.runs.iter().zip(&line.runs) {
-                        let FontEvidence::Shaped { faces, .. } = &run.font_evidence else {
-                            panic!("expected a shaped glyph for column {}", run.first);
-                        };
-                        assert_eq!(faces.len(), 1);
-                        assert_eq!(faces[0].0, shaped.font_id);
-                        assert_ne!(faces[0].1.as_deref(), Some(UNAVAILABLE));
-                    }
-                    assert_ne!(line.runs[0].font_id, line.runs[1].font_id);
-                    assert_eq!(sample.runs[2].font_evidence, FontEvidence::Unknown);
-                    assert_eq!(sample.runs[3].font_evidence, FontEvidence::MissingGlyph);
-                    checked.set(true);
-                },
-            )
-            .size_full()
-        }
-    }
-    let checked = Rc::new(Cell::new(false));
-    let (_, cx) = cx.add_window_view(|_, _| Fixture {
-        frame: core.presented_frame_arc(),
-        checked: checked.clone(),
-    });
-    cx.run_until_parked();
-    assert!(checked.get(), "the sampled row must have been painted");
-}
-
-#[cfg(test)]
-mod replay_tests {
-    use super::*;
-    use gpui::TestAppContext;
-    use nina_core::config::LaunchMode;
-    use nina_core::presentation::scene::{CellMetrics, LayoutParams, Rect};
-    use nina_core::protocol::RedrawEvent;
-    use nina_core::replay::Recorder;
-    use nina_core::state::CoreInput;
-
-    #[gpui::test]
-    fn scrub_keeps_completion_selection_on_its_opening(cx: &mut TestAppContext) {
-        use nina_core::protocol::PopupmenuItem;
-
-        let mut recorder = Recorder::new(
-            LaunchMode::Owned {
-                executable: None,
-                args: vec![],
-            },
-            80,
-            24,
-            "clean",
-            "repeated completion openings",
-        );
-        let show = |row, col| RedrawEvent::PopupmenuShow {
-            items: vec![PopupmenuItem {
-                word: "read".into(),
-                kind: "".into(),
-                menu: "".into(),
-                info: "".into(),
-            }],
-            selected: -1,
-            row,
-            col,
-            grid: 1,
-        };
-        let flush = RedrawEvent::Flush;
-        for events in [
-            vec![show(2, 4), flush.clone()],
-            vec![RedrawEvent::PopupmenuHide, flush.clone()],
-            vec![show(5, 6)],
-            vec![flush.clone()],
-            vec![RedrawEvent::PopupmenuSelect { selected: 0 }, flush.clone()],
-            vec![RedrawEvent::PopupmenuHide, show(5, 6), flush],
-        ] {
-            recorder.record(CoreInput::RedrawBatch { events });
-        }
-        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
-        lab.update(cx, |lab, cx| {
-            lab.scrub(4, cx);
-            let id = lab
-                .objects
-                .as_ref()
-                .unwrap()
-                .objects
-                .iter()
-                .find(|obj| matches!(obj.id, ObjectId::Popupmenu { .. }))
-                .unwrap()
-                .id;
-            lab.select_object(Some(id), cx);
-            for step in [2, 1, 0, 3, 4, 5, 6, 4] {
-                lab.scrub(step, cx);
-                match (step, lab.selection_detail()) {
-                    (0 | 1 | 2 | 6, SelectionDetail::Absent(selected)) => assert_eq!(selected, id),
-                    (3, SelectionDetail::Received(receipt)) => {
-                        assert_eq!((receipt.grid, receipt.row, receipt.col), (1, 5, 6));
-                    }
-                    (4 | 5, SelectionDetail::Presented(menu)) => {
-                        assert_eq!(menu.id, id);
-                        assert_eq!(menu.anchor_cell, Some((5, 6)));
-                    }
-                    _ => panic!("wrong evidence for selected menu at step {step}"),
-                }
-            }
-        });
-    }
-
-    #[gpui::test]
-    fn scrub_uses_observed_cursor_ticks_and_layout(cx: &mut TestAppContext) {
-        let mut recorder = Recorder::new(
-            LaunchMode::Owned {
-                executable: None,
-                args: vec![],
-            },
-            80,
-            24,
-            "clean",
-            "cursor glide in a tiled split",
-        );
-        let metrics = |cell_width, line_height| CellMetrics {
-            cell_width,
-            line_height,
-            ..CellMetrics::default()
-        };
-        let layout = LayoutParams {
-            metrics: metrics(10.0, 20.0),
-            ..LayoutParams::default()
-        };
-        let redraw = |events| CoreInput::RedrawBatch { events };
-        let cursor = |col| RedrawEvent::GridCursorGoto {
-            grid: 3,
-            row: 1,
-            col,
-        };
-        for input in [
-            CoreInput::Presentation { layout },
-            CoreInput::Tuning {
-                value: Tuning::default().with_sidebar_scale(1.5),
-            },
-            redraw(vec![
-                RedrawEvent::GridResize {
-                    grid: 3,
-                    width: 20,
-                    height: 5,
-                },
-                RedrawEvent::WinPos {
-                    grid: 3,
-                    win: 31,
-                    start_row: 2,
-                    start_col: 2,
-                    width: 20,
-                    height: 5,
-                },
-                cursor(0),
-                RedrawEvent::Flush,
-            ]),
-            redraw(vec![cursor(10), RedrawEvent::Flush]),
-            CoreInput::FrameTick { delta_ms: 17 },
-            CoreInput::FrameTick { delta_ms: 68 },
-            redraw(vec![cursor(18)]),
-            CoreInput::Presentation {
-                layout: LayoutParams {
-                    viewport_width_px: 900.0,
-                    metrics: metrics(12.0, 24.0),
-                    ..layout
-                },
-            },
-        ] {
-            recorder.record(input);
-        }
-        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
-        // Sidebar origins: 390 tuned, 260 baseline. Split starts 2 columns and
-        // 2 rows in. The 100px jump advances 48.8px after 17 of 85ms (cubic ease-out).
-        for (step, x, baseline_x, y, w, h) in [
-            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
-            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
-            (6, 510.0, 380.0, 60.0, 10.0, 20.0),
-            (7, 510.0, 380.0, 60.0, 10.0, 20.0),
-            (8, 534.0, 404.0, 72.0, 12.0, 24.0),
-            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
-            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
-        ] {
-            lab.update(cx, |lab, cx| {
-                lab.scrub(step, cx);
-                for (inspection, expected_x) in
-                    [(&lab.objects, x), (&lab.baseline_objects, baseline_x)]
-                {
-                    let cursor = inspection.as_ref().unwrap().get(ObjectId::Cursor).unwrap();
-                    let rect = cursor.rect.unwrap();
-                    assert!((rect.x - expected_x).abs() < 0.001, "step {step}: {rect:?}");
-                    assert_eq!(rect, Rect::new(rect.x, y, w, h), "step {step}");
-                    assert_eq!(cursor.anchor_cell, Some((1, 10)), "step {step}");
-                }
-            });
-        }
-    }
-}
-
 fn label(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
     let text = text.into();
     div()
@@ -1909,5 +1573,339 @@ impl Inspector {
                 .text_color(rgb(MUTED))
                 .child("Zero-based cells · ← → inspect styles · Esc close"),
         )
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn style_runs_use_painted_faces_even_with_one_highlight() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use crate::cell_painter::{
+        DEFAULT_FONT_FAMILY, GlyphCache, GridPaint, install_fonts, make_font, paint_grid,
+    };
+    use nina_core::config::LaunchMode;
+    use nina_core::presentation::scene::{CellMetrics, PresentationMemory, SceneParams};
+    use nina_core::protocol::{GridLineCell, OptionValue, RedrawEvent};
+    use nina_core::state::{CoreInput, SessionCore};
+
+    const UNAVAILABLE: &str = "Uninstalled Nina Test Family";
+    const ICON: &str = "\u{f09d1}";
+    struct Fixture {
+        frame: Arc<PresentedFrame>,
+        checked: Rc<Cell<bool>>,
+    }
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            let frame = self.frame.clone();
+            let checked = self.checked.clone();
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    let font = GridFont {
+                        family: DEFAULT_FONT_FAMILY,
+                        size_px: 15.0,
+                        face: nina_core::font::GridFace::default(),
+                        wide: None,
+                    };
+                    let metrics = CellMetrics {
+                        cell_width: 20.0,
+                        line_height: 24.0,
+                    };
+                    let scene = PresentationScene::build(
+                        &frame,
+                        &mut PresentationMemory::new(),
+                        SceneParams::baseline(1000.0, 400.0, metrics),
+                    );
+                    let mut cache = GlyphCache::new();
+                    cache.sample_row(&frame, frame.cursor.unwrap());
+                    paint_grid(
+                        window,
+                        &mut cache,
+                        &frame.grids[&1],
+                        scene.editor_rect,
+                        (0, 0),
+                        None,
+                        metrics,
+                        font,
+                        scene.default_fg,
+                        scene.default_bg,
+                        GridPaint::Opacity(1.0),
+                        &frame.hl_attrs,
+                    );
+                    let sample =
+                        Sample::painted(&frame, &scene, font, &cache.take_font_sample(), None);
+                    assert_eq!(
+                        sample
+                            .runs
+                            .iter()
+                            .map(|run| (run.first, run.last, run.highlight))
+                            .collect::<Vec<_>>(),
+                        [(0, 1, 7), (2, 2, 7), (3, 3, 7), (4, 4, 7)]
+                    );
+                    assert!(
+                        sample
+                            .runs
+                            .iter()
+                            .all(|run| run.font_request.starts_with(UNAVAILABLE))
+                    );
+
+                    // Independently ask the platform to shape these glyphs with the available cascade.
+                    let text = concat!("A", "\u{f09d1}");
+                    let line = window.text_system().shape_line(
+                        text.into(),
+                        px(15.0),
+                        &[gpui::TextRun {
+                            len: text.len(),
+                            font: make_font(DEFAULT_FONT_FAMILY, false, false),
+                            color: gpui::white(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    );
+                    assert_eq!(line.runs.len(), 2);
+                    for (run, shaped) in sample.runs.iter().zip(&line.runs) {
+                        let FontEvidence::Shaped { faces, .. } = &run.font_evidence else {
+                            panic!("expected a shaped glyph for column {}", run.first);
+                        };
+                        assert_eq!(faces.len(), 1);
+                        assert_eq!(faces[0].0, shaped.font_id);
+                        assert_ne!(faces[0].1.as_deref(), Some(UNAVAILABLE));
+                    }
+                    assert_ne!(line.runs[0].font_id, line.runs[1].font_id);
+                    assert_eq!(sample.runs[2].font_evidence, FontEvidence::Unknown);
+                    assert_eq!(sample.runs[3].font_evidence, FontEvidence::MissingGlyph);
+                    checked.set(true);
+                },
+            )
+            .size_full()
+        }
+    }
+    let mut core = SessionCore::new(
+        LaunchMode::Owned {
+            executable: None,
+            args: vec![],
+        },
+        5,
+        1,
+    );
+    core.step(CoreInput::RedrawBatch {
+        events: vec![
+            RedrawEvent::HlAttrDefine {
+                id: 7,
+                rgb_attr: [("font".into(), OptionValue::String(UNAVAILABLE.into()))].into(),
+            },
+            RedrawEvent::GridResize {
+                grid: 1,
+                width: 5,
+                height: 1,
+            },
+            RedrawEvent::GridLine {
+                grid: 1,
+                row: 0,
+                col_start: 0,
+                wrap: false,
+                cells: ["A", "A", ICON, " ", "\u{10ffff}"]
+                    .map(|text| GridLineCell {
+                        text: text.into(),
+                        hl_id: Some(7),
+                        repeat: 1,
+                    })
+                    .into(),
+            },
+            RedrawEvent::GridCursorGoto {
+                grid: 1,
+                row: 0,
+                col: 2,
+            },
+            RedrawEvent::Flush,
+        ],
+    });
+
+    let backend =
+        gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
+    let mut cx = gpui::TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        Arc::new(backend),
+    );
+    install_fonts(cx.text_system());
+    let checked = Rc::new(Cell::new(false));
+    let (_, cx) = cx.add_window_view(|_, _| Fixture {
+        frame: core.presented_frame_arc(),
+        checked: checked.clone(),
+    });
+    cx.run_until_parked();
+    assert!(checked.get(), "the sampled row must have been painted");
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use nina_core::config::LaunchMode;
+    use nina_core::presentation::scene::{CellMetrics, LayoutParams, Rect};
+    use nina_core::protocol::RedrawEvent;
+    use nina_core::replay::Recorder;
+    use nina_core::state::CoreInput;
+
+    #[gpui::test]
+    fn scrub_keeps_completion_selection_on_its_opening(cx: &mut TestAppContext) {
+        use nina_core::protocol::PopupmenuItem;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "repeated completion openings",
+        );
+        let show = |row, col| RedrawEvent::PopupmenuShow {
+            items: vec![PopupmenuItem {
+                word: "read".into(),
+                kind: String::new(),
+                menu: String::new(),
+                info: String::new(),
+            }],
+            selected: -1,
+            row,
+            col,
+            grid: 1,
+        };
+        let flush = RedrawEvent::Flush;
+        for events in [
+            vec![show(2, 4), flush.clone()],
+            vec![RedrawEvent::PopupmenuHide, flush.clone()],
+            vec![show(5, 6)],
+            vec![flush.clone()],
+            vec![RedrawEvent::PopupmenuSelect { selected: 0 }, flush.clone()],
+            vec![RedrawEvent::PopupmenuHide, show(5, 6), flush],
+        ] {
+            recorder.record(CoreInput::RedrawBatch { events });
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        lab.update(cx, |lab, cx| {
+            lab.scrub(4, cx);
+            let id = lab
+                .objects
+                .as_ref()
+                .unwrap()
+                .objects
+                .iter()
+                .find(|obj| matches!(obj.id, ObjectId::Popupmenu { .. }))
+                .unwrap()
+                .id;
+            lab.select_object(Some(id), cx);
+            for step in [2, 1, 0, 3, 4, 5, 6, 4] {
+                lab.scrub(step, cx);
+                match (step, lab.selection_detail()) {
+                    (0 | 1 | 2 | 6, SelectionDetail::Absent(selected)) => assert_eq!(selected, id),
+                    (3, SelectionDetail::Received(receipt)) => {
+                        assert_eq!((receipt.grid, receipt.row, receipt.col), (1, 5, 6));
+                    }
+                    (4 | 5, SelectionDetail::Presented(menu)) => {
+                        assert_eq!(menu.id, id);
+                        assert_eq!(menu.anchor_cell, Some((5, 6)));
+                    }
+                    _ => panic!("wrong evidence for selected menu at step {step}"),
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn scrub_uses_observed_cursor_ticks_and_layout(cx: &mut TestAppContext) {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "cursor glide in a tiled split",
+        );
+        let metrics = |cell_width, line_height| CellMetrics {
+            cell_width,
+            line_height,
+        };
+        let layout = LayoutParams {
+            metrics: metrics(10.0, 20.0),
+            ..LayoutParams::default()
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let cursor = |col| RedrawEvent::GridCursorGoto {
+            grid: 3,
+            row: 1,
+            col,
+        };
+        for input in [
+            CoreInput::Presentation { layout },
+            CoreInput::Tuning {
+                value: Tuning::default().with_sidebar_scale(1.5),
+            },
+            redraw(vec![
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 20,
+                    height: 5,
+                },
+                RedrawEvent::WinPos {
+                    grid: 3,
+                    win: 31,
+                    start_row: 2,
+                    start_col: 2,
+                    width: 20,
+                    height: 5,
+                },
+                cursor(0),
+                RedrawEvent::Flush,
+            ]),
+            redraw(vec![cursor(10), RedrawEvent::Flush]),
+            CoreInput::FrameTick { delta_ms: 17 },
+            CoreInput::FrameTick { delta_ms: 68 },
+            redraw(vec![cursor(18)]),
+            CoreInput::Presentation {
+                layout: LayoutParams {
+                    viewport_width_px: 900.0,
+                    metrics: metrics(12.0, 24.0),
+                    ..layout
+                },
+            },
+        ] {
+            recorder.record(input);
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        // Sidebar origins: 390 tuned, 260 baseline. Split starts 2 columns and
+        // 2 rows in. The 100px jump advances 48.8px after 17 of 85ms (cubic ease-out).
+        for (step, x, baseline_x, y, w, h) in [
+            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
+            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
+            (6, 510.0, 380.0, 60.0, 10.0, 20.0),
+            (7, 510.0, 380.0, 60.0, 10.0, 20.0),
+            (8, 534.0, 404.0, 72.0, 12.0, 24.0),
+            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
+            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
+        ] {
+            lab.update(cx, |lab, cx| {
+                lab.scrub(step, cx);
+                for (inspection, expected_x) in
+                    [(&lab.objects, x), (&lab.baseline_objects, baseline_x)]
+                {
+                    let cursor = inspection.as_ref().unwrap().get(ObjectId::Cursor).unwrap();
+                    let rect = cursor.rect.unwrap();
+                    assert!((rect.x - expected_x).abs() < 0.001, "step {step}: {rect:?}");
+                    assert_eq!(rect, Rect::new(rect.x, y, w, h), "step {step}");
+                    assert_eq!(cursor.anchor_cell, Some((1, 10)), "step {step}");
+                }
+            });
+        }
     }
 }
