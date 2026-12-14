@@ -1701,6 +1701,14 @@ impl SessionCore {
             .and_then(OptionValue::as_bool)
     }
 
+    /// The current menu opening received from Nvim but not yet published by a flush.
+    pub(crate) fn unpublished_popupmenu(&self) -> Option<&PopupmenuState> {
+        self.pending
+            .popupmenu
+            .as_deref()
+            .filter(|_| self.menu_opened_pending)
+    }
+
     /// Advances the state machine by one observed [`CoreInput`] and returns all outbound
     /// [`CoreEffect`] requests in deterministic order.
     pub fn step(&mut self, input: CoreInput) -> Vec<CoreEffect> {
