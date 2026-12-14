@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `815b6d11f81dcc2f1a02a2035459b6bb575db45d`
+Main: `9952ff45122bf0c5f14fee624c585d53d3a42354`
 
 ## Breaking
 
@@ -36,6 +36,7 @@ None.
 - Show why Neovim refused a buffer switch ([#38](https://github.com/bugabinga/nina/pull/38))
 - Show the error behind collapsed command output ([#39](https://github.com/bugabinga/nina/pull/39))
 - Keep selection instructions readable in narrow windows ([#40](https://github.com/bugabinga/nina/pull/40))
+- Name each editor split after its displayed buffer ([#41](https://github.com/bugabinga/nina/pull/41))
 
 ## Audit (not release notes)
 

@@ -2602,6 +2602,142 @@ mod tests {
     }
 
     #[test]
+    fn split_buffer_replay_rejects_an_old_association_after_inactive_replacement() {
+        use crate::accessibility::Id;
+        use crate::state::SplitBuffer;
+
+        let tabline = RedrawEvent::TablineUpdate {
+            current_tab: 1,
+            tabs: vec![TabEntry {
+                tab: 1,
+                name: "right.txt".into(),
+            }],
+            current_buffer: 1,
+            buffers: vec![
+                BufferEntry {
+                    buffer: 1,
+                    name: "right.txt".into(),
+                },
+                BufferEntry {
+                    buffer: 2,
+                    name: "old.txt".into(),
+                },
+                BufferEntry {
+                    buffer: 3,
+                    name: "new.txt".into(),
+                },
+            ],
+        };
+        let mut initial = vec![tabline.clone()];
+        for (grid, win, start_col) in [(2, 1000, 0), (3, 1001, 21)] {
+            initial.push(RedrawEvent::GridResize {
+                grid,
+                width: 20,
+                height: 8,
+            });
+            initial.push(RedrawEvent::WinPos {
+                grid,
+                win,
+                start_row: 0,
+                start_col,
+                width: 20,
+                height: 8,
+            });
+        }
+        initial.push(RedrawEvent::GridCursorGoto {
+            grid: 3,
+            row: 0,
+            col: 0,
+        });
+        initial.push(RedrawEvent::Flush);
+        let lookup = |epoch, left_buffer, left_name: &str| CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::SplitBuffers {
+                epoch,
+                result: Some(vec![
+                    (
+                        1000,
+                        SplitBuffer {
+                            buffer: left_buffer,
+                            name: left_name.into(),
+                        },
+                    ),
+                    (
+                        1001,
+                        SplitBuffer {
+                            buffer: 1,
+                            name: "right.txt".into(),
+                        },
+                    ),
+                ]),
+            },
+        };
+        let flush = || CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        };
+        let mut inputs = active_owned_prefix();
+        inputs.extend([
+            CoreInput::RedrawBatch { events: initial },
+            // Lookup 1 is still pending. Nvim replaces an inactive buffer; tabline
+            // is redrawn but its current buffer and listed buffer names do not change.
+            CoreInput::RedrawBatch {
+                events: vec![tabline, RedrawEvent::Flush],
+            },
+            lookup(1, 2, "old.txt"),
+            flush(),
+            lookup(2, 3, "new.txt"),
+            flush(),
+            flush(),
+        ]);
+        let capture = Capture {
+            schema_version: CAPTURE_SCHEMA_VERSION,
+            nina_version: crate::VERSION.to_string(),
+            nvim_version: Some(NvimVersion::new(0, 13, 0, false)),
+            config_identity: "clean+ui2".into(),
+            fixture_provenance: "unit:split-buffer-replacement".into(),
+            launch_mode: LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            initial_columns: 80,
+            initial_lines: 24,
+            emit_initial_attach: true,
+            inputs,
+        };
+        let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        // A metadata reply can repaint the retained frame without publishing
+        // another flush. The original flush must not be rewritten retroactively.
+        let retained = run.steps[run.steps.len() - 3]
+            .retained_frame
+            .as_deref()
+            .unwrap();
+        assert_eq!(retained.flush_index, 3);
+        assert_eq!(retained.split_buffers[&1000].name, "new.txt");
+        for (flush, names) in [
+            (3, ["", "right.txt"]),
+            (4, ["new.txt", "right.txt"]),
+            (5, ["new.txt", "right.txt"]),
+        ] {
+            let root = accessible_tree(&run, flush).unwrap();
+            for (win, name) in [(1000, names[0]), (1001, names[1])] {
+                let split = root
+                    .children
+                    .iter()
+                    .find(|node| node.id == Id::Window(win))
+                    .unwrap();
+                assert_eq!(split.name, name, "window {win} at flush {flush}");
+            }
+        }
+        assert_eq!(
+            run.all_effects
+                .iter()
+                .filter(|e| matches!(e, CoreEffect::QuerySplitBuffers { .. }))
+                .count(),
+            2,
+            "one initial lookup, one replacement lookup, no queries on unchanged flushes"
+        );
+    }
+
+    #[test]
     fn metadata_never_blocks_modal_prompt_and_late_or_failed_reply_cannot_corrupt_other_rows() {
         use crate::accessibility::{Id, Node, Role};
         let mut inputs = active_owned_prefix();
