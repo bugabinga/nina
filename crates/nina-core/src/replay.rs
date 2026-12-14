@@ -2504,6 +2504,61 @@ mod tests {
     }
 
     #[test]
+    fn painted_completion_click_never_redirects_an_index_to_a_replacement_menu() {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "completion replacement",
+        );
+        let menu = RedrawEvent::PopupmenuShow {
+            items: vec![crate::protocol::PopupmenuItem {
+                word: "same display label".into(),
+                kind: String::new(),
+                menu: String::new(),
+                info: String::new(),
+            }],
+            selected: -1,
+            row: 1,
+            col: 0,
+            grid: 1,
+        };
+        let click = CoreInput::UserAction {
+            action: UserAction::SelectCompletion {
+                item: 0,
+                flush_index: 1,
+                external_grid: None,
+            },
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let mut inputs = active_owned_prefix();
+        inputs.extend([
+            redraw(vec![menu.clone(), RedrawEvent::Flush]),
+            CoreInput::FramePainted,
+            click.clone(),
+            // Even the same rendered labels need not refer to the same completion.
+            redraw(vec![menu]),
+            click.clone(),
+            redraw(vec![RedrawEvent::Flush]),
+            click,
+        ]);
+        for input in inputs {
+            recorder.record(input);
+        }
+        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        assert_eq!(
+            run.steps[4].effects,
+            [CoreEffect::SelectPopupmenuItem { item: 0 }]
+        );
+        assert!(run.steps[6].effects.is_empty());
+        assert!(run.steps[8].effects.is_empty());
+    }
+
+    #[test]
     fn pointer_tracks_paint_not_the_latest_flush_and_never_redirects_to_a_reused_grid() {
         let mut inputs = active_owned_prefix();
         let redraw = |events| CoreInput::RedrawBatch { events };

@@ -682,6 +682,39 @@ impl PopupmenuSurface {
         }
         r
     }
+
+    /// Logical Y of the first row, excluding the menu's outer vertical padding.
+    pub fn first_row_y(&self) -> f32 {
+        #[expect(clippy::cast_precision_loss, reason = "at most ten visible rows")]
+        let rows_height = self.visible_rows as f32 * self.row_height_px;
+        self.rect.y + (self.rect.height - rows_height).clamp(0.0, 8.0) * 0.5
+    }
+
+    /// Resolve a click in this surface's coordinate space, including its painted reveal.
+    /// Visible padding, scrollbar and documentation consume clicks without selecting an item.
+    pub fn hit_test_px(&self, frame: &PresentedFrame, x: f32, y: f32) -> Option<SceneHit> {
+        let menu = frame.popupmenu.as_ref()?;
+        if frame.menu_alpha <= 0.0 {
+            return None;
+        }
+        let revealed = self.reveal(frame.menu_alpha);
+        if revealed.contains(x, y) {
+            let start = self.first_row_y();
+            let is_row =
+                y >= start && (!self.has_scrollbar || x < self.rect.x + self.rect.width - 8.0);
+            let item = is_row
+                .then(|| px_to_index(y - start, self.row_height_px) as usize)
+                .filter(|&row| row < self.visible_rows)
+                .map(|row| self.scroll_top + row)
+                .filter(|&item| item < menu.items.len());
+            return Some(SceneHit::Completion { item });
+        }
+        let info = self.info_rect?;
+        let selected = menu.items.get(usize::try_from(menu.selected).ok()?)?;
+        let clip = Rect::new(info.x, revealed.y, info.width, revealed.height);
+        (clip.contains(x, y) && !selected.info.trim().is_empty())
+            .then_some(SceneHit::Completion { item: None })
+    }
 }
 
 /// Resolved command area reservation and active command geometry.
@@ -702,6 +735,11 @@ pub struct CommandAreaSummary {
 pub enum SceneHit {
     /// Clicked a sidebar tab card or buffer row (handle-keyed).
     Sidebar(SidebarTarget),
+    /// Clicked visible completion chrome, which does not forward editor mouse input.
+    Completion {
+        /// Absolute item index for a visible row, or `None` for nonselectable chrome.
+        item: Option<usize>,
+    },
     /// Clicked a protocol grid cell in the presented frame.
     EditorCell(HitTarget),
 }
@@ -1548,6 +1586,13 @@ impl PresentationScene {
     /// through protocol cell geometry (`col * cell_width`, `row * line_height`), so fallback
     /// glyph ink never shifts cell hit targets.
     pub fn hit_test_px(&self, frame: &PresentedFrame, x: f32, y: f32) -> Option<SceneHit> {
+        if let Some(hit) = self
+            .popupmenu
+            .as_ref()
+            .and_then(|menu| menu.hit_test_px(frame, x, y))
+        {
+            return Some(hit);
+        }
         if !self.editor_rect.contains(x, y)
             && !self
                 .command_area
@@ -3570,11 +3615,24 @@ mod tests {
         assert_eq!(menu.rect.y, 2.0 * scene.metrics.line_height);
         assert_eq!(menu.reveal(0.5).y, menu.rect.y);
         assert_eq!(menu.reveal(0.5).height, menu.rect.height * 0.5);
-        let mut above = menu;
+        let mut above = menu.clone();
         above.flipped_above = true;
         let half = above.reveal(0.5);
         assert_eq!(half.y + half.height, above.rect.y + above.rect.height);
         assert_eq!(above.reveal(1.0), above.rect);
+
+        let mut frame = core.presented_frame().clone();
+        frame.menu_alpha = 0.5;
+        let x = menu.rect.x + 5.0;
+        let y = menu.rect.y;
+        let item = Some(SceneHit::Completion { item: Some(0) });
+        let chrome = Some(SceneHit::Completion { item: None });
+        assert_eq!(menu.hit_test_px(&frame, x, y + 2.0), chrome);
+        assert_eq!(menu.hit_test_px(&frame, x, y + 8.0), item);
+        assert_eq!(menu.hit_test_px(&frame, x, y + 20.0), None);
+        assert_eq!(above.hit_test_px(&frame, x, y + 8.0), None);
+        assert_eq!(above.hit_test_px(&frame, x, y + 20.0), item);
+        assert_eq!(above.hit_test_px(&frame, x, y + 28.0), chrome);
     }
 
     #[test]

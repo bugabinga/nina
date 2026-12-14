@@ -694,6 +694,9 @@ impl NinaWorkspaceView {
         };
 
         match hit {
+            SceneHit::Completion { item } => {
+                return self.press_completion(event, item, frame.flush_index, None, cx);
+            }
             SceneHit::Sidebar(_) if event.button != MouseButton::Left => return,
             SceneHit::Sidebar(SidebarTarget::Tab(tab)) => {
                 tracing::debug!(tab, "sidebar tab clicked");
@@ -710,6 +713,28 @@ impl NinaWorkspaceView {
         }
         self.session.poll();
         cx.notify();
+    }
+
+    fn press_completion(
+        &mut self,
+        event: &MouseDownEvent,
+        item: Option<usize>,
+        flush_index: usize,
+        external_grid: Option<u64>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(item) = item
+            && event.button == MouseButton::Left
+            && self.pointer_gesture.is_none()
+        {
+            self.session.send_user_action(UserAction::SelectCompletion {
+                item,
+                flush_index,
+                external_grid,
+            });
+            self.session.poll();
+            cx.notify();
+        }
     }
 
     fn press_cell(
@@ -1991,7 +2016,7 @@ fn paint_completion_rows(
             fade(rgb_to_hsla(pum_surf.background, 1.0)),
         ));
         let item_font = make_font(font_family, false, false);
-        let padding = (pum_surf.rect.height - pum_surf.row_height_px).min(8.0) * 0.5;
+        let start = pum_surf.first_row_y();
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -2002,7 +2027,7 @@ fn paint_completion_rows(
                 clippy::cast_precision_loss,
                 reason = "popupmenu row count <= 10 fits cleanly in f32"
             )]
-            let row_y = pum_surf.rect.y + padding + (row_idx as f32) * pum_surf.row_height_px;
+            let row_y = start + (row_idx as f32) * pum_surf.row_height_px;
             if is_selected {
                 window.paint_quad(fill(
                     Bounds {
@@ -3035,6 +3060,13 @@ mod tests {
 
     /// Starts a clean Nvim with the ui2 protocol enabled in an isolated HOME.
     fn ui2_session(dir: &std::path::Path) -> LiveSession {
+        ui2_session_with_recorder(dir, None)
+    }
+
+    fn ui2_session_with_recorder(
+        dir: &std::path::Path,
+        recorder: Option<nina_core::replay::Recorder>,
+    ) -> LiveSession {
         use nina::session::SpawnEnv;
         use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
         use std::collections::BTreeMap;
@@ -3073,7 +3105,7 @@ mod tests {
                 "EXINIT".into(),
             ],
         };
-        LiveSession::start(config, spawn_env, None)
+        LiveSession::start(config, spawn_env, recorder)
     }
 
     /// Pumps until the painted scene matches the flushed frame; returns the first window rect.
@@ -3320,6 +3352,151 @@ mod tests {
                     .is_none()
             );
             assert!(view.pointer_gesture.is_none());
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn completion_click_uses_the_main_surfaces_painted_rows(cx: &mut TestAppContext) {
+        click_painted_completion(cx, false);
+    }
+
+    #[gpui::test]
+    fn completion_click_uses_the_external_surfaces_painted_rows(cx: &mut TestAppContext) {
+        click_painted_completion(cx, true);
+    }
+
+    fn click_painted_completion(cx: &mut TestAppContext, external: bool) {
+        use nina_core::{
+            config::LaunchMode, presentation::scene::MotionMode, replay, state::CoreEffect,
+        };
+        use std::time::Duration;
+
+        let dir =
+            std::env::temp_dir().join(format!("nina-completion-{external}-{}", std::process::id()));
+        let recorder = replay::Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean+ui2",
+            "completion pointer routing",
+        );
+        let mut session = ui2_session_with_recorder(&dir, Some(recorder));
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        if external {
+            session.send_user_action(UserAction::KeyInput {
+                keys: concat!(
+                    ":lua vim.api.nvim_open_win(vim.api.nvim_create_buf(false,true),",
+                    "true,{external=true,width=42,height=16})<CR>"
+                )
+                .into(),
+            });
+            assert!(session.wait_until(timeout, |s| {
+                s.presented_frame().active_external_window().is_some()
+            }));
+        }
+        session.set_tuning(Tuning {
+            motion_mode: MotionMode::None,
+            ..Tuning::default()
+        });
+        session.send_user_action(UserAction::KeyInput {
+            keys: format!(
+                concat!(
+                    ":set mouse=a completeopt=menuone,noselect,noinsert<CR>",
+                    ":lua vim.keymap.set('i','<F5>',function() ",
+                    "vim.fn.complete(1,vim.tbl_map(tostring,vim.fn.range(1,16))) end)<CR>",
+                    "i<F5>{}"
+                ),
+                "<Down>".repeat(14)
+            ),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            s.presented_frame()
+                .popupmenu
+                .as_ref()
+                .is_some_and(|menu| menu.selected == 13)
+        }));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        let mut target = if external {
+            cx.windows()
+                .into_iter()
+                .map(|w| gpui::VisualTestContext::from_window(w, cx))
+                .find_map(|mut c| {
+                    (c.window_title().as_deref() == Some("Nina · External window")).then_some(c)
+                })
+                .unwrap()
+        } else {
+            cx.clone()
+        };
+        let (pos, grid) = cx.update(|_, cx| {
+            let guard = view.read(cx).scene.borrow();
+            let scene = guard.as_ref().unwrap();
+            let (menu, grid, header) = if external {
+                let (grid, menu) = scene.external_popupmenu.as_ref().unwrap();
+                (menu, Some(*grid), 30.0)
+            } else {
+                (scene.popupmenu.as_ref().unwrap(), None, 0.0)
+            };
+            assert_eq!(menu.visible_rows, 10);
+            assert_eq!(menu.scroll_top, 4);
+            // Third visible row: index 6 with painted scroll_top=4, index 2 after scrolling.
+            (
+                point(
+                    px(menu.rect.x + 6.0),
+                    px(header + menu.rect.y + 4.0 + 2.5 * menu.row_height_px),
+                ),
+                grid,
+            )
+        });
+        view.update(cx, |view, _| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: "<Up>".repeat(4),
+            });
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .popupmenu
+                    .as_ref()
+                    .is_some_and(|menu| menu.selected == 9)
+            }));
+            let core = view.session.core();
+            let painted = grid.map_or_else(|| core.painted_frame(), |grid| core.grid_paint(grid));
+            assert_eq!(painted.unwrap().popupmenu.as_ref().unwrap().selected, 13);
+        });
+        let mods = gpui::Modifiers::default();
+        target.simulate_mouse_down(pos, MouseButton::Left, mods);
+        target.simulate_mouse_up(pos, MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            assert!(view.pointer_gesture.is_none());
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .popupmenu
+                    .as_ref()
+                    .is_some_and(|menu| menu.selected == 6)
+            }));
+            let capture = view.session.snapshot_capture().unwrap();
+            let run = replay::verify_determinism_and_rebatch_invariance(&capture).unwrap();
+            let pointer_effects: Vec<_> = run
+                .all_effects
+                .into_iter()
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        CoreEffect::SelectPopupmenuItem { .. } | CoreEffect::SendMouse { .. }
+                    )
+                })
+                .collect();
+            assert_eq!(
+                pointer_effects,
+                [CoreEffect::SelectPopupmenuItem { item: 6 }]
+            );
         });
         let _ = std::fs::remove_dir_all(dir);
     }
