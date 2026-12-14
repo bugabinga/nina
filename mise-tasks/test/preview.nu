@@ -78,6 +78,16 @@ def main [] {
         let default_preview = (^nu --no-config-file $script --repo example/nina | complete)
         check ($default_preview.exit_code == 0) $default_preview.stderr
         check (($default_preview.stdout | str contains $DEFAULT_BASE) and ($default_preview.stdout | str contains $default_gap) and ($default_preview.stdout | str contains 'initial handoff')) 'Default baseline or prehistory missing.'
+        let setup = '0d6845893f6747afc523639dc5c2e6ce3893c288'
+        g fetch -q ($env.FILE_PWD | path join ../.. | path expand) $setup | ignore
+        let bootstrap = (^nu --no-config-file $script --repo bugabinga/nina --head $setup | complete)
+        check ($bootstrap.exit_code == 0) $bootstrap.stderr
+        check (($bootstrap.stdout | split row 'internal setup before capture' | length) == 3) 'Both setup merges must be audited.'
+        check (not ($bootstrap.stdout | str contains 'Incomplete:')) 'Both known setup merges should be accounted for.'
+        g checkout -q --detach $setup | ignore
+        let missing = (commit 'unrecorded change')
+        let incomplete = (^nu --no-config-file $script --repo bugabinga/nina | complete)
+        check ($incomplete.stdout | str contains $missing) 'An unrelated missing snapshot must still block release.'
         let repo = ($temp | path join repo)
         mkdir $repo
         cd $repo

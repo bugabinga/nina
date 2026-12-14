@@ -26,8 +26,20 @@ def assemble [base: string, base_version: string, head: string, repo: string] {
     let notes = (git notes $'--ref=($NOTES)' list | lines | where {|line| $line != '' } | each {|line| $line | split row ' ' | last })
     mut records = []
     mut gaps = []
+    # Reviewed exceptions for the two setup merges before capture was working.
+    # These are audit entries, not reconstructed GitHub merge events.
+    let bootstrap = {
+        '9a921b8e9cfdf3235641846bcc6b388ba0ae916d': 1
+        '0d6845893f6747afc523639dc5c2e6ce3893c288': 3
+    }
+    mut setup = []
     for commit in $commits {
-        if $commit not-in $notes { $gaps = ($gaps | append $commit); continue }
+        if $commit not-in $notes {
+            if $repo == 'bugabinga/nina' and $commit in $bootstrap {
+                $setup = ($setup | append {sha: $commit, number: ($bootstrap | get $commit)})
+            } else { $gaps = ($gaps | append $commit) }
+            continue
+        }
         let obj = (try { git notes $'--ref=($NOTES)' show $commit | from json } catch { error make {msg: $'Invalid release snapshot for ($commit).'} })
         let number = ($obj.number? | default null)
         let title = ($obj.title? | default null)
@@ -45,7 +57,7 @@ def assemble [base: string, base_version: string, head: string, repo: string] {
     let parts = ($base_version | split row '.' | each {|v| $v | into int })
     let kinds = ($records | get -o kind | default [])
     let version = if 'breaking' in $kinds { $'(($parts | get 0) + 1).0.0' } else if 'feature' in $kinds { $'($parts | get 0).(($parts | get 1) + 1).0' } else if 'fix' in $kinds { $'($parts | get 0).($parts | get 1).(($parts | get 2) + 1)' } else { $base_version }
-    {version: $version, records: $records, gaps: $gaps, baseline: $base, base_version: $base_version}
+    {version: $version, records: $records, setup: $setup, gaps: $gaps, baseline: $base, base_version: $base_version}
 }
 
 export def render [range: record, head: string, repo: string, candidate: bool] {
@@ -60,6 +72,8 @@ export def render [range: record, head: string, repo: string, candidate: bool] {
     let prehistory = if $range.baseline == $DEFAULT_BASE { ' (initial handoff)' } else { '' }
     let public = (render-public $range.records $repo false)
     let audit = ($range.records | where kind == internal | each {|r| $"- [#($r.number)]\(https://github.com/($repo)/pull/($r.number)\)" })
+    let setup = ($range.setup | each {|r| $"- [#($r.number)]\(https://github.com/($repo)/pull/($r.number)\) · internal setup before capture: `($r.sha)`" })
+    let audit = ($audit | append $setup)
     let gaps = ($range.gaps | each {|sha| $'- `($sha)`' })
     let audit_md = if ($audit | is-empty) { 'None.' } else { $audit | str join "\n" }
     let gaps_md = if ($gaps | is-empty) { 'None.' } else {
