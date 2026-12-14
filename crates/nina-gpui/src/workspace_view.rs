@@ -873,7 +873,12 @@ impl NinaWorkspaceView {
             };
             let x = f32::from(event.position.x);
             let y = f32::from(event.position.y);
-            if x < scene.sidebar.width_px {
+            if x < scene.sidebar.width_px
+                && !scene
+                    .command_area
+                    .active_rect
+                    .is_some_and(|r| r.contains(x, y))
+            {
                 let dy = match event.delta {
                     ScrollDelta::Pixels(p) => -f32::from(p.y),
                     ScrollDelta::Lines(l) => -l.y * scene.metrics.line_height,
@@ -1546,6 +1551,23 @@ fn paint_scene(
         }
     }
 
+    // A tall modal dialog may need the sidebar for its companion prompt.
+    let prompt_over_sidebar = scene
+        .command_area
+        .active_rect
+        .is_some_and(|r| r.x < scene.editor_rect.x);
+    if prompt_over_sidebar {
+        paint_sidebar(
+            window,
+            cx,
+            scene,
+            frame.sidebar_focus.focused.as_ref(),
+            font_family,
+            type_scale,
+            font_size_px,
+        );
+    }
+
     // 4. Floating & ui2 surfaces.
     for fl in &scene.floats {
         if fl.dim_workspace {
@@ -1718,16 +1740,17 @@ fn paint_scene(
 
     crate::feedback::busy(window, scene, frame);
 
-    // 8. Fixed-width sidebar chrome, with a visible keyboard focus ring when focused.
-    paint_sidebar(
-        window,
-        cx,
-        scene,
-        frame.sidebar_focus.focused.as_ref(),
-        font_family,
-        type_scale,
-        font_size_px,
-    );
+    if !prompt_over_sidebar {
+        paint_sidebar(
+            window,
+            cx,
+            scene,
+            frame.sidebar_focus.focused.as_ref(),
+            font_family,
+            type_scale,
+            font_size_px,
+        );
+    }
 
     // 9. Visibly disconnected or refused read-only banner.
     if let Some(msg) = refusal_banner {
