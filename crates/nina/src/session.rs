@@ -72,7 +72,12 @@ end
 if #autocmds == 0 then
   return { status = 'inactive', loaded = true, reason = 'nvim.ui2 autocmd group is empty' }
 end
-return { status = 'active', loaded = true, reason = 'ui2 handlers and autocmds active' }
+-- The UI option event alone cannot distinguish the stock list from a user choice.
+local ok, font = pcall(vim.api.nvim_get_option_info2, 'guifont', {})
+return {
+  status = 'active', loaded = true, reason = 'ui2 handlers and autocmds active',
+  inherited_guifont = ok and not font.was_set and font.default or nil,
+}
 ";
 
 // ui2 consumes msg_show. The GUI sees only its grids, so ask Nvim to redraw
@@ -747,6 +752,17 @@ impl LiveSession {
                         ],
                     ));
                 }
+                CoreEffect::SelectPopupmenuItem { item } => {
+                    staged.push(encode_notification(
+                        "nvim_select_popupmenu_item",
+                        vec![
+                            Value::Uint(item as u64),
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            Value::Map(vec![]),
+                        ],
+                    ));
+                }
                 CoreEffect::ResizeUi { width, height } => {
                     staged.push(encode_notification(
                         "nvim_ui_try_resize",
@@ -987,6 +1003,11 @@ impl LiveSession {
                         }
                     }
                     PendingRpc::Ui2Probe { version } => {
+                        let inherited_guifont = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|value| value.map_get("inherited_guifont"))
+                            .and_then(Value::as_string_lossy);
                         match parse_ui2_probe_result(
                             result.map_err(|e| e.to_string()),
                             self.core.observed_ext_messages(),
@@ -1001,6 +1022,13 @@ impl LiveSession {
                                     Some((version, Instant::now() + Duration::from_millis(20)));
                             }
                             ParsedUi2Probe::Final(ui2) => {
+                                if matches!(ui2, Ui2ProbeStatus::Active)
+                                    && let Some(value) = inherited_guifont
+                                {
+                                    self.feed_core_input(CoreInput::AsyncCompletion {
+                                        completion: AsyncCompletion::InheritedGuifont { value },
+                                    });
+                                }
                                 tracing::debug!(ui2 = ?ui2, "ui2 eligibility probe finished");
                                 if matches!(ui2, Ui2ProbeStatus::Active)
                                     && let TransportHandle::Owned { rpc, .. } = &self.transport
@@ -1291,6 +1319,10 @@ fn encode_ui_attach_options(opts: &UiAttachOptions) -> Value {
         (
             Value::Str("ext_multigrid".into()),
             Value::Bool(opts.ext_multigrid),
+        ),
+        (
+            Value::Str("ext_hlstate".into()),
+            Value::Bool(opts.ext_hlstate),
         ),
         (
             Value::Str("ext_tabline".into()),

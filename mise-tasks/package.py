@@ -22,7 +22,9 @@ HELP = Path("share/nina/help")
 MAN = Path("share/man/man1/nina.1")
 LICENSES = (
     ROOT / "LICENSE",
-    ROOT / "crates/nina-gpui/fonts/JetBrainsMono-LICENSE",
+    ROOT / "crates/nina-gpui/fonts/nugu/IBM-Plex.txt",
+    ROOT / "crates/nina-gpui/fonts/nugu/OFL-1.1.txt",
+    ROOT / "crates/nina-gpui/fonts/nugu/Code-icons.txt",
     ROOT / "crates/nina-gpui/fonts/SymbolsNerdFontMono-LICENSE",
 )
 

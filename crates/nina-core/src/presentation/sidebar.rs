@@ -1008,6 +1008,7 @@ mod tests {
                     sp: 0x00ff_0000,
                 },
                 RedrawEvent::HlAttrDefine {
+                    sign_column: false,
                     id: 10,
                     rgb_attr: low_contrast,
                 },

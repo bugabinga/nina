@@ -415,6 +415,9 @@ pub struct BufferMetadata {
 /// Active external completion popupmenu snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PopupmenuState {
+    /// Identity of the `popupmenu_show` that supplied these item indices.
+    #[serde(default)]
+    pub generation: u64,
     /// Items in the menu.
     pub items: Vec<PopupmenuItem>,
     /// Selected index (`-1` when none).
@@ -623,6 +626,9 @@ pub struct PresentedFrame {
     pub menu_alpha: f32,
     /// Observed UI options from `option_set`.
     pub options: Arc<BTreeMap<String, OptionValue>>,
+    /// The initial Nvim `guifont` is inherited, not an explicit request to override Nina's default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited_guifont: bool,
     /// Default RGB colors `(fg, bg, sp)` if received.
     pub default_colors: Option<(u32, u32, u32)>,
     /// Defined highlight attributes keyed by highlight ID.
@@ -658,7 +664,7 @@ pub struct PresentedFrame {
     /// Monotonic count of visual bell events received.
     #[serde(default)]
     pub visual_bell_count: u64,
-    /// Cells whose text changed on this flush (excluding `grid_scroll` exposed rows).
+    /// Text changes eligible for edit feedback this flush, excluding sign cells and scroll-exposed rows.
     #[serde(default)]
     pub changed_cells: Vec<(u64, u32, u32)>,
     /// Active IME preedit text, if composing.
@@ -854,6 +860,15 @@ pub enum UserAction {
         /// Zero-based grid-local column.
         col: u32,
     },
+    /// Select a row resolved against the painted completion menu, without accepting it.
+    SelectCompletion {
+        /// Zero-based index in the full menu, not the visible slice.
+        item: usize,
+        /// Flush of the frame used by the hit test.
+        flush_index: usize,
+        /// External surface's grid, or `None` for the main workspace.
+        external_grid: Option<u64>,
+    },
     /// User resized the host window.
     Resize {
         /// New width in columns.
@@ -972,6 +987,11 @@ pub enum AsyncCompletion {
         epoch: usize,
         /// Observed `(window, buffer)` pairs, or `None` if the optional query failed.
         result: Option<Vec<(i64, SplitBuffer)>>,
+    },
+    /// Initial `guifont` default observed via `nvim_get_option_info2` with `was_set = false`.
+    InheritedGuifont {
+        /// The unchanged Nvim default value, to match against the reported option.
+        value: String,
     },
     /// Non-blocking public API option read (`nvim_get_option_value`) completed.
     OptionValue {
@@ -1127,6 +1147,11 @@ pub enum CoreEffect {
         /// Zero-based grid-local column.
         col: u32,
     },
+    /// Highlight a completion via `nvim_select_popupmenu_item` without inserting or finishing.
+    SelectPopupmenuItem {
+        /// Zero-based item index in the current menu.
+        item: usize,
+    },
     /// Request UI resize via `nvim_ui_try_resize`.
     ResizeUi {
         /// New width in columns.
@@ -1230,8 +1255,10 @@ struct PendingWorkspace {
     snapshot_dirty: bool,
     popupmenu: Option<Arc<PopupmenuState>>,
     options: Arc<BTreeMap<String, OptionValue>>,
+    inherited_guifont: bool,
     default_colors: Option<(u32, u32, u32)>,
     hl_attrs: Arc<BTreeMap<u64, HlAttr>>,
+    sign_column_ids: BTreeSet<u64>,
     hl_groups: Arc<BTreeMap<String, u64>>,
     viewports: Arc<BTreeMap<u64, ViewportState>>,
     viewport_margins: Arc<BTreeMap<u64, ViewportMargins>>,
@@ -1264,8 +1291,10 @@ impl PendingWorkspace {
             snapshot_dirty: false,
             popupmenu: None,
             options: Arc::new(BTreeMap::new()),
+            inherited_guifont: false,
             default_colors: None,
             hl_attrs: Arc::new(BTreeMap::new()),
+            sign_column_ids: BTreeSet::new(),
             hl_groups: Arc::new(BTreeMap::new()),
             viewports: Arc::new(BTreeMap::new()),
             viewport_margins: Arc::new(BTreeMap::new()),
@@ -1410,6 +1439,7 @@ pub struct SessionCore {
     menu_shown_at_ms: Option<u64>,
     /// Whether a `popupmenu_show` arrived that no flush has published yet.
     menu_opened_pending: bool,
+    popupmenu_generation: u64,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
@@ -1474,6 +1504,7 @@ impl SessionCore {
             tab_snapshots: Arc::clone(&pending.tab_snapshots),
             popupmenu: None,
             options: Arc::clone(&pending.options),
+            inherited_guifont: false,
             default_colors: None,
             hl_attrs: Arc::clone(&pending.hl_attrs),
             hl_groups: Arc::clone(&pending.hl_groups),
@@ -1501,6 +1532,7 @@ impl SessionCore {
             virtual_time_ms: 0,
             menu_shown_at_ms: None,
             menu_opened_pending: false,
+            popupmenu_generation: 0,
             resources: BTreeMap::new(),
             pending,
             presented,
@@ -1715,7 +1747,15 @@ impl SessionCore {
                 }
             }
             CoreInput::WheelOffset { grid, win, rows } => {
-                if self.lifecycle.accepts_input()
+                // A whole notch has not displaced any pixels yet. Let the
+                // viewport update glide unless it completes a fractional gesture.
+                let fractional = self
+                    .presented
+                    .scroll
+                    .get(&grid)
+                    .is_some_and(|motion| motion.matches(win) && motion.outgoing().is_none());
+                if (rows != 0.0 || fractional)
+                    && self.lifecycle.accepts_input()
                     && self.presented.mouse_enabled
                     && rows.is_finite()
                     && self.presented.grids.contains_key(&grid)
@@ -1945,13 +1985,16 @@ impl SessionCore {
                             current_hl = hl;
                         }
                         let smol_text = SmolStr::new(&run.text);
+                        let track_run =
+                            track_change && !self.pending.sign_column_ids.contains(&current_hl);
                         for _ in 0..run.repeat {
                             if col >= row_cells.len() {
                                 break;
                             }
-                            if track_change
+                            // Check both sides: a redraw can also remove the sign column.
+                            if track_run
                                 && row_cells[col].text != smol_text
-                                && (smol_text != " " || row_cells[col].text != " ")
+                                && !self.pending.sign_column_ids.contains(&row_cells[col].hl_id)
                                 && let Ok(col_u32) = u32::try_from(col)
                             {
                                 self.pending.changed_cells.push((grid, row, col_u32));
@@ -2155,7 +2198,16 @@ impl SessionCore {
                     },
                 );
             }
-            RedrawEvent::HlAttrDefine { id, rgb_attr } => {
+            RedrawEvent::HlAttrDefine {
+                id,
+                rgb_attr,
+                sign_column,
+            } => {
+                if sign_column {
+                    self.pending.sign_column_ids.insert(id);
+                } else {
+                    self.pending.sign_column_ids.remove(&id);
+                }
                 self.contrast_attrs = None;
                 Arc::make_mut(&mut self.pending.hl_attrs)
                     .insert(id, HlAttr::from_rgb_map(&rgb_attr));
@@ -2192,6 +2244,9 @@ impl SessionCore {
                     "ext_messages" | "guifont" | "linespace" | "showtabline"
                 ) {
                     tracing::debug!(option = %name, "Neovim UI option updated");
+                }
+                if name == "guifont" {
+                    self.pending.inherited_guifont = false;
                 }
                 Arc::make_mut(&mut self.pending.options).insert(name, value);
             }
@@ -2271,7 +2326,9 @@ impl SessionCore {
                 col,
                 grid,
             } => {
+                self.popupmenu_generation += 1;
                 self.pending.popupmenu = Some(Arc::new(PopupmenuState {
+                    generation: self.popupmenu_generation,
                     items,
                     selected,
                     row,
@@ -2416,6 +2473,7 @@ impl SessionCore {
                     tab_snapshots: Arc::clone(&self.pending.tab_snapshots),
                     popupmenu: self.pending.popupmenu.clone(),
                     options: Arc::clone(&self.pending.options),
+                    inherited_guifont: self.pending.inherited_guifont,
                     default_colors,
                     hl_attrs,
                     hl_groups: Arc::clone(&self.pending.hl_groups),
@@ -2549,6 +2607,39 @@ impl SessionCore {
         });
     }
 
+    fn completion_is_current(
+        &self,
+        item: usize,
+        flush_index: usize,
+        external_grid: Option<u64>,
+    ) -> bool {
+        let painted = if let Some(grid) = external_grid {
+            self.external_paints.get(&grid).map(AsRef::as_ref)
+        } else {
+            self.painted_frame()
+        };
+        let Some(painted) = painted.filter(|frame| frame.flush_index == flush_index) else {
+            return false;
+        };
+        let Some(menu) = &painted.popupmenu else {
+            return false;
+        };
+        let anchor = u64::try_from(menu.grid).ok();
+        let external_anchor = |frame: &PresentedFrame| {
+            anchor.filter(|grid| frame.external_windows.contains_key(grid))
+        };
+        // A selection update may scroll the same item list, but a new show or hide
+        // invalidates its indices even before the next flush.
+        item < menu.items.len()
+            && external_anchor(painted) == external_grid
+            && external_anchor(&self.presented) == external_grid
+            && self
+                .pending
+                .popupmenu
+                .as_ref()
+                .is_some_and(|current| current.generation == menu.generation)
+    }
+
     fn cancel_wheel(&mut self) {
         if !self.presented.scroll.is_empty() {
             Arc::make_mut(&mut self.presented)
@@ -2646,6 +2737,18 @@ impl SessionCore {
                     .unwrap_or_else(|| self.pointer_frame())
                     .grid_cell_target(grid, row, col);
                 self.forward_pointer(hit, button, action, modifier, effects);
+            }
+            UserAction::SelectCompletion {
+                item,
+                flush_index,
+                external_grid,
+            } => {
+                if self.lifecycle.accepts_input()
+                    && self.completion_is_current(item, flush_index, external_grid)
+                {
+                    self.set_sidebar_focus(None);
+                    effects.push(CoreEffect::SelectPopupmenuItem { item });
+                }
             }
             UserAction::Resize { columns, lines } => {
                 self.environment.columns = columns;
@@ -3064,6 +3167,14 @@ impl SessionCore {
                     Arc::make_mut(&mut self.presented).split_buffers =
                         Arc::new(buffers.into_iter().collect());
                 }
+            }
+            AsyncCompletion::InheritedGuifont { value } => {
+                let unchanged = |options: &BTreeMap<String, OptionValue>| {
+                    options.get("guifont").and_then(OptionValue::as_str) == Some(value.as_str())
+                };
+                self.pending.inherited_guifont = unchanged(&self.pending.options);
+                Arc::make_mut(&mut self.presented).inherited_guifont =
+                    self.pending.inherited_guifont && unchanged(&self.presented.options);
             }
             AsyncCompletion::OptionValue { name, value } => {
                 tracing::debug!(option = %name, "applied public API option value");
