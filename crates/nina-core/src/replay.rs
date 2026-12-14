@@ -1316,7 +1316,7 @@ mod tests {
             if owned {
                 assert_eq!(requests, [(5, SystemBackground::Dark)]);
             } else {
-                assert!(requests.is_empty());
+                assert_eq!(requests, []);
             }
         }
     }

@@ -1058,24 +1058,23 @@ impl LiveSession {
                     }
                     PendingRpc::SyncBackground { requested } => {
                         let outcome = result.as_ref().ok().and_then(Value::as_array);
-                        match outcome {
-                            Some([status, effective]) => {
-                                let effective = effective.as_str();
-                                match status.as_str() {
-                                    Some("scheme-changed") => tracing::warn!(
-                                        requested,
-                                        ?effective,
-                                        "Neovim changed the colorscheme while applying background"
-                                    ),
-                                    status => tracing::debug!(
-                                        requested,
-                                        ?effective,
-                                        ?status,
-                                        "Neovim background sync result"
-                                    ),
-                                }
+                        if let Some([status, effective]) = outcome {
+                            let effective = effective.as_str();
+                            match status.as_str() {
+                                Some("scheme-changed") => tracing::warn!(
+                                    requested,
+                                    ?effective,
+                                    "Neovim changed the colorscheme while applying background"
+                                ),
+                                status => tracing::debug!(
+                                    requested,
+                                    ?effective,
+                                    ?status,
+                                    "Neovim background sync result"
+                                ),
                             }
-                            _ => tracing::warn!(requested, "Neovim background sync failed"),
+                        } else {
+                            tracing::warn!(requested, "Neovim background sync failed");
                         }
                     }
                     PendingRpc::Metadata { core_request_id } => {

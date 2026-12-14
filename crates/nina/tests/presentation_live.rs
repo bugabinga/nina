@@ -791,7 +791,10 @@ fn desktop_appearance_reloads_the_owned_theme_until_background_is_pinned() {
         r"
         vim.g.colors_name = 'two-variants'
         local light = vim.o.background == 'light'
-        vim.api.nvim_set_hl(0, 'Normal', { fg = light and '#201f1e' or '#ebeae9', bg = light and '#f3f2f1' or '#141312' })
+        vim.api.nvim_set_hl(0, 'Normal', {
+            fg = light and '#201f1e' or '#ebeae9',
+            bg = light and '#f3f2f1' or '#141312',
+        })
         vim.api.nvim_set_hl(0, 'TabLine', { bg = light and '#e1e2e3' or '#232221' })
     ",
     )
@@ -821,8 +824,8 @@ fn desktop_appearance_reloads_the_owned_theme_until_background_is_pinned() {
             .unwrap()
     };
     for (appearance, background, normal_bg, tab_bg) in [
-        (SystemBackground::Light, "light", 0xf3f2f1, 0xe1e2e3),
-        (SystemBackground::Dark, "dark", 0x141312, 0x232221),
+        (SystemBackground::Light, "light", 0x00f3_f2f1, 0x00e1_e2e3),
+        (SystemBackground::Dark, "dark", 0x0014_1312, 0x0023_2221),
     ] {
         session.set_system_background(Some(appearance));
         assert!(
@@ -900,7 +903,11 @@ fn desktop_appearance_leaves_a_multi_ui_owned_editor_unchanged() {
     let init = dir.0.join("init.lua");
     std::fs::write(
         &init,
-        "vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function() \n         require('vim._core.ui2').enable({}) end })",
+        r"
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+    ",
     )
     .unwrap();
     let mut session = start_presentation_session(&dir.0, &init);

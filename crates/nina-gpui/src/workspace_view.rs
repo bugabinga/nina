@@ -61,7 +61,7 @@ pub struct NinaWorkspaceView {
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
     _activation_subscription: Subscription,
-    _appearance_observer: appearance::Observer,
+    appearance_observer: Option<appearance::Observer>,
     last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
     resolved_font: EffectiveFont,
@@ -196,7 +196,6 @@ impl NinaWorkspaceView {
                 .send_user_action(UserAction::FocusChanged { focused });
             cx.notify();
         });
-        let appearance_observer = appearance::observe(&mut session, window, cx);
         let initial_size = (session.config().columns.value, session.config().lines.value);
         tracing::info!(
             columns = initial_size.0,
@@ -259,7 +258,7 @@ impl NinaWorkspaceView {
             capture_path,
             pointer_gesture: None,
             _activation_subscription: activation_subscription,
-            _appearance_observer: appearance_observer,
+            appearance_observer: None,
             last_tile: None,
             font_candidates: Vec::new(),
             resolved_font: EffectiveFont::default_with_scale(1.0),
@@ -268,6 +267,14 @@ impl NinaWorkspaceView {
         };
         view.arm_recheck_wakeup(cx);
         view
+    }
+
+    /// Starts observing the desktop appearance for this native workspace window.
+    ///
+    /// Keep OS subscriptions out of [`Self::new`] so deterministic view tests never query the
+    /// desktop or schedule work from platform I/O threads.
+    pub fn follow_desktop_appearance(&mut self, window: &mut Window, cx: &Context<'_, Self>) {
+        self.appearance_observer = Some(appearance::observe(&mut self.session, window, cx));
     }
 
     /// Intercepts the native close request so the session decides, not `Drop`.

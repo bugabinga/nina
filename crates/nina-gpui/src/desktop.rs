@@ -67,6 +67,7 @@ pub(super) fn launch(
                 move |window, cx| {
                     cx.new(move |cx| {
                         let mut view = NinaWorkspaceView::new(session, capture_path, window, cx);
+                        view.follow_desktop_appearance(window, cx);
                         cx.on_app_quit(move |view, _| {
                             if view.session_active() {
                                 tracing::error!("GUI stopped with a live editor session");
