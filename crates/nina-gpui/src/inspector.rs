@@ -1605,6 +1605,7 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
                 |_, _, _| {},
                 move |_, (), window, _| {
                     let font = GridFont {
+                        fallbacks: None,
                         family: DEFAULT_FONT_FAMILY,
                         size_px: 15.0,
                         face: nina_core::font::GridFace::default(),

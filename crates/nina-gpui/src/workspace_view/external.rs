@@ -296,6 +296,7 @@ impl Render for External {
         let word = scene.completion_word(grid);
         let family = view.font_family.clone();
         let wide_font = view.wide_font.clone();
+        let font_fallbacks = view.font_fallbacks.clone();
         let font_size = view.font_size_px;
         let cache = view.glyph_cache.clone();
         let size = window.viewport_size();
@@ -419,6 +420,7 @@ impl Render for External {
                             family: &family,
                             size_px: font_size,
                             face,
+                            fallbacks: font_fallbacks.as_ref(),
                             wide: wide_font.as_deref(),
                         };
                         let surface = TiledWindowSurface::external(
