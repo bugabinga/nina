@@ -1,4 +1,4 @@
-//! Development-only, read-only view of the last painted cursor row.
+//! Development-only inspection of painted frames and replay observations.
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
@@ -11,7 +11,7 @@ use nina_core::presentation::ChromeRole;
 use nina_core::presentation::scene::{MotionMode, PresentationScene, Tuning};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::replay::PopupmenuReceipt;
-use nina_core::state::PresentedFrame;
+use nina_core::state::{CursorPosition, HitTarget, PresentedFrame};
 
 use crate::cell_painter::resolve_cell_colors;
 use crate::workspace_view::NinaWorkspaceView;
@@ -363,42 +363,79 @@ struct Run {
     styles: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PickedCell {
+    position: CursorPosition,
+    win: Option<i64>,
+    flush: usize,
+}
+
+impl From<HitTarget> for PickedCell {
+    fn from(hit: HitTarget) -> Self {
+        Self {
+            position: CursorPosition {
+                grid: hit.grid,
+                row: hit.row,
+                col: hit.col,
+            },
+            win: hit.win,
+            flush: hit.flush_index,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 struct Sample {
     flush: usize,
     high_contrast: bool,
-    target: Option<(u64, u32, u32)>,
+    target: Option<CursorPosition>,
+    picked: Option<PickedCell>,
     runs: Vec<Run>,
     substitutions: usize,
 }
 
 impl Sample {
-    fn painted(frame: &PresentedFrame, scene: &PresentationScene, family: &str, size: f32) -> Self {
+    fn painted(
+        frame: &PresentedFrame,
+        scene: &PresentationScene,
+        family: &str,
+        size: f32,
+        picked: Option<PickedCell>,
+    ) -> Self {
         let mut sample = Self {
             flush: frame.flush_index,
             high_contrast: frame.high_contrast,
             target: None,
+            picked,
             runs: Vec::new(),
             substitutions: scene.sidebar.theme.substitutions.len(),
         };
-        let Some(cursor) = frame.cursor else {
+        let Some(target) = picked.map(|pick| pick.position).or(frame.cursor) else {
             return sample;
         };
-        let Some(row) = frame
-            .grids
-            .get(&cursor.grid)
-            .and_then(|grid| grid.row_slice(cursor.row))
+        let Some(grid) = frame.grids.get(&target.grid) else {
+            return sample;
+        };
+        let Some(row) = grid
+            .row_slice(target.row)
+            .filter(|row| (target.col as usize) < row.len())
         else {
             return sample;
         };
-        let canvas = if let Some(float) = scene.floats.iter().find(|f| f.grid == cursor.grid) {
-            float.background
-        } else if cursor.grid == 1 || scene.windows.iter().any(|w| w.grid == cursor.grid) {
-            scene.default_bg
+        let (win, canvas) = if let Some(float) = scene.floats.iter().find(|f| f.grid == target.grid)
+        {
+            (Some(float.win), float.background)
+        } else if let Some(tile) = scene.windows.iter().find(|w| w.grid == target.grid) {
+            (Some(tile.win), scene.default_bg)
+        } else if target.grid == 1 {
+            (None, scene.default_bg)
         } else {
             return sample;
         };
-        sample.target = Some((cursor.grid, cursor.row, cursor.col));
+        if picked.is_some_and(|pick| pick.win != win) {
+            return sample;
+        }
+        sample.target = Some(target);
         let mut first = 0;
         for cells in row.chunk_by(|a, b| a.hl_id == b.hl_id) {
             let highlight = cells[0].hl_id;
@@ -616,12 +653,12 @@ pub(crate) fn publish(
     frame: &PresentedFrame,
     scene: &PresentationScene,
     baseline: &PresentationScene,
-    family: &str,
-    size: f32,
+    (family, size): (&str, f32),
+    picked: Option<PickedCell>,
     cx: &mut App,
 ) {
     let Some(view) = view.upgrade() else { return };
-    let sample = Sample::painted(frame, scene, family, size);
+    let sample = Sample::painted(frame, scene, family, size, picked);
     let objects = Inspection::build(frame, scene);
     let baseline_objects = Inspection::build(frame, baseline);
     cx.defer(move |cx| {
@@ -641,8 +678,11 @@ pub(crate) fn publish(
             {
                 view.index = sample
                     .target
-                    .and_then(|(_, _, col)| {
-                        sample.runs.iter().position(|run| run.last >= col as usize)
+                    .and_then(|target| {
+                        sample
+                            .runs
+                            .iter()
+                            .position(|run| run.last >= target.col as usize)
                     })
                     .unwrap_or(0);
             }
@@ -900,6 +940,14 @@ impl Inspector {
     #[cfg(test)]
     pub(crate) fn selected(&self) -> Option<ObjectId> {
         self.selected
+    }
+
+    /// Cell and highlight shown by the style panel after a pick.
+    #[cfg(test)]
+    pub(crate) fn picked_style(&self) -> Option<(CursorPosition, u64)> {
+        let sample = self.sample.as_ref()?;
+        sample.picked?;
+        Some((sample.target?, sample.runs.get(self.index)?.highlight))
     }
 
     /// Whether the lab still waits for a click in the editor.
@@ -1499,7 +1547,28 @@ impl Inspector {
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(0x0037_423d));
-        if let (Some((grid, row, _)), Some(run)) = (sample.target, sample.runs.get(self.index)) {
+        if let Some(PickedCell {
+            position,
+            win,
+            flush,
+        }) = sample.picked
+        {
+            let CursorPosition { grid, row, col } = position;
+            let window = win.map_or_else(String::new, |win| format!(" · window {win}"));
+            panel = panel.child(label(
+                "picked-cell",
+                format!("Input · frame {flush} · grid {grid}{window} · row {row} · col {col}"),
+            ));
+        }
+        if let (Some(CursorPosition { grid, row, col }), Some(run)) =
+            (sample.target, sample.runs.get(self.index))
+        {
+            if sample.picked.is_none() {
+                panel = panel.child(label(
+                    "cursor-cell",
+                    format!("Cursor · grid {grid} · row {row} · column {col}"),
+                ));
+            }
             panel = panel
                 .child(label(
                     "target",
@@ -1531,7 +1600,11 @@ impl Inspector {
                     })),
             );
         } else {
-            panel = panel.child("No cursor row in this frame");
+            panel = panel.child(if sample.picked.is_some() {
+                "Picked cell is not available in this frame"
+            } else {
+                "No cursor row in this frame"
+            });
         }
         for value in SCALES
             .into_iter()

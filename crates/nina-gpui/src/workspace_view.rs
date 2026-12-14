@@ -50,6 +50,7 @@ pub struct NinaWorkspaceView {
     last_sidebar_tab: Option<(i64, f32, f32, f32)>,
     pick_armed: bool,
     selected: Option<nina_core::inspection::ObjectId>,
+    picked_cell: Option<crate::inspector::PickedCell>,
     last_grid_size: (u16, u16),
     font_changed_this_frame: bool,
     scene: Rc<RefCell<Option<PresentationScene>>>,
@@ -144,6 +145,7 @@ impl NinaWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         self.selected = id;
+        self.picked_cell = None;
         cx.notify();
     }
 
@@ -247,6 +249,7 @@ impl NinaWorkspaceView {
             last_sidebar_tab: None,
             pick_armed: false,
             selected: None,
+            picked_cell: None,
             last_grid_size: initial_size,
             font_changed_this_frame: false,
             scene: Rc::new(RefCell::new(None)),
@@ -651,27 +654,44 @@ impl NinaWorkspaceView {
             return;
         };
         if self.pick_armed {
-            let frame = self.session.presented_frame_arc();
-            let painted = self
-                .scene
-                .borrow()
-                .as_ref()
-                .is_some_and(|scene| scene.flush_index == frame.flush_index);
-            if !painted {
-                // A flush landed after the last paint. Picking now would name objects of a
-                // frame that is no longer on screen, so the click is spent and pick stays armed.
-                tracing::debug!("pick click before the painted scene caught up; ignored");
-                return;
-            }
-            // Development pick: identify the frontmost object and stop here. Nvim must not see it.
-            let picked = self.scene.borrow().as_ref().and_then(|scene| {
-                nina_core::inspection::Inspection::build(&frame, scene)
-                    .pick(x, y)
-                    .map(|object| object.id)
-            });
+            use nina_core::inspection::{Inspection, ObjectId};
+
+            let (picked, cell) = {
+                let painted = self.scene.borrow();
+                let Some(scene) = painted
+                    .as_ref()
+                    .filter(|scene| scene.flush_index == frame.flush_index)
+                else {
+                    return;
+                };
+                // Use the ordinary pointer mapping on the painted scene, including fractional
+                // scroll. Do not select a cell behind a sidebar item or completion menu.
+                let inspection = Inspection::build(frame, scene);
+                let object = inspection.pick(x, y);
+                let picked = object.map(|object| object.id);
+                let hit = match scene.hit_test_px(frame, x, y) {
+                    Some(SceneHit::EditorCell(hit))
+                        if match picked {
+                            Some(ObjectId::Window { grid } | ObjectId::Float { grid }) => {
+                                hit.grid == grid
+                            }
+                            Some(ObjectId::Cursor) => {
+                                object.and_then(|object| object.grid) == Some(hit.grid)
+                            }
+                            None => inspection.viewport.contains(x, y),
+                            _ => false,
+                        } =>
+                    {
+                        Some(hit.into())
+                    }
+                    _ => None,
+                };
+                (picked, hit)
+            };
             tracing::debug!(?picked, x, y, "inspector pick");
             self.pick_armed = false;
             self.selected = picked;
+            self.picked_cell = cell;
             // The lab owns the controls that armed this pick, so it must see the result too.
             if let Some(inspector) = self.inspector.as_ref().and_then(WeakEntity::upgrade) {
                 inspector.update(cx, |inspector, cx| inspector.adopt_pick(picked, cx));
@@ -1259,6 +1279,7 @@ impl Render for NinaWorkspaceView {
         let scene_ref = Rc::clone(&self.scene);
         let inspector = self.inspector.clone();
         let selected = self.selected;
+        let picked_cell = self.picked_cell;
         // Baseline geometry of the selected object, for the development overlay only.
         let baseline_scene = inspector.is_some().then(|| {
             self.baseline_scene(
@@ -1435,8 +1456,8 @@ impl Render for NinaWorkspaceView {
                                     &frame,
                                     scene,
                                     baseline,
-                                    &font_family,
-                                    font_size_px,
+                                    (&font_family, font_size_px),
+                                    picked_cell,
                                     cx,
                                 );
                             }
@@ -3849,6 +3870,31 @@ mod tests {
             ),
             "the fixture session must become active"
         );
+        session
+            .rpc_call_sync(
+                "nvim_exec_lua",
+                vec![
+                nina::msgpack::Value::Str(concat!(
+                    "vim.o.mouse = 'a'\n",
+                    "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'plain', 'first', 'second'})\n",
+                    "local ns = vim.api.nvim_create_namespace('nina-pick')\n",
+                    "vim.api.nvim_set_hl(0, 'NinaPickA', {fg = '#ff0000'})\n",
+                    "vim.api.nvim_set_hl(0, 'NinaPickB', {fg = '#00ff00'})\n",
+                    "local mark = vim.api.nvim_buf_set_extmark\n",
+                    "mark(0, ns, 1, 0, {end_col=5, hl_group='NinaPickA'})\n",
+                    "mark(0, ns, 2, 0, {end_col=6, hl_group='NinaPickB'})\n",
+                    "vim.cmd.redraw()\n",
+                ).into()),
+                nina::msgpack::Value::Array(vec![]),
+            ],
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(session.wait_until(Duration::from_secs(5), |session| {
+            row_texts(session.presented_frame(), 2)
+                .iter()
+                .any(|row| row.trim() == "second")
+        }));
         let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();
         let rect = painted_window_rect(&view, cx);
@@ -3894,6 +3940,59 @@ mod tests {
             "the lab shows what the click picked"
         );
         assert!(!armed, "the lab disarms when the click is consumed");
+
+        let (win, metrics, cursor, highlights) = cx.update(|_, cx| {
+            let view = view.read(cx);
+            let frame = view.session.core().painted_frame().unwrap();
+            let scene = view.scene.borrow();
+            let scene = scene.as_ref().unwrap();
+            let tile = scene.windows.iter().find(|tile| tile.grid == grid).unwrap();
+            let cells = frame.grids.get(&grid).unwrap();
+            let highlights = [0, 1, 2].map(|row| cells.cell(row, 1).unwrap().hl_id);
+            (tile.win, scene.metrics, frame.cursor.unwrap(), highlights)
+        });
+        assert_eq!(cursor.row, 0);
+        assert_ne!(highlights[0], highlights[1]);
+        assert_ne!(highlights[1], highlights[2]);
+        for (scroll, row, col) in [(-0.75, 1, 1_u16), (0.0, 2, 2)] {
+            inspector.update(cx, crate::inspector::Inspector::toggle_pick);
+            view.update(cx, |view, cx| {
+                view.session.wheel_offset(grid, win, scroll);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            // Fixed screen y just into row 2. The negative fractional displacement
+            // makes it hit row 1 while the wheel remainder is held.
+            let click = point(
+                px(rect.x + (f32::from(col) + 0.5) * metrics.cell_width),
+                px(rect.y + 2.1 * metrics.line_height),
+            );
+            cx.simulate_mouse_down(click, MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_up(click, MouseButton::Left, gpui::Modifiers::default());
+            cx.run_until_parked();
+            inspector.update(cx, |lab, _| {
+                assert_eq!(lab.selected(), selected);
+                let (cell, hl) = lab.picked_style().expect("picked style");
+                assert_eq!((cell.grid, cell.row, cell.col), (grid, row, u32::from(col)));
+                assert_eq!(hl, highlights[row as usize]);
+            });
+        }
+        view.update(cx, |view, _| {
+            let position = view
+                .session
+                .rpc_call_sync(
+                    "nvim_win_get_cursor",
+                    vec![nina::msgpack::Value::Int(0)],
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            let position = position.as_array().unwrap();
+            assert_eq!(position.len(), 2);
+            assert_eq!(
+                (position[0].as_u64(), position[1].as_u64()),
+                (Some(1), Some(0))
+            );
+        });
 
         // The overlay needs a baseline laid out with built-in values. With the frame's own
         // overrides it would coincide with the displayed rectangle and never be drawn.
