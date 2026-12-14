@@ -6,7 +6,7 @@
 Proposed version: **0.1.1**
 Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
 History through the baseline is excluded prehistory.
-Main: `f8a52ab2e85063a52163b1855e4be611b42fbff5`
+Main: `3884ecc0079fdb702333cab3ec5f60045ce83cd1`
 
 ## Breaking
 
@@ -20,6 +20,7 @@ None.
 
 - Keep recovery visible when the editor connection disappears ([#82](https://github.com/bugabinga/nina/pull/82))
 - Use the captured viewport for accessibility checks and announce delayed buffer state ([#84](https://github.com/bugabinga/nina/pull/84))
+- Keep completion choices readable and select the row you click ([#81](https://github.com/bugabinga/nina/pull/81))
 
 ## Audit (not release notes)
 

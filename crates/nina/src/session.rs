@@ -724,6 +724,17 @@ impl LiveSession {
                         ],
                     ));
                 }
+                CoreEffect::SelectPopupmenuItem { item } => {
+                    staged.push(encode_notification(
+                        "nvim_select_popupmenu_item",
+                        vec![
+                            Value::Uint(item as u64),
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            Value::Map(vec![]),
+                        ],
+                    ));
+                }
                 CoreEffect::ResizeUi { width, height } => {
                     staged.push(encode_notification(
                         "nvim_ui_try_resize",
