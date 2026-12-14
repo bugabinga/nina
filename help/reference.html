@@ -10,7 +10,7 @@
 <a class="skip" href="#topic">Skip to topic</a>
 <header>
 <img src="assets/seal.svg" width="48" height="48" alt="">
-<div><strong>Nina User Manual</strong><small>Version 0.1.0-dev</small></div>
+<div><strong>Nina User Manual</strong><small>Version 0.1.0</small></div>
 </header>
 <div class="layout">
 <nav aria-label="Manual topics"><ul>
@@ -22,11 +22,11 @@
 <main id="topic" tabindex="-1">
 <h1>Command reference</h1>
 <section><h2>Name</h2>
-<p>nina - command-line frontend and tools for Neovim</p>
+<p>nina - desktop frontend and offline tools for Neovim</p>
 </section>
 <section><h2>Synopsis</h2>
-<pre><code>nina [OPTIONS]
-nina-gpui [OPTIONS]
+<pre><code>nina [OPTIONS] [--] [FILE ...]
+nina --check [OPTIONS]
 nina replay &lt;TRACE.json&gt; [--expect &lt;EXPECT.json&gt;] [--check-rebatch]</code></pre>
 </section>
 <section><h2>Help and version</h2>
@@ -35,7 +35,11 @@ nina replay &lt;TRACE.json&gt; [--expect &lt;EXPECT.json&gt;] [--check-rebatch]<
 <pre><code>nina --version</code></pre>
 </section>
 <section><h2>Launch and configuration</h2>
-<p>Use nina-gpui for the desktop window.</p>
+<p>Run nina to open the desktop window, or nina notes.md to edit a local file.</p>
+<p>Use -- before a file called replay or a name starting with a dash, for example nina -- -notes.md.</p>
+<p>File names must be valid UTF-8 and require a local editor, not an attached server.</p>
+<p>Use --check to test session eligibility without opening a window, then close or detach.</p>
+<p>Use --font-licenses to read the bundled font licenses.</p>
 <p>Without a server address, Nina starts Neovim locally.</p>
 <p>Use --nvim &lt;PATH&gt; to select an executable instead of looking for nvim on PATH, or --server &lt;ADDR&gt; to attach without launching a local editor.</p>
 <p>Use --print-config to see which value wins for each launch setting, without opening a session.</p>

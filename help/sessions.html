@@ -10,7 +10,7 @@
 <a class="skip" href="#topic">Skip to topic</a>
 <header>
 <img src="assets/seal.svg" width="48" height="48" alt="">
-<div><strong>Nina User Manual</strong><small>Version 0.1.0-dev</small></div>
+<div><strong>Nina User Manual</strong><small>Version 0.1.0</small></div>
 </header>
 <div class="layout">
 <nav aria-label="Manual topics"><ul>
@@ -42,10 +42,10 @@
 })</code></pre>
 </section>
 <section><h2>Start a local editor</h2>
-<p>Run nina-gpui from the directory you want Neovim to start in.</p>
+<p>Run nina from the directory you want Neovim to start in.</p>
 <p>If it cannot find nvim, check that Neovim is on your PATH or pass its full executable path with --nvim.</p>
 <p>Use :w in Neovim to save your edit.</p>
-<pre><code>nina-gpui</code></pre>
+<pre><code>nina notes.md</code></pre>
 </section>
 <section><h2>Attach to an existing editor</h2>
 <p>For a local example, start the first command in one terminal and leave it running, then start Nina in another.</p>
@@ -54,7 +54,7 @@
 <p>For a server on another machine, forward a port through an authenticated tunnel bound to loopback, and give Nina the local forwarded address.</p>
 <p>Closing Nina detaches the view; it does not stop the attached server or save its buffers.</p>
 <pre><code>nvim --listen 127.0.0.1:6666
-nina-gpui --server 127.0.0.1:6666</code></pre>
+nina --server 127.0.0.1:6666</code></pre>
 </section>
 <section><h2>If Nina refuses the session</h2>
 <p>Check the executable or endpoint in the error first.</p>
