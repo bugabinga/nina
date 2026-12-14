@@ -8,7 +8,7 @@ use super::sidebar::Rgb;
 use crate::protocol::HlAttr;
 use crate::state::{Grid, GridPlacement};
 
-use super::scene::{BULK_REDRAW_CELL_THRESHOLD, MotionMode};
+use super::scene::MotionMode;
 use crate::state::{CursorPosition, PresentedFrame};
 
 /// Start point and virtual age of a cursor-relative effect.
@@ -32,9 +32,12 @@ impl Pulse {
         }
     }
 
-    /// Fraction remaining for a positive duration, clamped to the unit interval.
+    /// Fraction remaining, clamped to the unit interval. Zero duration settles immediately.
     pub fn remaining(self, duration_ms: u16) -> f32 {
-        1.0 - f32::from(self.age_ms.min(duration_ms)) / f32::from(duration_ms.max(1))
+        if duration_ms == 0 {
+            return 0.0;
+        }
+        1.0 - f32::from(self.age_ms.min(duration_ms)) / f32::from(duration_ms)
     }
 }
 
@@ -221,7 +224,8 @@ impl FeedbackClock {
             };
         }
         let insert = frame.mode.starts_with("insert");
-        if frame.changed_cells.len() > BULK_REDRAW_CELL_THRESHOLD
+        let cell_limit = usize::from(frame.tuning.glow_cell_limit);
+        if frame.changed_cells.len() > cell_limit
             || (insert && !effects.typing_ghost)
             || (!insert && !effects.change_glow)
         {
@@ -268,12 +272,12 @@ impl FeedbackClock {
             }
             clock.cells.push(pulse);
         }
-        if clock.cells.len() > BULK_REDRAW_CELL_THRESHOLD {
+        if clock.cells.len() > cell_limit {
             clock.cells.clear();
         }
     }
 
-    pub(crate) fn tick(&mut self, delta_ms: u64, busy: bool, insert: bool) {
+    pub(crate) fn tick(&mut self, delta_ms: u64, busy: bool, insert: bool, cursor_glide_ms: u16) {
         let delta = u16::try_from(delta_ms).unwrap_or(u16::MAX);
         self.fading.retain_mut(|f| {
             f.age_ms = f.age_ms.saturating_add(delta);
@@ -292,7 +296,12 @@ impl FeedbackClock {
         if busy {
             self.sweep_ms = (self.sweep_ms + delta % 1200) % 1200;
         }
-        if self.jump.as_mut().is_some_and(|p| !advance(p, 260)) {
+        // The same pulse drives the 260 ms decorative trail and the independent glide.
+        if self
+            .jump
+            .as_mut()
+            .is_some_and(|p| !advance(p, cursor_glide_ms.max(260)))
+        {
             self.jump = None;
         }
         if self.bell.as_mut().is_some_and(|p| !advance(p, 700)) {

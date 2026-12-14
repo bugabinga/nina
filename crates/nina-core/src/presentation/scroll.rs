@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use super::scene::Tuning;
 use crate::state::{Grid, PresentedFrame, ViewportState, scroll_window};
 
 /// One window's displacement from its published grid, in displayed rows.
@@ -26,18 +27,33 @@ impl ScrollMotion {
         }
     }
 
-    pub(crate) fn tick(&mut self, delta_ms: u64) -> bool {
+    pub(crate) fn tick(&mut self, delta_ms: u64, tuning: Tuning) -> bool {
         self.age_ms = self.age_ms.saturating_add(delta_ms);
-        self.age_ms < self.hold_ms() + 120
+        self.active(tuning)
     }
 
-    fn hold_ms(&self) -> u64 {
-        if self.outgoing.is_none() { 80 } else { 0 }
+    pub(crate) fn active(&self, tuning: Tuning) -> bool {
+        self.age_ms < self.hold_ms(tuning) + u64::from(tuning.scroll_settle_ms)
     }
 
-    fn rows(&self) -> f32 {
-        let elapsed = u16::try_from(self.age_ms.saturating_sub(self.hold_ms())).unwrap_or(120);
-        let remaining = 1.0 - f32::from(elapsed.min(120)) / 120.0;
+    fn hold_ms(&self, tuning: Tuning) -> u64 {
+        if self.outgoing.is_none() {
+            u64::from(tuning.scroll_hold_ms)
+        } else {
+            0
+        }
+    }
+
+    fn rows(&self, tuning: Tuning) -> f32 {
+        let Some(elapsed) = self.age_ms.checked_sub(self.hold_ms(tuning)) else {
+            return self.rows;
+        };
+        let duration = tuning.scroll_settle_ms;
+        if duration == 0 {
+            return 0.0;
+        }
+        let elapsed = u16::try_from(elapsed).unwrap_or(duration).min(duration);
+        let remaining = 1.0 - f32::from(elapsed) / f32::from(duration);
         self.rows * remaining.powi(3)
     }
 
@@ -102,7 +118,7 @@ impl ScrollMotion {
         if top >= end {
             return 0.0;
         }
-        let mut rows = self.rows();
+        let mut rows = self.rows(frame.tuning);
         if let Some(vp) = frame.viewports.get(&grid) {
             if rows > 0.0 && vp.line_count.is_some_and(|count| vp.botline >= count) {
                 return 0.0;

@@ -61,11 +61,11 @@ def run(s):
 
     s.step("a motion constant steps, reports overridden, and resets alone")
     check_override(
-        s, "Motion duration", "0 ms · baseline 0 ms", "40 ms · baseline 0 ms"
+        s, "Completion fade", "0 ms · baseline 0 ms", "40 ms · baseline 0 ms"
     )
 
     s.step("three values step and the whole experiment resets")
-    for row in ("Header scale", "Contrast floor · base", "Motion duration"):
+    for row in ("Header scale", "Contrast floor · base", "Completion fade"):
         control(s, row, "+")
     s.wait(role="label", name="5.0:1 · baseline 4.5:1")
     s.wait(role="label", name="40 ms · baseline 0 ms")
