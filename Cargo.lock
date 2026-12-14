@@ -3413,7 +3413,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nina"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "io-uring",
  "miette",
@@ -3428,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "nina-core"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bumpalo",
  "divan",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "nina-gpui"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "async-channel",
  "dhat",
