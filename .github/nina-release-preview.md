@@ -1,0 +1,39 @@
+<!-- nina-release-preview: managed draft; not publication authority -->
+# Release preview
+
+**DRAFT ONLY: not ready to merge or publish.**
+
+Proposed version: **0.2.0**
+Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
+History through the baseline is excluded prehistory.
+Main: `37653a94ad2e83585683b5f2ec9c3ca74130577c`
+
+## Breaking
+
+None.
+
+## Feature
+
+- Bundle Nugu Code and fit icons to their Neovim cells ([#88](https://github.com/bugabinga/nina/pull/88))
+- Respect Neovim cursor styles, pointer reporting and completion limits ([#92](https://github.com/bugabinga/nina/pull/92))
+
+## Fix
+
+- Keep recovery visible when the editor connection disappears ([#82](https://github.com/bugabinga/nina/pull/82))
+- Use the captured viewport for accessibility checks and announce delayed buffer state ([#84](https://github.com/bugabinga/nina/pull/84))
+- Keep completion choices readable and select the row you click ([#81](https://github.com/bugabinga/nina/pull/81))
+- Keep half\-page and mouse wheel scrolling smooth ([#66](https://github.com/bugabinga/nina/pull/66))
+- Keep plugin borders and sign feedback faithful to Neovim ([#87](https://github.com/bugabinga/nina/pull/87))
+- Keep command entry anchored and long manual previews readable ([#85](https://github.com/bugabinga/nina/pull/85))
+
+## Audit (not release notes)
+
+- [#48](https://github.com/bugabinga/nina/pull/48)
+- [#49](https://github.com/bugabinga/nina/pull/49)
+- [#83](https://github.com/bugabinga/nina/pull/83)
+
+## Unclassified first-parent commits
+
+- `37653a94ad2e83585683b5f2ec9c3ca74130577c`
+
+**Incomplete: classify every listed commit before any future release.**

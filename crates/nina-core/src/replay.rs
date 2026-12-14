@@ -186,6 +186,40 @@ pub struct ReplayRun {
     pub last_quit_error: Option<String>,
 }
 
+/// Logical completion reveal at a replay observation, before any native painting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompletionReveal {
+    /// Tuning duration in milliseconds, before application of the recorded motion policy.
+    pub duration_ms: u32,
+    /// Opacity from 0 (invisible) to 1 (settled), also used to grow an attached insert menu.
+    pub opacity: f32,
+}
+
+impl ReplayRun {
+    /// One completion reveal per input step, in order. `None` means no published menu is open.
+    /// An independent frame tick updates the reveal even without a new redraw or flush.
+    pub fn completion_reveals(&self) -> impl Iterator<Item = Option<CompletionReveal>> + '_ {
+        self.steps.iter().scan(None, |frame, step| {
+            if let Some(retained) = step.retained_frame.as_deref() {
+                *frame = Some(retained);
+            } else if step.flushed {
+                *frame = step
+                    .flush_index
+                    .checked_sub(1)
+                    .and_then(|i| self.published_frames.get(i));
+            }
+            Some(
+                frame
+                    .filter(|f| f.popupmenu.is_some())
+                    .map(|f| CompletionReveal {
+                        duration_ms: f.tuning.motion_duration_ms,
+                        opacity: f.menu_alpha,
+                    }),
+            )
+        })
+    }
+}
+
 /// Independent expectation verified against a [`ReplayRun`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "expect")]
@@ -357,11 +391,32 @@ fn event_kind(event: &RedrawEvent) -> String {
 
 /// Replays `capture` from a fresh [`SessionCore`] with zero Nvim, window, GPU, or OS queries.
 pub fn replay_capture(capture: &Capture) -> ReplayRun {
+    replay(capture, None)
+}
+
+/// Reruns the trace with a different completion opening duration, without editing the capture.
+/// The replacement applies from the start and survives subsequent tuning inputs. Other tuning,
+/// recorded host observations and ticks are unchanged and processed in the original order.
+/// Motion policy still applies; a duration of zero compares against the built-in instant reveal.
+#[must_use]
+pub fn replay_with_completion_duration(capture: &Capture, duration_ms: u32) -> ReplayRun {
+    replay(capture, Some(duration_ms))
+}
+
+fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
     let mut core = SessionCore::new(
         capture.launch_mode.clone(),
         capture.initial_columns,
         capture.initial_lines,
     );
+    if let Some(motion_duration_ms) = duration_ms {
+        core.step(CoreInput::Tuning {
+            value: crate::presentation::scene::Tuning {
+                motion_duration_ms,
+                ..Default::default()
+            },
+        });
+    }
     let initial_effects = if capture.emit_initial_attach {
         core.begin_launch()
     } else {
@@ -373,7 +428,10 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
     let mut published_layout = Vec::new();
     let mut tuning_transitions: Vec<Vec<crate::presentation::scene::Tuning>> = Vec::new();
 
-    for (step_index, input) in capture.inputs.iter().cloned().enumerate() {
+    for (step_index, mut input) in capture.inputs.iter().cloned().enumerate() {
+        if let (Some(duration_ms), CoreInput::Tuning { value }) = (duration_ms, &mut input) {
+            value.motion_duration_ms = duration_ms;
+        }
         let received = match &input {
             CoreInput::RedrawBatch { events } => events
                 .iter()
@@ -1598,6 +1656,129 @@ mod tests {
         );
     }
 
+    #[test]
+    fn replay_applies_independent_scroll_cursor_and_glow_experiments() {
+        use crate::presentation::scene::{PresentationMemory, PresentationScene, Tuning};
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            100,
+            24,
+            "clean",
+            "motion experiments",
+        );
+        let tuned = Tuning {
+            scroll_hold_ms: 20,
+            scroll_settle_ms: 80,
+            cursor_glide_ms: 600,
+            glow_cell_limit: 80,
+            ..Tuning::default()
+        };
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        let tuning_step = recorder.capture().inputs.len();
+        recorder.record(CoreInput::Tuning { value: tuned });
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let cursor = |col| RedrawEvent::GridCursorGoto {
+            grid: 3,
+            row: 1,
+            col,
+        };
+        recorder.record(redraw(vec![
+            RedrawEvent::GridResize {
+                grid: 3,
+                width: 80,
+                height: 6,
+            },
+            RedrawEvent::WinPos {
+                grid: 3,
+                win: 31,
+                start_row: 0,
+                start_col: 0,
+                width: 80,
+                height: 6,
+            },
+            RedrawEvent::MouseOn,
+            cursor(0),
+            RedrawEvent::Flush,
+        ]));
+        recorder.record(redraw(vec![
+            cursor(8),
+            RedrawEvent::GridLine {
+                grid: 3,
+                row: 1,
+                col_start: 0,
+                wrap: false,
+                cells: vec![GridLineCell {
+                    text: "x".into(),
+                    hl_id: Some(0),
+                    repeat: 72,
+                }],
+            },
+            RedrawEvent::Flush,
+        ]));
+        let glide_tick = recorder.capture().inputs.len();
+        recorder.record(CoreInput::FrameTick { delta_ms: 300 });
+        recorder.record(CoreInput::FrameTick { delta_ms: 300 });
+        recorder.record(CoreInput::WheelOffset {
+            grid: 3,
+            win: 31,
+            rows: 0.5,
+        });
+        let wheel_tick = recorder.capture().inputs.len();
+        recorder.record(CoreInput::FrameTick { delta_ms: 60 });
+        recorder.record(CoreInput::FrameTick { delta_ms: 40 });
+
+        let captured: Capture =
+            serde_json::from_slice(&serde_json::to_vec(&recorder.finish()).unwrap()).unwrap();
+        let run = replay_capture(&captured);
+        let mut default_capture = captured.clone();
+        default_capture.inputs[tuning_step] = CoreInput::Tuning {
+            value: Tuning::default(),
+        };
+        let baseline = replay_capture(&default_capture);
+        assert_eq!(run.published_frames[1].feedback.cells.len(), 72);
+        assert_eq!(baseline.published_frames[1].feedback.cells, []);
+
+        let scene = |run: &ReplayRun, at: usize| {
+            let step = &run.steps[at];
+            PresentationScene::build(
+                step.retained_frame.as_deref().unwrap(),
+                &mut PresentationMemory::new(),
+                step.layout.unwrap().scene_params(None),
+            )
+        };
+        let gliding = scene(&run, glide_tick);
+        let cursor_x = |scene: &PresentationScene| scene.cursor_rect.unwrap().x;
+        assert_eq!(
+            cursor_x(&gliding),
+            gliding.editor_rect.x + 7.0 * gliding.metrics.cell_width
+        );
+        let settled = scene(&run, glide_tick + 1);
+        assert_eq!(
+            cursor_x(&settled),
+            settled.editor_rect.x + 8.0 * settled.metrics.cell_width
+        );
+        assert_eq!(cursor_x(&scene(&baseline, glide_tick)), cursor_x(&settled));
+
+        let wheel = scene(&run, wheel_tick);
+        assert_eq!(
+            wheel.windows[0].scroll_frac_px,
+            wheel.metrics.line_height / 16.0
+        );
+        let held = scene(&baseline, wheel_tick);
+        assert_eq!(
+            held.windows[0].scroll_frac_px,
+            held.metrics.line_height / 2.0
+        );
+        assert_eq!(scene(&run, wheel_tick + 1).windows[0].scroll_frac_px, 0.0);
+        assert_eq!(run.final_frame.tuning, tuned);
+    }
+
     /// The completion menu fades in over the motion duration on the virtual clock. The built-in
     /// duration is zero, so nothing waits for it unless a developer asks for a transition.
     #[test]
@@ -1807,6 +1988,90 @@ mod tests {
         let alphas: Vec<f32> = run.published_frames.iter().map(|f| f.menu_alpha).collect();
         assert_eq!(alphas, [0.0, 0.5, 1.0]);
         assert_eq!(run.final_frame.menu_alpha, 1.0);
+    }
+
+    #[test]
+    fn compares_completion_reveal_at_retained_ticks_without_mutating_the_capture() {
+        use crate::presentation::scene::Tuning;
+        use crate::protocol::PopupmenuItem;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "same-tick completion comparison",
+        );
+        let recorded_tuning = Tuning {
+            motion_duration_ms: 100,
+            sidebar_scale: 1.25,
+            ..Tuning::default()
+        };
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        recorder.record(CoreInput::Tuning {
+            value: recorded_tuning,
+        });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuShow {
+                    items: vec![PopupmenuItem {
+                        word: "read".into(),
+                        kind: String::new(),
+                        menu: String::new(),
+                        info: String::new(),
+                    }],
+                    selected: 0,
+                    row: 1,
+                    col: 1,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let opening_tick = recorder.capture().inputs.len();
+        recorder.record(CoreInput::FrameTick { delta_ms: 50 });
+        recorder.record(CoreInput::Tuning {
+            value: Tuning {
+                cursor_glide_ms: 150,
+                ..recorded_tuning
+            },
+        });
+        recorder.record(CoreInput::FrameTick { delta_ms: 50 });
+        let capture = recorder.finish();
+        let original = replay_capture(&capture);
+        let default =
+            replay_with_completion_duration(&capture, Tuning::default().motion_duration_ms);
+        let slower = replay_with_completion_duration(&capture, 200);
+
+        for (run, intermediate, settled) in [
+            (&original, 0.5, 1.0),
+            (&default, 1.0, 1.0),
+            (&slower, 0.25, 0.5),
+        ] {
+            assert_eq!(run.published_frames.len(), 1);
+            let reveals = run.completion_reveals().collect::<Vec<_>>();
+            assert!(reveals[..opening_tick - 1].iter().all(Option::is_none));
+            for (step, time, expected) in [
+                (opening_tick, 50, intermediate),
+                (opening_tick + 2, 100, settled),
+            ] {
+                let obs = &run.steps[step];
+                assert_eq!(obs.virtual_time_ms, time);
+                assert_eq!(obs.flush_index, 1);
+                assert!(!obs.flushed);
+                assert_eq!(reveals[step].unwrap().opacity, expected);
+            }
+            assert_eq!(run.final_frame.tuning.sidebar_scale, 1.25);
+            assert_eq!(run.final_frame.tuning.cursor_glide_ms, 150);
+        }
+        assert_eq!(default.final_frame.tuning.motion_duration_ms, 0);
+        assert_eq!(slower.final_frame.tuning.motion_duration_ms, 200);
+        assert_eq!(replay_capture(&capture), original);
     }
 
     /// Live rendering lays the retained frame out again for every tuning change, which leaves
