@@ -1,12 +1,12 @@
-<!-- nina-release-preview: managed draft; not publication authority -->
-# Release preview
+<!-- nina-release-candidate:v1 0.1.0 -->
+# Release v0.1.0
 
-**DRAFT ONLY: not ready to merge or publish.**
+**Merge only after the current candidate checks pass.**
 
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `53f680a9b6d310212141ccf4f5aab87f6c21a2ce`
+Main: `1473109cbd40bc521d826d28f713cdb2c60efc85`
 
 ## Breaking
 
@@ -58,6 +58,7 @@ None.
 - [#34](https://github.com/bugabinga/nina/pull/34)
 - [#36](https://github.com/bugabinga/nina/pull/36)
 - [#35](https://github.com/bugabinga/nina/pull/35)
+- [#47](https://github.com/bugabinga/nina/pull/47)
 - [#1](https://github.com/bugabinga/nina/pull/1) · internal setup before capture: `9a921b8e9cfdf3235641846bcc6b388ba0ae916d`
 - [#3](https://github.com/bugabinga/nina/pull/3) · internal setup before capture: `0d6845893f6747afc523639dc5c2e6ce3893c288`
 

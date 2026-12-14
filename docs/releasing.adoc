@@ -1,66 +1,34 @@
-= Publish a Nina release
+= Release Nina
 
-Publication starts on the protected `main` push produced by squashing the ready, bot-managed release PR.
-There is no tag, PR, or manual-dispatch publication trigger.
-The workflow reads GitHub's PR and Actions records and checks the candidate against Git history and the merge snapshots.
-A label, green checks on a different commit, or the identity of the person who reruns the workflow cannot authorize a release.
+. Review the bot's version, notes and migrations.
+Never merge a preview.
+. Mark the candidate ready and squash it once all required checks pass on its exact head.
+. Wait for *Release build* on that squash to succeed.
+Copy the run ID from its URL.
+. From a clean checkout of that squash, signed into `gh` as an allowlisted administrator, publish once:
 
-== One-time repository setup
+[source,console]
+----
+mise run release:publish RUN_ID
+----
 
-* Land the candidate, manual and `Targets` workflows and packaging changes before enabling publication.
-* Keep `main` as the protected default branch, require PRs and reviews, disallow force pushes, and enforce squash-only merges.
-The Git proof requires a single parent and the exact reviewed tree; a one-commit rebase can look identical in Git, so the repository must enforce the merge method.
-* Require the GitHub Actions checks `Replay / offline CLI`, `Native / Linux`, `Native / macOS` and `Native / Windows` on `main`, alongside the existing classification and contribution checks.
-Select the checks from the `Targets` workflow, not identically named custom statuses.
-Keep the rules active for release mergers; do not bypass them.
-* Restrict who can change `.github/workflows/`, release scripts, the managed candidate branch and merge snapshot ref (`refs/notes/nina-release`).
-The publisher trusts reviewed code on `main`, GitHub's metadata and the snapshot automation; an actor who can rewrite those inputs is outside its security boundary.
-* Set repository variable `RELEASE_MERGER_IDS` to a comma-separated list of allowed human GitHub numeric user IDs with no spaces.
-Maintain actual merge permissions separately in GitHub; the workflow checks `merged_by`, not the push actor or whoever retries.
-If needed for initial handoff, set both `RELEASE_BASELINE_SHA` and `RELEASE_BASE_VERSION` to the values used to construct the candidate; do not change them during a release.
-* Create environment `nina-release` with a deployment branch rule allowing exactly `main` and no tags.
-Do not use a pattern matching all protected branches.
-Set an environment approval rule if publication needs a separate human approval.
-* Install a dedicated GitHub App on Nina only, with repository Contents: Read and write (plus implicit Metadata: Read), no other grants.
-Set its `RELEASE_APP_CLIENT_ID` variable and `RELEASE_APP_PRIVATE_KEY` secret in `nina-release` only.
-The privileged job mints a short-lived, repository-scoped token after verifying the downloads; normal PR jobs never receive this key or token.
-* Current tag creation is admin-only.
-An admin must explicitly allow the dedicated App to create `v*` tags under the applicable creation ruleset, without granting bypass on `main` or bypass of tag update and deletion rules.
-Use separate creation and update/deletion rulesets if needed; a bypass on a combined rule would grant too much, and an overlapping admin-only creation rule would still deny the App.
-Do not grant tag bypass to the general Actions token.
-Enable immutable GitHub Releases if available to protect published assets outside this workflow as well.
-* Set repository variable `NINA_RELEASE_ENABLED` to exactly `true` only after the above is ready.
-Do not override the enable flag, merger IDs, or baseline variables in the release environment.
+This creates the tag and publishes without another prompt.
+Check https://github.com/bugabinga/nina/releases/latest[the release] for three ZIPs, `SHA256SUMS`, `provenance.json` and the reviewed notes.
 
-== Review and merge
+== If interrupted
 
-. Review the rendered version, notes and migration text on the managed release PR, then mark it ready.
-. Verify `Targets` ran for the current PR head and all four jobs succeeded before merging.
-If a bot-authored open or update did not start PR CI, use GitHub's approval for the pending run if offered, or have a maintainer reopen the same PR to trigger `pull_request` checks without changing the head.
-The publisher requires the most recent result for each of the four jobs in the latest matching `Targets` run; skipped checks, stale attempts and checks finishing after merge do not count.
-. An allowlisted maintainer squashes the PR to `main`.
-Do not edit the closed PR's release metadata after merging.
-. Watch `Release publication` on the squash SHA.
-The reusable `Targets` workflow rebuilds that SHA with read-only permissions; PR artifacts are never reused for publication.
-Publication accepts only the three raw package artifacts from that push's run and validates their SHA-256 digests and sizes before creating a tag or draft.
-. The draft stays private until all three ZIPs, `SHA256SUMS`, and `provenance.json` match the verified bytes on GitHub.
-Provenance records the build/run, release commit, candidate check run, artifact IDs and digests; it is an audit record, not a signed attestation.
-The https://github.com/bugabinga/nina/releases/latest[latest published release] link does not expose a draft.
+* Missing candidate checks: reopen the same PR to trigger CI.
+* Failed build: rerun only failed jobs in the original run.
+* Failed publication: retry with the same account and run ID.
+Do not run two publishers, retag, edit a draft or replace uploaded files.
+* Conflicting bytes, expired artifacts or changed metadata: stop and investigate.
+After a https://docs.github.com/en/rest/releases/assets[502], remove only a confirmed zero-byte `starter` asset by ID from your stopped draft after verifying the tag and commit.
 
-== Recover an interrupted run
+== Repository settings
 
-Use *Re-run failed jobs* on the original `Release publication` run while its Actions artifacts are retained.
-Keep the successful `Targets` jobs, their artifacts, and the original workflow run ID.
-Do not use *Re-run all jobs* after artifacts have been uploaded: the named raw artifacts are immutable within the run and another upload may fail.
-A matching existing tag and draft are reused; already uploaded files are accepted only if their size and digest match.
-If publication already succeeded but the response was lost, retry verifies the public release and does nothing.
-Do not retag, recreate the release, or upload replacements.
-
-A GitHub https://docs.github.com/en/rest/releases/assets[502 during upload] can leave an empty asset in `starter` state.
-The workflow stops rather than deleting or replacing it.
-A maintainer must first confirm the original run has stopped, the release is still a draft owned by the release App, its source tag still points to the intended commit, and the exact conflicting asset returned by the draft's release-assets API has the expected name, `state: starter`, and zero bytes.
-Using that asset's ID, remove only the empty placeholder from that draft, then rerun the failed job on the original run.
-Never delete an `uploaded` asset, an ambiguous entry, or anything on a published release to recover this workflow.
-
-If the original build evidence expired, a build job left a conflicting Actions artifact, the tag or draft metadata differs, or the API cannot confirm asset digests, stop and investigate before taking any manual action.
-Do not edit or publish a managed draft while a publication job is running; Actions serializes publisher jobs, not direct administrator edits, and GitHub does not provide an atomic compare-and-publish operation for this sequence.
+* Protect `main`: squash-only PRs, resolved reviews and required classification, Rust, Nushell, replay and three native checks.
+Restrict writes to workflows, release scripts, the managed branch and `refs/notes/nina-release`.
+* Allow only admins to create `v*` tags, forbid changes and deletions, and enable immutable releases.
+* Set `RELEASE_MERGER_IDS` to comma-separated numeric GitHub user IDs without spaces, then `NINA_RELEASE_ENABLED=true`.
+The release build needs read access only.
+No App or stored publication key.
