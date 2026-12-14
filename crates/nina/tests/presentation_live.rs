@@ -385,6 +385,16 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
             (blend, selected_blend)
         );
         session.report_popupmenu_height(shown.visible_rows);
+        // PageDown uses fast nvim_input, which can overtake a non-fast height notification.
+        // Check the editor's starting selection after processing the layout, not after a sleep.
+        let selected = session
+            .rpc_call_sync(
+                "nvim_eval",
+                vec![nina::msgpack::Value::Str("complete_info().selected".into())],
+                timeout,
+            )
+            .unwrap();
+        assert_eq!(selected.as_i64(), Some(7));
         session.send_user_action(UserAction::KeyInput {
             keys: "<PageDown>".into(),
         });
