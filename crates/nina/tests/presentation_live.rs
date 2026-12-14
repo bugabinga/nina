@@ -290,6 +290,103 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
 }
 
 #[test]
+fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
+    let _ = nina::test_logging::init_test_logging();
+    for (setup, cmdheight) in [("", 1), ("vim.o.cmdheight = 0", 0)] {
+        let dir = fresh_temp_dir("command-errors");
+        let root = &dir.0;
+        let original = root.join("original.txt");
+        let init = root.join("init.lua");
+        std::fs::write(root.join("blocker"), "not a directory\n").unwrap();
+        std::fs::write(root.join("broken.lua"), "vim.o.number =\n").unwrap();
+        std::fs::write(
+            &init,
+            format!(
+                "{setup}\n\
+                 vim.api.nvim_create_autocmd('UIEnter', {{ once = true, callback = function()\n\
+                   require('vim._core.ui2').enable({{}})\n\
+                   vim.cmd.edit(vim.fn.expand('~/original.txt'))\n\
+                 end }})"
+            ),
+        )
+        .unwrap();
+        for (keys, context, code, reason) in [
+            (
+                "A changed<Esc>:w ~/blocker/out<CR>",
+                "blocker/out",
+                "E212",
+                "not a directory",
+            ),
+            (
+                ":source ~/broken.lua<CR>",
+                "broken.lua",
+                "E5112",
+                "unexpected",
+            ),
+        ] {
+            // A second command typed while ui2's zero-height output is expanded
+            // is intentionally routed to its pager. Exercise each initial frame.
+            std::fs::write(&original, "Original\n").unwrap();
+            let mut session = start_presentation_session(root, &init);
+            assert!(session.wait_until(Duration::from_secs(5), |s| {
+                let frame = s.presented_frame();
+                frame
+                    .tabline
+                    .buffers
+                    .iter()
+                    .any(|b| b.name.ends_with("original.txt"))
+            }));
+            let mut memory = PresentationMemory::new();
+            session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+            let mut expanded = false;
+            assert!(
+                session.wait_until(Duration::from_secs(5), |s| {
+                    let frame = s.presented_frame();
+                    let scene = PresentationScene::build(frame, &mut memory, scene_params());
+                    scene.command_area.cmdheight == cmdheight
+                        && nina_core::accessibility::tree(frame, &scene, None)
+                            .children
+                            .iter()
+                            .any(|node| {
+                                if node.name != "Command" {
+                                    return false;
+                                }
+                                // ui2 may emit just the diagnostic rather than a
+                                // separate context line when messages arrive apart.
+                                expanded = node.value.contains(context);
+                                node.value.contains(code) && node.value.contains(reason)
+                            })
+                }),
+                "missing {code} at cmdheight={cmdheight}"
+            );
+            assert_eq!(std::fs::read(&original).unwrap(), b"Original\n");
+            if cmdheight > 0 && expanded {
+                session.send_user_action(UserAction::KeyInput { keys: "0".into() });
+                assert!(
+                    session.wait_until(Duration::from_secs(5), |s| {
+                        let frame = s.presented_frame();
+                        let scene = PresentationScene::build(frame, &mut memory, scene_params());
+                        !nina_core::accessibility::tree(frame, &scene, None)
+                            .children
+                            .iter()
+                            .any(|node| node.name == "Command" && node.value.contains(code))
+                    }),
+                    "next key must dismiss expanded output"
+                );
+            }
+            if code == "E212" {
+                session.send_user_action(UserAction::KeyInput {
+                    keys: ":w<CR>".into(),
+                });
+                assert!(session.wait_until(Duration::from_secs(5), |_| {
+                    std::fs::read(&original).is_ok_and(|bytes| bytes == b"Original changed\n")
+                }));
+            }
+        }
+    }
+}
+
+#[test]
 fn live_nvim_sidebar_switches_duplicate_unicode_and_uri_buffers_and_remembers_tabs() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("sidebar");
