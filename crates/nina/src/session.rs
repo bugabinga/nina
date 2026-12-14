@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nina_core::config::{LaunchMode, ResolvedConfig};
+use nina_core::config::{ConfigSource, LaunchMode, ResolvedConfig};
 use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOptions};
 use nina_core::replay::{Capture, Recorder};
 use nina_core::state::{
@@ -128,6 +128,8 @@ pub struct SpawnEnv {
 
 #[derive(Debug)]
 enum PendingRpc {
+    SeedInitSettings,
+    InitSettings,
     UiAttach,
     ApiInfo,
     Ui2Probe { version: NvimVersion },
@@ -445,6 +447,10 @@ impl LiveSession {
 
         match self.core.launch_mode().clone() {
             LaunchMode::Owned { executable, args } => {
+                // A new child starts with the launch baseline, not the previous init's override.
+                if self.core.environment().high_contrast != self.config.high_contrast.value {
+                    self.set_high_contrast(self.config.high_contrast.value);
+                }
                 let selected = executable.unwrap_or_else(|| "nvim".to_string());
                 let mut cmd = Command::new(&selected);
                 cmd.arg("--embed").args(&args);
@@ -691,6 +697,23 @@ impl LiveSession {
                     options,
                 } => {
                     if let Some(rpc) = self.transport.rpc() {
+                        if matches!(self.transport, TransportHandle::Owned { .. }) {
+                            // --embed waits for nvim_ui_attach before sourcing user init.
+                            let msgid = rpc.alloc_msgid();
+                            self.pending_rpcs
+                                .insert(msgid, PendingRpc::SeedInitSettings);
+                            staged.push(encode_request(
+                                msgid,
+                                "nvim_set_var",
+                                vec![
+                                    Value::Str("nina".into()),
+                                    Value::Map(vec![(
+                                        Value::Str("high-contrast".into()),
+                                        Value::Bool(self.config.high_contrast.value),
+                                    )]),
+                                ],
+                            ));
+                        }
                         let msgid = rpc.alloc_msgid();
                         self.pending_rpcs.insert(msgid, PendingRpc::UiAttach);
                         staged.push(encode_request(
@@ -920,6 +943,12 @@ impl LiveSession {
                     return;
                 };
                 match pending {
+                    PendingRpc::SeedInitSettings => {
+                        if result.is_err() {
+                            tracing::warn!("could not initialize vim.g.nina before Neovim startup");
+                        }
+                    }
+                    PendingRpc::InitSettings => self.apply_init_settings(result.as_ref().ok()),
                     PendingRpc::UiAttach => match result {
                         Ok(_) => {
                             self.feed_core_input(CoreInput::AsyncCompletion {
@@ -1018,6 +1047,15 @@ impl LiveSession {
                                     });
                                 }
                                 tracing::debug!(ui2 = ?ui2, "ui2 eligibility probe finished");
+                                if matches!(ui2, Ui2ProbeStatus::Active)
+                                    && let TransportHandle::Owned { rpc, .. } = &self.transport
+                                    && let Ok(msgid) = rpc.send_request_async(
+                                        "nvim_get_var",
+                                        vec![Value::Str("nina".into())],
+                                    )
+                                {
+                                    self.pending_rpcs.insert(msgid, PendingRpc::InitSettings);
+                                }
                                 self.feed_core_input(CoreInput::AsyncCompletion {
                                     completion: AsyncCompletion::EligibilityChecked {
                                         version,
@@ -1128,6 +1166,46 @@ impl LiveSession {
                 self.feed_core_input(CoreInput::AsyncCompletion {
                     completion: AsyncCompletion::TransportLost { cause },
                 });
+            }
+        }
+    }
+
+    fn apply_init_settings(&mut self, settings: Option<&Value>) {
+        let Some(entries) = settings.and_then(Value::as_map) else {
+            tracing::warn!("ignoring vim.g.nina: expected a settings table");
+            return;
+        };
+        let baseline = &self.config.high_contrast;
+        let mut high_contrast = baseline.value;
+        for (key, value) in entries {
+            match (key.as_str(), value) {
+                (Some("high-contrast"), Value::Bool(enabled)) => {
+                    if baseline.source == ConfigSource::Default {
+                        high_contrast = *enabled;
+                    } else if *enabled != baseline.value {
+                        tracing::warn!(key = "high-contrast", source = %baseline.source,
+                            "ignoring vim.g.nina override of explicit launch configuration");
+                    }
+                }
+                (Some("high-contrast"), _) => {
+                    tracing::warn!(
+                        key = "high-contrast",
+                        "ignoring vim.g.nina setting: expected a boolean"
+                    );
+                }
+                (key, _) => {
+                    tracing::warn!(?key, "ignoring unsupported vim.g.nina setting");
+                }
+            }
+        }
+        if high_contrast != self.core.environment().high_contrast {
+            self.set_high_contrast(high_contrast);
+            // HighContrast takes effect at a flush; request one even if Nvim is idle.
+            if let Some(rpc) = self.transport.rpc() {
+                let _ = rpc.write_batch(&[encode_notification(
+                    "nvim_command",
+                    vec![Value::Str("redraw!".into())],
+                )]);
             }
         }
     }
