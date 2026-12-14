@@ -37,7 +37,7 @@ Do not override the enable flag, merger IDs, or baseline variables in the releas
 . Review the rendered version, notes and migration text on the managed release PR, then mark it ready.
 . Verify `Targets` ran for the current PR head and all four jobs succeeded before merging.
 If a bot-authored open or update did not start PR CI, use GitHub's approval for the pending run if offered, or have a maintainer reopen the same PR to trigger `pull_request` checks without changing the head.
-The publisher requires the four jobs in the latest attempt of the latest matching `Targets` run; skipped checks, stale attempts and checks finishing after merge do not count.
+The publisher requires the most recent result for each of the four jobs in the latest matching `Targets` run; skipped checks, stale attempts and checks finishing after merge do not count.
 . An allowlisted maintainer squashes the PR to `main`.
 Do not edit the closed PR's release metadata after merging.
 . Watch `Release publication` on the squash SHA.

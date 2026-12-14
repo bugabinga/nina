@@ -71,7 +71,7 @@ None.
                       "event": "pull_request", "head_sha": head, "head_branch": "automation/nina-release-preview",
                       "status": "completed", "conclusion": "success", "repository": HEAD_REPO,
                       "head_repository": HEAD_REPO}]
-        self.jobs = [{"name": name, "status": "completed", "conclusion": "success", "run_id": 91,
+        self.jobs = [{"name": name, "status": "completed", "conclusion": "success", "run_id": 91, "run_attempt": 1,
                       "head_sha": head, "completed_at": "2026-01-02T00:00:00Z"} for name in CHECKS]
 
     def api(self, path, *, paginate=False):
@@ -82,7 +82,7 @@ None.
                 return self.pr
             case path, True if path == f"actions/workflows/targets.yml/runs?event=pull_request&head_sha={self.head}&per_page=100":
                 return [{"workflow_runs": self.runs}]
-            case "actions/runs/91/attempts/1/jobs?per_page=100", True:
+            case "actions/runs/91/jobs?filter=all&per_page=100", True:
                 return [{"jobs": self.jobs[:2]}, {"jobs": self.jobs[2:]}]
             case _:
                 raise AssertionError(f"Unexpected API call: {path}")
@@ -102,6 +102,22 @@ class AuthorizationTests(unittest.TestCase):
                     patch.object(release, "GitHub", side_effect=AssertionError("GitHub should not be queried")):
                 with self.assertRaises(ValueError):
                     release.main()
+
+    def test_partial_rerun_uses_latest_result_per_platform(self):
+        gh = CandidateGitHub()
+        gh.runs[0]["run_attempt"] = 2
+        original = gh.jobs[3]
+        retry = dict(original, run_attempt=2)
+        original["conclusion"] = "failure"
+        gh.jobs.insert(0, retry)
+        with patch.object(release, "verify_history", return_value={}):
+            attempts = gh.authorize()["candidate_checks"]["jobs"]
+            self.assertEqual(attempts["Native / Windows"], 2)
+            self.assertEqual(attempts["Native / macOS"], 1)
+            retry["conclusion"] = "failure"
+            original["conclusion"] = "success"
+            with self.assertRaisesRegex(ValueError, "did not succeed"):
+                gh.authorize()
 
     def test_ordinary_pr_cannot_publish_with_label(self):
         for field in ("author", "fork", "branch"):

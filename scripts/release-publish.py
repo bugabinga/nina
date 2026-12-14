@@ -102,15 +102,21 @@ def verify_checks(gh, head, repo_id, merged_at):
             "Latest Targets PR run is not successful for the exact reviewed head")
     run_id = identifier(run["id"])
     attempt = identifier(run["run_attempt"])
-    jobs = gh.list(f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+    # A failed-jobs rerun does not repeat the successful matrix legs.
+    jobs = gh.list(f"actions/runs/{run_id}/jobs?filter=all", "jobs")
+    attempts = {}
     for name in TARGET_CHECKS:
         matches = [it for it in jobs if it["name"] == name]
-        require(len(matches) == 1, f"Missing or ambiguous target check: {name}")
+        require(matches, f"Missing target check: {name}")
+        latest = max(identifier(it["run_attempt"]) for it in matches)
+        matches = [it for it in matches if it["run_attempt"] == latest]
+        require(latest <= attempt and len(matches) == 1, f"Ambiguous target check: {name}")
+        attempts[name] = latest
         job = matches[0]
         require(job["run_id"] == run_id and job["head_sha"] == head and job["status"] == "completed"
                 and job["conclusion"] == "success" and time(job["completed_at"]) <= merged_at,
                 f"Target check did not succeed on the reviewed head before merge: {name}")
-    return {"run_id": run_id, "attempt": attempt}
+    return {"run_id": run_id, "attempt": attempt, "jobs": attempts}
 
 
 def verify_history(gh, pr, merged):
