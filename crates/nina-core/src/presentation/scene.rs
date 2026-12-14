@@ -642,7 +642,7 @@ pub struct PopupmenuSurface {
     pub word: Option<CompletionWord>,
     /// Menu bounding rectangle in logical pixels (kept strictly on-screen).
     pub rect: Rect,
-    /// Optional fixed-size info panel rectangle (`Some` only when any item has non-empty `info`).
+    /// Optional info panel rectangle, shrunk or omitted when neither side has room.
     pub info_rect: Option<Rect>,
     /// Whether this menu is joined to the active command area with shared background.
     pub joined_to_command: bool,
@@ -1823,19 +1823,23 @@ fn layout_popupmenu(
     };
     let rect = Rect::new(ax, ay, pw, ph);
 
-    // Fixed-size info panel attached ONLY when at least one item provides non-empty info.
+    // Attach to one side without covering any choices. Prefer the right when the
+    // full panel fits; otherwise use whichever side can show more documentation.
     let info_rect = if pum.items.iter().any(|it| !it.info.trim().is_empty()) {
-        let info_w = (col_px(36, cell_width)).min((editor_rect.width - pw).max(0.0));
-        if info_w >= cell_width * 8.0 {
-            let ix = if rect.x + rect.width + info_w <= editor_rect.x + editor_rect.width {
-                rect.x + rect.width
+        let right_edge = rect.x + rect.width;
+        let right = editor_rect.x + editor_rect.width - right_edge;
+        let left = rect.x - editor_rect.x;
+        let desired = col_px(36, cell_width);
+        let on_right = right >= desired || right >= left;
+        let info_w = desired.min(if on_right { right } else { left });
+        (info_w >= cell_width * 8.0).then(|| {
+            let x = if on_right {
+                right_edge
             } else {
-                (rect.x - info_w).max(editor_rect.x)
+                rect.x - info_w
             };
-            Some(Rect::new(ix, rect.y, info_w, rect.height))
-        } else {
-            None
-        }
+            Rect::new(x, rect.y, info_w, rect.height)
+        })
     } else {
         None
     };
@@ -3667,6 +3671,49 @@ mod tests {
             narrow.rect,
             wide.rect
         );
+    }
+
+    #[test]
+    fn popupmenu_details_stay_beside_choices_at_either_edge_and_in_the_middle() {
+        for (col, expect_left) in [(0, false), (20, false), (79, true)] {
+            let mut core = active_core();
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::PopupmenuShow {
+                        items: vec![PopupmenuItem {
+                            word: "short".into(),
+                            kind: "Type".into(),
+                            menu: "Source".into(),
+                            info: "DOCUMENTATION".into(),
+                        }],
+                        selected: 0,
+                        row: 1,
+                        col,
+                        grid: 1,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            let scene = PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(820.0, 500.0, CellMetrics::default()),
+            );
+            let menu = scene.popupmenu.unwrap();
+            let info = menu.info_rect.expect("room for documentation beside menu");
+            let menu_right = menu.rect.x + menu.rect.width;
+            let info_right = info.x + info.width;
+            assert!(info.x >= scene.editor_rect.x);
+            assert!(info_right <= scene.editor_rect.x + scene.editor_rect.width);
+            if expect_left {
+                assert!(info_right <= menu.rect.x);
+            } else {
+                assert!(info.x >= menu_right);
+            }
+            if col == 20 {
+                assert!(info.width < 36.0 * menu.cell_width_px);
+            }
+        }
     }
 
     #[test]
