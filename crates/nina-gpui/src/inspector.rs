@@ -1,16 +1,20 @@
-//! Development-only inspection of painted frames and replay observations.
+//! Development-only inspection and presentation experiments for live and recorded frames.
+
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, accesskit, div, px, rgb,
-    size,
+    Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, accesskit, div, px,
+    rgb, size,
 };
 use nina_core::inspection::{Inspection, Object, ObjectId, Provenance};
 use nina_core::presentation::ChromeRole;
 use nina_core::presentation::scene::{MotionMode, PresentationScene, Tuning};
 use nina_core::presentation::sidebar::Rgb;
-use nina_core::replay::PopupmenuReceipt;
+use nina_core::replay::{
+    Capture, CompletionReveal, PopupmenuReceipt, replay_with_completion_duration,
+};
 use nina_core::state::{CursorPosition, HitTarget, PresentedFrame};
 
 use crate::cell_painter::{FontEvidence, GridFont, resolve_cell_colors};
@@ -32,7 +36,39 @@ enum Value {
     ContrastRemaining,
     Motion,
     MotionDuration,
+    Response(Response),
     Effect(Effect),
+}
+
+/// Independently tunable motion timings and the local-change cutoff.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Response {
+    ScrollHold,
+    ScrollSettle,
+    CursorGlide,
+    GlowLimit,
+}
+
+const RESPONSES: [Response; 4] = [
+    Response::ScrollHold,
+    Response::ScrollSettle,
+    Response::CursorGlide,
+    Response::GlowLimit,
+];
+
+impl Response {
+    fn field(self, tuning: &mut Tuning) -> &mut u16 {
+        match self {
+            Self::ScrollHold => &mut tuning.scroll_hold_ms,
+            Self::ScrollSettle => &mut tuning.scroll_settle_ms,
+            Self::CursorGlide => &mut tuning.cursor_glide_ms,
+            Self::GlowLimit => &mut tuning.glow_cell_limit,
+        }
+    }
+
+    fn get(self, mut tuning: Tuning) -> u16 {
+        *self.field(&mut tuning)
+    }
 }
 
 /// Toggleable feedback effects, addressable one at a time.
@@ -144,6 +180,12 @@ impl Value {
             Self::ContrastRemaining => "contrast-remaining",
             Self::Motion => "motion",
             Self::MotionDuration => "motion-duration",
+            Self::Response(response) => match response {
+                Response::ScrollHold => "scroll-hold",
+                Response::ScrollSettle => "scroll-settle",
+                Response::CursorGlide => "cursor-glide",
+                Response::GlowLimit => "glow-cell-limit",
+            },
             Self::Effect(effect) => effect.id(),
         }
     }
@@ -160,7 +202,13 @@ impl Value {
             Self::ContrastDistinguishing => "Contrast floor · distinguishing",
             Self::ContrastRemaining => "Contrast floor · remaining",
             Self::Motion => "Motion",
-            Self::MotionDuration => "Motion duration",
+            Self::MotionDuration => "Completion fade",
+            Self::Response(response) => match response {
+                Response::ScrollHold => "Wheel hold",
+                Response::ScrollSettle => "Scroll settle",
+                Response::CursorGlide => "Cursor glide",
+                Response::GlowLimit => "Change glow cutoff",
+            },
             Self::Effect(effect) => effect.title(),
         }
     }
@@ -184,6 +232,7 @@ impl Value {
             }
             Self::Motion => tuning.motion_mode != base.motion_mode,
             Self::MotionDuration => tuning.motion_duration_ms != base.motion_duration_ms,
+            Self::Response(response) => response.get(*tuning) != response.get(base),
             Self::Effect(effect) => effect.read(tuning) != effect.read(&base),
         }
     }
@@ -213,6 +262,18 @@ impl Value {
                 "{} ms · baseline {} ms",
                 tuning.motion_duration_ms, base.motion_duration_ms
             ),
+            Self::Response(response) => {
+                let unit = if response == Response::GlowLimit {
+                    "cells"
+                } else {
+                    "ms"
+                };
+                format!(
+                    "{} {unit} · baseline {} {unit}",
+                    response.get(*tuning),
+                    response.get(base)
+                )
+            }
             Self::Effect(effect) => format!(
                 "{} · baseline {}",
                 on_off(effect.read(tuning)),
@@ -260,6 +321,7 @@ impl Value {
             }
             Self::Motion => tuning.motion_mode = base.motion_mode,
             Self::MotionDuration => tuning.motion_duration_ms = base.motion_duration_ms,
+            Self::Response(response) => *response.field(tuning) = response.get(base),
             Self::Effect(effect) => effect.write(tuning, effect.read(&base)),
         }
     }
@@ -308,6 +370,16 @@ impl Value {
                     .saturating_add(step)
                     .clamp(0, 1000)
                     .cast_unsigned();
+            }
+            Self::Response(response) => {
+                let (step, max) = if response == Response::GlowLimit {
+                    (16, 256)
+                } else {
+                    (20, 1000)
+                };
+                let current = response.field(tuning);
+                *current = u16::try_from((i32::from(*current) + delta * step).clamp(0, max))
+                    .unwrap_or_default();
             }
             Self::Effect(effect) => effect.write(tuning, !effect.read(tuning)),
         }
@@ -541,6 +613,12 @@ pub(crate) struct Inspector {
 /// A recorded capture opened for scrubbing.
 struct Replay {
     run: nina_core::replay::ReplayRun,
+    capture: Arc<Capture>,
+    recorded_reveal: Vec<Option<CompletionReveal>>,
+    /// `None` while the comparison is replaying on the background executor.
+    comparison_reveal: Option<Vec<Option<CompletionReveal>>>,
+    // Dropping this task cancels a stale or closed window's pending comparison.
+    comparison_task: Option<Task<()>>,
     tuning_inputs: Vec<usize>,
 }
 
@@ -611,7 +689,7 @@ pub(crate) fn open(
     weak
 }
 
-fn attach_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> gpui::Entity<Inspector> {
+fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
     let run = nina_core::replay::replay_capture(capture);
     // Recorded steps that changed tuning, to mark them on the timeline. A step, not a flush:
     // an override that no flush published still belongs to the step that made it.
@@ -636,7 +714,14 @@ fn attach_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> gpui::En
         selected: None,
         pick_armed: false,
         owner: None,
-        replay: Some(Replay { run, tuning_inputs }),
+        replay: Some(Replay {
+            capture: Arc::new(capture.clone()),
+            recorded_reveal: run.completion_reveals().collect(),
+            comparison_reveal: None,
+            comparison_task: None,
+            run,
+            tuning_inputs,
+        }),
         unpublished_tuning: None,
         flush: 0,
     })
@@ -646,11 +731,12 @@ fn attach_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> gpui::En
 ///
 /// # Errors
 /// Returns a message when the window cannot be opened.
-pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result<(), String> {
+pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
     let inspector = attach_replay(capture, cx);
     inspector.update(cx, |view, cx| {
         let last = view.replay.as_ref().map_or(0, |r| r.run.steps.len());
         view.scrub(last, cx);
+        view.compare_completion(cx);
     });
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
     let opening = cx.open_window(
@@ -784,8 +870,11 @@ fn colors(title: &'static str, pair: Option<(Rgb, Rgb)>) -> impl IntoElement {
 impl Inspector {
     /// Applies one experiment step and forwards the effective values to the workspace.
     fn step_value(&mut self, value: Value, delta: i32, cx: &mut Context<'_, Self>) {
+        let before = self.tuning;
         value.step(&mut self.tuning, delta);
-        self.push(cx);
+        if self.tuning != before {
+            self.push(cx);
+        }
     }
 
     fn reset_value(&mut self, value: Option<Value>, cx: &mut Context<'_, Self>) {
@@ -797,6 +886,10 @@ impl Inspector {
     }
 
     fn push(&mut self, cx: &mut Context<'_, Self>) {
+        if self.replay.is_some() {
+            self.compare_completion(cx);
+            return;
+        }
         let tuning = self.tuning;
         let owner = self.owner.clone();
         cx.notify();
@@ -805,6 +898,33 @@ impl Inspector {
                 let _ = owner.update(cx, |view, cx| view.tune(tuning, cx));
             }
         });
+    }
+
+    fn compare_completion(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(replay) = &mut self.replay else {
+            return;
+        };
+        replay.comparison_reveal = None;
+        let capture = Arc::clone(&replay.capture);
+        let duration = self.tuning.motion_duration_ms;
+        cx.notify();
+        let comparison = cx.background_executor().spawn(async move {
+            replay_with_completion_duration(&capture, duration)
+                .completion_reveals()
+                .collect()
+        });
+        replay.comparison_task = Some(cx.spawn(async move |this, cx| {
+            let reveals = comparison.await;
+            let _ = this.update(cx, |view, cx| {
+                // A later click may already have changed the requested duration.
+                if view.tuning.motion_duration_ms == duration
+                    && let Some(replay) = &mut view.replay
+                {
+                    replay.comparison_reveal = Some(reveals);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Takes the outcome of a click in the editor while picking was armed.
@@ -911,6 +1031,79 @@ impl Inspector {
     }
 }
 
+fn completion_comparison(
+    replay: &Replay,
+    step: usize,
+    tuning: &Tuning,
+    cx: &mut Context<'_, Inspector>,
+) -> impl IntoElement {
+    let at = step.checked_sub(1);
+    let reveal_text = |reveal: Option<CompletionReveal>| {
+        reveal.map_or_else(
+            || "No menu at this step".into(),
+            |r| format!("{} ms · {:.1}% opacity", r.duration_ms, 100.0 * r.opacity),
+        )
+    };
+    let recorded = reveal_text(at.and_then(|i| replay.recorded_reveal[i]));
+    let comparison = replay.comparison_reveal.as_ref().map_or_else(
+        || "Replaying recorded inputs…".into(),
+        |reveals| reveal_text(at.and_then(|i| reveals[i])),
+    );
+    let tick = at.map_or(0, |i| replay.run.steps[i].virtual_time_ms);
+    div()
+        .id("completion-comparison")
+        .role(Role::Group)
+        .aria_label("Completion reveal comparison")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_4()
+        .bg(rgb(PANEL))
+        .child(
+            div()
+                .text_base()
+                .child(format!("Completion reveal · {tick} ms")),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child("Recorded")
+                        .child(label("recorded-reveal", recorded)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child("Comparison")
+                        .child(label("compared-reveal", comparison)),
+                ),
+        )
+        .child(experiment_row(Value::MotionDuration, tuning, cx))
+}
+
+fn experiment_values() -> impl Iterator<Item = Value> {
+    SCALES
+        .into_iter()
+        .map(Value::Scale)
+        .chain([
+            Value::SidebarScale,
+            Value::ContrastBase,
+            Value::ContrastDistinguishing,
+            Value::ContrastRemaining,
+            Value::Motion,
+            Value::MotionDuration,
+        ])
+        .chain(RESPONSES.into_iter().map(Value::Response))
+        .chain(EFFECTS.into_iter().map(Value::Effect))
+}
+
 /// Builds one experiment row: title, current vs baseline, step controls and per-value reset.
 fn experiment_row(value: Value, tuning: &Tuning, cx: &mut Context<'_, Inspector>) -> AnyElement {
     experiment_row_inner(value, tuning, cx).into_any_element()
@@ -935,7 +1128,8 @@ fn experiment_row_inner(
         | Value::ContrastBase
         | Value::ContrastDistinguishing
         | Value::ContrastRemaining
-        | Value::MotionDuration => controls
+        | Value::MotionDuration
+        | Value::Response(_) => controls
             .child(button("−", "decrement", cx, step(-1)))
             .child(button("+", "increment", cx, step(1))),
         Value::Effect(effect) => controls.child(button(
@@ -978,6 +1172,35 @@ fn experiment_row_inner(
                 )),
         )
         .child(div().pl(px(140.)).child(controls))
+}
+
+#[cfg(test)]
+#[test]
+fn response_controls_reset_only_the_selected_value() {
+    let mut tuning = Tuning::default();
+    for response in RESPONSES {
+        Value::Response(response).step(&mut tuning, 1);
+    }
+    let stepped = tuning;
+    assert_eq!(
+        (
+            stepped.scroll_hold_ms,
+            stepped.scroll_settle_ms,
+            stepped.cursor_glide_ms,
+            stepped.glow_cell_limit
+        ),
+        (100, 140, 105, 80),
+    );
+    Value::Response(Response::CursorGlide).reset(&mut tuning);
+    assert_eq!(
+        tuning,
+        Tuning {
+            cursor_glide_ms: 85,
+            ..stepped
+        }
+    );
+    assert!(!Value::Response(Response::CursorGlide).overridden(&tuning));
+    assert!(Value::Response(Response::ScrollSettle).overridden(&tuning));
 }
 
 /// Compact evidence: how many events, which kinds once each, newest last.
@@ -1327,6 +1550,7 @@ impl Inspector {
                     }
                 },
             ));
+        let root = root.child(completion_comparison(replay, step, &self.tuning, cx));
         let Some(objects) = self.objects.as_ref() else {
             return root
                 .child(label("state", "Before the first flush"))
@@ -1356,19 +1580,7 @@ impl Inspector {
     fn render_live(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let tuning = self.tuning;
         let mut rows = Vec::new();
-        let any_override = SCALES
-            .into_iter()
-            .map(Value::Scale)
-            .chain([
-                Value::SidebarScale,
-                Value::ContrastBase,
-                Value::ContrastDistinguishing,
-                Value::ContrastRemaining,
-                Value::Motion,
-                Value::MotionDuration,
-            ])
-            .chain(EFFECTS.into_iter().map(Value::Effect))
-            .any(|value| value.overridden(&tuning));
+        let any_override = experiment_values().any(|value| value.overridden(&tuning));
         let root = div()
             .id("frame-lab")
             .role(Role::Group)
@@ -1488,19 +1700,7 @@ impl Inspector {
                 "No cursor row in this frame"
             });
         }
-        for value in SCALES
-            .into_iter()
-            .map(Value::Scale)
-            .chain([
-                Value::SidebarScale,
-                Value::ContrastBase,
-                Value::ContrastDistinguishing,
-                Value::ContrastRemaining,
-                Value::Motion,
-                Value::MotionDuration,
-            ])
-            .chain(EFFECTS.into_iter().map(Value::Effect))
-        {
+        for value in experiment_values() {
             rows.push(experiment_row(value, &tuning, cx));
         }
         let experiment = div()

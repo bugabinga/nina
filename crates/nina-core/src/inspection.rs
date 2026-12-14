@@ -340,7 +340,7 @@ impl Inspection {
                 role_source: Provenance::Reported,
                 reason: format!(
                     "cursor_goto · grid {} ({}, {}) · {:?}",
-                    cursor.grid, cursor.row, cursor.col, frame.cursor_shape
+                    cursor.grid, cursor.row, cursor.col, frame.cursor_style.cursor_shape
                 ),
             });
         }

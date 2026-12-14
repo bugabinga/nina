@@ -191,6 +191,224 @@ fn scene_params() -> SceneParams {
 }
 
 #[test]
+fn warmed_sidebar_tracks_live_tabline_fill_link() {
+    use nina_core::presentation::sidebar::Rgb;
+
+    let dir = fresh_temp_dir("sidebar-palette");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.api.nvim_set_hl(0, 'NinaFillA', { bg = '#112244' })
+        vim.api.nvim_set_hl(0, 'NinaFillB', { bg = '#442211' })
+        vim.api.nvim_set_hl(0, 'TabLine', { link = 'NinaFillB' })
+        vim.api.nvim_set_hl(0, 'TabLineFill', { link = 'NinaFillA' })
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    let fill_received = |s: &LiveSession, expected| {
+        let f = s.presented_frame();
+        f.hl_groups
+            .get("TabLineFill")
+            .and_then(|id| f.hl_attrs.get(id))
+            .and_then(|attr| attr.background)
+            == Some(expected)
+    };
+    assert!(session.wait_until(timeout, |s| fill_received(s, 0x0011_2244)));
+    let mut memory = PresentationMemory::new();
+    let first = PresentationScene::build(session.presented_frame(), &mut memory, scene_params());
+    assert_eq!(first.sidebar.theme.fill_bg, Rgb(0x0011_2244));
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":hi! link TabLineFill NinaFillB<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| fill_received(s, 0x0044_2211)));
+    let next = PresentationScene::build(session.presented_frame(), &mut memory, scene_params());
+    assert_eq!(next.sidebar.theme.fill_bg, Rgb(0x0044_2211));
+}
+
+#[test]
+fn cursor_style_follows_live_neovim_modes_and_external_grid() {
+    use nina_core::protocol::CursorShape;
+
+    let dir = fresh_temp_dir("gui-cursor");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.cmd('highlight NinaCursor guifg=#fedcba guibg=#123456')
+        vim.o.guicursor = 'n:block,i:ver25-blinkwait100-blinkoff40-blinkon60-NinaCursor'
+            .. ',r:hor50,c-ci:ver75'
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    for (keys, mode, shape, percent) in [
+        ("i", "insert", CursorShape::Vertical, 25),
+        ("<Esc>R", "replace", CursorShape::Horizontal, 50),
+        ("<Esc>:", "cmdline", CursorShape::Vertical, 75),
+        ("<Esc>:set guicursor=<CR>i", "insert", CursorShape::Block, 0),
+    ] {
+        session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+        assert!(
+            session.wait_until(timeout, |s| {
+                let f = s.presented_frame();
+                f.mode.starts_with(mode)
+                    && f.cursor_style.cursor_shape == shape
+                    && f.cursor_style.cell_percentage == percent
+            }),
+            "expected {mode} {shape:?} {percent}, got {} {:?}",
+            session.presented_frame().mode,
+            session.presented_frame().cursor_style
+        );
+        if percent == 25 {
+            let f = session.presented_frame();
+            let color = &f.hl_attrs[&f.cursor_style.attr_id];
+            assert_eq!(
+                (color.foreground, color.background),
+                (Some(0x00fe_dcba), Some(0x0012_3456))
+            );
+            session.frame_tick(100);
+            assert!(!session.presented_frame().cursor_visible);
+            session.frame_tick(40);
+            assert!(session.presented_frame().cursor_visible);
+        }
+    }
+    session.send_user_action(UserAction::KeyInput {
+        keys: concat!(
+            "<Esc>:set guicursor=a:ver75<CR>",
+            ":lua vim.api.nvim_open_win(vim.api.nvim_create_buf(false,true),true,",
+            "{external=true,width=30,height=6})<CR>i"
+        )
+        .into(),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        let f = s.presented_frame();
+        f.mode == "insert"
+            && f.active_external_window().is_some()
+            && f.cursor_style.cursor_shape == CursorShape::Vertical
+            && f.cursor_style.cell_percentage == 75
+    }));
+}
+
+#[test]
+fn external_completion_honors_startup_and_live_size_and_blend() {
+    let dir = fresh_temp_dir("pumheight");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.o.pumheight = 3
+        vim.o.pumwidth = 32
+        vim.o.pumblend = 35
+        vim.cmd('highlight PmenuSel blend=0')
+        vim.o.completeopt = 'menuone,noselect'
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+        vim.keymap.set('i', '<F2>', function()
+            local items = {}
+            for i = 1, 18 do items[i] = string.format('candidate%02d', i) end
+            vim.fn.complete(vim.fn.col('.'), items)
+        end)
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    let menu = |s: &LiveSession| {
+        PresentationScene::build(
+            s.presented_frame(),
+            &mut PresentationMemory::new(),
+            scene_params(),
+        )
+        .popupmenu
+    };
+    for (keys, limit, columns, blend, selected_blend, paged_selection) in [
+        ("i<F2>", 3, 32.0, 35, 0, 10),
+        (
+            concat!(
+                "<Esc>:set pumheight=6 pummaxwidth=12 pumblend=65<CR>",
+                ":hi PmenuSel blend=25<CR>i<F2>"
+            ),
+            6,
+            12.0,
+            65,
+            25,
+            11,
+        ),
+    ] {
+        session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+        assert!(
+            session.wait_until(timeout, |s| {
+                menu(s).is_some_and(|m| {
+                    m.visible_rows == limit
+                        && (m.rect.width - columns * m.cell_width_px).abs() < 0.01
+                })
+            }),
+            "expected {limit} visible rows and {columns} columns, got {:?}",
+            menu(&session).map(|m| (m.visible_rows, m.rect.width / m.cell_width_px))
+        );
+        assert_eq!(
+            session
+                .presented_frame()
+                .popupmenu
+                .as_ref()
+                .unwrap()
+                .items
+                .len(),
+            18
+        );
+        assert!(menu(&session).unwrap().has_scrollbar);
+        session.send_user_action(UserAction::KeyInput {
+            keys: "<C-n>".repeat(8),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            s.presented_frame()
+                .popupmenu
+                .as_ref()
+                .is_some_and(|m| m.selected == 7)
+        }));
+        let shown = menu(&session).unwrap();
+        assert_eq!(shown.visible_rows, limit);
+        assert_eq!(shown.scroll_top, 8 - limit);
+        assert_eq!(
+            (shown.background_blend, shown.selected_blend),
+            (blend, selected_blend)
+        );
+        session.report_popupmenu_height(shown.visible_rows);
+        // PageDown uses fast nvim_input, which can overtake a non-fast height notification.
+        // Check the editor's starting selection after processing the layout, not after a sleep.
+        let selected = session
+            .rpc_call_sync(
+                "nvim_eval",
+                vec![nina::msgpack::Value::Str("complete_info().selected".into())],
+                timeout,
+            )
+            .unwrap();
+        assert_eq!(selected.as_i64(), Some(7));
+        session.send_user_action(UserAction::KeyInput {
+            keys: "<PageDown>".into(),
+        });
+        // A three-row page advances three entries; a six-row page keeps two rows of context.
+        assert!(session.wait_until(timeout, |s| {
+            s.presented_frame()
+                .popupmenu
+                .as_ref()
+                .is_some_and(|m| m.selected == paged_selection)
+        }));
+    }
+}
+
+#[test]
 fn pending_delete_stays_on_the_visible_buffer_across_sidebar_activation() {
     let dir = fresh_temp_dir("command-target");
     let init = dir.0.join("init.lua");
