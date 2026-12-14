@@ -1650,29 +1650,19 @@ fn paint_scene(
         {
             paint_shadow(window, fl.rect, 1.0 - fl.entrance);
         }
-        // The frame sits outside the cell mask. Nvim may have drawn its own
-        // border as text; no margin or highlight authorizes dropping cells.
-        if let Some(border) = fl.border {
+        // Neovim owns float borders, including borders drawn by plugins in grid cells.
+        if let Some((x, y, color)) = fl.anchor_stem {
             let r = fl.rect;
-            if let Some((x, y)) = fl.anchor_stem {
-                let edge = point(
-                    px(x.clamp(r.x, r.x + r.width)),
-                    px(y.clamp(r.y, r.y + r.height)),
-                );
-                let mut stem = gpui::PathBuilder::stroke(px(2.0));
-                stem.move_to(point(px(x), px(y)));
-                stem.line_to(edge);
-                if let Ok(path) = stem.build() {
-                    window.paint_path(path, rgb_to_hsla(border, 0.7));
-                }
+            let edge = point(
+                px(x.clamp(r.x, r.x + r.width)),
+                px(y.clamp(r.y, r.y + r.height)),
+            );
+            let mut stem = gpui::PathBuilder::stroke(px(2.0));
+            stem.move_to(point(px(x), px(y)));
+            stem.line_to(edge);
+            if let Ok(path) = stem.build() {
+                window.paint_path(path, rgb_to_hsla(color, 0.7));
             }
-            let left = (r.x - 1.0).max(scene.editor_rect.x);
-            let bounds = Rect::new(left, r.y - 1.0, r.x + r.width + 1.0 - left, r.height + 2.0);
-            window.paint_quad(gpui::outline(
-                rect_to_bounds(bounds),
-                rgb_to_hsla(border, 1.0),
-                gpui::BorderStyle::default(),
-            ));
         }
         let panel_alpha = if fl.role == FloatRole::Message {
             1.0 - fl.entrance

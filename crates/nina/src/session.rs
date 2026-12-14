@@ -1226,6 +1226,10 @@ fn encode_ui_attach_options(opts: &UiAttachOptions) -> Value {
             Value::Bool(opts.ext_multigrid),
         ),
         (
+            Value::Str("ext_hlstate".into()),
+            Value::Bool(opts.ext_hlstate),
+        ),
+        (
             Value::Str("ext_tabline".into()),
             Value::Bool(opts.ext_tabline),
         ),
