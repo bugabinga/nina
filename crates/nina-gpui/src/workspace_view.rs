@@ -237,7 +237,7 @@ impl NinaWorkspaceView {
             inspector: None,
             announcements: nina_core::accessibility::Announcements::default(),
             memory: PresentationMemory::new(),
-            glyph_cache: Rc::new(RefCell::new(GlyphCache::new())),
+            glyph_cache: Rc::new(RefCell::new(GlyphCache::for_app(cx))),
             focus_handle,
             font_family: SharedString::new_static(DEFAULT_FONT_FAMILY),
             grid_face: nina_core::font::GridFace::default(),

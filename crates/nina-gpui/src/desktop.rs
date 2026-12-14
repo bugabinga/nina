@@ -49,9 +49,12 @@ pub(super) fn launch(
     let status = std::rc::Rc::new(std::cell::Cell::new(ExitCode::SUCCESS));
     let shutdown = status.clone();
     let opening_status = status.clone();
-    gpui_platform::application()
+    let platform = gpui_platform::current_platform(false);
+    let rasterizer = nina_gpui::cell_painter::GridRasterizer(platform.text_system());
+    gpui::Application::with_platform(platform)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
+            cx.set_global(rasterizer);
             nina_gpui::cell_painter::install_fonts(cx.text_system());
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
             let opening = cx.open_window(
