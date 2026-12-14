@@ -1213,8 +1213,10 @@ impl PresentationScene {
                             if content_cols > cols {
                                 wrapped_rows = wrap_output(grid, cols, cursor);
                                 let n = u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX);
-                                let limit =
-                                    command_output_limit(frame, editor_rect, params.metrics);
+                                let limit = command_output_limit(
+                                    frame,
+                                    px_to_index(editor_rect.height, params.metrics.line_height),
+                                );
                                 r = layout(n.min(limit.max(grid_rows)));
                                 let inset = if cmdheight == 0 {
                                     2.0 * COMMAND_CONTENT_INSET_Y_PX
@@ -1917,7 +1919,34 @@ fn compute_cursor_rect(
     )
 }
 
-fn command_output_limit(frame: &PresentedFrame, editor: Rect, metrics: CellMetrics) -> u32 {
+/// ui2 leaves multiline errors collapsed at positive cmdheight. Request its own
+/// temporary expansion so Nvim owns the spill indicator and next-key dismissal.
+pub(crate) fn command_overflow(frame: &PresentedFrame) -> Option<crate::state::CoreEffect> {
+    let rows = extract_cmdheight(frame).max(1);
+    if !frame.editable
+        || frame.mode.starts_with("cmdline")
+        || command_output_limit(frame, rows) <= rows
+    {
+        return None;
+    }
+    frame
+        .placements
+        .values()
+        .filter(|p| p.floating && p.zindex == 200 && ui2_candidate(frame, p))
+        .find_map(|p| {
+            let viewport = frame.viewports.get(&p.grid).filter(|v| v.win == p.win)?;
+            let lines = u32::try_from(viewport.line_count?).ok()?;
+            (frame.grids.get(&p.grid)?.height == rows && lines > rows).then_some(
+                crate::state::CoreEffect::ExpandCommandOutput {
+                    win: p.win,
+                    rows,
+                    lines,
+                },
+            )
+        })
+}
+
+fn command_output_limit(frame: &PresentedFrame, fallback_rows: u32) -> u32 {
     let percent = frame
         .options
         .get("messagesopt")
@@ -1929,10 +1958,10 @@ fn command_output_limit(frame: &PresentedFrame, editor: Rect, metrics: CellMetri
         })
         .unwrap_or(50)
         .clamp(1, 100);
-    let lines = frame.grids.get(&1).map_or_else(
-        || px_to_index(editor.height, metrics.line_height),
-        |grid| grid.height,
-    );
+    let lines = frame
+        .grids
+        .get(&1)
+        .map_or(fallback_rows, |grid| grid.height);
     lines.saturating_mul(percent).div_ceil(100).max(1)
 }
 
@@ -2559,6 +2588,98 @@ mod tests {
         assert_eq!(output.wrapped_rows.len(), 5);
         assert_eq!(output.overflow_rows, 3);
         assert_eq!(output.rect.height, 44.0);
+    }
+
+    fn command_output_resize_session() -> SessionCore {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "ext_messages".into(),
+                    value: OptionValue::Bool(true),
+                },
+                RedrawEvent::OptionSet {
+                    name: "cmdheight".into(),
+                    value: OptionValue::Int(1),
+                },
+                RedrawEvent::OptionSet {
+                    name: "messagesopt".into(),
+                    value: OptionValue::String("maxheight:50".into()),
+                },
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 80,
+                    height: 36,
+                },
+                RedrawEvent::GridResize {
+                    grid: 20,
+                    width: 80,
+                    height: 1,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 20,
+                    win: 2000,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 35.0,
+                    anchor_col: 0.0,
+                    focusable: false,
+                    zindex: 200,
+                    compindex: Some(1),
+                    screen_row: Some(35),
+                    screen_col: Some(0),
+                },
+            ],
+        });
+        core
+    }
+
+    fn observe_command_output(core: &mut SessionCore, rows: u32, lines: u32) -> Vec<CoreEffect> {
+        let mut events = Vec::new();
+        if core
+            .presented_frame()
+            .grids
+            .get(&20)
+            .is_none_or(|grid| grid.height != rows)
+        {
+            events.push(RedrawEvent::GridResize {
+                grid: 20,
+                width: 80,
+                height: rows,
+            });
+        }
+        events.extend([
+            RedrawEvent::WinViewport {
+                grid: 20,
+                win: 2000,
+                topline: 0,
+                botline: u64::from(lines),
+                curline: 0,
+                curcol: 0,
+                line_count: Some(u64::from(lines)),
+                scroll_delta: Some(0),
+            },
+            RedrawEvent::Flush,
+        ]);
+        core.step(CoreInput::RedrawBatch { events })
+    }
+
+    #[test]
+    fn request_ui2_expansion_once_per_overflow_and_never_while_expanded() {
+        let mut core = command_output_resize_session();
+        for lines in [19, 20] {
+            assert_eq!(
+                observe_command_output(&mut core, 1, lines),
+                [CoreEffect::ExpandCommandOutput {
+                    win: 2000,
+                    rows: 1,
+                    lines
+                }]
+            );
+            assert_eq!(observe_command_output(&mut core, 1, lines), Vec::new());
+        }
+        assert_eq!(observe_command_output(&mut core, 18, 20), Vec::new());
+        assert_eq!(observe_command_output(&mut core, 1, 1), Vec::new());
     }
 
     #[test]
