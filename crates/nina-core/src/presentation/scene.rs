@@ -545,10 +545,10 @@ pub struct FloatingSurface {
     pub role: FloatRole,
     /// Bounding rectangle in logical pixels (constrained within viewport).
     pub rect: Rect,
-    /// Unpadded dialog cells in pixels. Give these space before adding decoration.
+    /// Unpadded dialog or dialog-associated prompt extent in pixels; padding yields to these cells.
     #[serde(default)]
     pub dialog_extent: Option<(f32, f32)>,
-    /// For wrapped dialogs and command output, each visual row's original (row, column, cell count).
+    /// For wrapped floats, each visual row's original (row, column, cell count).
     /// Empty when the protocol rows fit intact.
     #[serde(default)]
     pub wrapped_rows: Vec<(u32, u32, u32)>,
@@ -1064,6 +1064,7 @@ impl PresentationScene {
         out.floats.clear();
         let mut active_cmd_rect: Option<Rect> = None;
         let mut active_cmd_grid: Option<u64> = None;
+        let mut wrapped_prompt_rect: Option<Rect> = None;
 
         // Resolve panel colors from Neovim highlight groups.
         let panel_bg =
@@ -1137,6 +1138,9 @@ impl PresentationScene {
                 classified.push((p, role));
             }
 
+            let has_dialog = classified
+                .iter()
+                .any(|&(_, role)| role == FloatRole::Dialog);
             for &(p, role) in &classified {
                 let grid_data = frame.grids.get(&p.grid).map(AsRef::as_ref);
                 let cursor = frame.cursor.filter(|c| c.grid == p.grid);
@@ -1190,44 +1194,85 @@ impl PresentationScene {
                         (Rect::new(x, y, w, h), true, panel_bg, None, None)
                     }
                     FloatRole::Command => {
-                        let is_cmd_active = frame.mode.starts_with("cmdline")
-                            || grid_data.is_some_and(grid_has_non_blank_text);
-                        if !is_cmd_active && cmdheight == 0 {
+                        let editing = frame.mode.starts_with("cmdline");
+                        if !editing
+                            && cmdheight == 0
+                            && !grid_data.is_some_and(grid_has_non_blank_text)
+                        {
                             continue;
                         }
                         let layout = |rows| {
                             layout_command_box(frame, rows, cmdheight, editor_rect, params.metrics)
                         };
                         let mut r = layout(grid_rows);
-                        // Input follows the cursor horizontally. Output has no caret to
-                        // follow, so wrap its protocol rows within the actual text area.
-                        if !frame.mode.starts_with("cmdline")
+                        let padding = if cmdheight == 0 {
+                            2.0 * FLOAT_CONTENT_INSET_X_PX
+                        } else {
+                            0.0
+                        };
+                        let cols = px_to_index(r.width - padding, params.metrics.cell_width);
+                        // ui2 can split a modal interaction across the dialog and the command
+                        // grid. A fixed prompt prefix can't be reached by moving the caret.
+                        // Use the companion dialog as a layout hint, not as a control parser.
+                        // Standalone command input still scrolls horizontally.
+                        let prompt = editing && has_dialog && cursor.is_some();
+                        if (!editing || prompt)
+                            && content_cols > cols
                             && let Some(grid) = grid_data
                         {
-                            let padding = if cmdheight == 0 {
-                                2.0 * FLOAT_CONTENT_INSET_X_PX
+                            let width = if prompt && cmdheight == 0 {
+                                editor_width
+                                    .min(col_px(MAX_FLOATING_CMD_COLS, params.metrics.cell_width))
+                            } else {
+                                r.width
+                            };
+                            let columns = if prompt {
+                                px_to_index(width, params.metrics.cell_width)
+                            } else {
+                                cols
+                            };
+                            wrapped_rows = wrap_output(grid, columns, cursor);
+                            let n = u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX);
+                            let inset = if cmdheight == 0 {
+                                2.0 * COMMAND_CONTENT_INSET_Y_PX
                             } else {
                                 0.0
                             };
-                            let cols = px_to_index(r.width - padding, params.metrics.cell_width);
-                            if content_cols > cols {
-                                wrapped_rows = wrap_output(grid, cols, cursor);
-                                let n = u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX);
+                            let visible_height = if prompt {
+                                let text_h = row_px(n, params.metrics.line_height);
+                                let max_cols = wrapped_rows
+                                    .iter()
+                                    .map(|&(_, _, len)| len)
+                                    .max()
+                                    .unwrap_or(1);
+                                dialog_extent =
+                                    Some((col_px(max_cols, params.metrics.cell_width), text_h));
+                                // Stack the surfaces rather than growing over the choices.
+                                let max_height = (editor_rect.height - params.metrics.line_height)
+                                    .max(params.metrics.line_height)
+                                    .min(editor_rect.height);
+                                let height =
+                                    (text_h.max(reserved_bottom_px) + inset).min(max_height);
+                                r = Rect::new(
+                                    editor_x + (editor_width - width) * 0.5,
+                                    editor_rect.height - height,
+                                    width,
+                                    height,
+                                );
+                                wrapped_prompt_rect = Some(r);
+                                height
+                            } else {
                                 let limit = command_output_limit(
                                     frame,
                                     px_to_index(editor_rect.height, params.metrics.line_height),
                                 );
                                 r = layout(n.min(limit.max(grid_rows)));
-                                let inset = if cmdheight == 0 {
-                                    2.0 * COMMAND_CONTENT_INSET_Y_PX
-                                } else {
-                                    0.0
-                                };
-                                overflow_rows = n.saturating_sub(px_to_index(
-                                    r.height - inset,
-                                    params.metrics.line_height,
-                                ));
-                            }
+                                r.height - inset
+                            };
+                            overflow_rows = n.saturating_sub(px_to_index(
+                                visible_height,
+                                params.metrics.line_height,
+                            ));
                         }
                         active_cmd_rect = Some(r);
                         active_cmd_grid = Some(p.grid);
@@ -1266,6 +1311,12 @@ impl PresentationScene {
         }
 
         for surface in &mut out.floats {
+            if surface.role == FloatRole::Dialog
+                && let Some(prompt) = wrapped_prompt_rect
+            {
+                surface.rect.height = surface.rect.height.min(prompt.y);
+                surface.rect.y = surface.rect.y.min(prompt.y - surface.rect.height);
+            }
             if surface.role == FloatRole::Pager && cmdheight > 0 {
                 surface.rect.height = active_cmd_rect.map_or_else(
                     || (editor_rect.height - reserved_bottom_px).max(0.0),
@@ -1312,7 +1363,7 @@ impl PresentationScene {
                                 * travel;
                         }
                     }
-                    FloatRole::Command if cmdheight == 0 => {
+                    FloatRole::Command if cmdheight == 0 && wrapped_prompt_rect.is_none() => {
                         if let Some(cursor) = frame.last_editor_cursor
                             && out.windows.iter().any(|w| w.grid == cursor.grid)
                         {
@@ -2680,6 +2731,168 @@ mod tests {
         }
         assert_eq!(observe_command_output(&mut core, 18, 20), Vec::new());
         assert_eq!(observe_command_output(&mut core, 1, 1), Vec::new());
+    }
+
+    #[test]
+    fn narrow_prompt_preserves_instructions_choices_and_cursor_target() {
+        use crate::accessibility::{Id, tree};
+
+        let mut core = active_core();
+        let prompt = "Type number and <Enter> (q or empty cancels):";
+        let choices = ["", "Choose color", "1: red", "2: green", "3: blue", ""];
+        let placement = |grid, win, zindex| RedrawEvent::WinFloatPos {
+            grid,
+            win,
+            anchor: "NW".into(),
+            anchor_grid: 1,
+            anchor_row: 9.0,
+            anchor_col: 0.0,
+            focusable: false,
+            zindex,
+            compindex: Some(1),
+            screen_row: Some(9),
+            screen_col: Some(0),
+        };
+        let line = |grid, row, text: &str| RedrawEvent::GridLine {
+            grid,
+            row,
+            col_start: 0,
+            cells: text
+                .chars()
+                .map(|c| GridLineCell {
+                    text: c.to_string(),
+                    hl_id: Some(0),
+                    repeat: 1,
+                })
+                .collect(),
+            wrap: false,
+        };
+        let caret = u32::try_from(prompt.len()).unwrap();
+        let mut events = vec![
+            RedrawEvent::OptionSet {
+                name: "ext_messages".into(),
+                value: OptionValue::Bool(true),
+            },
+            RedrawEvent::ModeChange {
+                mode: "cmdline_normal".into(),
+                mode_idx: 1,
+            },
+            RedrawEvent::GridResize {
+                grid: 12,
+                width: 80,
+                height: u32::try_from(choices.len()).unwrap(),
+            },
+            placement(12, 112, 199),
+            RedrawEvent::GridResize {
+                grid: 20,
+                width: 80,
+                height: 1,
+            },
+            placement(20, 120, 200),
+            line(20, 0, prompt),
+            RedrawEvent::GridCursorGoto {
+                grid: 20,
+                row: 0,
+                col: caret,
+            },
+        ];
+        events.extend((0..).zip(choices).map(|(row, text)| line(12, row, text)));
+        events.push(RedrawEvent::Flush);
+        core.step(CoreInput::RedrawBatch { events });
+
+        let metrics = CellMetrics {
+            cell_width: 10.0,
+            line_height: 22.0,
+        };
+        let params = SceneParams::baseline(400.0, 240.0, metrics);
+        let mut memory = PresentationMemory::new();
+        for cmdheight in [0, 1] {
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::OptionSet {
+                        name: "cmdheight".into(),
+                        value: OptionValue::Int(cmdheight),
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            let frame = core.presented_frame();
+            let scene = PresentationScene::build(frame, &mut memory, params);
+            let [dialog, command] = scene.floats.as_slice() else {
+                panic!("expected one dialog and one command surface");
+            };
+            assert!(dialog.rect.y + dialog.rect.height <= command.rect.y);
+            assert!(command.rect.y + command.rect.height <= 240.0);
+            let accessibility = tree(frame, &scene, None);
+            let content = |win| {
+                accessibility
+                    .children
+                    .iter()
+                    .find(|node| node.id == Id::Window(win))
+                    .unwrap()
+                    .value
+                    .as_str()
+            };
+            assert_eq!(content(120).trim_end(), prompt);
+            for choice in choices.into_iter().filter(|s| !s.is_empty()) {
+                assert!(content(112).contains(choice));
+            }
+            let cursor = scene.cursor_rect.unwrap();
+            let hit = scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0);
+            let Some(SceneHit::EditorCell(cell)) = hit else {
+                panic!("prompt cursor must target an editor cell");
+            };
+            assert_eq!((cell.grid, cell.row, cell.col), (20, 0, caret));
+        }
+
+        let command = ":call setline(1, 'a command long enough to scroll')";
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::WinHide { grid: 12 },
+                line(20, 0, command),
+                RedrawEvent::GridCursorGoto {
+                    grid: 20,
+                    row: 0,
+                    col: u32::try_from(command.len()).unwrap(),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let scene = PresentationScene::build(frame, &mut memory, params);
+        let command_text = |frame: &PresentedFrame, scene: &PresentationScene| {
+            tree(frame, scene, None)
+                .children
+                .into_iter()
+                .find(|n| n.id == Id::Window(120))
+                .unwrap()
+                .value
+        };
+        let value = command_text(frame, &scene);
+        assert!(!value.contains(":call"));
+        assert!(value.trim_end().ends_with("scroll')"));
+        assert_eq!(value.lines().count(), 1);
+
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridCursorGoto {
+                    grid: 20,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let scene = PresentationScene::build(frame, &mut memory, params);
+        let value = command_text(frame, &scene);
+        assert!(value.starts_with(":call"));
+        assert_eq!(value.lines().count(), 1);
+        let cursor = scene.cursor_rect.unwrap();
+        let hit = scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0);
+        assert!(
+            matches!(hit, Some(SceneHit::EditorCell(t)) if (t.grid, t.row, t.col) == (20, 0, 0))
+        );
     }
 
     #[test]
