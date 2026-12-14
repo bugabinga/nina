@@ -23,7 +23,7 @@ use crate::protocol::{
 
 /// Cause of an unexpected session disconnect.
 ///
-/// Explicitly distinguishes a known owned child exit from an unknown remote server state.
+/// Distinguishes an observed child exit from transport loss without process status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum DisconnectCause {
@@ -35,6 +35,13 @@ pub enum DisconnectCause {
         exit_code: Option<i32>,
         /// Terminating signal number if killed by signal (Unix).
         signal: Option<i32>,
+    },
+    /// Owned transport dropped without observing a child exit status.
+    ChildStatusUnknown {
+        /// Executable launched for this owned session.
+        executable: String,
+        /// Transport error or EOF detail.
+        detail: String,
     },
     /// Attached server transport dropped; server state is unknown.
     ServerStateUnknown {
@@ -68,7 +75,7 @@ pub enum RetryOffer {
 pub struct DisconnectInfo {
     /// Human-readable session identifier (executable or server endpoint).
     pub session_id: String,
-    /// Known child exit versus unknown server state.
+    /// What was observed when the connection closed.
     pub cause: DisconnectCause,
     /// Explicit recovery action offered to the user.
     pub retry: RetryOffer,
@@ -1202,7 +1209,7 @@ pub enum CoreEffect {
 
 #[derive(Debug, Clone)]
 struct PendingMetadataRequest {
-    target: MetadataTarget,
+    buffer: i64,
     epoch: u64,
 }
 
@@ -1812,6 +1819,18 @@ impl SessionCore {
         id
     }
 
+    fn query_buffer_metadata(&mut self, buffer: i64, effects: &mut Vec<CoreEffect>) {
+        let request_id = self.alloc_request_id();
+        let epoch = self.pending.tabline.epoch;
+        self.in_flight_metadata
+            .insert(request_id, PendingMetadataRequest { buffer, epoch });
+        effects.push(CoreEffect::QueryMetadata {
+            request_id,
+            target: MetadataTarget::Buffer { buffer },
+            epoch,
+        });
+    }
+
     fn note_tiled_placement(&mut self, grid: u64, new_win: Option<i64>) {
         self.split_topology_dirty |= self
             .pending
@@ -2191,7 +2210,7 @@ impl SessionCore {
                 buffers,
             } => {
                 let next_epoch = self.pending.tabline.epoch + 1;
-                let listed_ids: BTreeSet<i64> = buffers.iter().map(|b| b.buffer).collect();
+                let mut listed_ids: BTreeSet<i64> = buffers.iter().map(|b| b.buffer).collect();
                 let live_tabs: BTreeSet<i64> = tabs.iter().map(|t| t.tab).collect();
 
                 // Prune cached metadata for removed/unlisted buffers and snapshots for closed tabs.
@@ -2217,26 +2236,6 @@ impl SessionCore {
                     self.pending.snapshot_dirty = true;
                 }
 
-                // Issue non-blocking metadata reads for every listed buffer.
-                for entry in &buffers {
-                    let request_id = self.alloc_request_id();
-                    let target = MetadataTarget::Buffer {
-                        buffer: entry.buffer,
-                    };
-                    self.in_flight_metadata.insert(
-                        request_id,
-                        PendingMetadataRequest {
-                            target: target.clone(),
-                            epoch: next_epoch,
-                        },
-                    );
-                    effects.push(CoreEffect::QueryMetadata {
-                        request_id,
-                        target,
-                        epoch: next_epoch,
-                    });
-                }
-
                 tracing::debug!(
                     epoch = next_epoch,
                     current_tab,
@@ -2252,6 +2251,18 @@ impl SessionCore {
                     current_buffer,
                     buffers,
                 });
+
+                // Keep one outstanding read per buffer. A stale completion refreshes it
+                // against the newest epoch, regardless of how many redraws intervened.
+                for request in self.in_flight_metadata.values() {
+                    listed_ids.remove(&request.buffer);
+                }
+                let tabline = Arc::clone(&self.pending.tabline);
+                for entry in &tabline.buffers {
+                    if listed_ids.remove(&entry.buffer) {
+                        self.query_buffer_metadata(entry.buffer, effects);
+                    }
+                }
             }
             RedrawEvent::PopupmenuShow {
                 items,
@@ -2976,50 +2987,55 @@ impl SessionCore {
                 }
             }
             AsyncCompletion::Metadata { request_id, result } => {
-                let Some(pending) = self.in_flight_metadata.remove(&request_id) else {
+                let Some(PendingMetadataRequest { buffer, epoch }) =
+                    self.in_flight_metadata.remove(&request_id)
+                else {
                     return;
                 };
-                let Ok(metadata) = result else {
-                    // Failed read must not corrupt any buffer row.
-                    tracing::warn!(request_id, "ignoring failed optional metadata read");
-                    return;
-                };
-                match pending.target {
-                    MetadataTarget::Buffer { buffer } => {
-                        // Accept the reply ONLY if this buffer handle is still present in the
-                        // current listed tabline state and matches the request epoch.
-                        let still_listed = self
-                            .pending
-                            .tabline
-                            .buffers
-                            .iter()
-                            .any(|b| b.buffer == buffer);
-                        if still_listed && pending.epoch == self.pending.tabline.epoch {
-                            tracing::debug!(
-                                request_id,
-                                buffer,
-                                epoch = pending.epoch,
-                                modified = metadata.modified,
-                                "applied optional buffer metadata"
-                            );
-                            Arc::make_mut(&mut self.buffer_metadata).insert(buffer, metadata);
-                            self.buffer_metadata_version =
-                                self.buffer_metadata_version.wrapping_add(1);
-                            let presented = Arc::make_mut(&mut self.presented);
-                            presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
-                            presented.buffer_metadata_version = self.buffer_metadata_version;
-                        } else {
-                            tracing::warn!(
-                                request_id,
-                                buffer,
-                                request_epoch = pending.epoch,
-                                current_epoch = self.pending.tabline.epoch,
-                                still_listed,
-                                "discarded stale optional buffer metadata reply"
-                            );
-                        }
+                let current_epoch = self.pending.tabline.epoch;
+                let still_listed = self
+                    .pending
+                    .tabline
+                    .buffers
+                    .iter()
+                    .any(|b| b.buffer == buffer);
+                if !still_listed || epoch != current_epoch {
+                    tracing::debug!(
+                        request_id,
+                        buffer,
+                        request_epoch = epoch,
+                        current_epoch,
+                        still_listed,
+                        succeeded = result.is_ok(),
+                        "discarded stale optional buffer metadata reply"
+                    );
+                    if still_listed {
+                        self.query_buffer_metadata(buffer, effects);
                     }
+                    return;
                 }
+                let Ok(metadata) = result else {
+                    // Optional data remains unchanged; do not loop on a failed current read.
+                    tracing::debug!(
+                        request_id,
+                        buffer,
+                        epoch,
+                        "optional buffer metadata read failed"
+                    );
+                    return;
+                };
+                tracing::debug!(
+                    request_id,
+                    buffer,
+                    epoch,
+                    modified = metadata.modified,
+                    "applied optional buffer metadata"
+                );
+                Arc::make_mut(&mut self.buffer_metadata).insert(buffer, metadata);
+                self.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
+                let presented = Arc::make_mut(&mut self.presented);
+                presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
+                presented.buffer_metadata_version = self.buffer_metadata_version;
             }
             AsyncCompletion::SplitBuffers { epoch, result } => {
                 if self.in_flight_split_buffers != Some(epoch) {
