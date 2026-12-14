@@ -154,8 +154,10 @@ fn run() -> Result<ExitCode, AppError> {
         }
         Command::Manual => nina::cli::open_manual().map_err(AppError::Manual)?,
         Command::FontLicenses => println!(
-            "{}\n{}",
-            include_str!("../fonts/JetBrainsMono-LICENSE"),
+            "{}\n{}\n{}\n{}",
+            include_str!("../fonts/nugu/IBM-Plex.txt"),
+            include_str!("../fonts/nugu/OFL-1.1.txt"),
+            include_str!("../fonts/nugu/Code-icons.txt"),
             include_str!("../fonts/SymbolsNerdFontMono-LICENSE")
         ),
         Command::Inspect(path) => {

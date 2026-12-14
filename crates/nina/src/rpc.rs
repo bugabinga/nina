@@ -13,8 +13,8 @@ use std::thread;
 use std::time::Duration;
 
 use nina_core::protocol::{
-    BufferEntry, CursorShape, GridLineCell, ModeCursorInfo, OptionValue, PopupmenuItem,
-    RedrawEvent, TabEntry,
+    BufferEntry, CursorShape, CursorStyle, GridLineCell, ModeCursorInfo, OptionValue,
+    PopupmenuItem, RedrawEvent, TabEntry,
 };
 use thiserror::Error;
 
@@ -572,7 +572,20 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
                     }
                 }
             }
-            Some(RedrawEvent::HlAttrDefine { id, rgb_attr })
+            let sign_column = args.get(3).and_then(Value::as_array).is_some_and(|info| {
+                info.iter().any(|item| {
+                    item.map_get("kind").and_then(Value::as_str) == Some("ui")
+                        && matches!(
+                            item.map_get("ui_name").and_then(Value::as_str),
+                            Some("SignColumn" | "CursorLineSign")
+                        )
+                })
+            });
+            Some(RedrawEvent::HlAttrDefine {
+                id,
+                rgb_attr,
+                sign_column,
+            })
         }
         "hl_group_set" => Some(RedrawEvent::HlGroupSet {
             name: args.first()?.as_string_lossy()?,
@@ -597,12 +610,18 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
                         .and_then(Value::as_u64)
                         .and_then(|v| u8::try_from(v).ok())
                         .unwrap_or(0);
-                    let attr_id = m.map_get("attr_id").and_then(Value::as_u64).unwrap_or(0);
+                    let number = |name| m.map_get(name).and_then(Value::as_u64).unwrap_or(0);
+                    let interval = |name| u32::try_from(number(name)).unwrap_or(u32::MAX);
                     modes.push(ModeCursorInfo {
                         name,
-                        cursor_shape,
-                        cell_percentage,
-                        attr_id,
+                        style: CursorStyle {
+                            cursor_shape,
+                            cell_percentage,
+                            attr_id: number("attr_id"),
+                            blinkwait: interval("blinkwait"),
+                            blinkon: interval("blinkon"),
+                            blinkoff: interval("blinkoff"),
+                        },
                     });
                 }
             }

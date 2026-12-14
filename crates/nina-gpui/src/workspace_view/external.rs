@@ -14,8 +14,8 @@ use gpui::{
 use super::{
     App, Bounds, CellMetrics, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     NinaInputHandler, NinaWorkspaceView, ParentElement, PresentedFrame, Rect, Render,
-    SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas,
-    cursor_bounds, div, fill, paint_scrolling_grid, px, rect_to_bounds, rgb_to_hsla, size,
+    SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas, div,
+    paint_cursor, paint_scrolling_grid, px, rect_to_bounds, rgb_to_hsla, size,
 };
 
 const HEADER: f32 = 30.0;
@@ -143,7 +143,12 @@ impl NinaWorkspaceView {
 }
 
 impl External {
-    fn hit(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<(SceneHit, usize)> {
+    fn target(
+        &self,
+        view: &NinaWorkspaceView,
+        pos: Point<Pixels>,
+        wheel: bool,
+    ) -> Option<(SceneHit, usize)> {
         let frame = view.session.core().grid_paint(self.grid)?;
         if frame.external_windows.get(&self.grid) != Some(&self.win)
             || view
@@ -166,13 +171,22 @@ impl External {
                 painted
                     .surface
                     .hit_test_px(frame, painted.metrics, x, y)
+                    .or_else(|| {
+                        if wheel {
+                            painted
+                                .surface
+                                .wheel_edge_target(frame, painted.metrics, x, y)
+                        } else {
+                            None
+                        }
+                    })
                     .map(SceneHit::EditorCell)
             })?;
         Some((hit, frame.flush_index))
     }
 
     fn cell_at(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<HitTarget> {
-        match self.hit(view, pos)? {
+        match self.target(view, pos, false)? {
             (SceneHit::EditorCell(cell), _) => Some(cell),
             _ => None,
         }
@@ -181,7 +195,7 @@ impl External {
     fn down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self
             .owner
-            .update(cx, |view, cx| match self.hit(view, e.position) {
+            .update(cx, |view, cx| match self.target(view, e.position, false) {
                 Some((SceneHit::Completion { item }, flush)) => {
                     view.press_completion(e, item, flush, Some(self.grid), cx);
                 }
@@ -196,18 +210,16 @@ impl External {
         });
     }
 
-    fn drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
-        if e.pressed_button.is_some() {
-            let _ = self.owner.update(cx, |view, cx| {
-                view.drag_cell(e, self.cell_at(view, e.position), cx);
-            });
-        }
+    fn pointer_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
+        let _ = self.owner.update(cx, |view, cx| {
+            view.move_pointer(e, self.cell_at(view, e.position), cx);
+        });
     }
 
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
             if view.begin_scroll_event(e.touch_phase, cx)
-                && let Some(hit) = self.cell_at(view, e.position)
+                && let Some((SceneHit::EditorCell(hit), _)) = self.target(view, e.position, true)
                 && let Some(painted) = self.painted.borrow().as_ref()
             {
                 view.scroll_cell(e, &hit, painted.metrics, cx);
@@ -275,13 +287,13 @@ impl Render for External {
                 window.resize(requested);
             }
         }
-        let shape = scene.cursor_shape;
         let elevation = scene.feedback.elevation;
         let (fg, bg) = (scene.default_fg, scene.default_bg);
         let face = scene.grid_face;
         let word = scene.completion_word(grid);
         let family = view.font_family.clone();
         let wide_font = view.wide_font.clone();
+        let font_fallbacks = view.font_fallbacks.clone();
         let font_size = view.font_size_px;
         let cache = view.glyph_cache.clone();
         let size = window.viewport_size();
@@ -336,7 +348,7 @@ impl Render for External {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .on_mouse_move(cx.listener(Self::drag))
+            .on_mouse_move(cx.listener(Self::pointer_move))
             .on_scroll(cx.listener(Self::scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
@@ -405,6 +417,7 @@ impl Render for External {
                             family: &family,
                             size_px: font_size,
                             face,
+                            fallbacks: font_fallbacks.as_ref(),
                             wide: wide_font.as_deref(),
                         };
                         let surface = TiledWindowSurface::external(
@@ -424,6 +437,9 @@ impl Render for External {
                                     return false;
                                 }
                                 view.session.mark_external_painted(grid);
+                                if let Some(layout) = &menu {
+                                    view.session.report_popupmenu_height(layout.visible_rows);
+                                }
                                 true
                             })
                             .unwrap_or(false);
@@ -487,11 +503,16 @@ impl Render for External {
                             menu_font,
                         );
                         if let Some(cur) = cursor {
-                            if !frame.busy && !preedit_painted {
-                                window.paint_quad(fill(
-                                    cursor_bounds(cur, shape),
-                                    rgb_to_hsla(fg, 0.85),
-                                ));
+                            if !preedit_painted {
+                                paint_cursor(
+                                    window,
+                                    &mut cache.borrow_mut(),
+                                    &frame,
+                                    cur,
+                                    metrics,
+                                    grid_font,
+                                    (fg, bg),
+                                );
                             }
                             window.handle_input(
                                 &focus,

@@ -606,7 +606,6 @@ mod tests {
             dim_workspace: false,
             focused: false,
             background: scene.default_bg,
-            border: None,
             anchor_stem: None,
             zindex: 0,
         });

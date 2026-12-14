@@ -1,0 +1,19 @@
+Nugu Code icons
+
+Original personal.nugu outline: Copyright (c) Oliver Jan Krylow.
+Licensed under the SIL Open Font License 1.1 (OFL-1.1.txt).
+
+Nerd Fonts v3.5.1, Symbols Nerd Font Mono
+Copyright (c) 2014, 2016 Ryan McIntyre
+https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/patched-fonts/NerdFontsSymbolsOnly
+https://github.com/ryanoasis/nerd-fonts/blob/v3.5.1/LICENSE
+
+Font Awesome Free 6.5.1, Copyright Fonticons, Inc.
+https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/src/glyphs/font-awesome
+https://fontawesome.com/license/free
+Font glyphs: SIL Open Font License 1.1 (OFL-1.1.txt).
+Original SVG icons: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+
+The folder, terminal, code and file glyphs were taken from the Nerd Fonts
+desktop font, scaled and centred in one Nugu Code cell.
+The OTF builds convert quadratic outlines to cubic curves.

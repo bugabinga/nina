@@ -1,0 +1,78 @@
+= Neovim GUI option coverage
+
+This inventory targets Neovim v0.13.0 at `16d7f0183c8213197910de9c444f7e918d30cf30`, with Nina's RGB `ext_linegrid`, `ext_multigrid`, `ext_popupmenu`, `ext_tabline` and ui2 configuration.
+See the pinned https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt[event contracts] and https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/options.txt[option docs].
+An option can affect rendered cells, arrive as an option or another event, or require an explicit API read.
+Absence from `option_set` does not mean Nvim has applied its effect to an external surface.
+
+== Cursor and pointer
+
+* `'guicursor'`: Nvim publishes mode definitions and the active mode index via `mode_info_set` and `mode_change`.
+Nina applies shape, cell percentage, `attr_id` RGB colors and blend, or inverts the cell colors for ID zero.
+Disabled styling uses one steady block across modes.
+Main, command and external grids share the caret painter; blink visibility changes independently of cell, hit and IME geometry.
+`busy_start` and `busy_stop` suppress and restore the caret independently of blink.
+Blink timings are in recorded `FrameTick` deltas, with a new visible phase on focus, accepted key or IME input, movement, mode or effective style change.
+* `attr_id_lm`: Nvim sends the alternate ID, but `mode_change` does not announce whether language mappings are active.
+Nina currently uses the primary ID only.
+Supporting the alternate requires a separate, replayable observation of the applicable `iminsert` or `imsearch` state, including live toggles.
+* `'mouse'`: apply `mouse_on` and `mouse_off`, not the option string; Nvim decides when click handling is active.
+Nina still finishes a drag started before `mouse_off`.
+Nvim interprets `'mousemodel'`, `'mousescroll'` and mouse mappings when it handles requests.
+* `'mousemoveevent'`: Nina sends `nvim_input_mouse('move', …)` for cell changes without a pressed button, separately from the mouse click gate.
+`win_float_pos` also carries per-float mouse enablement; routing through noninteractive floats is not audited here.
+* `'mousehide'`: Nina sets GPUI's hide-on-typing policy from `option_set`.
+Native restoration still belongs to the platform; toggling the policy off does not itself warp or move an already hidden pointer.
+* `'mousefocus'`: received but not applied.
+Hover-driven window activation needs a safe Nvim window transition, and returning the pointer to the focused split is a separate platform capability, not a feature of `nvim_input_mouse`.
+Nina tracks host focus locally but does not publish `nvim_ui_set_focus` for Nvim focus autocommands.
+* Pointer shapes: `ui-global` describes `mouse_shape` as not implemented; no supported shape event to apply in this target.
+
+== Fonts and cell colors
+
+* `'guifont'`, `'guifontwide'`, `'linespace'`: font candidates, dedicated wide-cell faces and row spacing are UI duties delivered via `option_set`.
+Missing glyph fallback must not move Nvim's cell origins.
+Font-family and fallback behavior are outside this audit's implementation changes.
+* `'ambiwidth'`, `'emoji'`, `'arabicshape'`: Nvim determines the grid cells, their continuations and shaped text.
+Nina must not independently reflow that grid.
+Raw UI strings, such as completion labels, are not grids; option parity for their shaping and width is unverified.
+* `'termguicolors'`: documented as a TUI switch, not a desktop RGB switch.
+Nina explicitly attaches with RGB and consumes `default_colors_set`, `hl_attr_define` and `hl_group_set` for theme changes.
+* `'winblend'` and float-local highlight blend: the per-cell `blend` metadata is available, but general float compositing is not implemented.
+`ui-multigrid` requires overlapping grids within the same layer to overwrite, not alpha-blend with each other, before compositing against lower layers.
+Existing decorative panel opacity does not implement that contract.
+
+== Completion and chrome
+
+* `'pumblend'`: `option_set` supplies the background blend for external completion, with explicit `Pmenu` and `PmenuSel` blend attributes taking precedence, including zero.
+Nina applies it to the backgrounds rather than making text transparent.
+* `'pumheight'`: https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L368-L421[`popupmenu.c:368–421`] emits all external items, selected index and anchor without the internal grid's row limit or borders.
+Nina reads `pumheight`, `pumwidth` and `pummaxwidth` with `nvim_get_option_value` once per menu opening and records each reply as an `AsyncCompletion::OptionValue` for replay.
+The viewport, candidate count and Nina's ten-row cap remain upper bounds; a change to an already open menu is not detected until it is shown again.
+The menu may initially lay out using the last known option until the nonblocking reply arrives.
+Nina reports the visible candidate count with `nvim_ui_pum_set_height` for PageUp and PageDown, recording the presenter observation for replay.
+* `'pumwidth'` and `'pummaxwidth'`: Nina constrains the menu width in popup font columns, with the maximum taking precedence over the minimum and the menu always fitting the viewport.
+The painter still clips overflowing text rather than using the `fillchars` truncation marker.
+* `'pumborder'`: not applied by Nina to external completion.
+The same external `popupmenu_show` payload lacks border data and style, unlike actual popup grids painted by Nvim.
+* `'winborder'`, `'winhighlight'`, `'fillchars'`, `'laststatus'`, `'statusline'`, `'winbar'`, `'number'`, `'signcolumn'` and `'foldcolumn'`: Nvim applies these to its grid layout, cells and highlights.
+Nina receives float placement and cells, not a separate styling command to fabricate a buffer border; Nina-owned overlays and shadows are separate.
+* `'cmdheight'` and `'messagesopt'`: ui2 emits grids for commands and messages; Nina also queries these options to place those grids.
+* `'title'`, `'titlestring'`, `'titlelen'`, `'titleold'`: Nvim computes title text; Nina applies `set_title` to the workspace title and main native window.
+External native windows keep their distinct labels.
+Nina does not apply `set_icon`: it is the minimized-window label, not a request to change the app icon, and `ui-global` permits ignoring it on platforms without a separate label.
+* `'showtabline'` is received but Nina keeps its fixed tab and buffer sidebar.
+`statusline.c:595` emits `tabline_update` before the normal visibility and format checks; `window.c:7373` reserves no grid rows under `ext_tabline`.
+External tab visibility and the internal `'tabline'` format are not applied to Nina's sidebar.
+* `'belloff'`, `'visualbell'`: Nvim controls delivery of the `bell` and `visual_bell` events; Nina's feedback is separate from the generation of those events.
+* `ext_*` updates describe negotiated UI capabilities, not style preferences.
+Nina uses line-based events, not legacy `highlight_set`, `put` and `cursor_goto`; ui2 draws command and message surfaces as grids instead of Nina recreating them from raw message events.
+The terminal capabilities and stdin/stdout flags in `ui-ext-options` describe transport and terminal setup, not desktop appearance.
+
+== Evidence boundaries
+
+The live headless Nvim tests in `crates/nina/tests/presentation_live.rs` cover cursor modes and external grid ownership, and an 18-item completion menu with visible scene counts of three at startup and six after `:set`.
+The completion test checks width limits, selection scrolling, PageDown and highlight blend overrides.
+`crates/nina-gpui/src/workspace_view.rs` tests proportional paint geometry, RGB inversion, title propagation to the test platform, and real Nvim motion mapping from a GPUI test event.
+Those checks do not prove native window manager behavior or pixel composition.
+Native cursor shapes, blend and pointer visibility need isolated screenshot or input verification on each supported host.

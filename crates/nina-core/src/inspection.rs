@@ -217,7 +217,7 @@ impl Inspection {
                 grid: Some(float.grid),
                 win: Some(float.win),
                 anchor_cell,
-                anchor_point: float.anchor_stem,
+                anchor_point: float.anchor_stem.map(|(x, y, _)| (x, y)),
                 panel_rect: None,
                 rect_source: Provenance::Layout,
                 cells_source: Some(Provenance::Reported),
@@ -335,7 +335,7 @@ impl Inspection {
                 role_source: Provenance::Reported,
                 reason: format!(
                     "cursor_goto · grid {} ({}, {}) · {:?}",
-                    cursor.grid, cursor.row, cursor.col, frame.cursor_shape
+                    cursor.grid, cursor.row, cursor.col, frame.cursor_style.cursor_shape
                 ),
             });
         }

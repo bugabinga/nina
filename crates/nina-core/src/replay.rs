@@ -1508,6 +1508,7 @@ mod tests {
                     sp: 25,
                 },
                 RedrawEvent::HlAttrDefine {
+                    sign_column: false,
                     id: 1,
                     rgb_attr: [
                         ("foreground".into(), OptionValue::Int(31)),
