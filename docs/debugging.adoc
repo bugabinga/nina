@@ -90,6 +90,14 @@ RPC notifications carry no `msgid`; the batch flush logs `messages` at `trace`.
 * Initialize subscribers only in binary `main()` entry points via `nina::logging::init_logging` (composable `Registry` layers); libraries only emit events.
 * Delete disposable `/tmp/*.jsonl` log files after diagnosis.
 
+== Dark gutters inside floating windows
+
+Neovim sends the gutter as grid cells, including blank cells on wrapped and unwrapped rows.
+If the colorscheme gives `SignColumn` or `FoldColumn` an explicit editor background, those cells keep it even when the float body uses `NormalFloat`.
+For example, Nugu links both groups to `LineNrAbove`, which has an explicit background.
+If the gutter should match the float, remove that background or use the float's `winhighlight` to map the gutter groups to highlights with no explicit background.
+A wrap marker from `showbreak` is separate from the gutter colors and does not indicate a fold.
+
 == Profiling and debugging
 
 Prefer deterministic offline replay (`nina replay`) and `--log` before attaching an interactive debugger.

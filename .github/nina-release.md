@@ -6,7 +6,7 @@
 Proposed version: **0.1.1**
 Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
 History through the baseline is excluded prehistory.
-Main: `ac0110400cd18c20ffe43ba9f9d9f40dfb33f3c6`
+Main: `feb90df8e6c7ce83424ad61e055ee251c1f01a16`
 
 ## Breaking
 
@@ -22,6 +22,7 @@ None.
 - Use the captured viewport for accessibility checks and announce delayed buffer state ([#84](https://github.com/bugabinga/nina/pull/84))
 - Keep completion choices readable and select the row you click ([#81](https://github.com/bugabinga/nina/pull/81))
 - Keep half\-page and mouse wheel scrolling smooth ([#66](https://github.com/bugabinga/nina/pull/66))
+- Keep plugin borders and sign feedback faithful to Neovim ([#87](https://github.com/bugabinga/nina/pull/87))
 
 ## Audit (not release notes)
 
