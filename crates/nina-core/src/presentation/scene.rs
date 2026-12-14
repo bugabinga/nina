@@ -12,6 +12,7 @@ use bumpalo::Bump;
 use bumpalo::collections::Vec as BumpVec;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use unicode_width::UnicodeWidthStr;
 
 use crate::presentation::sidebar::{
     MIN_CONTRAST_BASE, MIN_CONTRAST_DISTINGUISHING, MIN_CONTRAST_REMAINING, Rgb, SidebarLayout,
@@ -514,6 +515,30 @@ impl TiledWindowSurface {
         frame.grid_cell_target(self.grid, row, col)
     }
 
+    /// Resolve wheel input over the outgoing strip to the adjacent live viewport edge.
+    /// Unlike clicks, scrolling targets the window even as old rows pass under the pointer.
+    /// Never route a wheel event through a margin or to a historical grid cell.
+    pub fn wheel_edge_target(
+        &self,
+        frame: &PresentedFrame,
+        metrics: CellMetrics,
+        x: f32,
+        y: f32,
+    ) -> Option<HitTarget> {
+        if !self.scroll_rect.contains(x, y) || self.scroll_rect.contains(x, y + self.scroll_frac_px)
+        {
+            return None;
+        }
+        let edge = if self.scroll_frac_px < 0.0 {
+            self.scroll_rect.y + metrics.line_height * 0.5
+        } else {
+            self.scroll_rect.y + self.scroll_rect.height - metrics.line_height * 0.5
+        };
+        let row = px_to_index(edge - self.rect.y, metrics.line_height);
+        let col = px_to_index(x - self.rect.x, metrics.cell_width);
+        frame.grid_cell_target(self.grid, row, col)
+    }
+
     /// The painted cell rectangle, including viewport displacement but not cursor shape.
     pub fn cell_rect(&self, row: u32, col: u32, metrics: CellMetrics) -> Rect {
         let y = self.rect.y + row_px(row, metrics.line_height);
@@ -569,10 +594,8 @@ pub struct FloatingSurface {
     pub focused: bool,
     /// Panel background RGB (`Pmenu` / `NormalFloat`).
     pub background: Rgb,
-    /// Border RGB (`FloatBorder`), if applicable.
-    pub border: Option<Rgb>,
-    /// Optional anchor stem origin `(x, y)` connecting a plugin/LSP float to its anchor cell.
-    pub anchor_stem: Option<(f32, f32)>,
+    /// Visible window-relative anchor point `(x, y)` and stem color (`FloatBorder`).
+    pub anchor_stem: Option<(f32, f32, Rgb)>,
     /// Layering z-index.
     pub zindex: u32,
 }
@@ -642,7 +665,7 @@ pub struct PopupmenuSurface {
     pub word: Option<CompletionWord>,
     /// Menu bounding rectangle in logical pixels (kept strictly on-screen).
     pub rect: Rect,
-    /// Optional fixed-size info panel rectangle (`Some` only when any item has non-empty `info`).
+    /// Optional info panel rectangle, shrunk or omitted when neither side has room.
     pub info_rect: Option<Rect>,
     /// Whether this menu is joined to the active command area with shared background.
     pub joined_to_command: bool,
@@ -681,6 +704,39 @@ impl PopupmenuSurface {
         }
         r
     }
+
+    /// Logical Y of the first row, excluding the menu's outer vertical padding.
+    pub fn first_row_y(&self) -> f32 {
+        #[expect(clippy::cast_precision_loss, reason = "at most ten visible rows")]
+        let rows_height = self.visible_rows as f32 * self.row_height_px;
+        self.rect.y + (self.rect.height - rows_height).clamp(0.0, 8.0) * 0.5
+    }
+
+    /// Resolve a click in this surface's coordinate space, including its painted reveal.
+    /// Visible padding, scrollbar and documentation consume clicks without selecting an item.
+    pub fn hit_test_px(&self, frame: &PresentedFrame, x: f32, y: f32) -> Option<SceneHit> {
+        let menu = frame.popupmenu.as_ref()?;
+        if frame.menu_alpha <= 0.0 {
+            return None;
+        }
+        let revealed = self.reveal(frame.menu_alpha);
+        if revealed.contains(x, y) {
+            let start = self.first_row_y();
+            let is_row =
+                y >= start && (!self.has_scrollbar || x < self.rect.x + self.rect.width - 8.0);
+            let item = is_row
+                .then(|| px_to_index(y - start, self.row_height_px) as usize)
+                .filter(|&row| row < self.visible_rows)
+                .map(|row| self.scroll_top + row)
+                .filter(|&item| item < menu.items.len());
+            return Some(SceneHit::Completion { item });
+        }
+        let info = self.info_rect?;
+        let selected = menu.items.get(usize::try_from(menu.selected).ok()?)?;
+        let clip = Rect::new(info.x, revealed.y, info.width, revealed.height);
+        (clip.contains(x, y) && !selected.info.trim().is_empty())
+            .then_some(SceneHit::Completion { item: None })
+    }
 }
 
 /// Resolved command area reservation and active command geometry.
@@ -701,6 +757,11 @@ pub struct CommandAreaSummary {
 pub enum SceneHit {
     /// Clicked a sidebar tab card or buffer row (handle-keyed).
     Sidebar(SidebarTarget),
+    /// Clicked visible completion chrome, which does not forward editor mouse input.
+    Completion {
+        /// Absolute item index for a visible row, or `None` for nonselectable chrome.
+        item: Option<usize>,
+    },
     /// Clicked a protocol grid cell in the presented frame.
     EditorCell(HitTarget),
 }
@@ -1153,7 +1214,7 @@ impl PresentationScene {
                 let mut dialog_extent = None;
                 let mut wrapped_rows = Vec::new();
                 let mut overflow_rows = 0;
-                let (rect, dim_workspace, bg, border, anchor_stem) = match role {
+                let (rect, dim_workspace, bg, anchor_stem) = match role {
                     FloatRole::Pager => {
                         let r = pager_rect.unwrap_or(editor_rect);
                         let cols = px_to_index(
@@ -1165,7 +1226,7 @@ impl PresentationScene {
                         {
                             wrapped_rows = wrap_output(grid, cols, cursor);
                         }
-                        (r, false, panel_bg, None, None)
+                        (r, false, panel_bg, None)
                     }
                     FloatRole::Message => {
                         let right_edge = pager_rect.map_or(params.viewport_width_px, |pr| pr.x);
@@ -1177,7 +1238,7 @@ impl PresentationScene {
                             (params.viewport_height_px - 32.0).max(params.metrics.line_height),
                         );
                         let x = (right_edge - 16.0 - w).max(editor_x + 8.0);
-                        (Rect::new(x, 16.0, w, h), false, panel_bg, None, None)
+                        (Rect::new(x, 16.0, w, h), false, panel_bg, None)
                     }
                     FloatRole::Dialog => {
                         let text_w = col_px(content_cols, params.metrics.cell_width);
@@ -1201,7 +1262,7 @@ impl PresentationScene {
                         let h = (text_h + 28.0).min(params.viewport_height_px);
                         let x = editor_x + ((editor_width - w) * 0.5).max(0.0);
                         let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
-                        (Rect::new(x, y, w, h), true, panel_bg, None, None)
+                        (Rect::new(x, y, w, h), true, panel_bg, None)
                     }
                     FloatRole::Command => {
                         let editing = frame.mode.starts_with("cmdline");
@@ -1307,16 +1368,17 @@ impl PresentationScene {
                         }
                         active_cmd_rect = Some(r);
                         active_cmd_grid = Some(p.grid);
-                        (r, false, panel_bg, None, None)
+                        (r, false, panel_bg, None)
                     }
                     FloatRole::PluginFloat | FloatRole::UnknownFloat => {
                         let bounds = plugin_bounds(p, editor_rect, params.metrics);
                         let stem = if role == FloatRole::PluginFloat {
                             anchor_stem_point(p, &out.windows, editor_rect, params.metrics)
+                                .map(|(x, y)| (x, y, float_border))
                         } else {
                             None
                         };
-                        (bounds, false, float_bg, Some(float_border), stem)
+                        (bounds, false, float_bg, stem)
                     }
                 };
 
@@ -1334,7 +1396,6 @@ impl PresentationScene {
                     dim_workspace,
                     focused: active_grid == Some(p.grid),
                     background: bg,
-                    border,
                     anchor_stem,
                     zindex: p.zindex,
                 });
@@ -1409,7 +1470,7 @@ impl PresentationScene {
                         r.height -= 2.0 * dy;
                     }
                     FloatRole::PluginFloat => {
-                        if let Some((x, y)) = surface.anchor_stem {
+                        if let Some((x, y, _)) = surface.anchor_stem {
                             let travel = 0.14 * surface.entrance;
                             r.x += (x.min(params.viewport_width_px - r.width).max(editor_x) - r.x)
                                 * travel;
@@ -1600,6 +1661,13 @@ impl PresentationScene {
     /// through protocol cell geometry (`col * cell_width`, `row * line_height`), so fallback
     /// glyph ink never shifts cell hit targets.
     pub fn hit_test_px(&self, frame: &PresentedFrame, x: f32, y: f32) -> Option<SceneHit> {
+        if let Some(hit) = self
+            .popupmenu
+            .as_ref()
+            .and_then(|menu| menu.hit_test_px(frame, x, y))
+        {
+            return Some(hit);
+        }
         if !self.editor_rect.contains(x, y)
             && !self
                 .command_area
@@ -1851,13 +1919,15 @@ fn layout_popupmenu(
         0
     };
 
-    let max_item_chars = pum
+    // Deterministic preferred width in display cells. The native painter budgets
+    // against actual shaped advances, which can differ with font/fallback.
+    let max_item_columns = pum
         .items
         .iter()
-        .map(|it| it.word.chars().count() + it.kind.chars().count() + it.menu.chars().count() + 4)
+        .map(|it| it.word.width() + it.kind.width() + it.menu.width() + 4)
         .max()
         .unwrap_or(8);
-    let raw_w = col_px(u32::try_from(max_item_chars).unwrap_or(80), cell_width) + 28.0;
+    let raw_w = col_px(u32::try_from(max_item_columns).unwrap_or(80), cell_width) + 28.0;
     memory.pum_widest_px = memory.pum_widest_px.max(raw_w);
     let pw = memory.pum_widest_px.min(editor_rect.width);
     let ph =
@@ -1876,19 +1946,23 @@ fn layout_popupmenu(
     };
     let rect = Rect::new(ax, ay, pw, ph);
 
-    // Fixed-size info panel attached ONLY when at least one item provides non-empty info.
+    // Attach to one side without covering any choices. Prefer the right when the
+    // full panel fits; otherwise use whichever side can show more documentation.
     let info_rect = if pum.items.iter().any(|it| !it.info.trim().is_empty()) {
-        let info_w = (col_px(36, cell_width)).min((editor_rect.width - pw).max(0.0));
-        if info_w >= cell_width * 8.0 {
-            let ix = if rect.x + rect.width + info_w <= editor_rect.x + editor_rect.width {
-                rect.x + rect.width
+        let right_edge = rect.x + rect.width;
+        let right = editor_rect.x + editor_rect.width - right_edge;
+        let left = rect.x - editor_rect.x;
+        let desired = col_px(36, cell_width);
+        let on_right = right >= desired || right >= left;
+        let info_w = desired.min(if on_right { right } else { left });
+        (info_w >= cell_width * 8.0).then(|| {
+            let x = if on_right {
+                right_edge
             } else {
-                (rect.x - info_w).max(editor_rect.x)
+                rect.x - info_w
             };
-            Some(Rect::new(ix, rect.y, info_w, rect.height))
-        } else {
-            None
-        }
+            Rect::new(x, rect.y, info_w, rect.height)
+        })
     } else {
         None
     };
@@ -1986,7 +2060,8 @@ fn anchor_stem_point(
     editor: Rect,
     metrics: CellMetrics,
 ) -> Option<(f32, f32)> {
-    let grid = placement.anchor_grid?;
+    // The global grid places editor-relative floats, not a particular window cell.
+    let grid = placement.anchor_grid.filter(|&grid| grid != 1)?;
     let row = placement.anchor_row?;
     let col = placement.anchor_col?;
     let corner = placement.anchor.as_deref()?;
@@ -2000,11 +2075,7 @@ fn anchor_stem_point(
     } else {
         col
     };
-    let bounds = if grid == 1 {
-        editor
-    } else {
-        windows.iter().find(|w| w.grid == grid)?.rect
-    };
+    let bounds = windows.iter().find(|w| w.grid == grid)?.rect;
     let cell = compute_cursor_rect(
         CursorPosition { grid, row, col },
         windows,
@@ -3462,6 +3533,98 @@ mod tests {
     }
 
     #[test]
+    fn half_page_and_whole_wheel_steps_glide_by_the_displayed_distance() {
+        for (delta, wheel) in [(10, false), (-10, false), (3, true), (-3, true)] {
+            let mut core = active_core();
+            let viewport = |topline, scroll_delta| RedrawEvent::WinViewport {
+                grid: 3,
+                win: 31,
+                topline,
+                botline: topline + 20,
+                curline: topline + 9,
+                curcol: 0,
+                line_count: Some(500),
+                scroll_delta: Some(scroll_delta),
+            };
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 3,
+                        width: 10,
+                        height: 20,
+                    },
+                    RedrawEvent::WinPos {
+                        grid: 3,
+                        win: 31,
+                        start_row: 0,
+                        start_col: 0,
+                        width: 10,
+                        height: 20,
+                    },
+                    RedrawEvent::GridCursorGoto {
+                        grid: 3,
+                        row: 9,
+                        col: 0,
+                    },
+                    viewport(200, 0),
+                    RedrawEvent::Flush,
+                ],
+            });
+            if wheel {
+                core.step(CoreInput::WheelOffset {
+                    grid: 3,
+                    win: 31,
+                    rows: 0.0,
+                });
+            }
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    viewport(200_u64.saturating_add_signed(delta), delta),
+                    RedrawEvent::Flush,
+                ],
+            });
+            let build = |core: &SessionCore| {
+                PresentationScene::build(
+                    core.presented_frame(),
+                    &mut PresentationMemory::new(),
+                    default_params(),
+                )
+            };
+            let scene = build(&core);
+            let h = scene.metrics.line_height;
+            let surface = &scene.windows[0];
+            let (_, rows) = core.presented_frame().scroll[&3].outgoing().unwrap();
+            assert_eq!(rows, -f32::from(i16::try_from(delta).unwrap()));
+            assert_eq!(surface.scroll_frac_px, (rows * h).min(9.0 * h));
+            let (pointer, edge) = if delta > 0 { (0.5, 0) } else { (19.5, 19) };
+            let x = surface.rect.x + 1.0;
+            let y = pointer * h;
+            let frame = core.presented_frame();
+            assert!(scene.hit_test_px(frame, x, y).is_none());
+            let target = surface
+                .wheel_edge_target(frame, scene.metrics, x, y)
+                .unwrap();
+            assert_eq!((target.grid, target.row), (3, edge));
+            core.step(CoreInput::FrameTick { delta_ms: 60 });
+            let scene = build(&core);
+            let surface = &scene.windows[0];
+            assert_eq!(surface.scroll_frac_px, rows * h / 8.0);
+            let cell = surface.cell_rect(7, 0, scene.metrics);
+            let hit = surface
+                .hit_test_px(
+                    core.presented_frame(),
+                    scene.metrics,
+                    cell.x + 1.0,
+                    cell.y + h * 0.5,
+                )
+                .unwrap();
+            assert_eq!((hit.grid, hit.row), (3, 7));
+            core.step(CoreInput::FrameTick { delta_ms: 60 });
+            assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
+        }
+    }
+
+    #[test]
     fn scroll_pixels_move_cursor_and_hit_as_one_without_replaying_wheel_acknowledgement() {
         let mut core = active_core();
         let viewport = |topline, delta| RedrawEvent::WinViewport {
@@ -3538,6 +3701,11 @@ mod tests {
         core.step(redraw(vec![RedrawEvent::Flush]));
         assert_eq!(build(&core).windows[0].scroll_frac_px, -h / 8.0);
         core.step(redraw(vec![viewport(14, 8), RedrawEvent::Flush]));
+        // Neither the winbar nor the bottom margin can slide into the outgoing strip.
+        assert_eq!(
+            core.presented_frame().scroll[&3].outgoing().unwrap().1,
+            -6.0
+        );
         core.step(wheel.clone());
         assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
         core.step(redraw(vec![
@@ -3861,11 +4029,24 @@ mod tests {
         assert_eq!(menu.rect.y, 2.0 * scene.metrics.line_height);
         assert_eq!(menu.reveal(0.5).y, menu.rect.y);
         assert_eq!(menu.reveal(0.5).height, menu.rect.height * 0.5);
-        let mut above = menu;
+        let mut above = menu.clone();
         above.flipped_above = true;
         let half = above.reveal(0.5);
         assert_eq!(half.y + half.height, above.rect.y + above.rect.height);
         assert_eq!(above.reveal(1.0), above.rect);
+
+        let mut frame = core.presented_frame().clone();
+        frame.menu_alpha = 0.5;
+        let x = menu.rect.x + 5.0;
+        let y = menu.rect.y;
+        let item = Some(SceneHit::Completion { item: Some(0) });
+        let chrome = Some(SceneHit::Completion { item: None });
+        assert_eq!(menu.hit_test_px(&frame, x, y + 2.0), chrome);
+        assert_eq!(menu.hit_test_px(&frame, x, y + 8.0), item);
+        assert_eq!(menu.hit_test_px(&frame, x, y + 20.0), None);
+        assert_eq!(above.hit_test_px(&frame, x, y + 8.0), None);
+        assert_eq!(above.hit_test_px(&frame, x, y + 20.0), item);
+        assert_eq!(above.hit_test_px(&frame, x, y + 28.0), chrome);
     }
 
     #[test]
@@ -3965,6 +4146,96 @@ mod tests {
             narrow.rect,
             wide.rect
         );
+    }
+
+    #[test]
+    fn popupmenu_preferred_width_accounts_for_wide_words_even_when_unselected() {
+        let width = |word: &str, selected| {
+            let mut core = active_core();
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::PopupmenuShow {
+                        items: vec![
+                            PopupmenuItem {
+                                word: word.into(),
+                                kind: "Type".into(),
+                                menu: "Source".into(),
+                                info: String::new(),
+                            },
+                            PopupmenuItem {
+                                word: "second".into(),
+                                kind: String::new(),
+                                menu: String::new(),
+                                info: String::new(),
+                            },
+                        ],
+                        selected,
+                        row: 1,
+                        col: 20,
+                        grid: 1,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(820.0, 500.0, CellMetrics::default()),
+            )
+            .popupmenu
+            .unwrap()
+            .rect
+            .width
+        };
+        let single = width(&"w".repeat(16), 0);
+        let double = width(&"w".repeat(32), 0);
+        assert!(double > single);
+        for selected in [0, 1] {
+            assert!((width(&"界".repeat(16), selected) - double).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn popupmenu_details_stay_beside_choices_at_either_edge_and_in_the_middle() {
+        for (col, expect_left) in [(0, false), (20, false), (79, true)] {
+            let mut core = active_core();
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::PopupmenuShow {
+                        items: vec![PopupmenuItem {
+                            word: "short".into(),
+                            kind: "Type".into(),
+                            menu: "Source".into(),
+                            info: "DOCUMENTATION".into(),
+                        }],
+                        selected: 0,
+                        row: 1,
+                        col,
+                        grid: 1,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            let scene = PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(820.0, 500.0, CellMetrics::default()),
+            );
+            let menu = scene.popupmenu.unwrap();
+            let info = menu.info_rect.expect("room for documentation beside menu");
+            let menu_right = menu.rect.x + menu.rect.width;
+            let info_right = info.x + info.width;
+            assert!(info.x >= scene.editor_rect.x);
+            assert!(info_right <= scene.editor_rect.x + scene.editor_rect.width);
+            if expect_left {
+                assert!(info_right <= menu.rect.x);
+            } else {
+                assert!(info.x >= menu_right);
+            }
+            if col == 20 {
+                assert!(info.width < 36.0 * menu.cell_width_px);
+            }
+        }
     }
 
     #[test]
@@ -4157,6 +4428,68 @@ mod tests {
     }
 
     #[test]
+    fn editor_relative_plugin_floats_keep_their_cells_without_anchor_decoration() {
+        for (height, top_left) in [(3, "┌"), (1, "c")] {
+            let mut core = active_core();
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 5,
+                        width: 20,
+                        height,
+                    },
+                    RedrawEvent::WinFloatPos {
+                        grid: 5,
+                        win: 50,
+                        anchor: "NW".into(),
+                        anchor_grid: 1,
+                        anchor_row: 4.0,
+                        anchor_col: 8.0,
+                        focusable: true,
+                        zindex: 50,
+                        compindex: Some(1),
+                        screen_row: Some(4),
+                        screen_col: Some(8),
+                    },
+                    RedrawEvent::GridLine {
+                        grid: 5,
+                        row: 0,
+                        col_start: 0,
+                        cells: vec![GridLineCell {
+                            text: top_left.into(),
+                            hl_id: Some(0),
+                            repeat: 1,
+                        }],
+                        wrap: false,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            let frame = core.presented_frame();
+            let scene =
+                PresentationScene::build(frame, &mut PresentationMemory::new(), default_params());
+            let float = &scene.floats[0];
+            let m = scene.metrics;
+            assert_eq!(float.role, FloatRole::PluginFloat);
+            assert_eq!(float.anchor_stem, None);
+            assert_eq!(
+                float.rect,
+                Rect::new(
+                    scene.editor_rect.x + 8.0 * m.cell_width,
+                    4.0 * m.line_height,
+                    20.0 * m.cell_width,
+                    row_px(height, m.line_height),
+                )
+            );
+            assert_eq!(frame.grids[&5].cell(0, 0).unwrap().text, top_left);
+            assert!(matches!(
+                scene.hit_test_px(frame, float.rect.x + 1.0, float.rect.y + 1.0),
+                Some(SceneHit::EditorCell(t)) if (t.grid, t.row, t.col) == (5, 0, 0)
+            ));
+        }
+    }
+
+    #[test]
     fn plugin_float_opens_from_a_visible_cell_and_settles_at_the_reported_position() {
         let mut core = active_core();
         core.step(CoreInput::RedrawBatch {
@@ -4211,7 +4544,7 @@ mod tests {
         let m = first.metrics;
         let x = first.editor_rect.x;
         assert_eq!(
-            first.floats[0].anchor_stem,
+            first.floats[0].anchor_stem.map(|(x, y, _)| (x, y)),
             Some((x + 4.5 * m.cell_width, 4.5 * m.line_height))
         );
         core.step(CoreInput::FrameTick { delta_ms: 200 });

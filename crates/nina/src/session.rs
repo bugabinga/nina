@@ -724,6 +724,17 @@ impl LiveSession {
                         ],
                     ));
                 }
+                CoreEffect::SelectPopupmenuItem { item } => {
+                    staged.push(encode_notification(
+                        "nvim_select_popupmenu_item",
+                        vec![
+                            Value::Uint(item as u64),
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            Value::Map(vec![]),
+                        ],
+                    ));
+                }
                 CoreEffect::ResizeUi { width, height } => {
                     staged.push(encode_notification(
                         "nvim_ui_try_resize",
@@ -1213,6 +1224,10 @@ fn encode_ui_attach_options(opts: &UiAttachOptions) -> Value {
         (
             Value::Str("ext_multigrid".into()),
             Value::Bool(opts.ext_multigrid),
+        ),
+        (
+            Value::Str("ext_hlstate".into()),
+            Value::Bool(opts.ext_hlstate),
         ),
         (
             Value::Str("ext_tabline".into()),

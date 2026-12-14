@@ -1198,7 +1198,7 @@ mod tests {
                     assert_eq!(target.cell_text, "Z");
                     assert!(!target.is_wide_continuation);
                 }
-                SceneHit::Sidebar(other) => panic!("expected EditorCell, got Sidebar({other:?})"),
+                other => panic!("expected EditorCell, got {other:?}"),
             }
         });
     }
