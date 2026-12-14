@@ -1741,7 +1741,7 @@ mod tests {
         };
         let baseline = replay_capture(&default_capture);
         assert_eq!(run.published_frames[1].feedback.cells.len(), 72);
-        assert!(baseline.published_frames[1].feedback.cells.is_empty());
+        assert_eq!(baseline.published_frames[1].feedback.cells, []);
 
         let scene = |run: &ReplayRun, at: usize| {
             let step = &run.steps[at];
