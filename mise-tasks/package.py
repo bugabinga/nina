@@ -89,7 +89,6 @@ def verify(archive, scratch, version, windows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="directory in which to write the verified ZIP")
-    parser.add_argument("--manual-prefix", type=Path, help="use a prebuilt manual tree (e.g. a test fixture)")
     args = parser.parse_args()
     system = platform.system()
     machine = platform.machine()
@@ -107,9 +106,8 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="nina-package-") as temp:
         scratch = Path(temp).resolve()
-        manual = args.manual_prefix or scratch / "manual"
-        if args.manual_prefix is None:
-            subprocess.run(["mise", "run", "--skip-tools", "manual", manual], cwd=ROOT, check=True)
+        manual = scratch / "manual"
+        subprocess.run(["mise", "run", "--skip-tools", "manual", manual], cwd=ROOT, check=True)
         # Resolve Cargo's target directory instead of assuming it is under the checkout.
         metadata = json.loads(subprocess.check_output(
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,

@@ -2,6 +2,7 @@ name: Targets
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
     inputs:
       revision:
@@ -94,9 +95,12 @@ jobs:
       - name: Select pinned Rust
         shell: bash
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - name: Prepare Linux GPUI libraries without system installation
+      - name: Install Linux build dependencies for GPUI
         if: matrix.os == 'Linux'
-        run: bash scripts/targets-linux-deps.sh
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libssl-dev
+      - name: Check offline resources and manual examples
+        if: matrix.os == 'Linux'
+        run: mise run --skip-tools test:manual
       - name: Check packaging with a fixture manual
         run: mise run --skip-tools ./tests/test_package.py
       - name: Build, extract and verify the native package
