@@ -1156,6 +1156,15 @@ impl PresentationScene {
                 let (rect, dim_workspace, bg, border, anchor_stem) = match role {
                     FloatRole::Pager => {
                         let r = pager_rect.unwrap_or(editor_rect);
+                        let cols = px_to_index(
+                            r.width - 2.0 * FLOAT_CONTENT_INSET_X_PX,
+                            params.metrics.cell_width,
+                        );
+                        if content_cols > cols
+                            && let Some(grid) = grid_data
+                        {
+                            wrapped_rows = wrap_output(grid, cols, cursor);
+                        }
                         (r, false, panel_bg, None, None)
                     }
                     FloatRole::Message => {
@@ -1267,8 +1276,29 @@ impl PresentationScene {
                                     frame,
                                     px_to_index(editor_rect.height, params.metrics.line_height),
                                 );
-                                r = layout(n.min(limit.max(grid_rows)));
-                                r.height - inset
+                                let upstream_capped =
+                                    frame.viewports.get(&p.grid).is_some_and(|v| {
+                                        v.win == p.win
+                                            && v.line_count.is_some_and(|lines| v.botline < lines)
+                                    });
+                                // Neovim has already limited the source rows. Their local
+                                // wrapping must not hide the end of that preview a second time.
+                                let rows = if upstream_capped {
+                                    n
+                                } else {
+                                    n.min(limit.max(grid_rows))
+                                };
+                                r = layout(rows);
+                                let available = r.height - inset;
+                                let shown =
+                                    px_to_index(available, params.metrics.line_height) as usize;
+                                if upstream_capped && shown > 1 && shown < wrapped_rows.len() {
+                                    // If the screen itself is too short, keep the beginning
+                                    // and end of the published preview in source order.
+                                    let end = wrapped_rows.len() - 1;
+                                    wrapped_rows.drain(shown - 1..end);
+                                }
+                                available
                             };
                             overflow_rows = n.saturating_sub(px_to_index(
                                 visible_height,
@@ -1450,8 +1480,13 @@ impl PresentationScene {
                 let content = surface.content_rect(cmdheight, params.metrics);
                 let cols = px_to_index(content.width, params.metrics.cell_width).max(1);
                 let rows = px_to_index(content.height, params.metrics.line_height).max(1);
-                surface.scroll_row_start = origin.row.min(grid.height.saturating_sub(rows));
-                surface.scroll_col_start = origin.col.min(grid.width.saturating_sub(cols));
+                if surface.wrapped_rows.is_empty() {
+                    surface.scroll_row_start = origin.row.min(grid.height.saturating_sub(rows));
+                    surface.scroll_col_start = origin.col.min(grid.width.saturating_sub(cols));
+                } else {
+                    let height = u32::try_from(surface.wrapped_rows.len()).unwrap_or(u32::MAX);
+                    surface.scroll_row_start = origin.row.min(height.saturating_sub(rows));
+                }
             }
         }
 
@@ -2936,6 +2971,74 @@ mod tests {
     }
 
     #[test]
+    fn narrow_command_preview_keeps_the_end_of_an_upstream_capped_row() {
+        let mut core = command_output_resize_session();
+        let text = "Manual header with a long title [+81]";
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "messagesopt".into(),
+                    value: OptionValue::String("history:500,maxheight:1".into()),
+                },
+                RedrawEvent::GridLine {
+                    grid: 20,
+                    row: 0,
+                    col_start: 0,
+                    cells: text
+                        .chars()
+                        .map(|c| GridLineCell {
+                            text: c.to_string(),
+                            hl_id: Some(0),
+                            repeat: 1,
+                        })
+                        .collect(),
+                    wrap: false,
+                },
+                RedrawEvent::WinViewport {
+                    grid: 20,
+                    win: 2000,
+                    topline: 0,
+                    botline: 2,
+                    curline: 0,
+                    curcol: 0,
+                    line_count: Some(82),
+                    scroll_delta: Some(0),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let metrics = CellMetrics {
+            cell_width: 10.0,
+            line_height: 22.0,
+        };
+        let frame = core.presented_frame();
+        for (height, omitted) in [(440.0, false), (44.0, true)] {
+            let scene = PresentationScene::build(
+                frame,
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(440.0, height, metrics),
+            );
+            let preview = &scene.floats[0];
+            let content = preview.content_rect(1, metrics);
+            let tail = preview.wrapped_rows.len() - 1;
+            for (row, col, expected) in [(0, 0, "M"), (tail, preview.wrapped_rows[tail].2 - 1, "]")]
+            {
+                let x = content.x + col_px(col, metrics.cell_width) + 1.0;
+                let y = content.y + row_px(u32::try_from(row).unwrap(), metrics.line_height) + 1.0;
+                assert!(
+                    content.contains(x, y),
+                    "published preview cells must be in frame"
+                );
+                let Some(SceneHit::EditorCell(hit)) = scene.hit_test_px(frame, x, y) else {
+                    panic!("expected preview cell");
+                };
+                assert_eq!((hit.grid, hit.cell_text.as_str()), (20, expected));
+            }
+            assert_eq!(preview.overflow_rows != 0, omitted);
+        }
+    }
+
+    #[test]
     fn request_ui2_expansion_once_per_overflow_and_never_while_expanded() {
         let mut core = command_output_resize_session();
         for lines in [19, 20] {
@@ -4163,6 +4266,87 @@ mod tests {
         assert!(core.motion_active());
         core.step(CoreInput::FrameTick { delta_ms: 200 });
         assert!(!core.motion_active());
+    }
+
+    #[test]
+    fn narrow_pager_wraps_manual_cells_without_changing_their_target() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "ext_messages".into(),
+                    value: OptionValue::Bool(true),
+                },
+                RedrawEvent::GridResize {
+                    grid: 21,
+                    width: 80,
+                    height: 2,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 21,
+                    win: 3001,
+                    anchor: "SE".into(),
+                    anchor_grid: 1,
+                    anchor_row: 0.0,
+                    anchor_col: 0.0,
+                    focusable: true,
+                    zindex: 197,
+                    compindex: Some(1),
+                    screen_row: Some(0),
+                    screen_col: Some(40),
+                },
+                RedrawEvent::GridLine {
+                    grid: 21,
+                    row: 1,
+                    col_start: 0,
+                    cells: vec![
+                        GridLineCell {
+                            text: "x".into(),
+                            hl_id: Some(0),
+                            repeat: 78,
+                        },
+                        GridLineCell {
+                            text: "Z".into(),
+                            hl_id: Some(0),
+                            repeat: 1,
+                        },
+                    ],
+                    wrap: false,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 21,
+                    row: 1,
+                    col: 78,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let scene = PresentationScene::build(
+            frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(560.0, 110.0, CellMetrics::default()),
+        );
+        let pager = &scene.floats[0];
+        assert_eq!(
+            pager.scroll_col_start, 0,
+            "manual text should wrap, not pan horizontally"
+        );
+        let cursor = scene.cursor_rect.unwrap();
+        assert!(
+            pager
+                .content_rect(scene.command_area.cmdheight, scene.metrics)
+                .contains(cursor.x + 1.0, cursor.y + 1.0)
+        );
+        let Some(SceneHit::EditorCell(hit)) =
+            scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0)
+        else {
+            panic!("expected a pager cell under its caret");
+        };
+        assert_eq!(
+            (hit.grid, hit.row, hit.col, hit.cell_text.as_str()),
+            (21, 1, 78, "Z")
+        );
     }
 
     #[test]
