@@ -233,7 +233,7 @@ fn cursor_style_follows_live_neovim_modes_and_external_grid() {
             let color = &f.hl_attrs[&f.cursor_style.attr_id];
             assert_eq!(
                 (color.foreground, color.background),
-                (Some(0xfedcba), Some(0x123456))
+                (Some(0x00fe_dcba), Some(0x0012_3456))
             );
             session.frame_tick(100);
             assert!(!session.presented_frame().cursor_visible);

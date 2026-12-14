@@ -1957,22 +1957,23 @@ fn cursor_rect(cell: Rect, style: CursorStyle, glyph_width: f32) -> Rect {
 fn cursor_colors(
     frame: &PresentedFrame,
     cell_hl: u64,
-    (default_fg, default_bg): (Rgb, Rgb),
+    (default_ink, default_canvas): (Rgb, Rgb),
 ) -> (Rgb, Rgb, f32) {
     use crate::cell_painter::resolve_cell_colors;
     if let Some(attr) = (frame.cursor_style.attr_id != 0)
         .then(|| frame.hl_attrs.get(&frame.cursor_style.attr_id))
         .flatten()
     {
-        let (fg, bg) = resolve_cell_colors(Some(attr), default_fg, default_bg);
+        let (fg, bg) = resolve_cell_colors(Some(attr), default_ink, default_canvas);
         (
             fg,
-            bg.unwrap_or(default_bg),
+            bg.unwrap_or(default_canvas),
             1.0 - f32::from(attr.blend.unwrap_or(0)) / 100.0,
         )
     } else {
-        let (fg, bg) = resolve_cell_colors(frame.hl_attrs.get(&cell_hl), default_fg, default_bg);
-        (bg.unwrap_or(default_bg), fg, 1.0)
+        let (fg, bg) =
+            resolve_cell_colors(frame.hl_attrs.get(&cell_hl), default_ink, default_canvas);
+        (bg.unwrap_or(default_canvas), fg, 1.0)
     }
 }
 
@@ -2178,12 +2179,9 @@ fn paint_completion_rows(
                 break;
             };
             let is_selected = i64::try_from(idx).ok() == Some(pum_data.selected);
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "popupmenu row count <= 10 fits cleanly in f32"
-            )]
             let row_height = pum_surf.row_height_px;
-            let row_y = panel.y + padding + (row_idx as f32) * row_height;
+            let row_offset = f32::from(u16::try_from(row_idx).unwrap_or(0)) * row_height;
+            let row_y = panel.y + padding + row_offset;
             if is_selected && panel.width > 8.0 {
                 for x in [panel.x, panel.x + panel.width - 4.0] {
                     paint_background(window, Rect::new(x, row_y, 4.0, row_height), normal_bg);
@@ -3053,30 +3051,30 @@ mod tests {
             (
                 1,
                 HlAttr {
-                    foreground: Some(0xcc0022),
-                    background: Some(0x0022cc),
+                    foreground: Some(0x00cc_0022),
+                    background: Some(0x0000_22cc),
                     ..HlAttr::default()
                 },
             ),
             (
                 2,
                 HlAttr {
-                    foreground: Some(0xffff00),
-                    background: Some(0x006600),
+                    foreground: Some(0x00ff_ff00),
+                    background: Some(0x0000_6600),
                     blend: Some(50),
                     ..HlAttr::default()
                 },
             ),
         ]);
-        let defaults = (Rgb(0xffffff), Rgb(0));
+        let defaults = (Rgb(0x00ff_ffff), Rgb(0));
         assert_eq!(
             cursor_colors(&frame, 1, defaults),
-            (Rgb(0x0022cc), Rgb(0xcc0022), 1.0)
+            (Rgb(0x0000_22cc), Rgb(0x00cc_0022), 1.0)
         );
         frame.cursor_style.attr_id = 2;
         assert_eq!(
             cursor_colors(&frame, 1, defaults),
-            (Rgb(0xffff00), Rgb(0x006600), 0.5)
+            (Rgb(0x00ff_ff00), Rgb(0x0000_6600), 0.5)
         );
     }
 
