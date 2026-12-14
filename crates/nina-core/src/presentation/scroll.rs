@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::state::{Grid, PresentedFrame, ViewportState};
+use crate::state::{Grid, PresentedFrame, ViewportState, scroll_window};
 
 /// One window's displacement from its published grid, in displayed rows.
 /// The host feeds fractional wheel input and elapsed time, never a guessed buffer line.
@@ -47,7 +47,10 @@ impl ScrollMotion {
         next: ViewportState,
     ) -> Option<Self> {
         let old = previous.viewports.get(&grid)?;
-        if old.win != next.win {
+        if old.win != next.win
+            || scroll_window(&previous.placements, &previous.external_windows, grid)
+                != Some(next.win)
+        {
             return None;
         }
         let active = previous.scroll.get(&grid).filter(|s| s.win == next.win);
@@ -76,17 +79,14 @@ impl ScrollMotion {
         self.win == win
     }
 
-    pub(crate) fn offset(&self, frame: &PresentedFrame, grid: u64, line_height: f32) -> f32 {
-        let Some(p) = frame.placements.get(&grid).filter(|p| p.win == self.win) else {
-            return 0.0;
-        };
-        let margins = frame
-            .viewport_margins
-            .get(&grid)
-            .copied()
-            .unwrap_or_default();
-        let top = margins.top;
-        let end = p.height.saturating_sub(margins.bottom);
+    pub(crate) fn offset(
+        &self,
+        frame: &PresentedFrame,
+        grid: u64,
+        viewport_rows: std::ops::Range<u32>,
+        line_height: f32,
+    ) -> f32 {
+        let std::ops::Range { start: top, end } = viewport_rows;
         if top >= end {
             return 0.0;
         }

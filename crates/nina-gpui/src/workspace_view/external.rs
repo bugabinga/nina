@@ -1,6 +1,10 @@
 //! Nvim owns the window lifetime. A platform close is a non-forced request, not permission
 //! to destroy the view: keep it visible until Nvim publishes a hide/close or the owner goes away.
 
+use std::{cell::RefCell, rc::Rc};
+
+use nina_core::presentation::scene::TiledWindowSurface;
+
 use super::{HitTarget, WheelAccumulator};
 use gpui::{
     AppContext as _, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
@@ -11,7 +15,7 @@ use super::{
     App, Bounds, CellMetrics, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
     NinaInputHandler, NinaWorkspaceView, ParentElement, PresentedFrame, Rect, Render,
     SidebarTarget, StatefulInteractiveElement, Styled, UserAction, WeakEntity, Window, canvas,
-    cursor_bounds, div, fill, paint_grid, px, rect_to_bounds, rgb_to_hsla, size,
+    cursor_bounds, div, fill, paint_scrolling_grid, px, rect_to_bounds, rgb_to_hsla, size,
 };
 
 const HEADER: f32 = 30.0;
@@ -21,7 +25,7 @@ struct External {
     grid: u64,
     win: i64,
     focus: FocusHandle,
-    metrics: CellMetrics,
+    painted: Rc<RefCell<Option<(TiledWindowSurface, CellMetrics)>>>,
     requested: Size<Pixels>,
 }
 
@@ -91,27 +95,20 @@ impl NinaWorkspaceView {
                         })
                         .detach();
                         let focus = cx.focus_handle();
-                        cx.on_focus_in(&focus, window, move |this, window, cx| {
-                            if window.is_window_active() {
-                                let _ = this.owner.update(cx, |view, cx| {
-                                    view.session.send_user_action(UserAction::FocusChanged {
-                                        focused: true,
-                                    });
+                        cx.observe_window_activation(window, move |this, window, cx| {
+                            let focused = window.is_window_active();
+                            let _ = this.owner.update(cx, |view, cx| {
+                                view.session
+                                    .send_user_action(UserAction::FocusChanged { focused });
+                                if focused {
                                     view.session.send_user_action(
                                         UserAction::FocusExternalWindow { grid, win },
                                     );
                                     view.session.poll();
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .detach();
-                        cx.on_focus_out(&focus, window, |this, _, _, cx| {
-                            let _ = this.owner.update(cx, |view, cx| {
-                                view.end_pointer_gesture(cx);
-                                view.wheel = WheelAccumulator::default();
-                                view.session
-                                    .send_user_action(UserAction::FocusChanged { focused: false });
+                                } else {
+                                    view.end_pointer_gesture(cx);
+                                    view.wheel = WheelAccumulator::default();
+                                }
                                 cx.notify();
                             });
                         })
@@ -122,7 +119,7 @@ impl NinaWorkspaceView {
                             grid,
                             win,
                             focus,
-                            metrics,
+                            painted: Rc::default(),
                             requested,
                         }
                     })
@@ -142,7 +139,6 @@ impl NinaWorkspaceView {
 impl External {
     fn hit(&self, view: &NinaWorkspaceView, pos: Point<Pixels>) -> Option<HitTarget> {
         let frame = view.session.core().grid_paint(self.grid)?;
-        let (x, y) = (f32::from(pos.x), f32::from(pos.y) - HEADER);
         if frame.external_windows.get(&self.grid) != Some(&self.win)
             || view
                 .session
@@ -150,20 +146,12 @@ impl External {
                 .external_windows
                 .get(&self.grid)
                 != Some(&self.win)
-            || !(x >= 0.0 && y >= 0.0)
         {
             return None;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "nonnegative positions; grid_cell_target rejects cells beyond the grid"
-        )]
-        let (row, col) = (
-            (y / self.metrics.line_height) as u32,
-            (x / self.metrics.cell_width) as u32,
-        );
-        frame.grid_cell_target(self.grid, row, col)
+        let painted = self.painted.borrow();
+        let (surface, metrics) = painted.as_ref()?;
+        surface.hit_test_px(frame, *metrics, pos.x.into(), pos.y.into())
     }
 
     fn down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
@@ -192,8 +180,9 @@ impl External {
         let _ = self.owner.update(cx, |view, cx| {
             if view.begin_scroll_event(e.touch_phase, cx)
                 && let Some(hit) = self.hit(view, e.position)
+                && let Some((_, metrics)) = self.painted.borrow().as_ref()
             {
-                view.scroll_cell(e, &hit, self.metrics, cx);
+                view.scroll_cell(e, &hit, *metrics, cx);
             }
         });
     }
@@ -221,9 +210,10 @@ impl Render for External {
             window.remove_window();
             return div().into_any_element();
         };
-        owner.update(cx, |view, _| {
+        owner.update(cx, |view, cx| {
             if view.session.presented_frame().external_windows.get(&grid) == Some(&win) {
-                view.session.mark_external_painted(grid);
+                // The main surface can be occluded while this grid is still being painted.
+                view.arm_motion_ticks(cx);
             }
         });
         let view = owner.read(cx);
@@ -249,7 +239,7 @@ impl Render for External {
         });
         let scene = refreshed.as_ref().unwrap_or(scene);
         let metrics = scene.metrics;
-        self.metrics = metrics;
+        let font_resizing = view.font_changed_this_frame;
         if let Some(cells) = frame.grids.get(&grid) {
             let requested = grid_size(cells.width, cells.height, metrics);
             if requested != self.requested {
@@ -263,6 +253,7 @@ impl Render for External {
         let face = scene.grid_face;
         let word = scene.completion_word(grid);
         let family = view.font_family.clone();
+        let wide_font = view.wide_font.clone();
         let font_size = view.font_size_px;
         let cache = view.glyph_cache.clone();
         let size = window.viewport_size();
@@ -310,6 +301,8 @@ impl Render for External {
         let keys = self.owner.clone();
         let input = self.owner.clone();
         let focus = self.focus.clone();
+        let paint_owner = self.owner.clone();
+        let painted = Rc::clone(&self.painted);
         div()
             .size_full()
             .flex()
@@ -374,36 +367,77 @@ impl Render for External {
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, cx| {
-                        let Some(cells) = frame.grids.get(&grid) else {
-                            return;
-                        };
                         let rect = Rect::new(
                             bounds.origin.x.into(),
                             bounds.origin.y.into(),
                             bounds.size.width.into(),
                             bounds.size.height.into(),
                         );
-                        paint_grid(
+                        let grid_font = super::GridFont {
+                            family: &family,
+                            size_px: font_size,
+                            face,
+                            wide: wide_font.as_deref(),
+                        };
+                        let surface = TiledWindowSurface::external(
+                            &frame,
+                            grid,
+                            rect,
+                            metrics,
+                            font_resizing,
+                        );
+                        let Some(surface) = surface else {
+                            painted.replace(None);
+                            return;
+                        };
+                        let pinned = paint_owner
+                            .update(cx, |view, _| {
+                                if !std::ptr::eq(view.session.presented_frame(), frame.as_ref()) {
+                                    return false;
+                                }
+                                view.session.mark_external_painted(grid);
+                                true
+                            })
+                            .unwrap_or(false);
+                        painted.replace(pinned.then(|| (surface.clone(), metrics)));
+                        paint_scrolling_grid(
                             window,
                             &mut cache.borrow_mut(),
-                            cells,
-                            rect,
-                            (0, 0),
-                            None,
+                            &frame,
+                            &surface,
                             metrics,
-                            super::GridFont {
-                                family: &family,
-                                size_px: font_size,
-                                face,
-                            },
-                            fg,
-                            bg,
+                            grid_font,
+                            (fg, bg),
                             word.map_or(
                                 super::GridPaint::Opacity(1.0),
                                 super::GridPaint::Completing,
                             ),
-                            &frame.hl_attrs,
                         );
+                        let cursor = frame
+                            .cursor
+                            .filter(|c| c.grid == grid)
+                            .map(|c| surface.cell_rect(c.row, c.col, metrics));
+                        let preedit_painted = !frame.busy
+                            && cursor.zip(frame.ime.preedit.as_deref()).is_some_and(
+                                |(cur, text)| {
+                                    let cells = &frame.grids[&grid];
+                                    let content = Rect::new(
+                                        rect.x,
+                                        rect.y,
+                                        rect.width.min(extent(cells.width, metrics.cell_width)),
+                                        rect.height.min(extent(cells.height, metrics.line_height)),
+                                    );
+                                    super::paint_ime_preedit(
+                                        window,
+                                        cx,
+                                        text,
+                                        cur,
+                                        content,
+                                        grid_font,
+                                        (fg, bg),
+                                    )
+                                },
+                            );
                         if elevation && let Some(layout) = &menu {
                             super::paint_shadow(
                                 window,
@@ -420,14 +454,8 @@ impl Render for External {
                             &family,
                             menu_font,
                         );
-                        if let Some(cursor) = frame.cursor.filter(|c| c.grid == grid) {
-                            let cur = Rect::new(
-                                rect.x + extent(cursor.col, metrics.cell_width),
-                                rect.y + extent(cursor.row, metrics.line_height),
-                                metrics.cell_width,
-                                metrics.line_height,
-                            );
-                            if !frame.busy {
+                        if let Some(cur) = cursor {
+                            if !frame.busy && !preedit_painted {
                                 window.paint_quad(fill(
                                     cursor_bounds(cur, shape),
                                     rgb_to_hsla(fg, 0.85),

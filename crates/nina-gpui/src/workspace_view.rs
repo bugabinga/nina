@@ -20,15 +20,15 @@ use nina_core::presentation::scene::{
     CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit, SceneParams,
     Tuning,
 };
-use nina_core::presentation::sidebar::{DisambiguatedLabel, RowPalette, SidebarTarget};
+use nina_core::presentation::sidebar::{DisambiguatedLabel, Rgb, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
 use nina_core::protocol::{CursorShape, OptionValue};
 use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
 
 use crate::cell_painter::{
     DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridFont, GridPaint, make_font,
-    measure_cell_metrics, measure_text_width, paint_grid, paint_text_line, rect_to_bounds,
-    rgb_to_hsla,
+    measure_cell_metrics, measure_text_width, paint_grid, paint_scrolling_grid, paint_text_line,
+    rect_to_bounds, rgb_to_hsla,
 };
 
 mod external;
@@ -58,10 +58,12 @@ pub struct NinaWorkspaceView {
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
-    _focus_subscriptions: [Subscription; 2],
+    _activation_subscription: Subscription,
     last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
     resolved_font: EffectiveFont,
+    wide_font_option: SharedString,
+    wide_font: Option<Rc<GuifontCandidate>>,
 }
 
 /// Where the selected object sat under built-in values, when an override has moved it.
@@ -165,30 +167,27 @@ impl NinaWorkspaceView {
             view.update(cx, NinaWorkspaceView::handle_window_close)
                 .unwrap_or(true)
         });
-        let focus_subscriptions = [
-            cx.on_focus_out(&focus_handle, window, |view, _, _, cx| {
+        // Take focus transitions from the platform, not the next paint: the main window
+        // may paint its focus-out after an external window has already painted focus-in.
+        let activation_subscription = cx.observe_window_activation(window, |view, window, cx| {
+            let focused = window.is_window_active();
+            if !focused {
                 view.end_pointer_gesture(cx);
                 view.wheel = WheelAccumulator::default();
-                view.session
-                    .send_user_action(UserAction::FocusChanged { focused: false });
-                cx.notify();
-            }),
-            cx.on_focus_in(&focus_handle, window, |view, window, _| {
-                if window.is_window_active()
-                    && view
-                        .session
-                        .presented_frame()
-                        .active_external_window()
-                        .is_some()
-                {
-                    view.session.send_user_action(UserAction::FocusMainWindow {
-                        previous: view.last_tile,
-                    });
-                }
-                view.session
-                    .send_user_action(UserAction::FocusChanged { focused: true });
-            }),
-        ];
+            } else if view
+                .session
+                .presented_frame()
+                .active_external_window()
+                .is_some()
+            {
+                view.session.send_user_action(UserAction::FocusMainWindow {
+                    previous: view.last_tile,
+                });
+            }
+            view.session
+                .send_user_action(UserAction::FocusChanged { focused });
+            cx.notify();
+        });
         let initial_size = (session.config().columns.value, session.config().lines.value);
         tracing::info!(
             columns = initial_size.0,
@@ -249,10 +248,12 @@ impl NinaWorkspaceView {
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
-            _focus_subscriptions: focus_subscriptions,
+            _activation_subscription: activation_subscription,
             last_tile: None,
             font_candidates: Vec::new(),
             resolved_font: EffectiveFont::default_with_scale(1.0),
+            wide_font_option: SharedString::default(),
+            wide_font: None,
         };
         view.arm_recheck_wakeup(cx);
         view
@@ -935,8 +936,7 @@ impl NinaWorkspaceView {
             };
         }
         let actions = self.wheel.push(dx, dy);
-        if !frame.external_windows.contains_key(&target.grid)
-            && dy.is_finite()
+        if dy.is_finite()
             && dy != 0.0
             && let Some(win) = target.win
         {
@@ -1052,16 +1052,40 @@ impl NinaWorkspaceView {
         }
     }
 
-    /// Applies Neovim's `'guifont'` / `'linespace'` (from `option_set`) to the live cell font.
-    ///
-    /// A change updates the font, size, and linespace exactly once and marks the frame as a
-    /// font-driven resize so layout changes without animation. The glyph cache is keyed on
-    /// `(family, bold, italic, size)`, so no explicit invalidation is needed.
+    fn grid_font(&self) -> GridFont<'_> {
+        GridFont {
+            family: &self.font_family,
+            size_px: self.font_size_px,
+            face: self.grid_face,
+            wide: self.wide_font.as_deref(),
+        }
+    }
+
+    /// Applies reported font options. Only `'guifont'` and `'linespace'` change grid metrics;
+    /// a reported `'guifontwide'` changes the ink in existing two-cell spans.
     ///
     /// GPUI `Pixels` are logical pixels and apply the display scale themselves, so the font is
     /// resolved at scale `1000`; pre-scaling here would double it on `HiDPI` displays and change
     /// the logical size whenever the window moves between displays.
     fn apply_nvim_font(&mut self, frame: &PresentedFrame, window: &Window) {
+        let wide = frame
+            .options
+            .get("guifontwide")
+            .and_then(OptionValue::as_str)
+            .unwrap_or_default();
+        if wide != self.wide_font_option.as_ref() {
+            self.wide_font_option = SharedString::from(wide.to_owned());
+            let candidates = nina_core::font::parse_guifont(wide);
+            let installed = window.text_system().all_font_names();
+            self.wide_font = candidates.into_iter().find_map(|mut candidate| {
+                candidate.family.clone_from(
+                    installed
+                        .iter()
+                        .find(|name| name.eq_ignore_ascii_case(&candidate.family))?,
+                );
+                Some(Rc::new(candidate))
+            });
+        }
         let guifont = frame
             .options
             .get("guifont")
@@ -1141,15 +1165,7 @@ impl Render for NinaWorkspaceView {
         self.session.set_reduce_motion(cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
         self.apply_nvim_font(&frame, window);
-        let metrics = measure_cell_metrics(
-            window,
-            GridFont {
-                family: &self.font_family,
-                size_px: self.font_size_px,
-                face: self.grid_face,
-            },
-            self.linespace_px,
-        );
+        let metrics = measure_cell_metrics(window, self.grid_font(), self.linespace_px);
         let bounds = window.viewport_size();
         let viewport_bounds = Bounds {
             origin: point(px(0.0), px(0.0)),
@@ -1200,6 +1216,7 @@ impl Render for NinaWorkspaceView {
             .filter(|_| window.is_a11y_active())
             .map(|scene| nina_core::accessibility::tree(&frame, scene, banner.as_deref()));
         let font_family = self.font_family.clone();
+        let wide_font = self.wide_font.clone();
         let font_size_px = self.font_size_px;
         let glyph_cache = Rc::clone(&self.glyph_cache);
         let scene_ref = Rc::clone(&self.scene);
@@ -1362,8 +1379,12 @@ impl Render for NinaWorkspaceView {
                                 scene,
                                 &frame,
                                 banner.as_deref(),
-                                &font_family,
-                                font_size_px,
+                                GridFont {
+                                    family: &font_family,
+                                    size_px: font_size_px,
+                                    face: scene.grid_face,
+                                    wide: wide_font.as_deref(),
+                                },
                                 overlay,
                             );
                             if let (Some(inspector), Some(baseline)) =
@@ -1399,8 +1420,7 @@ fn paint_scene(
     scene: &PresentationScene,
     frame: &PresentedFrame,
     refusal_banner: Option<&str>,
-    font_family: &str,
-    font_size_px: f32,
+    grid_font: GridFont<'_>,
     overlay: Option<Rect>,
 ) {
     #[cfg(feature = "profiling-tracy")]
@@ -1408,10 +1428,27 @@ fn paint_scene(
     // Neovim owns the font: every chrome size below is the editor font scaled per role.
     let type_scale = &scene.type_scale;
 
-    let grid_font = GridFont {
-        family: font_family,
-        size_px: font_size_px,
-        face: scene.grid_face,
+    let font_family = grid_font.family;
+    let font_size_px = grid_font.size_px;
+    let preedit = frame
+        .ime
+        .preedit
+        .as_deref()
+        .zip(frame.cursor)
+        .zip(scene.cursor_rect);
+    let mut preedit_painted = false;
+    let mut paint_preedit = |window: &mut Window, cx: &mut App, grid, clip, bg| {
+        if let Some(((text, _), cur)) = preedit.filter(|((_, cursor), _)| cursor.grid == grid) {
+            preedit_painted = paint_ime_preedit(
+                window,
+                cx,
+                text,
+                cur,
+                clip,
+                grid_font,
+                (scene.default_fg, bg),
+            );
+        }
     };
     // 1. Editor background.
     window.paint_quad(fill(
@@ -1439,6 +1476,8 @@ fn paint_scene(
         );
     }
 
+    paint_preedit(window, cx, 1, scene.editor_rect, scene.default_bg);
+
     // 3. Tiled editor windows.
     for win in &scene.windows {
         let (style, canvas) = if win.dimmed {
@@ -1450,64 +1489,18 @@ fn paint_scene(
             (GridPaint::Opacity(1.0), scene.default_bg)
         };
         window.paint_quad(fill(rect_to_bounds(win.rect), rgb_to_hsla(canvas, 1.0)));
-        if let Some(grid) = frame.grids.get(&win.grid) {
-            let shift = win.scroll_frac_px;
-            if shift != 0.0
-                && let Some((old, rows)) = frame
-                    .scroll
-                    .get(&win.grid)
-                    .and_then(|motion| motion.outgoing())
-                && (old.width, old.height) == (grid.width, grid.height)
-            {
-                let r = win.scroll_rect;
-                let height = shift.abs().min(r.height);
-                let top = if shift < 0.0 {
-                    r.y
-                } else {
-                    r.y + r.height - height
-                };
-                let strip = Rect::new(r.x, top, r.width, height);
-                let previous = Rect {
-                    y: win.rect.y + rows * scene.metrics.line_height - shift,
-                    ..win.rect
-                };
-                window.with_content_mask(
-                    Some(gpui::ContentMask {
-                        bounds: rect_to_bounds(strip),
-                    }),
-                    |window| {
-                        paint_grid(
-                            window,
-                            glyph_cache,
-                            old,
-                            previous,
-                            (0, 0),
-                            None,
-                            scene.metrics,
-                            grid_font,
-                            scene.default_fg,
-                            scene.default_bg,
-                            style,
-                            &frame.hl_attrs,
-                        );
-                    },
-                );
-            }
-            paint_grid(
+        if frame.grids.contains_key(&win.grid) {
+            paint_scrolling_grid(
                 window,
                 glyph_cache,
-                grid,
-                win.rect,
-                (0, 0),
-                Some(win),
+                frame,
+                win,
                 scene.metrics,
                 grid_font,
-                scene.default_fg,
-                scene.default_bg,
+                (scene.default_fg, scene.default_bg),
                 scene
                     .completion_word(win.grid)
                     .map_or(style, GridPaint::Completing),
-                &frame.hl_attrs,
             );
             crate::feedback::tile(window, scene, frame, win);
             if scene.feedback.scroll_fade && win.scroll_frac_px != 0.0 && !frame.high_contrast {
@@ -1525,6 +1518,7 @@ fn paint_scene(
                     }
                 }
             }
+            paint_preedit(window, cx, win.grid, win.rect, canvas);
         }
     }
 
@@ -1603,22 +1597,75 @@ fn paint_scene(
         if let Some(grid) = frame.grids.get(&fl.grid) {
             // One shared content rectangle: painting, cursor placement and hit-testing agree.
             let inset_rect = fl.content_rect(scene.command_area.cmdheight, scene.metrics);
-            paint_grid(
-                window,
-                glyph_cache,
-                grid,
-                inset_rect,
-                (fl.scroll_row_start, fl.scroll_col_start),
-                None,
-                scene.metrics,
-                grid_font,
-                scene.default_fg,
-                fl.background,
-                scene
-                    .completion_word(fl.grid)
-                    .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing),
-                &frame.hl_attrs,
-            );
+            if fl.wrapped_rows.is_empty() {
+                paint_grid(
+                    window,
+                    glyph_cache,
+                    grid,
+                    inset_rect,
+                    (fl.scroll_row_start, fl.scroll_col_start),
+                    None,
+                    scene.metrics,
+                    grid_font,
+                    scene.default_fg,
+                    fl.background,
+                    scene
+                        .completion_word(fl.grid)
+                        .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing),
+                    &frame.hl_attrs,
+                );
+            } else {
+                let mut y = inset_rect.y;
+                window.with_content_mask(
+                    Some(gpui::ContentMask {
+                        bounds: rect_to_bounds(inset_rect),
+                    }),
+                    |window| {
+                        for &(row, start, len) in
+                            fl.wrapped_rows.iter().skip(fl.scroll_row_start as usize)
+                        {
+                            if y >= inset_rect.y + inset_rect.height {
+                                break;
+                            }
+                            crate::cell_painter::paint_grid_row(
+                                window,
+                                glyph_cache,
+                                grid.row_slice(row).unwrap_or_default(),
+                                inset_rect.x,
+                                y,
+                                start,
+                                len,
+                                scene.metrics,
+                                grid_font,
+                                scene.default_fg,
+                                fl.background,
+                                GridPaint::Opacity(panel_alpha),
+                                &frame.hl_attrs,
+                            );
+                            y += scene.metrics.line_height;
+                        }
+                    },
+                );
+            }
+        }
+        if fl.overflow_rows != 0 {
+            // A thin continuation track, not a synthetic command or an extra text cell.
+            let r = fl.rect;
+            let x = r.x + r.width - 3.0;
+            let shown = fl
+                .content_rect(scene.command_area.cmdheight, scene.metrics)
+                .height;
+            let remaining = f32::from(u16::try_from(fl.overflow_rows).unwrap_or(u16::MAX))
+                * scene.metrics.line_height;
+            let thumb = (r.height * shown / (shown + remaining))
+                .max(2.0)
+                .min(r.height);
+            for (height, alpha) in [(r.height, 0.2), (thumb, 0.9)] {
+                window.paint_quad(fill(
+                    rect_to_bounds(Rect::new(x, r.y, 2.0, height)),
+                    rgb_to_hsla(scene.default_fg, alpha),
+                ));
+            }
         }
         if fl.role == FloatRole::Pager && fl.focused {
             let r = fl.rect;
@@ -1636,6 +1683,13 @@ fn paint_scene(
                 ));
             }
         }
+        paint_preedit(
+            window,
+            cx,
+            fl.grid,
+            fl.content_rect(scene.command_area.cmdheight, scene.metrics),
+            fl.background,
+        );
     }
 
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
@@ -1654,8 +1708,8 @@ fn paint_scene(
         type_scale.size_px(font_size_px, ChromeRole::Popupmenu),
     );
 
-    // 6. Active cursor (hidden while busy).
-    if let Some(cur) = scene.cursor_rect {
+    // 6. Active cursor (hidden while busy or replaced by marked text).
+    if let Some(cur) = scene.cursor_rect.filter(|_| !preedit_painted) {
         window.paint_quad(fill(
             cursor_bounds(cur, scene.cursor_shape),
             rgb_to_hsla(scene.default_fg, 0.85),
@@ -1681,7 +1735,7 @@ fn paint_scene(
         let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
         window.paint_quad(fill(
             rect_to_bounds(banner),
-            rgb_to_hsla(nina_core::presentation::sidebar::Rgb(0x008b_2635), 0.95),
+            rgb_to_hsla(Rgb(0x008b_2635), 0.95),
         ));
         let _ = paint_text_line(
             window,
@@ -1739,6 +1793,71 @@ fn cursor_bounds(cur: Rect, shape: CursorShape) -> Bounds<Pixels> {
         },
         CursorShape::Block => rect_to_bounds(cur),
     }
+}
+
+/// Overlay one marked line without moving protocol cells or covering adjacent surfaces.
+/// Returns whether it replaced the ordinary cursor.
+fn paint_ime_preedit(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    cursor: Rect,
+    surface: Rect,
+    font: GridFont<'_>,
+    (fg, bg): (Rgb, Rgb),
+) -> bool {
+    // Marked text is a one-row overlay; the committed text still goes to Nvim unchanged.
+    let text = text.split(['\r', '\n']).next().unwrap_or_default();
+    let row = rect_to_bounds(Rect::new(
+        cursor.x,
+        cursor.y,
+        surface.x + surface.width - cursor.x,
+        cursor.height,
+    ));
+    let surface = rect_to_bounds(surface);
+    if text.is_empty() || row.size.width <= px(0.0) || !row.intersects(&surface) {
+        return false;
+    }
+    let fg = rgb_to_hsla(fg, 1.0);
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: make_font(font.family, font.face.bold, font.face.italic),
+        color: fg,
+        background_color: None,
+        underline: Some(gpui::UnderlineStyle {
+            color: Some(fg),
+            thickness: px(1.0),
+            wavy: false,
+        }),
+        strikethrough: None,
+    };
+    let line =
+        window
+            .text_system()
+            .shape_line(text.to_owned().into(), px(font.size_px), &[run], None);
+    window.with_content_mask(
+        Some(gpui::ContentMask {
+            bounds: row.intersect(&surface),
+        }),
+        |window| {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: row.origin,
+                    size: size(line.width(), row.size.height),
+                },
+                rgb_to_hsla(bg, 1.0),
+            ));
+            let _ = line.paint(
+                row.origin,
+                row.size.height,
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        },
+    );
+    true
 }
 
 fn paint_completion(
@@ -2205,7 +2324,7 @@ fn paint_tab_snapshot(window: &mut Window, snap: &TabSnapshot, rect: Rect) {
                     origin: point(px(sx), px(sy)),
                     size: size(px(sw.max(1.0)), px((ch * 0.5).max(1.0))),
                 },
-                rgb_to_hsla(nina_core::presentation::sidebar::Rgb(span.fg_rgb), 0.55),
+                rgb_to_hsla(Rgb(span.fg_rgb), 0.55),
             ));
         }
     }
@@ -2567,6 +2686,68 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reported_wide_font_selects_the_first_available_candidate_and_clears_without_resize() {
+        use nina::session::SpawnEnv;
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(
+                gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+            ),
+        );
+        cx.update(|app| crate::cell_painter::install_fonts(app.text_system()));
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                nvim: Some("/".into()),
+                ..Default::default()
+            },
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let session = LiveSession::start(config, SpawnEnv::default(), None);
+        let mut frame = session.presented_frame().clone();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| {
+                let metrics = |view: &NinaWorkspaceView| {
+                    let m = measure_cell_metrics(window, view.grid_font(), view.linespace_px);
+                    (m.cell_width, m.line_height)
+                };
+                let before = metrics(view);
+                assert!(view.grid_font().wide.is_none());
+                for (option, height) in [
+                    (
+                        "Uninstalled Nina Test Family:h40,jetbrains_mono:h30:i",
+                        Some(30.0),
+                    ),
+                    ("", None),
+                ] {
+                    Arc::make_mut(&mut frame.options)
+                        .insert("guifontwide".into(), OptionValue::String(option.into()));
+                    view.apply_nvim_font(&frame, window);
+                    assert_eq!(
+                        view.grid_font().wide.and_then(|font| font.height_pt),
+                        height
+                    );
+                    if let Some(font) = view.grid_font().wide {
+                        assert_eq!(font.family, DEFAULT_FONT_FAMILY);
+                        assert!(font.italic);
+                    } else {
+                        assert!(height.is_none());
+                    }
+                    assert_eq!(metrics(view), before);
+                }
+                assert!(view.grid_font().wide.is_none());
+            });
+        });
+    }
+
     #[test]
     fn wheel_accumulator_keeps_fractions_and_respects_direction() {
         let mut wheel = WheelAccumulator::default();
@@ -2639,13 +2820,10 @@ mod tests {
         cx.simulate_keystrokes("f13 f63 cmd-j cmd-left b escape");
         view.update(cx, |view, _| {
             assert!(view.session.wait_until(Duration::from_secs(5), |session| {
-                session.presented_frame().mode == "normal"
+                let frame = session.presented_frame();
+                frame.mode == "normal"
+                    && row_texts(frame, 0).iter().any(|row| row.trim() == "aXYZLb")
             }));
-            assert!(
-                row_texts(view.session.presented_frame(), 0)
-                    .iter()
-                    .any(|row| row.trim() == "aXYZLb")
-            );
         });
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2948,6 +3126,148 @@ mod tests {
     }
 
     #[gpui::test]
+    fn external_scroll_routes_input_using_the_childs_painted_viewport(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-external-scroll-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        let timeout = Duration::from_secs(10);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: concat!(
+                ":lua local b=vim.api.nvim_create_buf(false,true);",
+                "vim.api.nvim_buf_set_lines(b,0,-1,false,",
+                "vim.split(string.rep('row\\n',200),'\\n'));",
+                "vim.api.nvim_open_win(b,true,{external=true,width=42,height=12})<CR>",
+                ":set mouse=a mousescroll=ver:1,hor:1<CR>",
+                ":setlocal winbar=Fixed scrolloff=0<CR>80Gzz"
+            )
+            .into(),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame.external_windows.keys().any(|g| {
+                frame
+                    .viewports
+                    .get(g)
+                    .is_some_and(|v| v.curline == 79 && v.topline > 0)
+                    && frame.viewport_margins.get(g).is_some_and(|m| m.top == 1)
+                    && frame.mouse_enabled
+            })
+        }));
+        let grid = *session
+            .presented_frame()
+            .external_windows
+            .keys()
+            .next()
+            .unwrap();
+        let top = session.presented_frame().viewports[&grid].topline;
+        session.frame_tick(500);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        view.update(cx, |view, _| view.session.set_waker(Arc::new(|| {})));
+        cx.run_until_parked();
+        let mut child = cx
+            .windows()
+            .into_iter()
+            .map(|w| gpui::VisualTestContext::from_window(w, cx))
+            .find_map(|mut c| {
+                (c.window_title().as_deref() == Some("Nina · External window")).then_some(c)
+            })
+            .unwrap();
+        let h = cx.update(|_, cx| {
+            view.read(cx)
+                .scene
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .metrics
+                .line_height
+        });
+        let pos = |row: f32| point(px(2.0), px(30.0 + row * h));
+        let mods = gpui::Modifiers::default();
+        let half_row = |touch_phase| ScrollEvent {
+            position: pos(2.75),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-h * 0.5))),
+            touch_phase,
+            ..Default::default()
+        };
+        child.simulate_event(half_row(gpui::TouchPhase::Started));
+        child.simulate_mouse_down(pos(2.75), MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            let hit = &view.pointer_gesture.as_ref().unwrap().last;
+            assert_eq!((hit.grid, hit.row), (grid, 3));
+        });
+        child.simulate_mouse_up(pos(2.75), MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(timeout, |s| {
+                let viewport = &s.presented_frame().viewports[&grid];
+                viewport.topline == top && viewport.curline == top + 2
+            }));
+        });
+        child.simulate_event(half_row(gpui::TouchPhase::Moved));
+        view.update(cx, |view, cx| {
+            assert!(
+                view.session.wait_until(timeout, |s| {
+                    s.presented_frame().viewports[&grid].topline == top + 1
+                }),
+                "two half rows send one wheel step to the external grid"
+            );
+            cx.notify();
+        });
+        child.run_until_parked();
+        cx.update(|_, cx| {
+            let painted = view.read(cx).session.core().grid_paint(grid).unwrap();
+            assert_eq!(painted.viewports[&grid].topline, top + 1);
+            assert!(
+                painted
+                    .scroll
+                    .get(&grid)
+                    .and_then(|motion| motion.outgoing())
+                    .is_none(),
+                "wheel acknowledgement must not start a glide"
+            );
+        });
+        child.simulate_event(ScrollEvent {
+            position: pos(-0.5),
+            touch_phase: gpui::TouchPhase::Cancelled,
+            ..Default::default()
+        });
+        view.update(cx, |view, cx| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: "<C-E>".into(),
+            });
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame().viewports[&grid].topline == top + 2
+            }));
+            cx.notify();
+        });
+        child.run_until_parked();
+        child.simulate_mouse_down(pos(1.25), MouseButton::Left, mods);
+        assert!(
+            cx.update(|_, cx| view.read(cx).pointer_gesture.is_none()),
+            "outgoing strip rejects clicks"
+        );
+        child.simulate_mouse_up(pos(1.25), MouseButton::Left, mods);
+        view.update(cx, |view, cx| {
+            view.session.frame_tick(120);
+            cx.notify();
+        });
+        child.run_until_parked();
+        child.simulate_mouse_down(pos(1.25), MouseButton::Left, mods);
+        assert!(cx.update(|_, cx| {
+            view.read(cx)
+                .pointer_gesture
+                .as_ref()
+                .is_some_and(|gesture| (gesture.last.grid, gesture.last.row) == (grid, 1))
+        }));
+        child.simulate_mouse_up(pos(1.25), MouseButton::Left, mods);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
     fn external_activation_restores_the_editor_for_composition(cx: &mut TestAppContext) {
         use std::time::Duration;
         let dir = std::env::temp_dir().join(format!("nina-external-{}", std::process::id()));
@@ -3151,6 +3471,10 @@ mod tests {
             view.set_ime_preedit("に", cx);
             assert!(view.marked_text_len().is_some());
         });
+        cx.simulate_modifiers_change(gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        });
         cx.deactivate_window();
         view.update(cx, |view, _| {
             assert!(view.pointer_gesture.is_none());
@@ -3160,6 +3484,18 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         assert!(cx.update(|_, cx| view.read(cx).session.core().environment().focused));
+        // Ctrl went up outside the window. No matching release arrives here.
+        cx.simulate_keystrokes("i x escape");
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .wait_until(std::time::Duration::from_secs(5), |session| {
+                        let frame = session.presented_frame();
+                        frame.mode == "normal"
+                            && row_texts(frame, 0).iter().any(|row| row.trim() == "x")
+                    })
+            );
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 
