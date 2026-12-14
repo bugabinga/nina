@@ -51,6 +51,7 @@ pub struct NinaWorkspaceView {
     pick_armed: bool,
     selected: Option<nina_core::inspection::ObjectId>,
     last_grid_size: (u16, u16),
+    native_title: String,
     font_changed_this_frame: bool,
     scene: Rc<RefCell<Option<PresentationScene>>>,
     recheck_timer_armed: bool,
@@ -249,6 +250,7 @@ impl NinaWorkspaceView {
             pick_armed: false,
             selected: None,
             last_grid_size: initial_size,
+            native_title: String::new(),
             font_changed_this_frame: false,
             scene: Rc::new(RefCell::new(None)),
             recheck_timer_armed: false,
@@ -1205,6 +1207,16 @@ impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.session.set_reduce_motion(cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
+        let title = if frame.title.is_empty() {
+            "Nina"
+        } else {
+            frame.title.as_str()
+        };
+        if self.native_title != title {
+            window.set_window_title(title);
+            self.native_title.clear();
+            self.native_title.push_str(title);
+        }
         if !frame.reports_mouse_move() {
             self.pointer_hover = None;
         }
@@ -3621,6 +3633,39 @@ mod tests {
                     .any(|row| row.trim() == "hover 3")
             }));
         });
+        drop(view);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn native_title_tracks_the_neovim_title_event(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nina-title-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: ":set title titlestring=WorkspaceA<CR>".into(),
+        });
+        assert!(session.wait_until(timeout, |s| s.presented_frame().title == "WorkspaceA"));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        let _ = painted_window_rect(&view, cx);
+        assert_eq!(cx.window_title().as_deref(), Some("WorkspaceA"));
+        view.update(cx, |view, cx| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: ":set titlestring=WorkspaceB<CR>".into(),
+            });
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().title == "WorkspaceB")
+            );
+            cx.notify();
+        });
+        let _ = painted_window_rect(&view, cx);
+        assert_eq!(cx.window_title().as_deref(), Some("WorkspaceB"));
         drop(view);
         let _ = std::fs::remove_dir_all(dir);
     }
