@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Command reference · Nina User Manual</title>
+<link rel="stylesheet" href="assets/manual.css">
+</head>
+<body>
+<a class="skip" href="#topic">Skip to topic</a>
+<header>
+<img src="assets/seal.svg" width="48" height="48" alt="">
+<div><strong>Nina User Manual</strong><small>Version 0.1.0-dev</small></div>
+</header>
+<div class="layout">
+<nav aria-label="Manual topics"><ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install and update</a></li>
+<li><a href="sessions.html">Start or attach</a></li>
+<li><a href="reference.html" aria-current="page">Command reference</a></li>
+</ul></nav>
+<main id="topic" tabindex="-1">
+<h1>Command reference</h1>
+<section><h2>Name</h2>
+<p>nina - command-line frontend and tools for Neovim</p>
+</section>
+<section><h2>Synopsis</h2>
+<pre><code>nina [OPTIONS]
+nina-gpui [OPTIONS]
+nina replay &lt;TRACE.json&gt; [--expect &lt;EXPECT.json&gt;] [--check-rebatch]</code></pre>
+</section>
+<section><h2>Help and version</h2>
+<p>Use --manual to open the installed manual in your browser, --help for a list of flags, and --version to identify the binary on your PATH.</p>
+<p>None of these commands starts Neovim or attaches to a server.</p>
+<pre><code>nina --version</code></pre>
+</section>
+<section><h2>Launch and configuration</h2>
+<p>Use nina-gpui for the desktop window.</p>
+<p>Without a server address, Nina starts Neovim locally.</p>
+<p>Use --nvim &lt;PATH&gt; to select an executable instead of looking for nvim on PATH, or --server &lt;ADDR&gt; to attach without launching a local editor.</p>
+<p>Use --print-config to see which value wins for each launch setting, without opening a session.</p>
+<p>Nina chooses each value in this order: command-line flag, environment variable, per-user KDL file, built-in default.</p>
+<p>Use --config &lt;PATH&gt; to read a different KDL file.</p>
+<pre><code>nina --print-config --columns 100</code></pre>
+</section>
+<section><h2>Replay</h2>
+<p>Use nina replay to read an existing capture without Neovim, a window or a GPU.</p>
+<p>Use --expect to check a separate file of expectations and --check-rebatch to check that regrouping redraw events preserves observations.</p>
+<p>Keep captures private: they can contain editor contents, keystrokes and clipboard data.</p>
+<pre><code>nina replay session.json --check-rebatch</code></pre>
+</section>
+</main>
+</div>
+</body>
+</html>

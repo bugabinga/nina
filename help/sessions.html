@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Start or attach · Nina User Manual</title>
+<link rel="stylesheet" href="assets/manual.css">
+</head>
+<body>
+<a class="skip" href="#topic">Skip to topic</a>
+<header>
+<img src="assets/seal.svg" width="48" height="48" alt="">
+<div><strong>Nina User Manual</strong><small>Version 0.1.0-dev</small></div>
+</header>
+<div class="layout">
+<nav aria-label="Manual topics"><ul>
+<li><a href="index.html">Overview</a></li>
+<li><a href="install.html">Install and update</a></li>
+<li><a href="sessions.html" aria-current="page">Start or attach</a></li>
+<li><a href="reference.html">Command reference</a></li>
+</ul></nav>
+<main id="topic" tabindex="-1">
+<h1>Start or attach</h1>
+<section><h2>Choose where Neovim runs</h2>
+<p>By default Nina starts and owns a local Neovim process.</p>
+<p>A configured server address tells Nina to attach to an existing editor instead.</p>
+<p>Both modes require Neovim 0.13 or later with ui2 active; Nina checks this but does not enable it for you.</p>
+<figure>
+<img src="assets/sessions.svg" alt="Nina branches to either a local Neovim process or an existing Neovim server. Both require Neovim 0.13 or later with ui2 active." width="576" height="190">
+<figcaption>The editor can run elsewhere. The manual opens on the machine running Nina either way.</figcaption>
+</figure>
+</section>
+<section><h2>Enable ui2 in Neovim</h2>
+<p>Add this to the init.lua for the Neovim profile you intend to use, unless that profile already enables ui2.</p>
+<p>On a separate server, make this change on the server and start a fresh Neovim process there.</p>
+<p>ui2 is experimental; this setup uses the module from Neovim 0.13 and may need to change with newer versions.</p>
+<pre><code>vim.api.nvim_create_autocmd(&#x27;UIEnter&#x27;, {
+  once = true,
+  callback = function()
+    require(&#x27;vim._core.ui2&#x27;).enable({})
+  end,
+})</code></pre>
+</section>
+<section><h2>Start a local editor</h2>
+<p>Run nina-gpui from the directory you want Neovim to start in.</p>
+<p>If it cannot find nvim, check that Neovim is on your PATH or pass its full executable path with --nvim.</p>
+<p>Use :w in Neovim to save your edit.</p>
+<pre><code>nina-gpui</code></pre>
+</section>
+<section><h2>Attach to an existing editor</h2>
+<p>For a local example, start the first command in one terminal and leave it running, then start Nina in another.</p>
+<p>Keep Neovim RPC on a trusted endpoint; it gives clients control of the editor and does not authenticate them.</p>
+<p>Do not expose the RPC port to a network.</p>
+<p>For a server on another machine, forward a port through an authenticated tunnel bound to loopback, and give Nina the local forwarded address.</p>
+<p>Closing Nina detaches the view; it does not stop the attached server or save its buffers.</p>
+<pre><code>nvim --listen 127.0.0.1:6666
+nina-gpui --server 127.0.0.1:6666</code></pre>
+</section>
+<section><h2>If Nina refuses the session</h2>
+<p>Check the executable or endpoint in the error first.</p>
+<p>If the reported version is too old or ui2 is inactive, fix the Neovim installation or profile for that session and try again.</p>
+<p>If you did not expect to attach to a server, inspect the winning server setting with nina --print-config.</p>
+<p><a href="reference.html">Look up launch flags</a></p>
+</section>
+</main>
+</div>
+</body>
+</html>

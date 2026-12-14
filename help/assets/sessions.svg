@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 190" width="576" height="190">
+  <rect x="1" y="1" width="574" height="188" rx="8" fill="#302437" stroke="#8a7195" stroke-width="2"/>
+  <path d="M124 76h20l24-32h18m-62 32h20l24 32h18" fill="none" stroke="#e0b3f4" stroke-width="2"/>
+  <path d="m180 38 7 6-7 6m0 52 7 6-7 6" fill="none" stroke="#e0b3f4" stroke-width="2"/>
+  <rect x="24" y="53" width="100" height="46" rx="5" fill="#563d62"/>
+  <rect x="190" y="23" width="362" height="44" rx="5" fill="#211925" stroke="#8a7195"/>
+  <rect x="190" y="86" width="362" height="44" rx="5" fill="#211925" stroke="#8a7195"/>
+  <g fill="#f3e8f4" font-family="system-ui,sans-serif" font-size="20">
+    <text x="74" y="83" text-anchor="middle" font-weight="bold">Nina</text>
+    <text x="207" y="52">Start a local Neovim</text>
+    <text x="207" y="115">Attach to an existing Neovim</text>
+  </g>
+  <text x="190" y="159" fill="#e0b3f4" font-family="system-ui,sans-serif" font-size="18">Both: Neovim ≥ 0.13 with ui2 active</text>
+</svg>
