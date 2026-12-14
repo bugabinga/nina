@@ -3800,9 +3800,11 @@ mod tests {
 
     #[gpui::test]
     fn armed_pick_consumes_the_click_without_touching_nvim(cx: &mut TestAppContext) {
+        use nina::msgpack::Value;
         use nina_core::inspection::ObjectId;
         use std::time::Duration;
 
+        let _ = nina::test_logging::init_test_logging();
         let dir = std::env::temp_dir().join(format!("nina-gpui-pick-{}", std::process::id()));
         let mut session = ui2_session(&dir);
         let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
@@ -3810,57 +3812,128 @@ mod tests {
             matches!(lifecycle, SessionLifecycle::Active),
             "{lifecycle:?}"
         );
+        let timeout = Duration::from_secs(5);
+        let exec = |session: &LiveSession, code: &str| {
+            session
+                .rpc_call_sync(
+                    "nvim_exec_lua",
+                    vec![Value::Str(code.into()), Value::Array(vec![])],
+                    timeout,
+                )
+                .unwrap()
+        };
+        exec(&session, "vim.o.mouse = 'a'");
         session.send_user_action(UserAction::KeyInput {
-            keys: "ihello".into(),
+            keys: "ihello<Esc>".into(),
         });
 
         let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
-        cx.run_until_parked();
-        view.update(cx, |view, _| {
-            let typed = view.session.wait_until(Duration::from_secs(20), |session| {
-                row_texts(session.presented_frame(), 0)
-                    .iter()
-                    .any(|t| t.trim() == "hello")
-            });
-            assert!(typed, "fixture text must reach Nvim");
+        view.update(cx, |view, cx| {
+            assert!(
+                view.session.wait_until(timeout, |session| {
+                    let frame = session.presented_frame();
+                    frame.mouse_enabled
+                        && frame.mode == "normal"
+                        && frame.cursor.is_some_and(|cursor| {
+                            frame
+                                .placements
+                                .get(&cursor.grid)
+                                .is_some_and(|p| !p.floating)
+                                && frame
+                                    .grids
+                                    .get(&cursor.grid)
+                                    .and_then(|grid| grid.row_slice(0))
+                                    .is_some_and(|row| {
+                                        row.iter()
+                                            .map(|cell| cell.text.as_str())
+                                            .collect::<String>()
+                                            .trim()
+                                            == "hello"
+                                    })
+                        })
+                }),
+                "fixture text must reach the active tiled editor"
+            );
+            view.set_pick_armed(true, cx);
         });
-        let before = cx.update(|_, cx| {
-            view.read(cx)
-                .session
-                .presented_frame_arc()
-                .cursor
-                .expect("cursor")
+        let _ = painted_window_rect(&view, cx);
+        let (grid, flush, inside) = cx.update(|_, cx| {
+            let view = view.read(cx);
+            let painted = view.session.core().painted_frame().unwrap();
+            let grid = painted.cursor.unwrap().grid;
+            let scene = view.scene.borrow();
+            let scene = scene.as_ref().unwrap();
+            assert_eq!(painted.flush_index, scene.flush_index);
+            let rect = scene
+                .windows
+                .iter()
+                .find(|tile| tile.grid == grid)
+                .unwrap()
+                .rect;
+            (
+                grid,
+                scene.flush_index,
+                point(
+                    px(rect.x + scene.metrics.cell_width * 1.5),
+                    px(rect.y + scene.metrics.line_height * 2.5),
+                ),
+            )
         });
-        // A click before the first paint legitimately does nothing, so wait for frame and scene
-        // to agree.
-        let scene_rect = painted_window_rect(&view, cx);
-        let inside = point(
-            px(scene_rect.x + scene_rect.width * 0.5),
-            px(scene_rect.y + scene_rect.height * 0.5),
-        );
 
-        view.update(cx, |view, cx| view.set_pick_armed(true, cx));
-        assert!(cx.update(|_, cx| view.read(cx).pick_armed()));
+        // Publish a split under the click location without letting GPUI paint it. The fixture
+        // waker is disabled, so the click must still use the original full-width tile.
+        let editor_position =
+            "return {vim.api.nvim_get_current_win(), vim.api.nvim_win_get_cursor(0)}";
+        let (cursor, before_click) = view.update(cx, |view, _| {
+            exec(&view.session, "vim.cmd('leftabove vnew'); vim.cmd.redraw()");
+            assert!(
+                view.session.wait_until(timeout, |session| {
+                    let frame = session.presented_frame();
+                    frame.flush_index > flush
+                        && frame.cursor.is_some_and(|cursor| {
+                            cursor.grid != grid
+                                && frame.placements.get(&cursor.grid).is_some_and(|p| {
+                                    !p.floating
+                                        && p.screen_col == 0
+                                        && p.screen_row == 0
+                                        && p.width >= 2
+                                        && p.height >= 3
+                                })
+                        })
+                }),
+                "new left split must be published before the click"
+            );
+            assert_eq!(
+                view.session.core().painted_frame().unwrap().flush_index,
+                flush
+            );
+            assert_eq!(view.scene.borrow().as_ref().unwrap().flush_index, flush);
+            assert!(view.pick_armed());
+            (
+                view.session.presented_frame().cursor,
+                exec(&view.session, editor_position),
+            )
+        });
         cx.simulate_mouse_down(inside, MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_mouse_up(inside, MouseButton::Left, gpui::Modifiers::default());
         cx.run_until_parked();
 
-        let after = cx.update(|_, cx| {
-            (
-                view.read(cx).pick_armed(),
-                view.read(cx).selected(),
-                view.read(cx).session.presented_frame_arc().cursor,
-            )
+        view.update(cx, |view, _| {
+            assert!(!view.pick_armed(), "picking disarms after one click");
+            assert_eq!(
+                view.selected(),
+                Some(ObjectId::Window { grid }),
+                "the click selects the painted editor window, not the new split"
+            );
+            assert!(view.pointer_gesture.is_none());
+            assert_eq!(
+                exec(&view.session, editor_position),
+                before_click,
+                "the pick click must not reach Nvim or change its cursor"
+            );
+            view.session.poll();
+            assert_eq!(view.session.presented_frame().cursor, cursor);
         });
-        assert!(!after.0, "picking disarms after one click");
-        assert_eq!(
-            after.1,
-            Some(ObjectId::Window {
-                grid: after.2.expect("cursor").grid
-            }),
-            "the click selects the editor window under the pointer"
-        );
-        assert_eq!(after.2, Some(before), "Nvim must not see the pick click");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
