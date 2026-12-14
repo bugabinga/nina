@@ -80,7 +80,7 @@ pub struct Node {
     pub value: String,
     /// Highlight ranges in value order.
     pub styles: Vec<Style>,
-    /// Count of grid cells clipped by presentation geometry.
+    /// Count of clipped cells through the last non-padding cell of each grid row.
     #[serde(default)]
     pub omitted_cells: u64,
     /// Selection state for selectable entries.
@@ -135,13 +135,17 @@ impl Node {
         });
         let rows = visible_cells(clip.rect.height, scene.metrics.line_height)
             .min(height.saturating_sub(clip.row));
-        self.omitted_cells = u64::from(cells.width) * u64::from(cells.height);
+        // Backing grids include unused trailing spaces, especially on ui2 surfaces.
+        // Count through each row's last content cell, including wide continuations.
+        self.omitted_cells = cells.rows_iter().map(|row| content_cols(row) as u64).sum();
         let word = scene.completion_word(grid);
         for row in 0..rows {
             let (source, start, len) = wrapped.map_or((clip.row + row, clip.start, cols), |f| {
                 f.wrapped_rows[(clip.row + row) as usize]
             });
-            self.omitted_cells = self.omitted_cells.saturating_sub(u64::from(len));
+            let content = content_cols(cells.row_slice(source).unwrap_or_default());
+            let visible = content.saturating_sub(start as usize).min(len as usize);
+            self.omitted_cells = self.omitted_cells.saturating_sub(visible as u64);
             let span = word.filter(|w| w.row == source);
             let mut previous_background = None;
             if row != 0 && start == clip.start {
@@ -211,6 +215,12 @@ impl Node {
             ));
         }
     }
+}
+
+fn content_cols(row: &[crate::state::GridCell]) -> usize {
+    row.iter()
+        .rposition(|cell| cell.text != " ")
+        .map_or(0, |i| i + 1)
 }
 
 #[derive(Clone, Copy)]
@@ -498,4 +508,100 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
         .find(|n| n.active.is_some())
         .map(|n| n.id);
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LaunchMode;
+    use crate::presentation::scene::{
+        CellMetrics, FloatingSurface, PresentationMemory, SceneParams,
+    };
+    use crate::state::{Grid, SessionCore};
+
+    #[test]
+    fn omitted_cells_exclude_padding_but_count_clipped_content() {
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        std::sync::Arc::make_mut(&mut frame.grids).insert(42, Grid::new(100, 100).into());
+        let metrics = CellMetrics {
+            cell_width: 10.0,
+            line_height: 10.0,
+        };
+        let mut scene = PresentationScene::build(
+            &frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(1200.0, 700.0, metrics),
+        );
+        let clip = GridClip {
+            dimmed: false,
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 30.0,
+                height: 10.0,
+            },
+            row: 0,
+            start: 0,
+            background: scene.default_bg,
+        };
+        let project = |frame: &PresentedFrame, scene: &PresentationScene, clip| {
+            let mut node = Node::new(Id::Window(42), Role::Dialog, "Command");
+            node.grid(frame, scene, 42, 42, clip);
+            node
+        };
+        assert_eq!(project(&frame, &scene, clip).omitted_cells, 0);
+        let grid = std::sync::Arc::make_mut(
+            std::sync::Arc::make_mut(&mut frame.grids)
+                .get_mut(&42)
+                .unwrap(),
+        );
+        for (col, text) in ["a", " ", "b", "界", "", "c"].into_iter().enumerate() {
+            grid.row_slice_mut(0).unwrap()[col].text = text.into();
+        }
+        grid.row_slice_mut(1).unwrap()[1].text = "z".into();
+        assert_eq!(project(&frame, &scene, clip).omitted_cells, 5);
+        let scrolled = GridClip {
+            start: 2,
+            row: 1,
+            ..clip
+        };
+        assert_eq!(project(&frame, &scene, scrolled).omitted_cells, 8);
+        scene.floats.push(FloatingSurface {
+            grid: 42,
+            win: 42,
+            role: FloatRole::Pager,
+            rect: clip.rect,
+            dialog_extent: None,
+            wrapped_rows: vec![(0, 0, 3), (0, 3, 3), (1, 0, 2)],
+            overflow_rows: 2,
+            scroll_row_start: 0,
+            scroll_col_start: 0,
+            entrance: 0.0,
+            dim_workspace: false,
+            focused: false,
+            background: scene.default_bg,
+            border: None,
+            anchor_stem: None,
+            zindex: 0,
+        });
+        assert_eq!(project(&frame, &scene, clip).omitted_cells, 5);
+        let wrapped_scrolled = GridClip { row: 1, ..clip };
+        assert_eq!(project(&frame, &scene, wrapped_scrolled).omitted_cells, 5);
+        let all_wrapped = GridClip {
+            rect: Rect {
+                height: 30.0,
+                ..clip.rect
+            },
+            ..clip
+        };
+        assert_eq!(project(&frame, &scene, all_wrapped).omitted_cells, 0);
+    }
 }
