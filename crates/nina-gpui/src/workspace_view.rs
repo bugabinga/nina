@@ -1046,7 +1046,6 @@ impl NinaWorkspaceView {
             f32::from(bounds.size.height),
             metrics,
         );
-        self.font_changed_this_frame = false;
         let mut guard = self.scene.borrow_mut();
         if let Some(existing) = guard.as_mut() {
             PresentationScene::build_into(frame, &mut self.memory, params, existing);
@@ -1247,6 +1246,9 @@ impl Render for NinaWorkspaceView {
                 metrics,
             )
         });
+        // Tab reveal and the inspector baseline can rebuild the same frame.
+        // Suppress resize motion in all of them, not just the first layout.
+        self.font_changed_this_frame = false;
         let overlay = match (self.scene.borrow().as_ref(), baseline_scene.as_ref()) {
             (Some(scene), Some(baseline)) => baseline_overlay(&frame, scene, baseline, selected),
             _ => None,
