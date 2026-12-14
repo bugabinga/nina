@@ -8,6 +8,47 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn manual_opens_only_the_installed_copy_without_resolving_a_session() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let prefix = fresh_temp_dir("offline help");
+    let bin = prefix.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let exe = bin.join("nina");
+    std::fs::hard_link(nina_bin(), &exe)
+        .or_else(|_| std::fs::copy(nina_bin(), &exe).map(|_| ()))
+        .unwrap();
+    let opener = bin.join("xdg-open");
+    std::fs::write(
+        &opener,
+        "#!/bin/sh\n[ \"$#\" = 1 ] && printf %s \"$1\" > \"$RESULT\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let result = prefix.join("opened");
+    let mut launch = Command::new(exe);
+    launch
+        .env_clear()
+        .env("PATH", &bin)
+        .env("RESULT", &result)
+        .env("NINA_CONFIG", prefix.join("absent.kdl"))
+        .args(["--server", "unreachable", "--manual"]);
+    let missing = launch.output().unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("keep bin and share"));
+    assert!(!result.exists());
+    let index = prefix.join("share/nina/help/index.html");
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(&index, "installed version").unwrap();
+    assert!(launch.output().unwrap().status.success());
+    assert_eq!(
+        std::fs::read_to_string(result).unwrap(),
+        index.to_string_lossy()
+    );
+    std::fs::remove_dir_all(prefix).unwrap();
+}
+
 fn nina_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nina"))
 }
