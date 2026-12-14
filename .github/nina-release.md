@@ -6,7 +6,7 @@
 Proposed version: **0.2.0**
 Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
 History through the baseline is excluded prehistory.
-Main: `1e5c926890ca3a27a66269df48da49b6217c4f98`
+Main: `8d5956805a6e87c28c5560f7f202f198f4a3fbb4`
 
 ## Breaking
 
@@ -27,6 +27,7 @@ None.
 - Keep half\-page and mouse wheel scrolling smooth ([#66](https://github.com/bugabinga/nina/pull/66))
 - Keep plugin borders and sign feedback faithful to Neovim ([#87](https://github.com/bugabinga/nina/pull/87))
 - Keep command entry anchored and long manual previews readable ([#85](https://github.com/bugabinga/nina/pull/85))
+- Inspect the painted cell and keep the same selection when scrubbing ([#89](https://github.com/bugabinga/nina/pull/89))
 
 ## Audit (not release notes)
 

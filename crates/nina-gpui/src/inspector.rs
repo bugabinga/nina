@@ -12,10 +12,12 @@ use nina_core::inspection::{Inspection, Object, ObjectId, Provenance};
 use nina_core::presentation::ChromeRole;
 use nina_core::presentation::scene::{MotionMode, PresentationScene, Tuning};
 use nina_core::presentation::sidebar::Rgb;
-use nina_core::replay::{Capture, CompletionReveal, replay_with_completion_duration};
-use nina_core::state::PresentedFrame;
+use nina_core::replay::{
+    Capture, CompletionReveal, PopupmenuReceipt, replay_with_completion_duration,
+};
+use nina_core::state::{CursorPosition, HitTarget, PresentedFrame};
 
-use crate::cell_painter::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, resolve_cell_colors};
+use crate::cell_painter::{FontEvidence, GridFont, resolve_cell_colors};
 use crate::workspace_view::NinaWorkspaceView;
 
 const LIME: u32 = 0x00c8_f487;
@@ -429,49 +431,113 @@ struct Run {
     highlight: u64,
     requested: Option<(Rgb, Rgb)>,
     resolved: (Rgb, Rgb),
-    font: String,
+    font_request: String,
+    font_evidence: FontEvidence,
     styles: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PickedCell {
+    position: CursorPosition,
+    win: Option<i64>,
+    flush: usize,
+}
+
+impl From<HitTarget> for PickedCell {
+    fn from(hit: HitTarget) -> Self {
+        Self {
+            position: CursorPosition {
+                grid: hit.grid,
+                row: hit.row,
+                col: hit.col,
+            },
+            win: hit.win,
+            flush: hit.flush_index,
+        }
+    }
+}
+
+/// The row the painter should observe for the current style sample.
+pub(crate) fn sample_cell(
+    frame: &PresentedFrame,
+    picked: Option<PickedCell>,
+) -> Option<CursorPosition> {
+    picked.map(|pick| pick.position).or(frame.cursor)
 }
 
 #[derive(PartialEq)]
 struct Sample {
     flush: usize,
     high_contrast: bool,
-    target: Option<(u64, u32, u32)>,
+    target: Option<CursorPosition>,
+    picked: Option<PickedCell>,
     runs: Vec<Run>,
     substitutions: usize,
 }
 
 impl Sample {
-    fn painted(frame: &PresentedFrame, scene: &PresentationScene, family: &str, size: f32) -> Self {
+    fn painted(
+        frame: &PresentedFrame,
+        scene: &PresentationScene,
+        font: GridFont<'_>,
+        evidence: &[FontEvidence],
+        picked: Option<PickedCell>,
+    ) -> Self {
         let mut sample = Self {
             flush: frame.flush_index,
             high_contrast: frame.high_contrast,
             target: None,
+            picked,
             runs: Vec::new(),
             substitutions: scene.sidebar.theme.substitutions.len(),
         };
-        let Some(cursor) = frame.cursor else {
+        let Some(target) = sample_cell(frame, picked) else {
             return sample;
         };
-        let Some(row) = frame
-            .grids
-            .get(&cursor.grid)
-            .and_then(|grid| grid.row_slice(cursor.row))
+        let Some(grid) = frame.grids.get(&target.grid) else {
+            return sample;
+        };
+        let Some(row) = grid
+            .row_slice(target.row)
+            .filter(|row| (target.col as usize) < row.len())
         else {
             return sample;
         };
-        let canvas = if let Some(float) = scene.floats.iter().find(|f| f.grid == cursor.grid) {
-            float.background
-        } else if cursor.grid == 1 || scene.windows.iter().any(|w| w.grid == cursor.grid) {
-            scene.default_bg
+        let (win, canvas) = if let Some(float) = scene.floats.iter().find(|f| f.grid == target.grid)
+        {
+            (Some(float.win), float.background)
+        } else if let Some(tile) = scene.windows.iter().find(|w| w.grid == target.grid) {
+            (Some(tile.win), scene.default_bg)
+        } else if target.grid == 1 {
+            (None, scene.default_bg)
         } else {
             return sample;
         };
-        sample.target = Some((cursor.grid, cursor.row, cursor.col));
+        if picked.is_some_and(|pick| pick.win != win) {
+            return sample;
+        }
+        sample.target = Some(target);
+        let request_at = |col: usize| {
+            let is_wide = if row[col].text.is_empty() {
+                col > 0 && !row[col - 1].text.is_empty()
+            } else {
+                row.get(col + 1).is_some_and(|next| next.text.is_empty())
+            };
+            font.for_span(is_wide)
+        };
+        let evidence_at = |col| evidence.get(col).unwrap_or(&FontEvidence::Unknown);
         let mut first = 0;
-        for cells in row.chunk_by(|a, b| a.hl_id == b.hl_id) {
-            let highlight = cells[0].hl_id;
+        while first < row.len() {
+            let highlight = row[first].hl_id;
+            let (family, size, base_face) = request_at(first);
+            let seen = evidence_at(first);
+            let end = (first + 1..row.len())
+                .find(|&col| {
+                    row[col].hl_id != highlight
+                        || evidence_at(col) != seen
+                        || request_at(col) != (family, size, base_face)
+                })
+                .unwrap_or(row.len());
             let attr = frame.hl_attrs.get(&highlight);
             let (ink, bg) = resolve_cell_colors(attr, scene.default_fg, canvas);
             let resolved = (ink, bg.unwrap_or(canvas));
@@ -485,7 +551,7 @@ impl Sample {
                 Some(resolved)
             };
             let mut styles = Vec::new();
-            let face = scene.grid_face.highlighted(attr);
+            let face = base_face.highlighted(attr);
             if face.bold {
                 styles.push("Bold");
             }
@@ -509,18 +575,19 @@ impl Sample {
             let font = attr.and_then(|a| a.font.as_deref()).unwrap_or(family);
             sample.runs.push(Run {
                 first,
-                last: first + cells.len() - 1,
+                last: end - 1,
                 highlight,
                 requested,
                 resolved,
-                font: format!("{font} · {size:.1} px"),
+                font_request: format!("{font} · {size:.1} px"),
+                font_evidence: seen.clone(),
                 styles: if styles.is_empty() {
                     "Regular".into()
                 } else {
                     styles.join(" · ")
                 },
             });
-            first += cells.len();
+            first = end;
         }
         sample
     }
@@ -545,20 +612,13 @@ pub(crate) struct Inspector {
 
 /// A recorded capture opened for scrubbing.
 struct Replay {
+    run: nina_core::replay::ReplayRun,
     capture: Arc<Capture>,
     recorded_reveal: Vec<Option<CompletionReveal>>,
     /// `None` while the comparison is replaying on the background executor.
     comparison_reveal: Option<Vec<Option<CompletionReveal>>>,
     // Dropping this task cancels a stale or closed window's pending comparison.
     comparison_task: Option<Task<()>>,
-    frames: Vec<PresentedFrame>,
-    /// Layout inputs recorded for each frame; empty for a capture that recorded none.
-    layout: Vec<nina_core::presentation::scene::LayoutParams>,
-    /// Tuning changes made between each frame and the next flush.
-    transitions: Vec<Vec<Tuning>>,
-    scenes: Vec<PresentationScene>,
-    /// One entry per recorded input: the event kinds it received and the frame it ended on.
-    steps: Vec<nina_core::replay::StepObservation>,
     tuning_inputs: Vec<usize>,
 }
 
@@ -629,14 +689,8 @@ pub(crate) fn open(
     weak
 }
 
-/// Opens the lab on a recorded capture: no Nvim, no session, only scrubbing.
-///
-/// # Errors
-/// Returns a message when the window cannot be opened.
-pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
+fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
     let run = nina_core::replay::replay_capture(capture);
-    let frames = run.published_frames.clone();
-    let scenes = nina_core::replay::scenes_for(&run);
     // Recorded steps that changed tuning, to mark them on the timeline. A step, not a flush:
     // an override that no flush published still belongs to the step that made it.
     let tuning_inputs: Vec<usize> = run
@@ -650,7 +704,7 @@ pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
         })
         .map(|step| step.step_index + 1)
         .collect();
-    let inspector = cx.new(|cx| Inspector {
+    cx.new(|cx| Inspector {
         focus: cx.focus_handle(),
         sample: None,
         index: 0,
@@ -665,18 +719,22 @@ pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
             recorded_reveal: run.completion_reveals().collect(),
             comparison_reveal: None,
             comparison_task: None,
-            frames,
-            layout: run.published_layout,
-            transitions: run.tuning_transitions,
-            scenes,
-            steps: run.steps,
+            run,
             tuning_inputs,
         }),
         unpublished_tuning: None,
         flush: 0,
-    });
+    })
+}
+
+/// Opens the lab on a recorded capture: no Nvim, no session, only scrubbing.
+///
+/// # Errors
+/// Returns a message when the window cannot be opened.
+pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
+    let inspector = attach_replay(capture, cx);
     inspector.update(cx, |view, cx| {
-        let last = view.replay.as_ref().map_or(0, |r| r.steps.len());
+        let last = view.replay.as_ref().map_or(0, |r| r.run.steps.len());
         view.scrub(last, cx);
         view.compare_completion(cx);
     });
@@ -709,12 +767,12 @@ pub(crate) fn publish(
     frame: &PresentedFrame,
     scene: &PresentationScene,
     baseline: &PresentationScene,
-    family: &str,
-    size: f32,
+    (font, evidence): (GridFont<'_>, &[FontEvidence]),
+    picked: Option<PickedCell>,
     cx: &mut App,
 ) {
     let Some(view) = view.upgrade() else { return };
-    let sample = Sample::painted(frame, scene, family, size);
+    let sample = Sample::painted(frame, scene, font, evidence, picked);
     let objects = Inspection::build(frame, scene);
     let baseline_objects = Inspection::build(frame, baseline);
     cx.defer(move |cx| {
@@ -734,8 +792,11 @@ pub(crate) fn publish(
             {
                 view.index = sample
                     .target
-                    .and_then(|(_, _, col)| {
-                        sample.runs.iter().position(|run| run.last >= col as usize)
+                    .and_then(|target| {
+                        sample
+                            .runs
+                            .iter()
+                            .position(|run| run.last >= target.col as usize)
                     })
                     .unwrap_or(0);
             }
@@ -754,6 +815,24 @@ fn label(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
         .role(Role::Label)
         .aria_value(text.clone())
         .child(text)
+}
+
+fn font_evidence_text(evidence: &FontEvidence) -> String {
+    match evidence {
+        FontEvidence::Unknown => "Resolved font · unknown (no shaped glyph observed)".into(),
+        FontEvidence::MissingGlyph => "Resolved font · none (missing-glyph marker)".into(),
+        FontEvidence::Shaped { faces, size } => {
+            let faces = faces
+                .iter()
+                .map(|(id, family)| {
+                    let family = family.as_deref().unwrap_or("unknown family");
+                    format!("{family} (face #{})", id.0)
+                })
+                .collect::<Vec<_>>()
+                .join(" + ");
+            format!("Resolved font · {faces} · {:.1} px", f32::from(*size))
+        }
+    }
 }
 
 fn colors(title: &'static str, pair: Option<(Rgb, Rgb)>) -> impl IntoElement {
@@ -861,6 +940,14 @@ impl Inspector {
         self.selected
     }
 
+    /// Cell and highlight shown by the style panel after a pick.
+    #[cfg(test)]
+    pub(crate) fn picked_style(&self) -> Option<(CursorPosition, u64)> {
+        let sample = self.sample.as_ref()?;
+        sample.picked?;
+        Some((sample.target?, sample.runs.get(self.index)?.highlight))
+    }
+
     /// Whether the lab still waits for a click in the editor.
     #[cfg(test)]
     pub(crate) fn pick_armed(&self) -> bool {
@@ -902,65 +989,23 @@ impl Inspector {
         });
     }
 
-    /// Shows one recorded flush: its objects, the baseline they compare against, and its cursor row.
-    /// Shows one recorded step: the events it received, whether it flushed, and the objects
-    /// of the newest published frame. Step `0` is before any input.
+    /// Shows observed geometry and separately reports received redraws. Step `0` precedes input.
     fn scrub(&mut self, step: usize, cx: &mut Context<'_, Self>) {
-        let Some(replay) = &self.replay else {
+        let Some(Replay { run, .. }) = &self.replay else {
             return;
         };
-        let step = step.min(replay.steps.len());
-        self.flush = step;
-        let observation = step.checked_sub(1).map(|index| &replay.steps[index]);
-        let frame_index = observation.map_or(0, |s| s.flush_index);
-        self.unpublished_tuning = observation.and_then(|s| s.retained_tuning);
-        let published = frame_index
+        self.flush = step.min(run.steps.len());
+        self.unpublished_tuning = self
+            .flush
             .checked_sub(1)
-            .and_then(|index| replay.frames.get(index));
-        let Some(published) = published else {
-            self.sample = None;
+            .and_then(|i| run.steps[i].retained_tuning);
+        if let Some((frame, scene, baseline)) = nina_core::replay::scenes_at_step(run, self.flush) {
+            self.objects = Some(Inspection::build(frame, &scene));
+            self.baseline_objects = Some(Inspection::build(frame, &baseline));
+        } else {
             self.objects = None;
             self.baseline_objects = None;
-            cx.notify();
-            return;
-        };
-        // Tuning takes effect on the retained frame at once. A capture that ends before the
-        // next flush would otherwise never show the experiment it recorded.
-        let relaid = self.unpublished_tuning.and_then(|tuning| {
-            nina_core::replay::scene_with_tuning(
-                &replay.frames,
-                &replay.layout,
-                &replay.transitions,
-                frame_index,
-                tuning,
-            )
-            .map(|scene| (tuning, scene))
-        });
-        let (frame, scene) = match relaid {
-            Some((tuning, scene)) => {
-                let mut frame = published.clone();
-                frame.tuning = tuning;
-                (frame, scene)
-            }
-            None => (published.clone(), replay.scenes[frame_index - 1].clone()),
-        };
-        self.sample = Some(Sample::painted(
-            &frame,
-            &scene,
-            DEFAULT_FONT_FAMILY,
-            DEFAULT_FONT_SIZE_PX,
-        ));
-        self.objects = Some(Inspection::build(&frame, &scene));
-        // Baseline is the same frame laid out with built-in values, not the recorded overrides,
-        // and with the memory that produced `scene` so that tuning is the only difference.
-        self.baseline_objects = nina_core::replay::scene_with_tuning(
-            &replay.frames,
-            &replay.layout,
-            &replay.transitions,
-            frame_index,
-            Tuning::default(),
-        )
-        .map(|baseline| Inspection::build(&frame, &baseline));
+        }
         cx.notify();
     }
 
@@ -1004,7 +1049,7 @@ fn completion_comparison(
         || "Replaying recorded inputs…".into(),
         |reveals| reveal_text(at.and_then(|i| reveals[i])),
     );
-    let tick = at.map_or(0, |i| replay.steps[i].virtual_time_ms);
+    let tick = at.map_or(0, |i| replay.run.steps[i].virtual_time_ms);
     div()
         .id("completion-comparison")
         .role(Role::Group)
@@ -1187,7 +1232,7 @@ fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) 
             ObjectId::Window { grid } | ObjectId::Float { grid } => format!("grid {grid}"),
             ObjectId::Tab { tab } => format!("tab {tab}"),
             ObjectId::Buffer { buffer } => format!("buffer {buffer}"),
-            ObjectId::Popupmenu => "popupmenu".into(),
+            ObjectId::Popupmenu { occurrence } => format!("popupmenu {occurrence}"),
             ObjectId::Cursor => "cursor".into(),
         }
     );
@@ -1221,14 +1266,35 @@ fn rect_text(rect: Option<nina_core::presentation::scene::Rect>) -> String {
     })
 }
 
-fn objects_panel(
-    objects: Option<&Inspection>,
-    baseline: Option<&Inspection>,
-    selected: Option<ObjectId>,
-    // `Some(armed)` in a live session, `None` when there is nothing to pick.
-    pick_armed: Option<bool>,
-    cx: &mut Context<'_, Inspector>,
-) -> AnyElement {
+enum SelectionDetail<'a> {
+    Unselected,
+    Absent(ObjectId),
+    Received(PopupmenuReceipt),
+    Presented(&'a Object),
+}
+
+impl Inspector {
+    fn selection_detail(&self) -> SelectionDetail<'_> {
+        let Some(id) = self.selected else {
+            return SelectionDetail::Unselected;
+        };
+        if let Some(object) = self.objects.as_ref().and_then(|objects| objects.get(id)) {
+            return SelectionDetail::Presented(object);
+        }
+        if let ObjectId::Popupmenu { occurrence } = id
+            && let Some(replay) = &self.replay
+            && let Some(i) = self.flush.checked_sub(1)
+            && let Some(receipt) = replay.run.steps[i].unpublished_popupmenu
+            && receipt.occurrence == occurrence
+        {
+            return SelectionDetail::Received(receipt);
+        }
+        SelectionDetail::Absent(id)
+    }
+}
+
+fn objects_panel(lab: &Inspector, cx: &mut Context<'_, Inspector>) -> AnyElement {
+    let pick_armed = lab.owner.as_ref().map(|_| lab.pick_armed);
     let mut panel = div()
         .flex()
         .flex_col()
@@ -1268,29 +1334,31 @@ fn objects_panel(
                         ))
                 })),
         );
-    let Some(objects) = objects else {
-        return panel
-            .child("Waiting for a painted frame")
-            .into_any_element();
-    };
-    let mut rows = Vec::new();
-    for object in &objects.objects {
-        rows.push(object_row(object, selected == Some(object.id), cx));
+    if let Some(objects) = &lab.objects {
+        panel = panel.child(
+            div()
+                .id("object-rows")
+                .role(Role::Group)
+                .aria_label("Presented objects")
+                .max_h(px(150.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(
+                    objects
+                        .objects
+                        .iter()
+                        .map(|object| object_row(object, lab.selected == Some(object.id), cx)),
+                ),
+        );
     }
-    panel = panel.child(
-        div()
-            .id("object-rows")
-            .role(Role::Group)
-            .aria_label("Presented objects")
-            .max_h(px(150.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .children(rows),
-    );
-    match selected.and_then(|id| objects.get(id)) {
-        Some(object) => {
-            let before = baseline.and_then(|b| b.get(object.id)).and_then(|o| o.rect);
+    match lab.selection_detail() {
+        SelectionDetail::Presented(object) => {
+            let before = lab
+                .baseline_objects
+                .as_ref()
+                .and_then(|b| b.get(object.id))
+                .and_then(|o| o.rect);
             panel = panel
                 .child(label(
                     "detail-role",
@@ -1332,7 +1400,34 @@ fn objects_panel(
                 ))
                 .child(label("detail-reason", object.reason.clone()));
         }
-        None => {
+        SelectionDetail::Absent(id) => {
+            let name = match id {
+                ObjectId::Popupmenu { occurrence } => format!("Completion menu {occurrence}"),
+                _ => "Selected object".into(),
+            };
+            panel = panel.child(label(
+                "detail-role",
+                format!("{name} · not present at this frame"),
+            ));
+        }
+        SelectionDetail::Received(receipt) => {
+            panel = panel
+                .child(label(
+                    "detail-role",
+                    format!(
+                        "Completion menu {} · received, awaiting flush",
+                        receipt.occurrence
+                    ),
+                ))
+                .child(label(
+                    "detail-anchor",
+                    format!(
+                        "popupmenu_show · grid {} · row {} · column {}",
+                        receipt.grid, receipt.row, receipt.col
+                    ),
+                ));
+        }
+        SelectionDetail::Unselected => {
             panel = panel.child(label(
                 "detail-role",
                 if pick_armed.is_some() {
@@ -1361,13 +1456,13 @@ impl Inspector {
         let Some(replay) = self.replay.as_ref() else {
             return div().child("Not in replay mode").into_any_element();
         };
-        let total = replay.steps.len();
+        let total = replay.run.steps.len();
         let step = self.flush;
         let tuned_here = replay.tuning_inputs.contains(&step);
         let (received, flushed, frame_index) = if step == 0 {
             (Vec::new(), false, 0)
         } else {
-            let s = &replay.steps[step - 1];
+            let s = &replay.run.steps[step - 1];
             (s.received.clone(), s.flushed, s.flush_index)
         };
         let root = div()
@@ -1458,17 +1553,11 @@ impl Inspector {
         let root = root.child(completion_comparison(replay, step, &self.tuning, cx));
         let Some(objects) = self.objects.as_ref() else {
             return root
-                .child(label(
-                    "state",
-                    if frame_index == 0 {
-                        "Before the first flush"
-                    } else {
-                        "No objects"
-                    },
-                ))
+                .child(label("state", "Before the first flush"))
+                .children(self.selected.map(|_| objects_panel(self, cx)))
                 .into_any_element();
         };
-        let shown = &replay.frames[objects.flush_index - 1];
+        let shown = &replay.run.published_frames[objects.flush_index - 1];
         let tuning = self.unpublished_tuning.unwrap_or(shown.tuning);
         root.child(label(
             "state",
@@ -1484,13 +1573,7 @@ impl Inspector {
                 }
             ),
         ))
-        .child(objects_panel(
-            self.objects.as_ref(),
-            self.baseline_objects.as_ref(),
-            self.selected,
-            None,
-            cx,
-        ))
+        .child(objects_panel(self, cx))
         .into_any_element()
     }
 
@@ -1554,7 +1637,28 @@ impl Inspector {
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(0x0037_423d));
-        if let (Some((grid, row, _)), Some(run)) = (sample.target, sample.runs.get(self.index)) {
+        if let Some(PickedCell {
+            position,
+            win,
+            flush,
+        }) = sample.picked
+        {
+            let CursorPosition { grid, row, col } = position;
+            let window = win.map_or_else(String::new, |win| format!(" · window {win}"));
+            panel = panel.child(label(
+                "picked-cell",
+                format!("Input · frame {flush} · grid {grid}{window} · row {row} · col {col}"),
+            ));
+        }
+        if let (Some(CursorPosition { grid, row, col }), Some(run)) =
+            (sample.target, sample.runs.get(self.index))
+        {
+            if sample.picked.is_none() {
+                panel = panel.child(label(
+                    "cursor-cell",
+                    format!("Cursor · grid {grid} · row {row} · column {col}"),
+                ));
+            }
             panel = panel
                 .child(label(
                     "target",
@@ -1564,7 +1668,11 @@ impl Inspector {
                     ),
                 ))
                 .child(label("styles", run.styles.clone()))
-                .child(label("font", run.font.clone()))
+                .child(label(
+                    "font-request",
+                    format!("Requested font · {}", run.font_request),
+                ))
+                .child(label("font", font_evidence_text(&run.font_evidence)))
                 .child(
                     div()
                         .text_color(rgb(MUTED))
@@ -1586,7 +1694,11 @@ impl Inspector {
                     })),
             );
         } else {
-            panel = panel.child("No cursor row in this frame");
+            panel = panel.child(if sample.picked.is_some() {
+                "Picked cell is not available in this frame"
+            } else {
+                "No cursor row in this frame"
+            });
         }
         for value in experiment_values() {
             rows.push(experiment_row(value, &tuning, cx));
@@ -1654,18 +1766,348 @@ impl Inspector {
             ),
         ))
         .child(panel)
-        .child(objects_panel(
-            self.objects.as_ref(),
-            self.baseline_objects.as_ref(),
-            self.selected,
-            Some(self.pick_armed),
-            cx,
-        ))
+        .child(objects_panel(self, cx))
         .child(experiment)
         .child(
             div()
                 .text_color(rgb(MUTED))
                 .child("Zero-based cells · ← → inspect styles · Esc close"),
         )
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn style_runs_use_painted_faces_even_with_one_highlight() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use crate::cell_painter::{
+        DEFAULT_FONT_FAMILY, GlyphCache, GridPaint, install_fonts, make_font, paint_grid,
+    };
+    use nina_core::config::LaunchMode;
+    use nina_core::presentation::scene::{CellMetrics, PresentationMemory, SceneParams};
+    use nina_core::protocol::{GridLineCell, OptionValue, RedrawEvent};
+    use nina_core::state::{CoreInput, SessionCore};
+
+    const UNAVAILABLE: &str = "Uninstalled Nina Test Family";
+    const ICON: &str = "\u{f09d1}";
+    struct Fixture {
+        frame: Arc<PresentedFrame>,
+        checked: Rc<Cell<bool>>,
+    }
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            let frame = self.frame.clone();
+            let checked = self.checked.clone();
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    let font = GridFont {
+                        fallbacks: None,
+                        family: DEFAULT_FONT_FAMILY,
+                        size_px: 15.0,
+                        face: nina_core::font::GridFace::default(),
+                        wide: None,
+                    };
+                    let metrics = CellMetrics {
+                        cell_width: 20.0,
+                        line_height: 24.0,
+                    };
+                    let scene = PresentationScene::build(
+                        &frame,
+                        &mut PresentationMemory::new(),
+                        SceneParams::baseline(1000.0, 400.0, metrics),
+                    );
+                    let mut cache = GlyphCache::new();
+                    cache.sample_row(&frame, frame.cursor.unwrap());
+                    paint_grid(
+                        window,
+                        &mut cache,
+                        &frame.grids[&1],
+                        scene.editor_rect,
+                        (0, 0),
+                        None,
+                        metrics,
+                        font,
+                        scene.default_fg,
+                        scene.default_bg,
+                        GridPaint::Opacity(1.0),
+                        &frame.hl_attrs,
+                    );
+                    let sample =
+                        Sample::painted(&frame, &scene, font, &cache.take_font_sample(), None);
+                    assert_eq!(
+                        sample
+                            .runs
+                            .iter()
+                            .map(|run| (run.first, run.last, run.highlight))
+                            .collect::<Vec<_>>(),
+                        [(0, 1, 7), (2, 2, 7), (3, 3, 7), (4, 4, 7)]
+                    );
+                    assert!(
+                        sample
+                            .runs
+                            .iter()
+                            .all(|run| run.font_request.starts_with(UNAVAILABLE))
+                    );
+
+                    // Independently ask the platform to shape these glyphs with the available cascade.
+                    let text = concat!("A", "\u{f09d1}");
+                    let line = window.text_system().shape_line(
+                        text.into(),
+                        px(15.0),
+                        &[gpui::TextRun {
+                            len: text.len(),
+                            font: make_font(DEFAULT_FONT_FAMILY, false, false),
+                            color: gpui::white(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    );
+                    assert_eq!(line.runs.len(), 2);
+                    for (run, shaped) in sample.runs.iter().zip(&line.runs) {
+                        let FontEvidence::Shaped { faces, .. } = &run.font_evidence else {
+                            panic!("expected a shaped glyph for column {}", run.first);
+                        };
+                        assert_eq!(faces.len(), 1);
+                        assert_eq!(faces[0].0, shaped.font_id);
+                        assert_ne!(faces[0].1.as_deref(), Some(UNAVAILABLE));
+                    }
+                    assert_ne!(line.runs[0].font_id, line.runs[1].font_id);
+                    assert_eq!(sample.runs[2].font_evidence, FontEvidence::Unknown);
+                    assert_eq!(sample.runs[3].font_evidence, FontEvidence::MissingGlyph);
+                    checked.set(true);
+                },
+            )
+            .size_full()
+        }
+    }
+    let mut core = SessionCore::new(
+        LaunchMode::Owned {
+            executable: None,
+            args: vec![],
+        },
+        5,
+        1,
+    );
+    core.step(CoreInput::RedrawBatch {
+        events: vec![
+            RedrawEvent::HlAttrDefine {
+                id: 7,
+                sign_column: false,
+                rgb_attr: [("font".into(), OptionValue::String(UNAVAILABLE.into()))].into(),
+            },
+            RedrawEvent::GridResize {
+                grid: 1,
+                width: 5,
+                height: 1,
+            },
+            RedrawEvent::GridLine {
+                grid: 1,
+                row: 0,
+                col_start: 0,
+                wrap: false,
+                cells: ["A", "A", ICON, " ", "\u{10ffff}"]
+                    .map(|text| GridLineCell {
+                        text: text.into(),
+                        hl_id: Some(7),
+                        repeat: 1,
+                    })
+                    .into(),
+            },
+            RedrawEvent::GridCursorGoto {
+                grid: 1,
+                row: 0,
+                col: 2,
+            },
+            RedrawEvent::Flush,
+        ],
+    });
+
+    let backend =
+        gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
+    let mut cx = gpui::TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        Arc::new(backend),
+    );
+    install_fonts(cx.text_system());
+    let checked = Rc::new(Cell::new(false));
+    let (_, cx) = cx.add_window_view(|_, _| Fixture {
+        frame: core.presented_frame_arc(),
+        checked: checked.clone(),
+    });
+    cx.run_until_parked();
+    assert!(checked.get(), "the sampled row must have been painted");
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use nina_core::config::LaunchMode;
+    use nina_core::presentation::scene::{CellMetrics, LayoutParams, Rect};
+    use nina_core::protocol::RedrawEvent;
+    use nina_core::replay::Recorder;
+    use nina_core::state::CoreInput;
+
+    #[gpui::test]
+    fn scrub_keeps_completion_selection_on_its_opening(cx: &mut TestAppContext) {
+        use nina_core::protocol::PopupmenuItem;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "repeated completion openings",
+        );
+        let show = |row, col| RedrawEvent::PopupmenuShow {
+            items: vec![PopupmenuItem {
+                word: "read".into(),
+                kind: String::new(),
+                menu: String::new(),
+                info: String::new(),
+            }],
+            selected: -1,
+            row,
+            col,
+            grid: 1,
+        };
+        let flush = RedrawEvent::Flush;
+        for events in [
+            vec![show(2, 4), flush.clone()],
+            vec![RedrawEvent::PopupmenuHide, flush.clone()],
+            vec![show(5, 6)],
+            vec![flush.clone()],
+            vec![RedrawEvent::PopupmenuSelect { selected: 0 }, flush.clone()],
+            vec![RedrawEvent::PopupmenuHide, show(5, 6), flush],
+        ] {
+            recorder.record(CoreInput::RedrawBatch { events });
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        lab.update(cx, |lab, cx| {
+            lab.scrub(4, cx);
+            let id = lab
+                .objects
+                .as_ref()
+                .unwrap()
+                .objects
+                .iter()
+                .find(|obj| matches!(obj.id, ObjectId::Popupmenu { .. }))
+                .unwrap()
+                .id;
+            lab.select_object(Some(id), cx);
+            for step in [2, 1, 0, 3, 4, 5, 6, 4] {
+                lab.scrub(step, cx);
+                match (step, lab.selection_detail()) {
+                    (0 | 1 | 2 | 6, SelectionDetail::Absent(selected)) => assert_eq!(selected, id),
+                    (3, SelectionDetail::Received(receipt)) => {
+                        assert_eq!((receipt.grid, receipt.row, receipt.col), (1, 5, 6));
+                    }
+                    (4 | 5, SelectionDetail::Presented(menu)) => {
+                        assert_eq!(menu.id, id);
+                        assert_eq!(menu.anchor_cell, Some((5, 6)));
+                    }
+                    _ => panic!("wrong evidence for selected menu at step {step}"),
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn scrub_uses_observed_cursor_ticks_and_layout(cx: &mut TestAppContext) {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "cursor glide in a tiled split",
+        );
+        let metrics = |cell_width, line_height| CellMetrics {
+            cell_width,
+            line_height,
+        };
+        let layout = LayoutParams {
+            metrics: metrics(10.0, 20.0),
+            ..LayoutParams::default()
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let cursor = |col| RedrawEvent::GridCursorGoto {
+            grid: 3,
+            row: 1,
+            col,
+        };
+        for input in [
+            CoreInput::Presentation { layout },
+            CoreInput::Tuning {
+                value: Tuning::default().with_sidebar_scale(1.5),
+            },
+            redraw(vec![
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 20,
+                    height: 5,
+                },
+                RedrawEvent::WinPos {
+                    grid: 3,
+                    win: 31,
+                    start_row: 2,
+                    start_col: 2,
+                    width: 20,
+                    height: 5,
+                },
+                cursor(0),
+                RedrawEvent::Flush,
+            ]),
+            redraw(vec![cursor(10), RedrawEvent::Flush]),
+            CoreInput::FrameTick { delta_ms: 17 },
+            CoreInput::FrameTick { delta_ms: 68 },
+            redraw(vec![cursor(18)]),
+            CoreInput::Presentation {
+                layout: LayoutParams {
+                    viewport_width_px: 900.0,
+                    metrics: metrics(12.0, 24.0),
+                    ..layout
+                },
+            },
+        ] {
+            recorder.record(input);
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        // Sidebar origins: 390 tuned, 260 baseline. Split starts 2 columns and
+        // 2 rows in. The 100px jump advances 48.8px after 17 of 85ms (cubic ease-out).
+        for (step, x, baseline_x, y, w, h) in [
+            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
+            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
+            (6, 510.0, 380.0, 60.0, 10.0, 20.0),
+            (7, 510.0, 380.0, 60.0, 10.0, 20.0),
+            (8, 534.0, 404.0, 72.0, 12.0, 24.0),
+            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
+            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
+        ] {
+            lab.update(cx, |lab, cx| {
+                lab.scrub(step, cx);
+                for (inspection, expected_x) in
+                    [(&lab.objects, x), (&lab.baseline_objects, baseline_x)]
+                {
+                    let cursor = inspection.as_ref().unwrap().get(ObjectId::Cursor).unwrap();
+                    let rect = cursor.rect.unwrap();
+                    assert!((rect.x - expected_x).abs() < 0.001, "step {step}: {rect:?}");
+                    assert_eq!(rect, Rect::new(rect.x, y, w, h), "step {step}");
+                    assert_eq!(cursor.anchor_cell, Some((1, 10)), "step {step}");
+                }
+            });
+        }
     }
 }
