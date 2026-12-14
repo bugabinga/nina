@@ -384,6 +384,12 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
             == Some(true)
     }));
 
+    let old_channel = s1
+        .rpc_call_sync("nvim_get_api_info", vec![], Duration::from_secs(2))
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .clone();
     // Close attached view -> detaches cleanly without killing server or losing edits.
     s1.send_user_action(UserAction::RequestClose);
     assert_eq!(*s1.lifecycle(), SessionLifecycle::Detached);
@@ -394,6 +400,19 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
     assert_eq!(
         s2.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
+    );
+    assert!(
+        s2.wait_until(Duration::from_secs(2), |s| {
+            matches!(
+                s.rpc_call_sync(
+                    "nvim_get_chan_info",
+                    vec![old_channel.clone()],
+                    Duration::from_secs(1),
+                ),
+                Ok(Value::Map(fields)) if fields.is_empty()
+            )
+        }),
+        "detaching left Nina's old RPC channel open"
     );
     let lines = s2
         .rpc_call_sync(
