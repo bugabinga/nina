@@ -942,24 +942,16 @@ impl LiveSession {
                             });
                         }
                     }
-                    PendingRpc::Quit => match result {
-                        Ok(_) => {
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::QuitResult {
-                                    ok: true,
-                                    error: None,
-                                },
-                            });
-                        }
-                        Err(err) => {
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::QuitResult {
-                                    ok: false,
-                                    error: Some(err.to_string()),
-                                },
-                            });
-                        }
-                    },
+                    PendingRpc::Quit => {
+                        // A returned :qall can mean the user canceled confirmation without
+                        // an Ex error. Only a successful child exit proves the session ended.
+                        self.feed_core_input(CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::QuitResult {
+                                ok: false,
+                                error: result.err().map(|err| err.to_string()),
+                            },
+                        });
+                    }
                 }
             }
             RpcEvent::TransportClosed { detail } => {

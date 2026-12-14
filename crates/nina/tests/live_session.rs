@@ -782,8 +782,19 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
         session.core().last_quit_error()
     );
 
-    // Closing one split can succeed with unsaved edits still visible in another.
-    // The host window owns the entire editor, not just its current split.
+    // The host owns the editor, not just its current split. Enable Nvim's confirmation
+    // dialog and cancel the quit from Nina while two windows show the dirty buffer.
+    session
+        .rpc_call_sync(
+            "nvim_set_option_value",
+            vec![
+                Value::Str("confirm".into()),
+                Value::Bool(true),
+                Value::Map(vec![]),
+            ],
+            Duration::from_secs(2),
+        )
+        .unwrap();
     session.send_user_action(UserAction::KeyInput {
         keys: ":vsplit<CR>".into(),
     });
@@ -796,12 +807,35 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
             == 2
     }));
     session.send_user_action(UserAction::RequestClose);
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.lifecycle() == &SessionLifecycle::QuitPending
+            && s.presented_frame().grids.values().any(|grid| {
+                grid.rows_iter().any(|row| {
+                    let line: String = row.iter().map(|c| c.text.as_str()).collect();
+                    line.contains("ancel")
+                })
+            })
+    }));
+    session.send_user_action(UserAction::KeyInput { keys: "c".into() });
     assert!(
         session.wait_until(Duration::from_secs(5), |s| {
-            *s.lifecycle() == SessionLifecycle::Active && s.core().last_quit_error().is_some()
+            *s.lifecycle() == SessionLifecycle::Active
         }),
-        "a successful split close must not end the session: {:?}",
+        "canceling the quit prompt must not end the session: {:?}",
         session.lifecycle()
+    );
+    assert_eq!(
+        session
+            .presented_frame()
+            .placements
+            .values()
+            .filter(|p| !p.floating)
+            .count(),
+        2
+    );
+    assert!(
+        !file.exists(),
+        "canceling the quit prompt must not save the edit"
     );
 
     // Continue editing and save cleanly, then close cleanly.
