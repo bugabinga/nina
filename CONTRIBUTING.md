@@ -9,7 +9,10 @@ Give each PR a title suitable for release notes and describe how you checked it.
 Before merge, choose exactly one `release:` label: `breaking`, `feature`, `fix` or `internal`.
 For breaking changes, describe the upgrade under `## Migration` in the PR body.
 Review the rendered entry in the **Classify release change** job summary before merging.
-Routine weekly Actions updates start as internal; reclassify any user-visible change.
+Review each weekly batch as one change: Cargo workspace dependencies together, GitHub Actions together.
+Both start as internal; reclassify any user-visible change.
+If a batch fails, narrow it on a temporary branch and isolate breaking migrations.
+Keep the next weekly batch together unless the failure demonstrates a lasting incompatibility.
 Urgent security updates need not wait for the weekly version-update batch.
 
 ## Maintainer setup on GitHub
@@ -22,14 +25,16 @@ Urgent security updates need not wait for the weekly version-update batch.
 5. Verify an ordinary PR on GitHub: conflicting labels fail the status on its current head; one valid label renders its entry; merging it creates a note and updates a single draft release PR.
 
 The first release range starts **after** the original design handoff `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251`, starting version `0.0.0`.
-Every subsequent first-parent commit lacking a merged-event snapshot appears as a gap, including the bootstrap that installs the workflow.
+Two setup merges predate working capture: [#1](https://github.com/bugabinga/nina/pull/1) installed the workflows and [#3](https://github.com/bugabinga/nina/pull/3) documented squash merges.
+The audit lists their exact commits as internal setup, not reconstructed merge events.
+Every other first-parent commit without a snapshot appears as a gap.
 Review gaps explicitly; do not move the baseline forward to hide them.
-After a verified release, set `RELEASE_BASELINE_SHA` and `RELEASE_BASE_VERSION` together to its commit and version.
+After the first managed release, the next range starts at the last published release commit.
 If capture fails, rerun the original merge-event workflow rather than reconstructing metadata from today's labels.
 Metadata checks and merges are not atomic on GitHub; do not edit classification while merging.
-If branch creation succeeds but draft PR creation fails, inspect the reserved branch before retrying; automation will not overwrite an orphan.
+A retry can recover a pushed draft only if its recorded inputs reproduce the same tree.
 
-The draft is a preview, not a release action; do not merge it.
-No workflow tags or publishes binaries.
-The replay check exercises the recorded Nvim text-grid fixture, not Nina or a native platform.
-Cargo updates and native release checks start when the workspace and artifact producers exist.
+Never merge a preview-only draft.
+See [release setup and recovery](docs/releasing.adoc) before enabling managed candidates.
+The offline replay check runs the Nina CLI on a recorded split with a wide glyph.
+Native checks build and unpack each platform ZIP and run both version commands separately.

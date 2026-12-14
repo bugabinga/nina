@@ -2,8 +2,7 @@
 #MISE description="Classify a PR or capture its reviewed merge record"
 
 use ../../scripts/release-entry.nu public-entry
-
-const NOTES = 'refs/notes/nina-release'
+use ../../scripts/release-candidate.nu [NOTES enabled exact-commit first-parents managed-head verify-candidate verify-pr-identity verify-pr]
 const CONTEXT = 'nina/release-classification'
 
 def fail [message: string] { error make {msg: $message} }
@@ -31,10 +30,10 @@ def status [repo: string, sha: string, state: string, description: string] {
 export def classify [event: record] {
     let pr = $event.pull_request
     let repo = $event.repository.full_name
-    let head_repo = ($pr.head.repo.full_name? | default '')
+    let head_repo = (($pr | get -o head.repo.full_name) | default '')
     let head_ref = ($pr.head.ref? | default '')
     if $head_ref == '' or $head_repo == '' { fail 'PR head repository and branch are required' }
-    if $head_ref == 'automation/nina-release-preview' and ($head_repo | str lowercase) == ($repo | str lowercase) { fail 'reserved release-preview PR cannot use ordinary classification' }
+    if (managed-head $pr $repo) or 'automation:release' in ($pr.labels | get name) { fail 'managed candidates cannot use ordinary classification' }
     let number = $pr.number
     if ($number | describe) != 'int' or $number <= 0 { fail 'invalid PR number' }
     let title = $pr.title
@@ -104,6 +103,39 @@ export def preview-pr [number: int, repo?: string] {
     public-entry (classify {repository: {full_name: $full_repo}, pull_request: $pr}) $full_repo
 }
 
+def candidate-proof [pr: record, repo: string, merged?: string] {
+    if not (enabled) { fail 'Release candidates are disabled.' }
+    let sha = $pr.head.sha
+    verify-pr-identity $pr $repo $sha $merged
+    if not ($sha =~ '^[0-9a-f]{40}$') { fail 'Invalid candidate head SHA.' }
+    git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' $'+($NOTES):($NOTES)' | ignore
+    let main = (git rev-parse refs/remotes/origin/main)
+    let ref = $'refs/pull/($pr.number)/head'
+    git fetch --no-tags origin $ref | ignore
+    if (git rev-parse FETCH_HEAD) != $sha { fail 'Managed PR head changed.' }
+    let base = if $merged == null { $main } else {
+        exact-commit $merged
+        if $merged not-in (first-parents $main) { fail 'Candidate squash is not on trusted main.' }
+        git rev-parse $'($merged)^1'
+    }
+    let proof = (verify-candidate $base $sha $repo $merged)
+    verify-pr $pr $proof
+    if $merged == null and (git ls-remote --heads origin refs/heads/main) != $"($base)(char tab)refs/heads/main" { fail 'Candidate base is stale.' }
+    $proof
+}
+
+export def capture-candidate [event: record] {
+    let pr = $event.pull_request
+    let repo = $event.repository.full_name
+    let merged = ($pr.merge_commit_sha? | default '')
+    if $event.action? != 'closed' or not ($merged =~ '^[0-9a-f]{40}$') { fail 'Expected a merged candidate event.' }
+    let proof = (candidate-proof $pr $repo $merged)
+    let live = (read-pr $repo $pr.number)
+    verify-pr-identity $live $repo $pr.head.sha $merged
+    verify-pr $live $proof
+    'Verified release candidate squash; no changelog entry recorded.'
+}
+
 def pr-fingerprint [pr: record] {
     {
         number: $pr.number
@@ -113,9 +145,11 @@ def pr-fingerprint [pr: record] {
         body: ($pr.body? | default '')
         labels: ($pr.labels | get name | sort)
         base_ref: $pr.base.ref
+        base_repo: (($pr | get -o base.repo.full_name) | default '')
+        author: (($pr | get -o user.login) | default '')
         head_sha: $pr.head.sha
         head_ref: ($pr.head.ref? | default '')
-        head_repo: ($pr.head.repo.full_name? | default '')
+        head_repo: (($pr | get -o head.repo.full_name) | default '')
     }
 }
 
@@ -130,8 +164,14 @@ export def preview-live [event: record] {
         status $repo $sha pending 'Checking current PR metadata'
         let outcome = (try {
             if $pr.state != 'open' or $pr.base.ref != 'main' or $pr.draft != false { fail 'PR must be open, non-draft, and target main' }
-            let record = (classify {repository: {full_name: $repo}, pull_request: $pr})
-            {ok: true, text: (public-entry $record $repo)}
+            let text = if (managed-head $pr $repo) {
+                let proof = (candidate-proof $pr $repo)
+                $'Managed candidate v($proof.version); target checks are independent.'
+            } else {
+                let record = (classify {repository: {full_name: $repo}, pull_request: $pr})
+                public-entry $record $repo
+            }
+            {ok: true, text: $text}
         } catch {|err| {ok: false, text: $err.msg} })
         if (pr-fingerprint (read-pr $repo $number)) != $fp { continue }
         if $outcome.ok { status $repo $sha success 'Classification valid' } else { status $repo $sha failure 'Classification invalid' }
@@ -170,9 +210,13 @@ export def main [
                 public-entry (classify $event) $event.repository.full_name
             }
             'capture' => {
-                let record = (classify $event)
-                capture $event $record
-                'Merge record captured.'
+                if (managed-head $event.pull_request $event.repository.full_name) {
+                    capture-candidate $event
+                } else {
+                    let record = (classify $event)
+                    capture $event $record
+                    'Merge record captured.'
+                }
             }
             _ => { fail 'expected preview, preview-live or capture' }
         }
