@@ -2530,7 +2530,7 @@ mod tests {
                 announcements.update(frame, &root, false)
             };
             let flush = core.presented_frame().flush_index;
-            assert!(paint(core.presented_frame(), None).is_empty());
+            assert_eq!(paint(core.presented_frame(), None), Vec::<String>::new());
 
             core.step(CoreInput::AsyncCompletion {
                 completion: AsyncCompletion::Metadata {
@@ -2545,11 +2545,11 @@ mod tests {
             assert_eq!(frame.flush_index, flush);
             let speech = paint(frame, Some(true));
             if busy {
-                assert!(speech.is_empty());
+                assert_eq!(speech, Vec::<String>::new());
             } else {
                 assert_eq!(speech, ["notes.txt: modified"]);
             }
-            assert!(paint(frame, Some(true)).is_empty());
+            assert_eq!(paint(frame, Some(true)), Vec::<String>::new());
             core.step(CoreInput::RedrawBatch {
                 events: vec![RedrawEvent::BusyStop, RedrawEvent::Flush],
             });
@@ -2557,7 +2557,7 @@ mod tests {
             if busy {
                 assert_eq!(speech, ["Ready"]);
             } else {
-                assert!(speech.is_empty());
+                assert_eq!(speech, Vec::<String>::new());
             }
         }
     }
