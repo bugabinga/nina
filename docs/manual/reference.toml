@@ -41,6 +41,27 @@ nina --print-config --columns 100
 '''
 
 [[section]]
+title = "Nina settings in init.lua"
+text = [
+  "When Nina starts Neovim, vim.g.nina is a table before your init runs, so if vim.g.nina identifies an owned Nina session.",
+  "Attaching to an existing server never reads, creates or clears this variable, even when multiple UIs are connected.",
+  "The table starts with the resolved launch value for high-contrast: a boolean, false by default, just like the KDL setting.",
+  "An init assignment overrides the built-in default only: command line, environment and KDL all take precedence over Lua.",
+  "In Lua, change a local copy and assign the whole table back to vim.g.nina.",
+  "Nina reads the table once after startup and eligibility checks, then publishes any palette change on the next redraw and records it in an opt-in replay capture.",
+  "Later writes do not affect Nina, and Nina does not write the final value back into your table.",
+  "Keep guifont, guicursor and other editor options in Neovim; executable, arguments, server, initial dimensions and logging are launch-only.",
+  "Use --print-config for the launch baseline and --log nina=warn for warnings from ignored conflicts, unknown keys or invalid types.",
+]
+example = '''
+if vim.g.nina then
+  local settings = vim.g.nina
+  settings['high-contrast'] = true
+  vim.g.nina = settings
+end
+'''
+
+[[section]]
 title = "Replay"
 text = [
   "Use nina replay to read an existing capture without Neovim, a window or a GPU.",
