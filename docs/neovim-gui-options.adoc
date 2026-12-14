@@ -25,7 +25,11 @@ Nvim interprets `'mousemodel'`, `'mousescroll'` and mouse mappings when it handl
 Native restoration still belongs to the platform; toggling the policy off does not itself warp or move an already hidden pointer.
 * `'mousefocus'`: received but not applied.
 Hover-driven window activation needs a safe Nvim window transition, and returning the pointer to the focused split is a separate platform capability, not a feature of `nvim_input_mouse`.
-Nina tracks host focus locally but does not publish `nvim_ui_set_focus` for Nvim focus autocommands.
+* Native editor focus: Nina reports `FocusGained` and `FocusLost` via https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/api/ui.c#L298-L312[`nvim_ui_set_focus`] after session eligibility, independently of `'mousefocus'`.
+The main and owned external editor windows share one notification stream; the developer inspector is not an editor window.
+Surface blur clears active input immediately, but the notification to Nvim waits 32 ms for another editor window to activate.
+This is a heuristic, not a compositor guarantee: a slower handoff emits a loss and gain, and a real departure and return inside the grace period can suppress both.
+Replay records the resulting focus observations, not the native timer.
 * Pointer shapes: `ui-global` describes `mouse_shape` as not implemented; no supported shape event to apply in this target.
 
 == Fonts and cell colors
