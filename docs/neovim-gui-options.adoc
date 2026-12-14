@@ -47,11 +47,13 @@ Existing decorative panel opacity does not implement that contract.
 * `'pumblend'`: `option_set` supplies the background blend for external completion, with explicit `Pmenu` and `PmenuSel` blend attributes taking precedence, including zero.
 Nina applies it to the backgrounds rather than making text transparent.
 * `'pumheight'`: https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L368-L421[`popupmenu.c:368–421`] emits all external items, selected index and anchor without the internal grid's row limit or borders.
-Nina reads `nvim_get_option_value('pumheight', {})` once per menu opening and records the reply as an `AsyncCompletion::OptionValue` for replay.
+Nina reads `pumheight`, `pumwidth` and `pummaxwidth` with `nvim_get_option_value` once per menu opening and records each reply as an `AsyncCompletion::OptionValue` for replay.
 The viewport, candidate count and Nina's ten-row cap remain upper bounds; a change to an already open menu is not detected until it is shown again.
 The menu may initially lay out using the last known option until the nonblocking reply arrives.
-* `'pumwidth'`, `'pummaxwidth'`, `'pumborder'`: not applied by Nina to external completion.
-The same external `popupmenu_show` payload lacks dimensions, border data and style, unlike actual popup grids painted by Nvim.
+* `'pumwidth'` and `'pummaxwidth'`: Nina constrains the menu width in popup font columns, with the maximum taking precedence over the minimum and the menu always fitting the viewport.
+The painter still clips overflowing text rather than using the `fillchars` truncation marker.
+* `'pumborder'`: not applied by Nina to external completion.
+The same external `popupmenu_show` payload lacks border data and style, unlike actual popup grids painted by Nvim.
 Nina also does not yet report its actual visible row count via `nvim_ui_pum_set_height`, so a matching PageUp or PageDown step is not promised.
 * `'winborder'`, `'winhighlight'`, `'fillchars'`, `'laststatus'`, `'statusline'`, `'winbar'`, `'number'`, `'signcolumn'` and `'foldcolumn'`: Nvim applies these to its grid layout, cells and highlights.
 Nina receives float placement and cells, not a separate styling command to fabricate a buffer border; Nina-owned overlays and shadows are separate.

@@ -1821,7 +1821,15 @@ fn layout_popupmenu(
         .unwrap_or(8);
     let raw_w = col_px(u32::try_from(max_item_chars).unwrap_or(80), cell_width) + 28.0;
     memory.pum_widest_px = memory.pum_widest_px.max(raw_w);
-    let pw = memory.pum_widest_px.min(editor_rect.width);
+    let width_limit = |option| {
+        let cols = frame.options.get(option)?.as_int()?;
+        (cols > 0).then(|| col_px(u32::try_from(cols).unwrap_or(u32::MAX), cell_width))
+    };
+    let pw = memory
+        .pum_widest_px
+        .max(width_limit("pumwidth").unwrap_or(0.0))
+        .min(width_limit("pummaxwidth").unwrap_or(f32::INFINITY))
+        .min(editor_rect.width);
     let ph =
         (row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + padding).min(available);
 

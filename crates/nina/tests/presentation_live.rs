@@ -300,13 +300,14 @@ fn cursor_style_follows_live_neovim_modes_and_external_grid() {
 }
 
 #[test]
-fn external_completion_honors_startup_and_live_height_and_blend() {
+fn external_completion_honors_startup_and_live_size_and_blend() {
     let dir = fresh_temp_dir("pumheight");
     let init = dir.0.join("init.lua");
     std::fs::write(
         &init,
         r"
         vim.o.pumheight = 3
+        vim.o.pumwidth = 32
         vim.o.pumblend = 35
         vim.cmd('highlight PmenuSel blend=0')
         vim.o.completeopt = 'menuone,noselect'
@@ -331,11 +332,15 @@ fn external_completion_honors_startup_and_live_height_and_blend() {
         )
         .popupmenu
     };
-    for (keys, limit, blend, selected_blend) in [
-        ("i<F2>", 3, 35, 0),
+    for (keys, limit, columns, blend, selected_blend) in [
+        ("i<F2>", 3, 32.0, 35, 0),
         (
-            "<Esc>:set pumheight=6 pumblend=65<CR>:hi PmenuSel blend=25<CR>i<F2>",
+            concat!(
+                "<Esc>:set pumheight=6 pummaxwidth=12 pumblend=65<CR>",
+                ":hi PmenuSel blend=25<CR>i<F2>"
+            ),
             6,
+            12.0,
             65,
             25,
         ),
@@ -343,10 +348,13 @@ fn external_completion_honors_startup_and_live_height_and_blend() {
         session.send_user_action(UserAction::KeyInput { keys: keys.into() });
         assert!(
             session.wait_until(timeout, |s| {
-                menu(s).is_some_and(|m| m.visible_rows == limit)
+                menu(s).is_some_and(|m| {
+                    m.visible_rows == limit
+                        && (m.rect.width - columns * m.cell_width_px).abs() < 0.01
+                })
             }),
-            "expected {limit} visible rows, got {:?}",
-            menu(&session).map(|m| m.visible_rows)
+            "expected {limit} visible rows and {columns} columns, got {:?}",
+            menu(&session).map(|m| (m.visible_rows, m.rect.width / m.cell_width_px))
         );
         assert_eq!(
             session

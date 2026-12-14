@@ -2392,10 +2392,10 @@ impl SessionCore {
                     self.menu_shown_at_ms = Some(self.virtual_time_ms);
                     self.menu_opened_pending = false;
                     if self.pending.popupmenu.is_some() && self.lifecycle.accepts_input() {
-                        // ext_popupmenu exposes items/anchor, not the configured row limit.
-                        effects.push(CoreEffect::QueryOption {
-                            name: "pumheight".into(),
-                        });
+                        // ext_popupmenu exposes items/anchor, not configured size limits.
+                        for name in ["pumheight", "pumwidth", "pummaxwidth"] {
+                            effects.push(CoreEffect::QueryOption { name: name.into() });
+                        }
                     }
                 } else if self.pending.popupmenu.is_none() {
                     self.menu_shown_at_ms = None;
