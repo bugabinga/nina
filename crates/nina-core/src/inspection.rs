@@ -265,7 +265,7 @@ impl Inspection {
             };
             objects.push(Object {
                 id: ObjectId::Popupmenu {
-                    occurrence: data.occurrence,
+                    occurrence: data.generation,
                 },
                 role: "Completion menu".into(),
                 rect: Some(menu.rect),

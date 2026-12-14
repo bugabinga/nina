@@ -415,9 +415,9 @@ pub struct BufferMetadata {
 /// Active external completion popupmenu snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PopupmenuState {
-    /// Session-local opening number, unchanged by item selection or later flushes.
+    /// Identity of the `popupmenu_show` that supplied these item indices.
     #[serde(default)]
-    pub occurrence: u64,
+    pub generation: u64,
     /// Items in the menu.
     pub items: Vec<PopupmenuItem>,
     /// Selected index (`-1` when none).
@@ -857,6 +857,15 @@ pub enum UserAction {
         /// Zero-based grid-local column.
         col: u32,
     },
+    /// Select a row resolved against the painted completion menu, without accepting it.
+    SelectCompletion {
+        /// Zero-based index in the full menu, not the visible slice.
+        item: usize,
+        /// Flush of the frame used by the hit test.
+        flush_index: usize,
+        /// External surface's grid, or `None` for the main workspace.
+        external_grid: Option<u64>,
+    },
     /// User resized the host window.
     Resize {
         /// New width in columns.
@@ -1129,6 +1138,11 @@ pub enum CoreEffect {
         row: u32,
         /// Zero-based grid-local column.
         col: u32,
+    },
+    /// Highlight a completion via `nvim_select_popupmenu_item` without inserting or finishing.
+    SelectPopupmenuItem {
+        /// Zero-based item index in the current menu.
+        item: usize,
     },
     /// Request UI resize via `nvim_ui_try_resize`.
     ResizeUi {
@@ -1413,7 +1427,7 @@ pub struct SessionCore {
     menu_shown_at_ms: Option<u64>,
     /// Whether a `popupmenu_show` arrived that no flush has published yet.
     menu_opened_pending: bool,
-    popupmenu_occurrence: u64,
+    popupmenu_generation: u64,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
@@ -1505,7 +1519,7 @@ impl SessionCore {
             virtual_time_ms: 0,
             menu_shown_at_ms: None,
             menu_opened_pending: false,
-            popupmenu_occurrence: 0,
+            popupmenu_generation: 0,
             resources: BTreeMap::new(),
             pending,
             presented,
@@ -1685,14 +1699,6 @@ impl SessionCore {
             .options
             .get("ext_messages")
             .and_then(OptionValue::as_bool)
-    }
-
-    /// The current menu opening received from Nvim but not yet published by a flush.
-    pub(crate) fn unpublished_popupmenu(&self) -> Option<&PopupmenuState> {
-        self.pending
-            .popupmenu
-            .as_deref()
-            .filter(|_| self.menu_opened_pending)
     }
 
     /// Advances the state machine by one observed [`CoreInput`] and returns all outbound
@@ -2284,9 +2290,9 @@ impl SessionCore {
                 col,
                 grid,
             } => {
-                self.popupmenu_occurrence += 1;
+                self.popupmenu_generation += 1;
                 self.pending.popupmenu = Some(Arc::new(PopupmenuState {
-                    occurrence: self.popupmenu_occurrence,
+                    generation: self.popupmenu_generation,
                     items,
                     selected,
                     row,
@@ -2564,6 +2570,39 @@ impl SessionCore {
         });
     }
 
+    fn completion_is_current(
+        &self,
+        item: usize,
+        flush_index: usize,
+        external_grid: Option<u64>,
+    ) -> bool {
+        let painted = if let Some(grid) = external_grid {
+            self.external_paints.get(&grid).map(AsRef::as_ref)
+        } else {
+            self.painted_frame()
+        };
+        let Some(painted) = painted.filter(|frame| frame.flush_index == flush_index) else {
+            return false;
+        };
+        let Some(menu) = &painted.popupmenu else {
+            return false;
+        };
+        let anchor = u64::try_from(menu.grid).ok();
+        let external_anchor = |frame: &PresentedFrame| {
+            anchor.filter(|grid| frame.external_windows.contains_key(grid))
+        };
+        // A selection update may scroll the same item list, but a new show or hide
+        // invalidates its indices even before the next flush.
+        item < menu.items.len()
+            && external_anchor(painted) == external_grid
+            && external_anchor(&self.presented) == external_grid
+            && self
+                .pending
+                .popupmenu
+                .as_ref()
+                .is_some_and(|current| current.generation == menu.generation)
+    }
+
     fn cancel_wheel(&mut self) {
         if !self.presented.scroll.is_empty() {
             Arc::make_mut(&mut self.presented)
@@ -2661,6 +2700,18 @@ impl SessionCore {
                     .unwrap_or_else(|| self.pointer_frame())
                     .grid_cell_target(grid, row, col);
                 self.forward_pointer(hit, button, action, modifier, effects);
+            }
+            UserAction::SelectCompletion {
+                item,
+                flush_index,
+                external_grid,
+            } => {
+                if self.lifecycle.accepts_input()
+                    && self.completion_is_current(item, flush_index, external_grid)
+                {
+                    self.set_sidebar_focus(None);
+                    effects.push(CoreEffect::SelectPopupmenuItem { item });
+                }
             }
             UserAction::Resize { columns, lines } => {
                 self.environment.columns = columns;
