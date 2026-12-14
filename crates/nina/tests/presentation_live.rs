@@ -191,6 +191,69 @@ fn scene_params() -> SceneParams {
 }
 
 #[test]
+fn cursor_style_follows_live_neovim_modes_and_external_grid() {
+    use nina_core::protocol::CursorShape;
+
+    let dir = fresh_temp_dir("gui-cursor");
+    let init = dir.0.join("init.lua");
+    std::fs::write(&init, r"
+        vim.cmd('highlight NinaCursor guifg=#fedcba guibg=#123456')
+        vim.o.guicursor = 'n:block,i:ver25-blinkwait100-blinkoff40-blinkon60-NinaCursor,r:hor50,c-ci:ver75'
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+    ").unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    for (keys, mode, shape, percent) in [
+        ("i", "insert", CursorShape::Vertical, 25),
+        ("<Esc>R", "replace", CursorShape::Horizontal, 50),
+        ("<Esc>:", "cmdline", CursorShape::Vertical, 75),
+        ("<Esc>:set guicursor=<CR>i", "insert", CursorShape::Block, 0),
+    ] {
+        session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+        assert!(
+            session.wait_until(timeout, |s| {
+                let f = s.presented_frame();
+                f.mode.starts_with(mode)
+                    && f.cursor_style.cursor_shape == shape
+                    && f.cursor_style.cell_percentage == percent
+            }),
+            "expected {mode} {shape:?} {percent}, got {} {:?}",
+            session.presented_frame().mode,
+            session.presented_frame().cursor_style
+        );
+        if percent == 25 {
+            let f = session.presented_frame();
+            let color = &f.hl_attrs[&f.cursor_style.attr_id];
+            assert_eq!(
+                (color.foreground, color.background),
+                (Some(0xfedcba), Some(0x123456))
+            );
+            session.frame_tick(100);
+            assert!(!session.presented_frame().cursor_visible);
+            session.frame_tick(40);
+            assert!(session.presented_frame().cursor_visible);
+        }
+    }
+    session.send_user_action(UserAction::KeyInput {
+        keys: concat!(
+            "<Esc>:set guicursor=a:ver75<CR>",
+            ":lua vim.api.nvim_open_win(vim.api.nvim_create_buf(false,true),true,",
+            "{external=true,width=30,height=6})<CR>i"
+        )
+        .into(),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        let f = s.presented_frame();
+        f.mode == "insert"
+            && f.active_external_window().is_some()
+            && f.cursor_style.cursor_shape == CursorShape::Vertical
+            && f.cursor_style.cell_percentage == 75
+    }));
+}
+
+#[test]
 fn external_completion_honors_startup_and_live_height_and_blend() {
     let dir = fresh_temp_dir("pumheight");
     let init = dir.0.join("init.lua");
