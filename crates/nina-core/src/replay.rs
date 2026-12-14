@@ -128,6 +128,9 @@ pub struct StepObservation {
     /// flush this step or a later one publishes. `flush` itself is not listed.
     #[serde(default)]
     pub received: Vec<String>,
+    /// Anchor reported for the pending menu opening, if it has not yet reached a flush.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpublished_popupmenu: Option<PopupmenuReceipt>,
     /// For redraw batches, (published flush index, cumulative effect count in this
     /// step) after each event. None for other inputs. Empty redraws have no observations.
     #[serde(default)]
@@ -152,6 +155,19 @@ pub struct StepObservation {
     pub hit_target: Option<HitTarget>,
     /// Virtual clock after this step.
     pub virtual_time_ms: u64,
+}
+
+/// Protocol evidence for a menu opening that is not yet a presented object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopupmenuReceipt {
+    /// Session-local opening number, matching the eventual published menu.
+    pub occurrence: u64,
+    /// Reported grid, or `-1` for the external command line.
+    pub grid: i64,
+    /// Reported anchor row.
+    pub row: i64,
+    /// Reported anchor column.
+    pub col: i64,
 }
 
 /// Complete deterministic output of replaying a [`Capture`] through [`SessionCore`].
@@ -418,6 +434,12 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
             flush_index: core.presented_frame().flush_index,
             effects,
             received,
+            unpublished_popupmenu: core.unpublished_popupmenu().map(|menu| PopupmenuReceipt {
+                occurrence: menu.occurrence,
+                grid: menu.grid,
+                row: menu.row,
+                col: menu.col,
+            }),
             redraw_boundaries,
             flushed,
             retained_tuning,

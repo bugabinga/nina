@@ -24,8 +24,11 @@ pub enum ObjectId {
         /// Grid handle.
         grid: u64,
     },
-    /// External completion popupmenu.
-    Popupmenu,
+    /// One external completion popupmenu opening.
+    Popupmenu {
+        /// Session-local opening number, stable across selection updates.
+        occurrence: u64,
+    },
     /// Editor cursor.
     Cursor,
     /// Sidebar tab card by tabpage handle.
@@ -261,7 +264,9 @@ impl Inspection {
                 ))
             };
             objects.push(Object {
-                id: ObjectId::Popupmenu,
+                id: ObjectId::Popupmenu {
+                    occurrence: data.occurrence,
+                },
                 role: "Completion menu".into(),
                 rect: Some(menu.rect),
                 // The panel is painted only for a selected item that has information.
@@ -493,11 +498,11 @@ mod tests {
         let before = Inspection::build(&run.published_frames[0], &scene(&run.published_frames[0]));
         let after = Inspection::build(&run.published_frames[1], &scene(&run.published_frames[1]));
         assert!(
-            before.get(ObjectId::Popupmenu).is_none(),
+            before.get(ObjectId::Popupmenu { occurrence: 1 }).is_none(),
             "not present before the flush"
         );
         assert!(
-            after.get(ObjectId::Popupmenu).is_some(),
+            after.get(ObjectId::Popupmenu { occurrence: 1 }).is_some(),
             "pickable after the flush"
         );
     }
@@ -538,7 +543,7 @@ mod tests {
         );
         let inspection = Inspection::build(&frame, &scene);
         let menu = inspection
-            .get(ObjectId::Popupmenu)
+            .get(ObjectId::Popupmenu { occurrence: 1 })
             .expect("completion menu");
         let panel = menu.panel_rect.expect("information panel");
         assert!(
@@ -552,7 +557,7 @@ mod tests {
             inspection
                 .pick(panel.x + panel.width * 0.5, panel.y + panel.height * 0.5)
                 .map(|object| object.id),
-            Some(ObjectId::Popupmenu)
+            Some(ObjectId::Popupmenu { occurrence: 1 })
         );
 
         // Selecting an item without information leaves the panel area unpainted, and a click
@@ -596,7 +601,7 @@ mod tests {
         let inspection = Inspection::build(&frame, &scene);
         assert_eq!(
             inspection
-                .get(ObjectId::Popupmenu)
+                .get(ObjectId::Popupmenu { occurrence: 1 })
                 .expect("completion menu")
                 .panel_rect,
             None,
@@ -606,7 +611,7 @@ mod tests {
             inspection
                 .pick(panel.x + panel.width * 0.5, panel.y + panel.height * 0.5)
                 .map(|object| object.id),
-            Some(ObjectId::Popupmenu)
+            Some(ObjectId::Popupmenu { occurrence: 1 })
         );
     }
 
@@ -775,7 +780,7 @@ mod tests {
         use crate::protocol::{PopupmenuItem, RedrawEvent};
 
         fn menu(inspection: &Inspection) -> Option<&Object> {
-            inspection.get(ObjectId::Popupmenu)
+            inspection.get(ObjectId::Popupmenu { occurrence: 1 })
         }
 
         fn inspect(frame: &PresentedFrame) -> Inspection {

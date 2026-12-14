@@ -10,6 +10,7 @@ use nina_core::inspection::{Inspection, Object, ObjectId, Provenance};
 use nina_core::presentation::ChromeRole;
 use nina_core::presentation::scene::{MotionMode, PresentationScene, Tuning};
 use nina_core::presentation::sidebar::Rgb;
+use nina_core::replay::PopupmenuReceipt;
 use nina_core::state::PresentedFrame;
 
 use crate::cell_painter::resolve_cell_colors;
@@ -664,6 +665,73 @@ mod replay_tests {
     use nina_core::state::CoreInput;
 
     #[gpui::test]
+    fn scrub_keeps_completion_selection_on_its_opening(cx: &mut TestAppContext) {
+        use nina_core::protocol::PopupmenuItem;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "repeated completion openings",
+        );
+        let show = |row, col| RedrawEvent::PopupmenuShow {
+            items: vec![PopupmenuItem {
+                word: "read".into(),
+                kind: "".into(),
+                menu: "".into(),
+                info: "".into(),
+            }],
+            selected: -1,
+            row,
+            col,
+            grid: 1,
+        };
+        let flush = RedrawEvent::Flush;
+        for events in [
+            vec![show(2, 4), flush.clone()],
+            vec![RedrawEvent::PopupmenuHide, flush.clone()],
+            vec![show(5, 6)],
+            vec![flush.clone()],
+            vec![RedrawEvent::PopupmenuSelect { selected: 0 }, flush.clone()],
+            vec![RedrawEvent::PopupmenuHide, show(5, 6), flush],
+        ] {
+            recorder.record(CoreInput::RedrawBatch { events });
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        lab.update(cx, |lab, cx| {
+            lab.scrub(4, cx);
+            let id = lab
+                .objects
+                .as_ref()
+                .unwrap()
+                .objects
+                .iter()
+                .find(|obj| matches!(obj.id, ObjectId::Popupmenu { .. }))
+                .unwrap()
+                .id;
+            lab.select_object(Some(id), cx);
+            for step in [2, 1, 0, 3, 4, 5, 6, 4] {
+                lab.scrub(step, cx);
+                match (step, lab.selection_detail()) {
+                    (0 | 1 | 2 | 6, SelectionDetail::Absent(selected)) => assert_eq!(selected, id),
+                    (3, SelectionDetail::Received(receipt)) => {
+                        assert_eq!((receipt.grid, receipt.row, receipt.col), (1, 5, 6));
+                    }
+                    (4 | 5, SelectionDetail::Presented(menu)) => {
+                        assert_eq!(menu.id, id);
+                        assert_eq!(menu.anchor_cell, Some((5, 6)));
+                    }
+                    _ => panic!("wrong evidence for selected menu at step {step}"),
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
     fn scrub_uses_observed_cursor_ticks_and_layout(cx: &mut TestAppContext) {
         let mut recorder = Recorder::new(
             LaunchMode::Owned {
@@ -1015,7 +1083,7 @@ fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) 
             ObjectId::Window { grid } | ObjectId::Float { grid } => format!("grid {grid}"),
             ObjectId::Tab { tab } => format!("tab {tab}"),
             ObjectId::Buffer { buffer } => format!("buffer {buffer}"),
-            ObjectId::Popupmenu => "popupmenu".into(),
+            ObjectId::Popupmenu { occurrence } => format!("popupmenu {occurrence}"),
             ObjectId::Cursor => "cursor".into(),
         }
     );
@@ -1049,14 +1117,35 @@ fn rect_text(rect: Option<nina_core::presentation::scene::Rect>) -> String {
     })
 }
 
-fn objects_panel(
-    objects: Option<&Inspection>,
-    baseline: Option<&Inspection>,
-    selected: Option<ObjectId>,
-    // `Some(armed)` in a live session, `None` when there is nothing to pick.
-    pick_armed: Option<bool>,
-    cx: &mut Context<'_, Inspector>,
-) -> AnyElement {
+enum SelectionDetail<'a> {
+    Unselected,
+    Absent(ObjectId),
+    Received(PopupmenuReceipt),
+    Presented(&'a Object),
+}
+
+impl Inspector {
+    fn selection_detail(&self) -> SelectionDetail<'_> {
+        let Some(id) = self.selected else {
+            return SelectionDetail::Unselected;
+        };
+        if let Some(object) = self.objects.as_ref().and_then(|objects| objects.get(id)) {
+            return SelectionDetail::Presented(object);
+        }
+        if let ObjectId::Popupmenu { occurrence } = id
+            && let Some(replay) = &self.replay
+            && let Some(i) = self.flush.checked_sub(1)
+            && let Some(receipt) = replay.run.steps[i].unpublished_popupmenu
+            && receipt.occurrence == occurrence
+        {
+            return SelectionDetail::Received(receipt);
+        }
+        SelectionDetail::Absent(id)
+    }
+}
+
+fn objects_panel(lab: &Inspector, cx: &mut Context<'_, Inspector>) -> AnyElement {
+    let pick_armed = lab.owner.as_ref().map(|_| lab.pick_armed);
     let mut panel = div()
         .flex()
         .flex_col()
@@ -1096,29 +1185,31 @@ fn objects_panel(
                         ))
                 })),
         );
-    let Some(objects) = objects else {
-        return panel
-            .child("Waiting for a painted frame")
-            .into_any_element();
-    };
-    let mut rows = Vec::new();
-    for object in &objects.objects {
-        rows.push(object_row(object, selected == Some(object.id), cx));
+    if let Some(objects) = &lab.objects {
+        panel = panel.child(
+            div()
+                .id("object-rows")
+                .role(Role::Group)
+                .aria_label("Presented objects")
+                .max_h(px(150.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(
+                    objects
+                        .objects
+                        .iter()
+                        .map(|object| object_row(object, lab.selected == Some(object.id), cx)),
+                ),
+        );
     }
-    panel = panel.child(
-        div()
-            .id("object-rows")
-            .role(Role::Group)
-            .aria_label("Presented objects")
-            .max_h(px(150.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .children(rows),
-    );
-    match selected.and_then(|id| objects.get(id)) {
-        Some(object) => {
-            let before = baseline.and_then(|b| b.get(object.id)).and_then(|o| o.rect);
+    match lab.selection_detail() {
+        SelectionDetail::Presented(object) => {
+            let before = lab
+                .baseline_objects
+                .as_ref()
+                .and_then(|b| b.get(object.id))
+                .and_then(|o| o.rect);
             panel = panel
                 .child(label(
                     "detail-role",
@@ -1160,7 +1251,34 @@ fn objects_panel(
                 ))
                 .child(label("detail-reason", object.reason.clone()));
         }
-        None => {
+        SelectionDetail::Absent(id) => {
+            let name = match id {
+                ObjectId::Popupmenu { occurrence } => format!("Completion menu {occurrence}"),
+                _ => "Selected object".into(),
+            };
+            panel = panel.child(label(
+                "detail-role",
+                format!("{name} · not present at this frame"),
+            ));
+        }
+        SelectionDetail::Received(receipt) => {
+            panel = panel
+                .child(label(
+                    "detail-role",
+                    format!(
+                        "Completion menu {} · received, awaiting flush",
+                        receipt.occurrence
+                    ),
+                ))
+                .child(label(
+                    "detail-anchor",
+                    format!(
+                        "popupmenu_show · grid {} · row {} · column {}",
+                        receipt.grid, receipt.row, receipt.col
+                    ),
+                ));
+        }
+        SelectionDetail::Unselected => {
             panel = panel.child(label(
                 "detail-role",
                 if pick_armed.is_some() {
@@ -1285,14 +1403,8 @@ impl Inspector {
             ));
         let Some(objects) = self.objects.as_ref() else {
             return root
-                .child(label(
-                    "state",
-                    if frame_index == 0 {
-                        "Before the first flush"
-                    } else {
-                        "No objects"
-                    },
-                ))
+                .child(label("state", "Before the first flush"))
+                .children(self.selected.map(|_| objects_panel(self, cx)))
                 .into_any_element();
         };
         let shown = &replay.run.published_frames[objects.flush_index - 1];
@@ -1311,13 +1423,7 @@ impl Inspector {
                 }
             ),
         ))
-        .child(objects_panel(
-            self.objects.as_ref(),
-            self.baseline_objects.as_ref(),
-            self.selected,
-            None,
-            cx,
-        ))
+        .child(objects_panel(self, cx))
         .into_any_element()
     }
 
@@ -1505,13 +1611,7 @@ impl Inspector {
             ),
         ))
         .child(panel)
-        .child(objects_panel(
-            self.objects.as_ref(),
-            self.baseline_objects.as_ref(),
-            self.selected,
-            Some(self.pick_armed),
-            cx,
-        ))
+        .child(objects_panel(self, cx))
         .child(experiment)
         .child(
             div()

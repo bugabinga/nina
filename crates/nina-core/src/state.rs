@@ -415,6 +415,9 @@ pub struct BufferMetadata {
 /// Active external completion popupmenu snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PopupmenuState {
+    /// Session-local opening number, unchanged by item selection or later flushes.
+    #[serde(default)]
+    pub occurrence: u64,
     /// Items in the menu.
     pub items: Vec<PopupmenuItem>,
     /// Selected index (`-1` when none).
@@ -1410,6 +1413,7 @@ pub struct SessionCore {
     menu_shown_at_ms: Option<u64>,
     /// Whether a `popupmenu_show` arrived that no flush has published yet.
     menu_opened_pending: bool,
+    popupmenu_occurrence: u64,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
@@ -1501,6 +1505,7 @@ impl SessionCore {
             virtual_time_ms: 0,
             menu_shown_at_ms: None,
             menu_opened_pending: false,
+            popupmenu_occurrence: 0,
             resources: BTreeMap::new(),
             pending,
             presented,
@@ -1680,6 +1685,14 @@ impl SessionCore {
             .options
             .get("ext_messages")
             .and_then(OptionValue::as_bool)
+    }
+
+    /// The current menu opening received from Nvim but not yet published by a flush.
+    pub(crate) fn unpublished_popupmenu(&self) -> Option<&PopupmenuState> {
+        self.pending
+            .popupmenu
+            .as_deref()
+            .filter(|_| self.menu_opened_pending)
     }
 
     /// Advances the state machine by one observed [`CoreInput`] and returns all outbound
@@ -2271,7 +2284,9 @@ impl SessionCore {
                 col,
                 grid,
             } => {
+                self.popupmenu_occurrence += 1;
                 self.pending.popupmenu = Some(Arc::new(PopupmenuState {
+                    occurrence: self.popupmenu_occurrence,
                     items,
                     selected,
                     row,
