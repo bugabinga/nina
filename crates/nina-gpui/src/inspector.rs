@@ -1697,6 +1697,7 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
         events: vec![
             RedrawEvent::HlAttrDefine {
                 id: 7,
+                sign_column: false,
                 rgb_attr: [("font".into(), OptionValue::String(UNAVAILABLE.into()))].into(),
             },
             RedrawEvent::GridResize {

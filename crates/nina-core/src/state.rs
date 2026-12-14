@@ -661,7 +661,7 @@ pub struct PresentedFrame {
     /// Monotonic count of visual bell events received.
     #[serde(default)]
     pub visual_bell_count: u64,
-    /// Cells whose text changed on this flush (excluding `grid_scroll` exposed rows).
+    /// Text changes eligible for edit feedback this flush, excluding sign cells and scroll-exposed rows.
     #[serde(default)]
     pub changed_cells: Vec<(u64, u32, u32)>,
     /// Active IME preedit text, if composing.
@@ -1249,6 +1249,7 @@ struct PendingWorkspace {
     options: Arc<BTreeMap<String, OptionValue>>,
     default_colors: Option<(u32, u32, u32)>,
     hl_attrs: Arc<BTreeMap<u64, HlAttr>>,
+    sign_column_ids: BTreeSet<u64>,
     hl_groups: Arc<BTreeMap<String, u64>>,
     viewports: Arc<BTreeMap<u64, ViewportState>>,
     viewport_margins: Arc<BTreeMap<u64, ViewportMargins>>,
@@ -1283,6 +1284,7 @@ impl PendingWorkspace {
             options: Arc::new(BTreeMap::new()),
             default_colors: None,
             hl_attrs: Arc::new(BTreeMap::new()),
+            sign_column_ids: BTreeSet::new(),
             hl_groups: Arc::new(BTreeMap::new()),
             viewports: Arc::new(BTreeMap::new()),
             viewport_margins: Arc::new(BTreeMap::new()),
@@ -1742,7 +1744,15 @@ impl SessionCore {
                 }
             }
             CoreInput::WheelOffset { grid, win, rows } => {
-                if self.lifecycle.accepts_input()
+                // A whole notch has not displaced any pixels yet. Let the
+                // viewport update glide unless it completes a fractional gesture.
+                let fractional = self
+                    .presented
+                    .scroll
+                    .get(&grid)
+                    .is_some_and(|motion| motion.matches(win) && motion.outgoing().is_none());
+                if (rows != 0.0 || fractional)
+                    && self.lifecycle.accepts_input()
                     && self.presented.mouse_enabled
                     && rows.is_finite()
                     && self.presented.grids.contains_key(&grid)
@@ -1972,13 +1982,16 @@ impl SessionCore {
                             current_hl = hl;
                         }
                         let smol_text = SmolStr::new(&run.text);
+                        let track_run =
+                            track_change && !self.pending.sign_column_ids.contains(&current_hl);
                         for _ in 0..run.repeat {
                             if col >= row_cells.len() {
                                 break;
                             }
-                            if track_change
+                            // Check both sides: a redraw can also remove the sign column.
+                            if track_run
                                 && row_cells[col].text != smol_text
-                                && (smol_text != " " || row_cells[col].text != " ")
+                                && !self.pending.sign_column_ids.contains(&row_cells[col].hl_id)
                                 && let Ok(col_u32) = u32::try_from(col)
                             {
                                 self.pending.changed_cells.push((grid, row, col_u32));
@@ -2182,7 +2195,16 @@ impl SessionCore {
                     },
                 );
             }
-            RedrawEvent::HlAttrDefine { id, rgb_attr } => {
+            RedrawEvent::HlAttrDefine {
+                id,
+                rgb_attr,
+                sign_column,
+            } => {
+                if sign_column {
+                    self.pending.sign_column_ids.insert(id);
+                } else {
+                    self.pending.sign_column_ids.remove(&id);
+                }
                 self.contrast_attrs = None;
                 Arc::make_mut(&mut self.pending.hl_attrs)
                     .insert(id, HlAttr::from_rgb_map(&rgb_attr));
