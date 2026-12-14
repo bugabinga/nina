@@ -1,4 +1,4 @@
-//! Structured logging initialization shared by Nina binary entry points (`nina`, `nina-gpui`).
+//! Structured logging initialization for Nina.
 //!
 //! Libraries emit `tracing` events without installing a global subscriber. Binaries call
 //! [`init_logging`] once from `main()` using the resolved launch configuration:

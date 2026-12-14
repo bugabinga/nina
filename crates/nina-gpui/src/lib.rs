@@ -1,4 +1,4 @@
-//! GPUI 0.3 desktop renderer prototype consuming [`nina_core::presentation::scene::PresentationScene`]
+//! GPUI 0.3 desktop renderer consuming [`nina_core::presentation::scene::PresentationScene`]
 //! and driving a live [`nina::session::LiveSession`].
 //!
 //! All cell placement uses protocol coordinates (`col * cell_width`, `row * line_height`) so
