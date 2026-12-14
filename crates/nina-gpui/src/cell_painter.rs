@@ -473,13 +473,20 @@ pub enum GridPaint {
     Inactive(Rgb),
     /// Opaque grid with the completed span joined to its menu.
     Completing(nina_core::presentation::scene::CompletionWord),
+    /// Repaint the glyph within a clipped caret, over an already painted cursor background.
+    Cursor {
+        /// Ink color within the caret bounds.
+        foreground: Rgb,
+        /// Opacity of the painted ink (0 to 1).
+        alpha: f32,
+    },
 }
 
 impl GridPaint {
     fn color(self, rgb: Rgb) -> Hsla {
         match self {
             Self::Completing(_) => rgb_to_hsla(rgb, 1.0),
-            Self::Opacity(alpha) => rgb_to_hsla(rgb, alpha),
+            Self::Opacity(alpha) | Self::Cursor { alpha, .. } => rgb_to_hsla(rgb, alpha),
             Self::Inactive(canvas) => rgb_to_hsla(rgb.inactive(canvas), 1.0),
         }
     }
@@ -551,7 +558,10 @@ pub fn paint_grid_row(
         };
 
         let attr = hl_attrs.get(&cell.hl_id);
-        let (fg_rgb, bg_opt) = resolve_cell_colors(attr, default_ink, default_canvas);
+        let (fg_rgb, bg_opt) = match paint {
+            GridPaint::Cursor { foreground, .. } => (foreground, None),
+            _ => resolve_cell_colors(attr, default_ink, default_canvas),
+        };
         let background = match paint {
             GridPaint::Completing(word)
                 if (word.start as usize..word.end as usize).contains(&(start_idx + rel_idx))

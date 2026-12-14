@@ -19,7 +19,7 @@ use crate::presentation::sidebar::{
     SidebarTarget,
 };
 use crate::presentation::typography::{ChromeRole, TypeScale};
-use crate::protocol::{CursorShape, OptionValue};
+use crate::protocol::{CursorShape, HlAttr, OptionValue};
 use crate::state::{CursorPosition, GridPlacement, HitTarget, PresentedFrame};
 
 /// Maximum visible completion rows before scrolling (`NINA-SPEC-RUIBTQWT`).
@@ -215,8 +215,8 @@ struct SidebarCacheKey {
     buffer_metadata_version: u64,
     snapshot_flush_max: usize,
     default_colors: Option<(u32, u32, u32)>,
-    hl_group_count: usize,
-    hl_attr_count: usize,
+    hl_groups: Arc<BTreeMap<String, u64>>,
+    hl_attrs: Arc<BTreeMap<u64, HlAttr>>,
     title: SmolStr,
     viewport_height_bits: u32,
     scroll_offset_bits: u32,
@@ -689,6 +689,12 @@ pub struct PopupmenuSurface {
     pub foreground: Rgb,
     /// Selected item foreground RGB (`PmenuSel`).
     pub selected_foreground: Rgb,
+    /// Effective transparency percentage for unselected backgrounds.
+    #[serde(default)]
+    pub background_blend: u8,
+    /// Effective transparency percentage for the selected background.
+    #[serde(default)]
+    pub selected_blend: u8,
 }
 
 impl PopupmenuSurface {
@@ -1649,7 +1655,7 @@ impl PresentationScene {
             rect.x += (start_x - rect.x) * remaining;
             rect.y += (start_y - rect.y) * remaining;
         }
-        out.cursor_shape = frame.cursor_shape;
+        out.cursor_shape = frame.cursor_style.cursor_shape;
         out.grid_face = params.grid_face;
         out.type_scale = params.tuning.unwrap_or_default().type_scale();
         out.editable = frame.editable;
@@ -1910,7 +1916,16 @@ fn layout_popupmenu(
     let rows_fit = usize::try_from(px_to_index(available - padding, row_height))
         .unwrap_or(1)
         .max(1);
-    let visible_rows = pum.items.len().min(MAX_PUM_ROWS).min(rows_fit);
+    let configured_rows = match frame.options.get("pumheight") {
+        Some(OptionValue::Int(rows)) if *rows > 0 => usize::try_from(*rows).unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    };
+    let visible_rows = pum
+        .items
+        .len()
+        .min(MAX_PUM_ROWS)
+        .min(rows_fit)
+        .min(configured_rows);
     let has_scrollbar = pum.items.len() > visible_rows;
     let selected = usize::try_from(pum.selected).unwrap_or(0);
     let scroll_top = if selected >= visible_rows {
@@ -1929,7 +1944,15 @@ fn layout_popupmenu(
         .unwrap_or(8);
     let raw_w = col_px(u32::try_from(max_item_columns).unwrap_or(80), cell_width) + 28.0;
     memory.pum_widest_px = memory.pum_widest_px.max(raw_w);
-    let pw = memory.pum_widest_px.min(editor_rect.width);
+    let width_limit = |option| {
+        let cols = frame.options.get(option)?.as_int()?;
+        (cols > 0).then(|| col_px(u32::try_from(cols).unwrap_or(u32::MAX), cell_width))
+    };
+    let pw = memory
+        .pum_widest_px
+        .max(width_limit("pumwidth").unwrap_or(0.0))
+        .min(width_limit("pummaxwidth").unwrap_or(f32::INFINITY))
+        .min(editor_rect.width);
     let ph =
         (row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + padding).min(available);
 
@@ -2000,6 +2023,21 @@ fn layout_popupmenu(
                 background: bg,
             })
         });
+    let default_blend = match frame.options.get("pumblend") {
+        Some(OptionValue::Int(level)) => u8::try_from((*level).clamp(0, 100)).unwrap_or(0),
+        _ => 0,
+    };
+    let blend = |group| {
+        if frame.high_contrast {
+            return 0;
+        }
+        frame
+            .hl_groups
+            .get(group)
+            .and_then(|id| frame.hl_attrs.get(id))
+            .and_then(|attr| attr.blend)
+            .unwrap_or(default_blend)
+    };
     Some(PopupmenuSurface {
         word,
         rect,
@@ -2015,6 +2053,8 @@ fn layout_popupmenu(
         selected_background,
         foreground: fg,
         selected_foreground,
+        background_blend: blend("Pmenu"),
+        selected_blend: blend("PmenuSel"),
     })
 }
 
@@ -2222,12 +2262,13 @@ fn resolve_cached_sidebar(
         ));
     };
     if let Some((cached_key, cached_layout)) = &memory.cached_sidebar
+        && cached_key.high_contrast == frame.high_contrast
         && cached_key.tabline_epoch == frame.tabline.epoch
         && cached_key.buffer_metadata_version == frame.buffer_metadata_version
         && cached_key.snapshot_flush_max == snapshot_flush_max
         && cached_key.default_colors == frame.default_colors
-        && cached_key.hl_group_count == frame.hl_groups.len()
-        && cached_key.hl_attr_count == frame.hl_attrs.len()
+        && Arc::ptr_eq(&cached_key.hl_groups, &frame.hl_groups)
+        && Arc::ptr_eq(&cached_key.hl_attrs, &frame.hl_attrs)
         && cached_key.viewport_height_bits == viewport_height_bits
         && cached_key.scroll_offset_bits == scroll_offset_bits
         && cached_key.font_size_bits == font_size_bits
@@ -2242,8 +2283,8 @@ fn resolve_cached_sidebar(
         buffer_metadata_version: frame.buffer_metadata_version,
         snapshot_flush_max,
         default_colors: frame.default_colors,
-        hl_group_count: frame.hl_groups.len(),
-        hl_attr_count: frame.hl_attrs.len(),
+        hl_groups: Arc::clone(&frame.hl_groups),
+        hl_attrs: Arc::clone(&frame.hl_attrs),
         title: frame.title.clone(),
         viewport_height_bits,
         scroll_offset_bits,
@@ -2384,6 +2425,127 @@ mod tests {
 
     fn default_params() -> SceneParams {
         SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
+    }
+
+    #[test]
+    fn warmed_sidebar_uses_rebound_tabline_fill() {
+        let mut core = active_core();
+        let bind = |id| RedrawEvent::HlGroupSet {
+            name: "TabLineFill".into(),
+            id,
+        };
+        let define = |id, background| RedrawEvent::HlAttrDefine {
+            id,
+            sign_column: false,
+            rgb_attr: BTreeMap::from([("background".into(), OptionValue::Int(background))]),
+        };
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                define(10, 0x0011_2244),
+                define(11, 0x0044_2211),
+                bind(10),
+                RedrawEvent::Flush,
+            ],
+        });
+        let mut memory = PresentationMemory::new();
+        let first = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        assert_eq!(first.sidebar.theme.fill_bg, Rgb(0x0011_2244));
+        core.step(CoreInput::RedrawBatch {
+            events: vec![bind(11), RedrawEvent::Flush],
+        });
+        let next = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        assert_eq!(next.sidebar.theme.fill_bg, Rgb(0x0044_2211));
+    }
+
+    #[test]
+    fn cursor_blink_is_clocked_and_restarts_at_live_style_and_mode_boundaries() {
+        use crate::protocol::{CursorStyle, ModeCursorInfo};
+        let mut core = active_core();
+        let publish = |core: &mut SessionCore, events| {
+            core.step(CoreInput::RedrawBatch { events });
+        };
+        let mode = |mode: &str, mode_idx| RedrawEvent::ModeChange {
+            mode: mode.into(),
+            mode_idx,
+        };
+        let styles = |enabled, width| RedrawEvent::ModeInfoSet {
+            cursor_style_enabled: enabled,
+            modes: vec![
+                ModeCursorInfo {
+                    name: "insert".into(),
+                    style: CursorStyle {
+                        cursor_shape: CursorShape::Vertical,
+                        cell_percentage: width,
+                        blinkwait: 100,
+                        blinkon: 60,
+                        blinkoff: 40,
+                        ..CursorStyle::default()
+                    },
+                },
+                ModeCursorInfo {
+                    name: "replace".into(),
+                    style: CursorStyle {
+                        cursor_shape: CursorShape::Horizontal,
+                        cell_percentage: 20,
+                        ..CursorStyle::default()
+                    },
+                },
+            ],
+        };
+        publish(
+            &mut core,
+            vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 80,
+                    height: 24,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 1,
+                    row: 3,
+                    col: 7,
+                },
+                styles(true, 25),
+                mode("insert", 0),
+                RedrawEvent::Flush,
+            ],
+        );
+        let scene = |core: &SessionCore| {
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                default_params(),
+            )
+        };
+        let initial = scene(&core).cursor_rect.unwrap();
+        assert_eq!(scene(&core).cursor_shape, CursorShape::Vertical);
+        assert!(core.motion_active());
+        for (delta_ms, visible) in [(99, true), (1, false), (39, false), (1, true), (60, false)] {
+            core.step(CoreInput::FrameTick { delta_ms });
+            assert_eq!(core.presented_frame().cursor_visible, visible);
+            assert_eq!(
+                scene(&core).cursor_rect,
+                Some(initial),
+                "blink must not move IME geometry"
+            );
+        }
+        publish(&mut core, vec![styles(true, 75)]);
+        assert_eq!(core.presented_frame().cursor_style.cell_percentage, 25);
+        assert!(!core.presented_frame().cursor_visible);
+        publish(&mut core, vec![RedrawEvent::Flush]);
+        assert_eq!(core.presented_frame().cursor_style.cell_percentage, 75);
+        assert!(core.presented_frame().cursor_visible);
+        publish(&mut core, vec![mode("replace", 1), RedrawEvent::Flush]);
+        assert_eq!(scene(&core).cursor_shape, CursorShape::Horizontal);
+        core.step(CoreInput::FrameTick { delta_ms: 500 });
+        assert!(core.presented_frame().cursor_visible);
+        publish(
+            &mut core,
+            vec![styles(false, 75), mode("insert", 0), RedrawEvent::Flush],
+        );
+        assert_eq!(scene(&core).cursor_shape, CursorShape::Block);
+        assert_eq!(scene(&core).cursor_rect, Some(initial));
+        assert!(!core.motion_active());
     }
 
     #[test]

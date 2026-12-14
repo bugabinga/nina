@@ -647,6 +647,17 @@ impl LiveSession {
         }
     }
 
+    /// Record the current completion layout's row count for Nvim page navigation.
+    ///
+    /// Duplicate reports are ignored until the menu is reopened or its height changes.
+    pub fn report_popupmenu_height(&mut self, rows: usize) {
+        if let Ok(rows) = u16::try_from(rows)
+            && self.core.needs_popupmenu_height(rows)
+        {
+            self.feed_core_input(CoreInput::PopupmenuPainted { rows });
+        }
+    }
+
     fn feed_core_input(&mut self, input: CoreInput) -> Vec<CoreEffect> {
         if let Some(rec) = &mut self.recorder {
             rec.record(input.clone());
@@ -813,6 +824,12 @@ impl LiveSession {
                             ],
                         ));
                     }
+                }
+                CoreEffect::SetPopupmenuHeight { rows } => {
+                    staged.push(encode_notification(
+                        "nvim_ui_pum_set_height",
+                        vec![Value::Uint(u64::from(rows))],
+                    ));
                 }
                 CoreEffect::QueryOption { name } => {
                     if let Some(rpc) = self.transport.rpc() {
