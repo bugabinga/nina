@@ -1229,19 +1229,29 @@ impl Render for NinaWorkspaceView {
             });
         }
 
-        let banner = match self.session.lifecycle() {
+        let refusal_banner = match self.session.lifecycle() {
             SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
-            _ => frame
-                .disconnected
-                .as_ref()
-                .map(nina_core::accessibility::disconnect_banner),
+            _ => None,
         };
+        let disconnect = frame
+            .disconnected
+            .as_ref()
+            .map(nina_core::accessibility::disconnect_banner);
+        let visible_disconnect = disconnect.map(|(recovery, detail)| {
+            disconnect_panel(
+                recovery,
+                detail,
+                bounds.height,
+                self.font_family.clone(),
+                px(self.font_size_px),
+            )
+        });
         let tree = self
             .scene
             .borrow()
             .as_ref()
             .filter(|_| window.is_a11y_active())
-            .map(|scene| nina_core::accessibility::tree(&frame, scene, banner.as_deref()));
+            .map(|scene| nina_core::accessibility::tree(&frame, scene, refusal_banner.as_deref()));
         let font_family = self.font_family.clone();
         let wide_font = self.wide_font.clone();
         let font_size_px = self.font_size_px;
@@ -1408,7 +1418,7 @@ impl Render for NinaWorkspaceView {
                                 &mut cache,
                                 scene,
                                 &frame,
-                                banner.as_deref(),
+                                refusal_banner.as_deref(),
                                 GridFont {
                                     family: &font_family,
                                     size_px: font_size_px,
@@ -1436,6 +1446,7 @@ impl Render for NinaWorkspaceView {
                 .size_full(),
             )
             .children(focused_name)
+            .children(visible_disconnect)
     }
 }
 
@@ -1777,7 +1788,7 @@ fn paint_scene(
         );
     }
 
-    // 9. Visibly disconnected or refused read-only banner.
+    // 9. Refusal banner. Disconnect recovery uses a responsive overlay above the canvas.
     if let Some(msg) = refusal_banner {
         let s = font_size_px / DEFAULT_FONT_SIZE_PX;
         let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
@@ -1814,6 +1825,46 @@ fn paint_scene(
 
     #[cfg(feature = "profiling-tracy")]
     profiling::finish_frame!();
+}
+
+fn disconnect_panel(
+    recovery: &'static str,
+    detail: String,
+    height: Pixels,
+    font_family: SharedString,
+    font_size: Pixels,
+) -> gpui::Div {
+    div()
+        .occlude()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .px_3()
+        .py_1()
+        .bg(rgb_to_hsla(Rgb(0x008b_2635), 1.0))
+        .text_color(gpui::white())
+        .font_family(font_family)
+        .text_size(font_size)
+        .whitespace_normal()
+        .child(
+            div()
+                .debug_selector(|| "disconnect-recovery".to_string())
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(recovery),
+        )
+        .child(
+            div()
+                .id("disconnect-details")
+                .debug_selector(|| "disconnect-details".to_string())
+                .max_h(height * 0.5)
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .debug_selector(|| "disconnect-reason".to_string())
+                        .child(detail),
+                ),
+        )
 }
 
 fn paint_shadow(window: &mut Window, rect: Rect, opacity: f32) {
@@ -2751,6 +2802,58 @@ impl WheelAccumulator {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn disconnect_recovery_stays_in_view_while_long_reason_scrolls() {
+        struct Banner;
+        impl Render for Banner {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                _: &mut Context<'_, Self>,
+            ) -> impl IntoElement {
+                div().size_full().child(disconnect_panel(
+                    "DISCONNECTED (read-only) · Ctrl+Shift+R: reconnect",
+                    format!("{}: server state unknown: EOF", "x".repeat(4096)),
+                    window.viewport_size().height,
+                    DEFAULT_FONT_FAMILY.into(),
+                    px(DEFAULT_FONT_SIZE_PX),
+                ))
+            }
+        }
+
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(
+                gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+            ),
+        );
+        cx.update(|app| crate::cell_painter::install_fonts(app.text_system()));
+        let (_, cx) = cx.add_window_view(|_, _| Banner);
+        for width in [960.0, 360.0] {
+            cx.simulate_resize(size(px(width), px(600.0)));
+            cx.run_until_parked();
+            let recovery = cx.debug_bounds("disconnect-recovery").unwrap();
+            let details = cx.debug_bounds("disconnect-details").unwrap();
+            let reason = cx.debug_bounds("disconnect-reason").unwrap();
+            assert!(recovery.origin.y >= px(0.0) && recovery.bottom() <= details.top());
+            assert!(reason.right() <= px(width));
+            assert!(
+                reason.size.height > details.size.height,
+                "detail must wrap before scrolling"
+            );
+            cx.simulate_event(ScrollEvent {
+                position: details.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-180.0))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("disconnect-reason").unwrap().top() < reason.top());
+            assert_eq!(cx.debug_bounds("disconnect-recovery"), Some(recovery));
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -304,23 +304,26 @@ pub fn external_window(
     Some(node)
 }
 
-/// Derives the visible and spoken recovery offer without exposing launch arguments.
-pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> String {
-    use crate::state::DisconnectCause;
+/// Derives the banner's short recovery line and full diagnostic, in reading order.
+/// Launch arguments are not exposed.
+pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> (&'static str, String) {
+    use crate::state::{DisconnectCause, RetryOffer};
+    let recovery = match &info.retry {
+        RetryOffer::NewOwnedLaunch { .. } => "DISCONNECTED (read-only) · Ctrl+Shift+R: new session",
+        RetryOffer::RetryServer { .. } => "DISCONNECTED (read-only) · Ctrl+Shift+R: reconnect",
+    };
     let cause = match &info.cause {
         DisconnectCause::ChildExited {
             exit_code, signal, ..
-        } => format!(
-            "child exited (code {exit_code:?}, signal {signal:?}); Ctrl+Shift+R: new session"
-        ),
+        } => format!("child exited (code {exit_code:?}, signal {signal:?})"),
         DisconnectCause::ChildStatusUnknown { detail, .. } => {
-            format!("connection lost (child status unknown): {detail}; Ctrl+Shift+R: new session")
+            format!("connection lost (child status unknown): {detail}")
         }
         DisconnectCause::ServerStateUnknown { detail, .. } => {
-            format!("server state unknown: {detail}; Ctrl+Shift+R: reconnect")
+            format!("server state unknown: {detail}")
         }
     };
-    format!("DISCONNECTED ({}): read-only; {cause}", info.session_id)
+    (recovery, format!("{}: {cause}", info.session_id))
 }
 
 /// Tracks changes across presented frames, never pending redraw events.
@@ -501,7 +504,10 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
     if let Some(list) = completion(frame, scene.popupmenu.as_ref()) {
         root.children.push(list);
     }
-    let disconnected = frame.disconnected.as_ref().map(disconnect_banner);
+    let disconnected = frame.disconnected.as_ref().map(|info| {
+        let (recovery, detail) = disconnect_banner(info);
+        format!("{recovery}. {detail}")
+    });
     if let Some(msg) = banner.or(disconnected.as_deref()) {
         root.children.push(Node::new(Id::Banner, Role::Alert, msg));
     }
