@@ -1108,6 +1108,15 @@ pub enum CoreEffect {
         /// New height in lines.
         height: u16,
     },
+    /// Ask Nvim to change only the verified `ui2` command window's height.
+    ExpandCommandOutput {
+        /// Nvim window handle observed in the redraw.
+        win: i64,
+        /// Height when the request was generated. Stale requests are ignored.
+        rows: u32,
+        /// Observed buffer line count. The command buffer must still contain this many lines.
+        lines: u32,
+    },
     /// Issue a non-blocking, direct-object metadata query to Nvim.
     QueryMetadata {
         /// Unique request ID used to correlate the reply and reject stale results.
@@ -2332,6 +2341,12 @@ impl SessionCore {
                     old.external_windows.get(grid) == next_frame.external_windows.get(grid)
                 });
                 FeedbackClock::publish(&self.presented, self.painted.as_deref(), &mut next_frame);
+                if let Some(request) = crate::presentation::scene::command_overflow(&next_frame)
+                    && crate::presentation::scene::command_overflow(&self.presented).as_ref()
+                        != Some(&request)
+                {
+                    effects.push(request);
+                }
                 let next_frame = Arc::new(next_frame);
                 tracing::trace!(
                     flush = next_flush,

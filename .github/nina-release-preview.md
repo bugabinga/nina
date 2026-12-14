@@ -6,7 +6,7 @@
 Proposed version: **0.1.0**
 Baseline: `ab535d8b7a988e4438c7aecb4d87da3c5a0c6251` (v0.0.0)
 History through the baseline is excluded prehistory (initial handoff).
-Main: `6929a6cd616bd785ea2b174324682e329d06da81`
+Main: `a0092365a503000f7ecfe83c2d6561c349b663e1`
 
 ## Breaking
 
@@ -34,6 +34,7 @@ None.
 - Keep editing after cancelling quit and leave attached sessions intact ([#32](https://github.com/bugabinga/nina/pull/32))
 - Keep pending commands on the visible buffer ([#37](https://github.com/bugabinga/nina/pull/37))
 - Show why Neovim refused a buffer switch ([#38](https://github.com/bugabinga/nina/pull/38))
+- Show the error behind collapsed command output ([#39](https://github.com/bugabinga/nina/pull/39))
 
 ## Audit (not release notes)
 

@@ -75,6 +75,28 @@ end
 return { status = 'active', loaded = true, reason = 'ui2 handlers and autocmds active' }
 ";
 
+// ui2 consumes msg_show. The GUI sees only its grids, so ask Nvim to redraw
+// the existing command window taller rather than reconstructing hidden cells.
+const RESIZE_COMMAND_OUTPUT_LUA: &str = "
+local win, rows, lines = ...
+local ui = package.loaded['vim._core.ui2']
+if not ui or not ui.wins or ui.wins.cmd ~= win or not ui.bufs
+    or not ui.cmd or ui.cmd.level ~= 0 or ui.cmd.srow ~= 0
+    or vim.fn.getcmdtype() ~= '' then
+  return
+end
+local api = vim.api
+if not api.nvim_win_is_valid(win) or api.nvim_win_get_buf(win) ~= ui.bufs.cmd then
+  return
+end
+local config = api.nvim_win_get_config(win)
+if not config.hide and config.height == rows and api.nvim_buf_line_count(ui.bufs.cmd) == lines then
+  if ui.msg and type(ui.msg.set_pos) == 'function' and not ui.msg.cmd_on_key then
+    ui.msg.set_pos('cmd')
+  end
+end
+";
+
 /// Environment overrides used when spawning an owned Nvim child process (primarily for isolated tests).
 #[derive(Debug, Default, Clone)]
 pub struct SpawnEnv {
@@ -694,6 +716,19 @@ impl LiveSession {
                         vec![
                             Value::Uint(u64::from(width)),
                             Value::Uint(u64::from(height)),
+                        ],
+                    ));
+                }
+                CoreEffect::ExpandCommandOutput { win, rows, lines } => {
+                    staged.push(encode_notification(
+                        "nvim_exec_lua",
+                        vec![
+                            Value::Str(RESIZE_COMMAND_OUTPUT_LUA.into()),
+                            Value::Array(vec![
+                                Value::Int(win),
+                                Value::Uint(u64::from(rows)),
+                                Value::Uint(u64::from(lines)),
+                            ]),
                         ],
                     ));
                 }
