@@ -63,6 +63,9 @@ pub struct NinaWorkspaceView {
     pointer_gesture: Option<PointerGesture>,
     pointer_hover: Option<(u64, Option<i64>, u32, u32)>,
     _activation_subscription: Subscription,
+    _window_close_subscription: Subscription,
+    active_editor_window: Option<gpui::WindowId>,
+    pending_editor_blur: Option<gpui::Task<()>>,
     last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
     font_fallbacks: Option<gpui::FontFallbacks>,
@@ -182,23 +185,29 @@ impl NinaWorkspaceView {
         // may paint its focus-out after an external window has already painted focus-in.
         let activation_subscription = cx.observe_window_activation(window, |view, window, cx| {
             let focused = window.is_window_active();
-            if !focused {
-                view.end_pointer_gesture(cx);
-                view.wheel = WheelAccumulator::default();
-            } else if view
-                .session
-                .presented_frame()
-                .active_external_window()
-                .is_some()
+            if focused
+                && view
+                    .session
+                    .presented_frame()
+                    .active_external_window()
+                    .is_some()
             {
                 view.session.send_user_action(UserAction::FocusMainWindow {
                     previous: view.last_tile,
                 });
             }
-            view.session
-                .send_user_action(UserAction::FocusChanged { focused });
-            cx.notify();
+            view.editor_window_activation(window.window_handle().window_id(), focused, cx);
         });
+        let view = cx.entity().downgrade();
+        let window_close_subscription = cx.on_window_closed(move |cx, id| {
+            let _ = view.update(cx, |view, cx| view.editor_window_activation(id, false, cx));
+        });
+        let active_editor_window = window
+            .is_window_active()
+            .then(|| window.window_handle().window_id());
+        if active_editor_window.is_some() {
+            session.send_user_action(UserAction::EditorFocusChanged { focused: true });
+        }
         let initial_size = (session.config().columns.value, session.config().lines.value);
         tracing::info!(
             columns = initial_size.0,
@@ -264,6 +273,9 @@ impl NinaWorkspaceView {
             pointer_gesture: None,
             pointer_hover: None,
             _activation_subscription: activation_subscription,
+            _window_close_subscription: window_close_subscription,
+            active_editor_window,
+            pending_editor_blur: None,
             last_tile: None,
             font_candidates: Vec::new(),
             font_fallbacks: None,
@@ -369,6 +381,54 @@ impl NinaWorkspaceView {
         self.session.send_user_action(UserAction::ImeCancel);
         self.session.poll();
         cx.notify();
+    }
+
+    fn editor_window_activation(
+        &mut self,
+        id: gpui::WindowId,
+        focused: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if focused {
+            if self
+                .active_editor_window
+                .replace(id)
+                .is_some_and(|old| old != id)
+            {
+                self.clear_surface_input(cx);
+            }
+            self.pending_editor_blur = None;
+            self.session
+                .send_user_action(UserAction::FocusChanged { focused: true });
+            self.session
+                .send_user_action(UserAction::EditorFocusChanged { focused: true });
+        } else if self.active_editor_window == Some(id) {
+            self.active_editor_window = None;
+            self.clear_surface_input(cx);
+            // Native blur does not identify the next surface. Suppress quick handoffs,
+            // not all handoffs: a slow switch reports blur, a quick departure may not.
+            // Surface input is cleared immediately in either case.
+            self.pending_editor_blur = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(32))
+                    .await;
+                let _ = this.update(cx, |view, _| {
+                    view.session
+                        .send_user_action(UserAction::EditorFocusChanged { focused: false });
+                });
+            }));
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
+    fn clear_surface_input(&mut self, cx: &mut Context<'_, Self>) {
+        self.end_pointer_gesture(cx);
+        self.wheel = WheelAccumulator::default();
+        self.pointer_hover = None;
+        self.session
+            .send_user_action(UserAction::FocusChanged { focused: false });
     }
 
     /// Arms a one-shot timer for the next deferred `ui2` eligibility recheck.
@@ -4128,6 +4188,87 @@ mod tests {
                 .is_some_and(|gesture| (gesture.last.grid, gesture.last.row) == (grid, 1))
         }));
         child.simulate_mouse_up(pos(1.25), MouseButton::Left, mods);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn nvim_focus_events_coalesce_only_quick_external_handoffs(cx: &mut TestAppContext) {
+        use nina::msgpack::Value;
+        use std::time::Duration;
+
+        let executor = cx.executor();
+        let timeout = Duration::from_secs(5);
+        let dir = std::env::temp_dir().join(format!("nina-ui-focus-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        let setup = r"
+            _G.nina_test_focus = ''
+            vim.api.nvim_create_autocmd({'FocusGained', 'FocusLost'}, {callback = function(e)
+              _G.nina_test_focus = _G.nina_test_focus .. (e.event == 'FocusGained' and 'G' or 'L')
+            end})
+            vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), false,
+              {external = true, width = 42, height = 7})
+        ";
+        session
+            .rpc_call_sync(
+                "nvim_exec_lua",
+                vec![Value::Str(setup.into()), Value::Array(vec![])],
+                timeout,
+            )
+            .unwrap();
+        assert!(session.wait_until(timeout, |s| {
+            !s.presented_frame().external_windows.is_empty()
+        }));
+        let (view, main) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        main.run_until_parked();
+        let mut child = main
+            .windows()
+            .into_iter()
+            .map(|w| gpui::VisualTestContext::from_window(w, main))
+            .find_map(|mut c| {
+                (c.window_title().as_deref() == Some("Nina · External window")).then_some(c)
+            })
+            .unwrap();
+        let focus_events = |view: &mut NinaWorkspaceView,
+                            _: &mut Context<'_, NinaWorkspaceView>| {
+            view.session
+                .rpc_call_sync(
+                    "nvim_exec_lua",
+                    vec![
+                        Value::Str("return _G.nina_test_focus".into()),
+                        Value::Array(vec![]),
+                    ],
+                    timeout,
+                )
+                .unwrap()
+        };
+        main.update(|window, _| window.activate_window());
+        main.run_until_parked();
+        assert_eq!(view.update(main, focus_events), Value::Str("G".into()));
+
+        // Separate native callbacks, 20 ms apart: the owned-window handoff stays focused.
+        main.deactivate_window();
+        main.run_until_parked();
+        executor.advance_clock(Duration::from_millis(20));
+        main.run_until_parked();
+        child.update(|window, _| window.activate_window());
+        main.run_until_parked();
+        executor.advance_clock(Duration::from_millis(40));
+        main.run_until_parked();
+        assert_eq!(view.update(main, focus_events), Value::Str("G".into()));
+
+        // With no new focus after 40 ms, blur is delivered even if the next surface is ours.
+        child.deactivate_window();
+        main.run_until_parked();
+        executor.advance_clock(Duration::from_millis(40));
+        main.run_until_parked();
+        assert_eq!(view.update(main, focus_events), Value::Str("GL".into()));
+        main.update(|window, _| window.activate_window());
+        main.run_until_parked();
+        assert_eq!(view.update(main, focus_events), Value::Str("GLG".into()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
