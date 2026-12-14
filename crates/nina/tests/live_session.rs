@@ -520,6 +520,70 @@ require('vim._core.ui2').enable({})
 }
 
 #[test]
+fn refused_sidebar_buffer_switch_displays_error_and_preserves_edit() {
+    let dir = fresh_temp_dir("buffer-refusal");
+    let init = write_ui2_init(&dir, "");
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+    assert_eq!(
+        session.wait_for_eligibility(Duration::from_secs(5)),
+        SessionLifecycle::Active
+    );
+    let lua = |code: &str| vec![Value::Str(code.into()), Value::Array(vec![])];
+    let timeout = Duration::from_secs(5);
+    let target = session
+        .rpc_call_sync(
+            "nvim_exec_lua",
+            lua("vim.o.hidden = false
+             vim.api.nvim_buf_set_name(0, 'draft.txt')
+             vim.api.nvim_buf_set_lines(0, 0, -1, false, {'unsaved'})
+             return vim.api.nvim_create_buf(true, false)"),
+            timeout,
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    let visible = |s: &LiveSession, text: &str| {
+        s.presented_frame().grids.values().any(|g| {
+            g.rows_iter().any(|row| {
+                row.iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<String>()
+                    .contains(text)
+            })
+        })
+    };
+    assert!(session.wait_until(timeout, |s| visible(s, "unsaved")));
+    let original = session.presented_frame().tabline.current_buffer;
+    session.send_user_action(UserAction::SelectBuffer { buffer: target });
+    assert!(session.wait_until(timeout, |s| visible(s, "E37")));
+    assert_eq!(session.presented_frame().tabline.current_buffer, original);
+    assert!(visible(&session, "unsaved"));
+    session
+        .rpc_call_sync("nvim_exec_lua", lua("vim.bo.modified = false"), timeout)
+        .unwrap();
+    session.send_user_action(UserAction::SelectBuffer { buffer: target });
+    assert!(
+        session.wait_until(timeout, |s| s.presented_frame().tabline.current_buffer
+            == target)
+    );
+    drop(session);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("edit-replay");
