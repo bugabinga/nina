@@ -173,6 +173,35 @@ fn contrast_reports_each_winning_source_and_rejects_bad_values() {
 }
 
 #[test]
+fn logging_startup_errors_report_the_winning_config_source() {
+    let dir = fresh_temp_dir("invalid-logging");
+    let path = dir.join("config.kdl");
+    std::fs::write(&path, "log \"[invalid\"\n").unwrap();
+    let mut launch = Command::new(nina_bin());
+    launch.env_clear().arg("--config").arg(&path);
+
+    let invalid_filter = launch.output().unwrap();
+    assert!(!invalid_filter.status.success());
+    let error = String::from_utf8_lossy(&invalid_filter.stderr);
+    for expected in ["`log`", "[invalid", path.to_str().unwrap()] {
+        assert!(error.contains(expected), "{error}");
+    }
+
+    // Override the file's filter with a valid one; opening a directory as the log file fails.
+    let invalid_file = launch
+        .env("NINA_LOG", "off")
+        .env("NINA_LOG_FILE", &dir)
+        .output()
+        .unwrap();
+    assert!(!invalid_file.status.success());
+    let error = String::from_utf8_lossy(&invalid_file.stderr);
+    for expected in ["`log-file`", "env", dir.to_str().unwrap()] {
+        assert!(error.contains(expected), "{error}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn invalid_config_exits_nonzero_with_key_source_and_value() {
     let dir = fresh_temp_dir("invalid");
     let cfg_path = dir.join("bad.kdl");
