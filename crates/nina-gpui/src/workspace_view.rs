@@ -62,6 +62,7 @@ pub struct NinaWorkspaceView {
     _activation_subscription: Subscription,
     last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
+    font_fallbacks: Option<gpui::FontFallbacks>,
     resolved_font: EffectiveFont,
     wide_font_option: SharedString,
     wide_font: Option<Rc<GuifontCandidate>>,
@@ -258,6 +259,7 @@ impl NinaWorkspaceView {
             _activation_subscription: activation_subscription,
             last_tile: None,
             font_candidates: Vec::new(),
+            font_fallbacks: None,
             resolved_font: EffectiveFont::default_with_scale(1.0),
             wide_font_option: SharedString::default(),
             wide_font: None,
@@ -1100,6 +1102,7 @@ impl NinaWorkspaceView {
             family: &self.font_family,
             size_px: self.font_size_px,
             face: self.grid_face,
+            fallbacks: self.font_fallbacks.as_ref(),
             wide: self.wide_font.as_deref(),
         }
     }
@@ -1147,11 +1150,31 @@ impl NinaWorkspaceView {
         if effective.candidates != self.font_candidates {
             self.font_candidates.clone_from(&effective.candidates);
             let installed = window.text_system().all_font_names();
+            let installed_family =
+                |name: &str| installed.iter().find(|n| n.eq_ignore_ascii_case(name));
             let selected = pick_available_candidate(&effective.candidates, |name| {
-                installed.iter().any(|n| n.eq_ignore_ascii_case(name))
+                installed_family(name).is_some()
             });
+            self.font_fallbacks = None;
             self.resolved_font = if let Some(candidate) = selected {
-                effective.with_candidate(candidate)
+                let mut font = effective.with_candidate(candidate);
+                if let Some(canonical) = installed_family(&font.family) {
+                    font.family.clone_from(canonical);
+                }
+                let mut fallbacks = Vec::new();
+                for family in effective
+                    .candidates
+                    .iter()
+                    .filter_map(|c| installed_family(&c.family))
+                {
+                    if *family != font.family && !fallbacks.contains(family) {
+                        fallbacks.push(family.clone());
+                    }
+                }
+                if !fallbacks.is_empty() {
+                    self.font_fallbacks = Some(gpui::FontFallbacks::from_fonts(fallbacks));
+                }
+                font
             } else {
                 if !effective.candidates.is_empty() {
                     let requested: Vec<&str> = effective
@@ -1279,6 +1302,7 @@ impl Render for NinaWorkspaceView {
             .map(|scene| nina_core::accessibility::tree(&frame, scene, refusal_banner.as_deref()));
         let font_family = self.font_family.clone();
         let wide_font = self.wide_font.clone();
+        let font_fallbacks = self.font_fallbacks.clone();
         let font_size_px = self.font_size_px;
         let glyph_cache = Rc::clone(&self.glyph_cache);
         let scene_ref = Rc::clone(&self.scene);
@@ -1448,6 +1472,7 @@ impl Render for NinaWorkspaceView {
                                     family: &font_family,
                                     size_px: font_size_px,
                                     face: scene.grid_face,
+                                    fallbacks: font_fallbacks.as_ref(),
                                     wide: wide_font.as_deref(),
                                 },
                                 overlay,

@@ -41,6 +41,17 @@ nina --print-config --columns 100
 '''
 
 [[section]]
+title = "Editor fonts"
+text = [
+  "Set Neovim's guifont to choose the editor family and size; the first available family sets the grid metrics and the base size for native chrome.",
+  "Later available guifont families are offered to the graphics backend for missing grid glyphs, at the selected grid size, before bundled and platform fallback.",
+  "Exact glyph coverage and fallback of symbols-only families depend on the platform backend.",
+  "Guifontwide applies only to Neovim's two-cell spans and never sets grid metrics; choose a wide face with matching height and twice the advance.",
+  "If the protocol supplies a highlight font, Nina uses the family when installed, but still fits its glyphs to the grid span rather than moving later cells.",
+  "Arbitrary variable-font axes and Nina-specific family syntax are not supported.",
+]
+
+[[section]]
 title = "Replay"
 text = [
   "Use nina replay to read an existing capture without Neovim, a window or a GPU.",

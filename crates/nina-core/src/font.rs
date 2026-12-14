@@ -1,8 +1,8 @@
 //! Parsing of Neovim's `'guifont'` and `'linespace'` UI options into effective cell-font settings.
 //!
 //! Neovim reports both via `option_set` (`runtime/doc/options.txt`, `'guifont'`):
-//! a comma-separated candidate list where the first loadable font wins, each entry
-//! optionally carrying `:hXX` (height in points), `:b`, `:i` modifiers; `_` replaces spaces.
+//! a comma-separated candidate list where the first loadable font sets cell metrics.
+//! Entries may carry `:hXX` (height in points), `:b`, `:i`; `_` replaces spaces.
 //! Nina resolves one [`EffectiveFont`] per change and keeps grid geometry authoritative
 //! (`col × cell_width`, `row × line_height`) so fallback fonts never shift cells.
 
@@ -50,8 +50,7 @@ pub struct GuifontCandidate {
 /// Effective text settings derived from Neovim's `option_set` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectiveFont {
-    /// First font family. Nina cannot probe loadability, so it takes the first candidate
-    /// and relies on the platform fallback chain for the rest.
+    /// First parsed family, or the host-selected family after applying [`Self::with_candidate`].
     pub family: String,
     /// Font size in logical pixels derived from `height_pt` at the window scale.
     pub size_px: f32,
@@ -145,7 +144,7 @@ pub fn pick_available_candidate(
 
 /// Parses a `'guifont'` option string into ordered candidates.
 ///
-/// Follows `options.txt`: comma-separated, spaces after commas ignored, `_` means space,
+/// Follows `options.txt`: comma-separated (`\,` for a literal comma), `_` means space,
 /// `:` separates modifiers, `hXX` is a floating-point height in points. Unknown modifiers
 /// and non-positive heights are ignored rather than rejected; entries without a family
 /// name are dropped.
@@ -161,8 +160,25 @@ pub fn pick_available_candidate(
 /// assert_eq!(c[1].family, "monospace");
 /// ```
 pub fn parse_guifont(raw: &str) -> Vec<GuifontCandidate> {
-    raw.split(',')
-        .map(str::trim)
+    let mut entries = vec![String::new()];
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == ',' {
+            entries.push(String::new());
+        } else {
+            let ch = if ch == '\\' && matches!(chars.peek(), Some(',' | '\\')) {
+                chars.next().unwrap_or(ch)
+            } else {
+                ch
+            };
+            if let Some(entry) = entries.last_mut() {
+                entry.push(ch);
+            }
+        }
+    }
+    entries
+        .iter()
+        .map(|entry| entry.trim())
         .filter(|s| !s.is_empty())
         .filter_map(|entry| {
             let mut parts = entry.split(':');
@@ -255,6 +271,15 @@ mod tests {
         assert_eq!(c[3].family, "cDEFAULT");
         assert_eq!(c[3].height_pt, Some(9.0));
         assert_eq!(parse_guifont(""), Vec::new());
+    }
+
+    #[test]
+    fn literal_comma_in_guifont_family_is_not_a_separator() {
+        let fonts = parse_guifont(r"Name\, with comma:h12, fallback:i");
+        assert_eq!(fonts.len(), 2);
+        assert_eq!(fonts[0].family, "Name, with comma");
+        assert_eq!(fonts[0].height_pt, Some(12.0));
+        assert_eq!(fonts[1].family, "fallback");
     }
 
     #[test]

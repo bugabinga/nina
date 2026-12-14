@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, PathBuilder, Pixels, Point,
-    ShapedLine, SharedString, Size, TextRun, Window, fill, point, px, size,
+    App, Bounds, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, PathBuilder,
+    Pixels, Point, ShapedLine, SharedString, Size, TextRun, Window, fill, point, px, size,
 };
 use nina_core::font::{GridFace, GuifontCandidate};
 use nina_core::presentation::scene::{CellMetrics, Rect, TiledWindowSurface};
@@ -24,6 +24,7 @@ const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
 struct GlyphKey {
     family: SmolStr,
     fallbacks: [Option<SmolStr>; 2],
+    user_fallbacks: Option<FontFallbacks>,
     bold: bool,
     italic: bool,
     size_bits: u32,
@@ -90,6 +91,7 @@ impl GlyphCache {
                 window.text_system(),
                 family,
                 [None, None],
+                None,
                 GridFace { bold, italic },
                 font_size_px,
                 text,
@@ -133,17 +135,20 @@ impl GlyphCache {
             system,
             family,
             fallbacks,
+            grid_font.fallbacks,
             face.highlighted(attr),
             size,
             text,
         )
     }
 
+    #[expect(clippy::too_many_arguments, reason = "explicit cache-key inputs")]
     fn shape(
         &mut self,
         system: &gpui::WindowTextSystem,
         family: &str,
         fallbacks: [Option<&str>; 2],
+        user_fallbacks: Option<&FontFallbacks>,
         face: GridFace,
         font_size_px: f32,
         text: &SmolStr,
@@ -151,6 +156,7 @@ impl GlyphCache {
         let key = GlyphKey {
             family: SmolStr::new(family),
             fallbacks: fallbacks.map(|name| name.map(SmolStr::new)),
+            user_fallbacks: user_fallbacks.cloned(),
             bold: face.bold,
             italic: face.italic,
             size_bits: font_size_px.to_bits(),
@@ -161,11 +167,17 @@ impl GlyphCache {
         }
         self.entries.entry(key).or_insert_with(|| {
             let mut font = make_font(family, face.bold, face.italic);
-            if fallbacks[0].is_some() {
-                font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+            if fallbacks[0].is_some() || user_fallbacks.is_some() {
+                font.fallbacks = Some(FontFallbacks::from_fonts(
                     fallbacks
                         .into_iter()
                         .flatten()
+                        .chain(
+                            user_fallbacks
+                                .into_iter()
+                                .flat_map(|f| f.fallback_list())
+                                .map(String::as_str),
+                        )
                         .chain([DEFAULT_FONT_FAMILY, ICON_FAMILY])
                         .filter(|fallback| !fallback.eq_ignore_ascii_case(family))
                         .map(str::to_owned)
@@ -301,8 +313,8 @@ pub fn install_fonts(system: &gpui::TextSystem) {
 
 /// Builds a GPUI [`Font`] from family name and highlight style flags.
 pub fn make_font(family: &str, bold: bool, italic: bool) -> Font {
-    static FALLBACKS: std::sync::LazyLock<gpui::FontFallbacks> = std::sync::LazyLock::new(|| {
-        gpui::FontFallbacks::from_fonts(vec![DEFAULT_FONT_FAMILY.into(), ICON_FAMILY.into()])
+    static FALLBACKS: std::sync::LazyLock<FontFallbacks> = std::sync::LazyLock::new(|| {
+        FontFallbacks::from_fonts(vec![DEFAULT_FONT_FAMILY.into(), ICON_FAMILY.into()])
     });
     Font {
         family: SharedString::from(family.to_string()),
@@ -330,6 +342,8 @@ pub struct GridFont<'a> {
     pub size_px: f32,
     /// Base emphasis before highlight attributes.
     pub face: GridFace,
+    /// Later available `'guifont'` families in user order, before bundled fallback.
+    pub fallbacks: Option<&'a FontFallbacks>,
     /// Installed wide candidate, used only for protocol cells with a continuation.
     /// It affects glyph ink, never the primary cell metrics.
     pub wide: Option<&'a GuifontCandidate>,
@@ -1124,6 +1138,7 @@ mod tests {
                 &text,
                 DEFAULT_FONT_FAMILY,
                 [None, None],
+                None,
                 GridFace::default(),
                 15.0,
                 &"\u{f4a5}".into(),
@@ -1194,6 +1209,7 @@ mod tests {
             family: DEFAULT_FONT_FAMILY,
             size_px: 15.0,
             face: GridFace::default(),
+            fallbacks: None,
             wide: Some(&wide),
         };
         let mut cache = GlyphCache::new();
@@ -1206,6 +1222,19 @@ mod tests {
         };
         let regular = cache.shape_cell(&text, font, None, false, &shared);
         assert_eq!(family(regular).as_str(), DEFAULT_FONT_FAMILY);
+        let user_fallbacks = FontFallbacks::from_fonts(vec![wide_family.into()]);
+        let with_fallback = GridFont {
+            fallbacks: Some(&user_fallbacks),
+            ..font
+        };
+        let shaped = cache.shape_cell(&text, with_fallback, None, false, &shared);
+        assert_eq!(shaped.line.width, px(9.0));
+        let descriptor = text.get_font_for_id(shaped.line.runs[0].font_id).unwrap();
+        assert_eq!(descriptor.family.as_str(), DEFAULT_FONT_FAMILY);
+        assert_eq!(
+            descriptor.fallbacks.unwrap().fallback_list(),
+            [wide_family, ICON_FAMILY],
+        );
         let wide_glyph = cache.shape_cell(&text, font, None, true, &shared);
         assert_eq!(family(wide_glyph).as_str(), wide_family);
         assert_eq!(wide_glyph.line.font_size, px(16.0));
@@ -1347,6 +1376,7 @@ mod tests {
                 family: DEFAULT_FONT_FAMILY,
                 size_px: DEFAULT_FONT_SIZE_PX,
                 face: GridFace::default(),
+                fallbacks: None,
                 wide: Some(&wide),
             };
             let metrics = measure_cell_metrics(window, font, 0.0);
