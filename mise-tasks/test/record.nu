@@ -82,6 +82,13 @@ def --wrapped main [...args: string] {
         let payload = (open --raw /dev/stdin | from json)
         $"($args.1) ($payload.state) ($payload.context)\n" | save --append $env.STATUS_LOG
         print "{}"
+    } else if ($args.1 | str starts-with "repos/owner/nina/pulls?") {
+        if $args != [api "repos/owner/nina/pulls?state=open&base=main&per_page=100" --paginate --slurp] { exit 2 }
+        if $env.LATE_PRS? != null and ((open --raw $env.STATUS_LOG) | str contains " success ") {
+            return (open --raw $env.LATE_PRS)
+        }
+        if $env.OPEN_PRS? != null { return (open --raw $env.OPEN_PRS) }
+        [[(open --raw $env.LIVE_PR | from json)]] | to json --raw
     } else {
         if ($env.RACE_COUNT? | default "") != "" {
             let count = (open --raw $env.RACE_COUNT | into int)
@@ -122,6 +129,41 @@ def --wrapped main [...args: string] {
             assert ($rendered_ephemeral | str contains 'https://github.com/owner/nina/pull/12')
         }
         assert ((open --raw $log) | str contains 'success nina/release-classification')
+
+        let duplicate = ($fix | upsert pull_request.number 13 | upsert pull_request.head.ref other | upsert pull_request.labels [])
+        let duplicate_live = ($root | path join duplicate.json)
+        let pages = ($root | path join pages.json)
+        $duplicate.pull_request | to json --raw | save $duplicate_live
+        [[$fix.pull_request] [$duplicate.pull_request]] | to json --raw | save $pages
+        let valid = {event: $fix, live: $live}
+        let invalid = {event: $duplicate, live: $duplicate_live}
+        for order in [[$valid $invalid] [$invalid $valid]] {
+            '' | save --force $log
+            for contender in $order {
+                let error = (with-env {LIVE_PR: $contender.live, OPEN_PRS: $pages} {
+                    try { preview-live $contender.event | ignore; '' } catch {|err| $err.msg}
+                })
+                assert ($error | str contains '#12') $'Expected shared-head diagnostic for #12; got: ($error)'
+                assert ($error | str contains '#13') $'Expected shared-head diagnostic for #13; got: ($error)'
+            }
+            let statuses = (open --raw $log | lines)
+            assert equal ($statuses | last) $'repos/owner/nina/statuses/($fix.pull_request.head.sha) failure nina/release-classification'
+            assert (not ($statuses | any {|line| $line | str contains ' success ' }))
+        }
+
+        # A newly shared head or failed lookup must withdraw an already written success.
+        for late in [$pages ($root | path join missing.json)] {
+            '' | save --force $log
+            with-env {LATE_PRS: $late} { rejects { preview-live $fix } }
+            let statuses = (open --raw $log | lines)
+            assert ($statuses | any {|line| $line | str contains ' success ' })
+            assert equal ($statuses | last) $'repos/owner/nina/statuses/($fix.pull_request.head.sha) failure nina/release-classification'
+        }
+
+        let moved = ($duplicate.pull_request | upsert head.sha bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)
+        [[$fix.pull_request $moved]] | to json --raw | save --force $pages
+        with-env {OPEN_PRS: $pages} { preview-live $fix | ignore }
+        assert equal (open --raw $log | lines | last) $'repos/owner/nina/statuses/($fix.pull_request.head.sha) success nina/release-classification'
 
         '' | save --force $log
         let readonly_entry = (preview-pr 12 'owner/nina')

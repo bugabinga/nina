@@ -153,6 +153,22 @@ def pr-fingerprint [pr: record] {
     }
 }
 
+def require-exclusive-head [repo: string, number: int, sha: string] {
+    # The required status is shared by every PR on this SHA, including drafts and forks.
+    try {
+        let matches = (gh $'repos/($repo)/pulls?state=open&base=main&per_page=100' --paginate --slurp
+            | from json | flatten | where {|pr| $pr.head.sha == $sha } | get number | uniq | sort)
+        if ($matches | length) > 1 {
+            let prs = ($matches | each {|n| $'#($n)' } | str join ', ')
+            fail $'Open PRs ($prs) targeting main share this head SHA. Push a distinct commit or close the duplicate, then rerun classification.'
+        }
+        if $matches != [$number] { fail $'PR #($number) is not listed as open to main at this head SHA; rerun classification.' }
+    } catch {|err|
+        status $repo $sha failure 'Cannot verify a unique PR for this head; see workflow log'
+        fail $err.msg
+    }
+}
+
 export def preview-live [event: record] {
     let repo = $event.repository.full_name
     let number = $event.pull_request.number
@@ -173,6 +189,7 @@ export def preview-live [event: record] {
             }
             {ok: true, text: $text}
         } catch {|err| {ok: false, text: $err.msg} })
+        require-exclusive-head $repo $number $sha
         if (pr-fingerprint (read-pr $repo $number)) != $fp { continue }
         if $outcome.ok { status $repo $sha success 'Classification valid' } else { status $repo $sha failure 'Classification invalid' }
         let latest = (try { read-pr $repo $number } catch {|err|
@@ -184,6 +201,7 @@ export def preview-live [event: record] {
             continue
         }
         if not $outcome.ok { fail $outcome.text }
+        require-exclusive-head $repo $number $sha
         return $outcome.text
     }
     fail 'PR metadata kept changing; classification remains pending'
