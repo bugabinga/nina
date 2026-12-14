@@ -160,6 +160,9 @@ fn main() -> ExitCode {
             let session = LiveSession::start(resolved, SpawnEnv::default(), recorder);
 
             let dev = env_map.get("NINA_DEV").is_some_and(|s| s == "1");
+            // GPUI's event loop can return without reporting a Wayland connection error.
+            let status = std::rc::Rc::new(std::cell::Cell::new(ExitCode::SUCCESS));
+            let shutdown = status.clone();
             gpui_platform::application()
                 .with_quit_mode(QuitMode::LastWindowClosed)
                 .run(move |cx| {
@@ -179,6 +182,14 @@ fn main() -> ExitCode {
                             cx.new(move |cx| {
                                 let mut view =
                                     NinaWorkspaceView::new(session, capture_path, window, cx);
+                                cx.on_app_quit(move |view, _| {
+                                    if view.session_active() {
+                                        tracing::error!("GUI stopped with a live editor session");
+                                        shutdown.set(ExitCode::FAILURE);
+                                    }
+                                    std::future::ready(())
+                                })
+                                .detach();
                                 if dev {
                                     view.open_inspector(cx);
                                 }
@@ -195,7 +206,7 @@ fn main() -> ExitCode {
                     })
                     .detach();
                 });
-            ExitCode::SUCCESS
+            status.get()
         }
     }
 }
