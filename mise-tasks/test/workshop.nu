@@ -2,9 +2,11 @@
 #MISE description="Verify Workshop task discovery, execution boundaries and streamed results"
 
 use std/assert
-use ../../scripts/workshop.nu [board pick inspect-task runnable start-task output]
+use ../../scripts/workshop.nu [board project-tasks pick inspect-task runnable start-task output]
 
 def main [] {
+    let names = (project-tasks | get name)
+    assert ('verify:ui-driver' in $names and 'release:publish' in $names and 'dev' not-in $names)
     let tasks = [
         {name: replay description: 'Inspect wide cells'}
         {name: 'replay:ci' description: 'Test offline replay'}
@@ -35,16 +37,17 @@ def main [] {
         do {
             cd $dir
             mkdir mise-tasks
-            let file = 'mise-tasks/replay.nu'
+            let file = 'mise-tasks/replay'
+            $env.MISE_TRUSTED_CONFIG_PATHS = $dir
             for code in [7 0] {
-                [ '#!/usr/bin/env -S nu --no-config-file' 'print stdout' 'print -e stderr' $"exit ($code)" ]
+                [ '#!/bin/sh' 'echo stdout' 'echo stderr >&2' $"exit ($code)" ]
                 | str join "\n" | save -f $file
                 chmod +x $file
                 start-task replay | ignore
                 let view = (output replay | tui debug --size [80 24])
                 job recv --tag 1 --timeout 5sec | ignore
-                assert ($view.screen | str contains 'stdout')
-                assert ($view.screen | str contains 'stderr')
+                assert ($view.screen | str contains 'stdout') $view.screen
+                assert ($view.screen | str contains 'stderr') $view.screen
                 let expected = if $code == 0 { 'PASSED' } else { 'FAILED · 7' }
                 assert ($view.screen | str contains $expected) $view.screen
             }

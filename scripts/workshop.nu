@@ -9,6 +9,10 @@ const RUNNABLE = [
 
 export def runnable [name: string] { $name in $RUNNABLE }
 
+export def project-tasks [] {
+    ^mise tasks ls --json --local | from json | where dir == $env.PWD and name != dev | collect
+}
+
 export def board [] {
     let k = (ansi cyan_bold)
     let n = (ansi reset)

@@ -2,7 +2,7 @@
 #MISE description="Open Nina Workshop to inspect tasks and follow live output"
 #MISE raw=true
 
-use ../scripts/workshop.nu [board pick inspect-task start-task output interrupt]
+use ../scripts/workshop.nu [board project-tasks pick inspect-task start-task output interrupt]
 
 def main [] {
     if not (is-terminal --stdin) or not (is-terminal --stdout) {
@@ -16,7 +16,7 @@ def main [] {
         if $size.columns < 46 or $size.rows < 12 { error make {msg: 'Nina Workshop needs 46 columns × 12 rows.'} }
         let home = (board | tui run)
         if $home.action != 'submit' { break }
-        let tasks = (^mise tasks ls --json --no-global | from json | where dir == $root and name != dev | collect)
+        let tasks = (project-tasks)
         let direct = {v: 'verify:ui-driver' c: check b: build} | get -o $home.selected
         let task = if $direct != null {
             $tasks | where name == $direct | first
