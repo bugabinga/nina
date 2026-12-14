@@ -1252,7 +1252,8 @@ mod tests {
     use super::*;
     use crate::protocol::{BufferEntry, TabEntry};
     use crate::state::{
-        AsyncCompletion, BufferMetadata, DisconnectCause, MetadataTarget, RetryOffer, UserAction,
+        AsyncCompletion, BufferMetadata, DisconnectCause, MetadataTarget, RetryOffer,
+        SystemBackground, UserAction,
     };
 
     fn active_owned_prefix() -> Vec<CoreInput> {
@@ -1267,6 +1268,57 @@ mod tests {
                 },
             },
         ]
+    }
+
+    #[test]
+    fn desktop_appearance_respects_session_ownership_and_high_contrast() {
+        let modes = [
+            (
+                LaunchMode::Owned {
+                    executable: None,
+                    args: vec![],
+                },
+                true,
+            ),
+            (
+                LaunchMode::Attach {
+                    endpoint: "shared.sock".into(),
+                },
+                false,
+            ),
+        ];
+        for (mode, owned) in modes {
+            let mut recorder = Recorder::new(mode, 80, 24, "contrast", "test");
+            recorder.record(CoreInput::HighContrast { enabled: true });
+            recorder.record(CoreInput::SystemBackground {
+                background: Some(SystemBackground::Light),
+            });
+            for input in active_owned_prefix() {
+                recorder.record(input);
+            }
+            recorder.record(CoreInput::SystemBackground {
+                background: Some(SystemBackground::Dark),
+            });
+            recorder.record(CoreInput::HighContrast { enabled: false });
+            let replay = replay_capture(&recorder.finish());
+            let requests: Vec<_> = replay
+                .steps
+                .iter()
+                .flat_map(|step| {
+                    step.effects.iter().filter_map(|effect| match effect {
+                        CoreEffect::SyncBackground { background } => {
+                            Some((step.step_index, *background))
+                        }
+                        _ => None,
+                    })
+                })
+                .collect();
+            if owned {
+                assert_eq!(requests, [(5, SystemBackground::Dark)]);
+            } else {
+                assert!(requests.is_empty());
+            }
+        }
     }
 
     #[test]

@@ -37,6 +37,19 @@ nina notes.md
 '''
 
 [[section]]
+title = "Follow desktop appearance"
+text = [
+  "Nina suggests a light or dark background to its own Neovim after startup, then follows desktop changes without restarting the editor.",
+  "Neovim supplies the colors, so the active colorscheme must support both variants for a switch to work.",
+  "To pin a variant, set Neovim's background option in your config or during the session.",
+  "Nina leaves the current background alone for attached sessions, when another UI is attached, or when Nina's high-contrast palette is enabled.",
+  "On Linux, Nina uses the desktop portal: no preference, no portal signal, or a request for higher contrast leaves the current background alone.",
+  "Other platforms use GPUI's window appearance, which does not report a separate no-preference or high-contrast signal.",
+  "Settings that select a different colorscheme only during Neovim startup still run before Nina sends its first suggestion.",
+  "Inactive tab previews retain the colors of their last rendered frame until you visit them again.",
+]
+
+[[section]]
 title = "Attach to an existing editor"
 text = [
   "For a local example, start the first command in one terminal and leave it running, then start Nina in another.",

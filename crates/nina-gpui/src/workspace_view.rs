@@ -31,6 +31,7 @@ use crate::cell_painter::{
     rect_to_bounds, rgb_to_hsla,
 };
 
+mod appearance;
 mod external;
 
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
@@ -60,6 +61,7 @@ pub struct NinaWorkspaceView {
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
     _activation_subscription: Subscription,
+    _appearance_observer: appearance::Observer,
     last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
     resolved_font: EffectiveFont,
@@ -194,6 +196,7 @@ impl NinaWorkspaceView {
                 .send_user_action(UserAction::FocusChanged { focused });
             cx.notify();
         });
+        let appearance_observer = appearance::observe(&mut session, window, cx);
         let initial_size = (session.config().columns.value, session.config().lines.value);
         tracing::info!(
             columns = initial_size.0,
@@ -256,6 +259,7 @@ impl NinaWorkspaceView {
             capture_path,
             pointer_gesture: None,
             _activation_subscription: activation_subscription,
+            _appearance_observer: appearance_observer,
             last_tile: None,
             font_candidates: Vec::new(),
             resolved_font: EffectiveFont::default_with_scale(1.0),

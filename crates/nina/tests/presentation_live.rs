@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use nina::msgpack::Value;
 use nina::session::{LiveSession, SpawnEnv};
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
 use nina_core::presentation::scene::{
@@ -20,7 +21,8 @@ use nina_core::presentation::sidebar::{
     SIDEBAR_WIDTH_PX, SidebarTarget, TAB_CARD_HEIGHT_PX, TITLE_BAND_HEIGHT_PX,
 };
 use nina_core::protocol::OptionValue;
-use nina_core::state::{SessionLifecycle, UserAction};
+use nina_core::replay::{Recorder, replay_capture};
+use nina_core::state::{CoreEffect, SessionLifecycle, SystemBackground, UserAction};
 
 struct TempDir(PathBuf);
 
@@ -777,8 +779,202 @@ fn click_sidebar(
     center
 }
 
+#[test]
+fn desktop_appearance_reloads_the_owned_theme_until_background_is_pinned() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("appearance");
+    let init = dir.0.join("init.lua");
+    let colors = dir.0.join("colors");
+    std::fs::create_dir(&colors).unwrap();
+    std::fs::write(
+        colors.join("two-variants.lua"),
+        r"
+        vim.g.colors_name = 'two-variants'
+        local light = vim.o.background == 'light'
+        vim.api.nvim_set_hl(0, 'Normal', { fg = light and '#201f1e' or '#ebeae9', bg = light and '#f3f2f1' or '#141312' })
+        vim.api.nvim_set_hl(0, 'TabLine', { bg = light and '#e1e2e3' or '#232221' })
+    ",
+    )
+    .unwrap();
+    std::fs::write(
+        &init,
+        r"
+        vim.opt.runtimepath:prepend(vim.env.HOME)
+        vim.cmd.colorscheme('two-variants')
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+    ",
+    )
+    .unwrap();
+    let config = presentation_config(&init);
+    let recorder = Recorder::new(config.launch_mode(), 80, 24, "two variants", "test");
+    let mut session = LiveSession::start(config, clean_spawn_env(&dir.0), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    let editor_state = |session: &LiveSession, lua: &str| {
+        session
+            .rpc_call_sync(
+                "nvim_exec_lua",
+                vec![Value::Str(lua.into()), Value::Array(vec![])],
+                timeout,
+            )
+            .unwrap()
+    };
+    for (appearance, background, normal_bg, tab_bg) in [
+        (SystemBackground::Light, "light", 0xf3f2f1, 0xe1e2e3),
+        (SystemBackground::Dark, "dark", 0x141312, 0x232221),
+    ] {
+        session.set_system_background(Some(appearance));
+        assert!(
+            session.wait_until(timeout, |s| {
+                let frame = s.presented_frame();
+                frame
+                    .default_colors
+                    .is_some_and(|(_, bg, _)| bg == normal_bg)
+                    && frame
+                        .hl_groups
+                        .get("TabLine")
+                        .and_then(|id| frame.hl_attrs.get(id))
+                        .and_then(|attr| attr.background)
+                        == Some(tab_bg)
+            }),
+            "expected redraw colors for {background}"
+        );
+        assert_eq!(
+            editor_state(&session, "return {vim.o.background, vim.g.colors_name}"),
+            Value::Array(vec![
+                Value::Str(background.into()),
+                Value::Str("two-variants".into())
+            ]),
+        );
+    }
+
+    session.set_system_background(None);
+    assert_eq!(
+        editor_state(&session, "return vim.o.background").as_str(),
+        Some("dark")
+    );
+    // Pin the already active value. A value-only guard would miss this explicit choice.
+    editor_state(&session, "vim.o.background = 'dark'");
+    session.set_system_background(Some(SystemBackground::Light));
+    assert_eq!(
+        editor_state(&session, "return vim.o.background").as_str(),
+        Some("dark")
+    );
+
+    session.poll();
+    let capture = session.snapshot_capture().unwrap();
+    let replay = replay_capture(&capture);
+    let requested = replay
+        .all_effects
+        .iter()
+        .filter_map(|effect| match effect {
+            CoreEffect::SyncBackground { background } => Some(*background),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requested,
+        [
+            SystemBackground::Light,
+            SystemBackground::Dark,
+            SystemBackground::Light
+        ]
+    );
+    assert_eq!(
+        replay.final_frame.default_colors,
+        session.presented_frame().default_colors
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_appearance_leaves_a_multi_ui_owned_editor_unchanged() {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    use nina::rpc::RpcClient;
+
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("shared-appearance");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        "vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function() \n         require('vim._core.ui2').enable({}) end })",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    let ui_count = |session: &LiveSession| {
+        session
+            .rpc_call_sync("nvim_list_uis", vec![], timeout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let effective = |session: &LiveSession| {
+        session
+            .rpc_call_sync(
+                "nvim_get_option_value",
+                vec![Value::Str("background".into()), Value::Map(vec![])],
+                timeout,
+            )
+            .unwrap()
+    };
+    session.set_system_background(Some(SystemBackground::Light));
+    assert_eq!(effective(&session).as_str(), Some("light"));
+    assert_eq!(ui_count(&session), 1);
+
+    let address = session
+        .rpc_call_sync(
+            "nvim_get_vvar",
+            vec![Value::Str("servername".into())],
+            timeout,
+        )
+        .unwrap();
+    let socket = UnixStream::connect(address.as_str().unwrap()).unwrap();
+    let other = RpcClient::start(socket.try_clone().unwrap(), socket.try_clone().unwrap());
+    other
+        .call_sync(
+            "nvim_ui_attach",
+            vec![
+                Value::Uint(80),
+                Value::Uint(24),
+                Value::Map(vec![(
+                    Value::Str("ext_multigrid".into()),
+                    Value::Bool(true),
+                )]),
+            ],
+            timeout,
+        )
+        .unwrap();
+    assert_eq!(ui_count(&session), 2);
+    session.set_system_background(Some(SystemBackground::Dark));
+    let while_shared = effective(&session);
+
+    other.call_sync("nvim_ui_detach", vec![], timeout).unwrap();
+    socket.shutdown(Shutdown::Both).unwrap();
+    assert_eq!(while_shared.as_str(), Some("light"));
+    assert_eq!(ui_count(&session), 1);
+
+    session.set_system_background(None);
+    session.set_system_background(Some(SystemBackground::Dark));
+    assert_eq!(effective(&session).as_str(), Some("dark"));
+    session.poll();
+}
+
 fn start_presentation_session(root: &Path, init: &Path) -> LiveSession {
-    let cfg = resolve_launch_config_from_parts(
+    let mut session = LiveSession::start(presentation_config(init), clean_spawn_env(root), None);
+    assert_eq!(
+        session.wait_for_eligibility(Duration::from_secs(5)),
+        SessionLifecycle::Active
+    );
+    session
+}
+
+fn presentation_config(init: &Path) -> nina_core::config::ResolvedConfig {
+    resolve_launch_config_from_parts(
         &CliConfigOverrides {
             nvim_args: Some(vec![
                 "--clean".into(),
@@ -790,12 +986,5 @@ fn start_presentation_session(root: &Path, init: &Path) -> LiveSession {
         &BTreeMap::new(),
         None,
     )
-    .unwrap();
-
-    let mut session = LiveSession::start(cfg, clean_spawn_env(root), None);
-    assert_eq!(
-        session.wait_for_eligibility(Duration::from_secs(5)),
-        SessionLifecycle::Active
-    );
-    session
+    .unwrap()
 }
