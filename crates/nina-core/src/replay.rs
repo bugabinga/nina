@@ -186,6 +186,40 @@ pub struct ReplayRun {
     pub last_quit_error: Option<String>,
 }
 
+/// Logical completion reveal at a replay observation, before any native painting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompletionReveal {
+    /// Tuning duration in milliseconds, before application of the recorded motion policy.
+    pub duration_ms: u32,
+    /// Opacity from 0 (invisible) to 1 (settled), also used to grow an attached insert menu.
+    pub opacity: f32,
+}
+
+impl ReplayRun {
+    /// One completion reveal per input step, in order. `None` means no published menu is open.
+    /// An independent frame tick updates the reveal even without a new redraw or flush.
+    pub fn completion_reveals(&self) -> impl Iterator<Item = Option<CompletionReveal>> + '_ {
+        self.steps.iter().scan(None, |frame, step| {
+            if let Some(retained) = step.retained_frame.as_deref() {
+                *frame = Some(retained);
+            } else if step.flushed {
+                *frame = step
+                    .flush_index
+                    .checked_sub(1)
+                    .and_then(|i| self.published_frames.get(i));
+            }
+            Some(
+                frame
+                    .filter(|f| f.popupmenu.is_some())
+                    .map(|f| CompletionReveal {
+                        duration_ms: f.tuning.motion_duration_ms,
+                        opacity: f.menu_alpha,
+                    }),
+            )
+        })
+    }
+}
+
 /// Independent expectation verified against a [`ReplayRun`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "expect")]
@@ -357,11 +391,32 @@ fn event_kind(event: &RedrawEvent) -> String {
 
 /// Replays `capture` from a fresh [`SessionCore`] with zero Nvim, window, GPU, or OS queries.
 pub fn replay_capture(capture: &Capture) -> ReplayRun {
+    replay(capture, None)
+}
+
+/// Reruns the trace with a different completion opening duration, without editing the capture.
+/// The replacement applies from the start and survives subsequent tuning inputs. Other tuning,
+/// recorded host observations and ticks are unchanged and processed in the original order.
+/// Motion policy still applies; a duration of zero compares against the built-in instant reveal.
+#[must_use]
+pub fn replay_with_completion_duration(capture: &Capture, duration_ms: u32) -> ReplayRun {
+    replay(capture, Some(duration_ms))
+}
+
+fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
     let mut core = SessionCore::new(
         capture.launch_mode.clone(),
         capture.initial_columns,
         capture.initial_lines,
     );
+    if let Some(motion_duration_ms) = duration_ms {
+        core.step(CoreInput::Tuning {
+            value: crate::presentation::scene::Tuning {
+                motion_duration_ms,
+                ..Default::default()
+            },
+        });
+    }
     let initial_effects = if capture.emit_initial_attach {
         core.begin_launch()
     } else {
@@ -373,7 +428,10 @@ pub fn replay_capture(capture: &Capture) -> ReplayRun {
     let mut published_layout = Vec::new();
     let mut tuning_transitions: Vec<Vec<crate::presentation::scene::Tuning>> = Vec::new();
 
-    for (step_index, input) in capture.inputs.iter().cloned().enumerate() {
+    for (step_index, mut input) in capture.inputs.iter().cloned().enumerate() {
+        if let (Some(duration_ms), CoreInput::Tuning { value }) = (duration_ms, &mut input) {
+            value.motion_duration_ms = duration_ms;
+        }
         let received = match &input {
             CoreInput::RedrawBatch { events } => events
                 .iter()
@@ -1929,6 +1987,90 @@ mod tests {
         let alphas: Vec<f32> = run.published_frames.iter().map(|f| f.menu_alpha).collect();
         assert_eq!(alphas, [0.0, 0.5, 1.0]);
         assert_eq!(run.final_frame.menu_alpha, 1.0);
+    }
+
+    #[test]
+    fn compares_completion_reveal_at_retained_ticks_without_mutating_the_capture() {
+        use crate::presentation::scene::Tuning;
+        use crate::protocol::PopupmenuItem;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "same-tick completion comparison",
+        );
+        let recorded_tuning = Tuning {
+            motion_duration_ms: 100,
+            sidebar_scale: 1.25,
+            ..Tuning::default()
+        };
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        recorder.record(CoreInput::Tuning {
+            value: recorded_tuning,
+        });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuShow {
+                    items: vec![PopupmenuItem {
+                        word: "read".into(),
+                        kind: String::new(),
+                        menu: String::new(),
+                        info: String::new(),
+                    }],
+                    selected: 0,
+                    row: 1,
+                    col: 1,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let opening_tick = recorder.capture().inputs.len();
+        recorder.record(CoreInput::FrameTick { delta_ms: 50 });
+        recorder.record(CoreInput::Tuning {
+            value: Tuning {
+                cursor_glide_ms: 150,
+                ..recorded_tuning
+            },
+        });
+        recorder.record(CoreInput::FrameTick { delta_ms: 50 });
+        let capture = recorder.finish();
+        let original = replay_capture(&capture);
+        let default =
+            replay_with_completion_duration(&capture, Tuning::default().motion_duration_ms);
+        let slower = replay_with_completion_duration(&capture, 200);
+
+        for (run, intermediate, settled) in [
+            (&original, 0.5, 1.0),
+            (&default, 1.0, 1.0),
+            (&slower, 0.25, 0.5),
+        ] {
+            assert_eq!(run.published_frames.len(), 1);
+            let reveals = run.completion_reveals().collect::<Vec<_>>();
+            assert!(reveals[..opening_tick - 1].iter().all(Option::is_none));
+            for (step, time, expected) in [
+                (opening_tick, 50, intermediate),
+                (opening_tick + 2, 100, settled),
+            ] {
+                let obs = &run.steps[step];
+                assert_eq!(obs.virtual_time_ms, time);
+                assert_eq!(obs.flush_index, 1);
+                assert!(!obs.flushed);
+                assert_eq!(reveals[step].unwrap().opacity, expected);
+            }
+            assert_eq!(run.final_frame.tuning.sidebar_scale, 1.25);
+            assert_eq!(run.final_frame.tuning.cursor_glide_ms, 150);
+        }
+        assert_eq!(default.final_frame.tuning.motion_duration_ms, 0);
+        assert_eq!(slower.final_frame.tuning.motion_duration_ms, 200);
+        assert_eq!(replay_capture(&capture), original);
     }
 
     /// Live rendering lays the retained frame out again for every tuning change, which leaves

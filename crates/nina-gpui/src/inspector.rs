@@ -1,15 +1,18 @@
-//! Development-only, read-only view of the last painted cursor row.
+//! Development-only inspection and presentation experiments for live and recorded frames.
+
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, accesskit, div, px, rgb,
-    size,
+    Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, accesskit, div, px,
+    rgb, size,
 };
 use nina_core::inspection::{Inspection, Object, ObjectId, Provenance};
 use nina_core::presentation::ChromeRole;
 use nina_core::presentation::scene::{MotionMode, PresentationScene, Tuning};
 use nina_core::presentation::sidebar::Rgb;
+use nina_core::replay::{Capture, CompletionReveal, replay_with_completion_duration};
 use nina_core::state::PresentedFrame;
 
 use crate::cell_painter::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, resolve_cell_colors};
@@ -542,6 +545,12 @@ pub(crate) struct Inspector {
 
 /// A recorded capture opened for scrubbing.
 struct Replay {
+    capture: Arc<Capture>,
+    recorded_reveal: Vec<Option<CompletionReveal>>,
+    /// `None` while the comparison is replaying on the background executor.
+    comparison_reveal: Option<Vec<Option<CompletionReveal>>>,
+    // Dropping this task cancels a stale or closed window's pending comparison.
+    comparison_task: Option<Task<()>>,
     frames: Vec<PresentedFrame>,
     /// Layout inputs recorded for each frame; empty for a capture that recorded none.
     layout: Vec<nina_core::presentation::scene::LayoutParams>,
@@ -624,7 +633,7 @@ pub(crate) fn open(
 ///
 /// # Errors
 /// Returns a message when the window cannot be opened.
-pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result<(), String> {
+pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
     let run = nina_core::replay::replay_capture(capture);
     let frames = run.published_frames.clone();
     let scenes = nina_core::replay::scenes_for(&run);
@@ -652,6 +661,10 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
         pick_armed: false,
         owner: None,
         replay: Some(Replay {
+            capture: Arc::new(capture.clone()),
+            recorded_reveal: run.completion_reveals().collect(),
+            comparison_reveal: None,
+            comparison_task: None,
             frames,
             layout: run.published_layout,
             transitions: run.tuning_transitions,
@@ -665,6 +678,7 @@ pub fn open_replay(capture: &nina_core::replay::Capture, cx: &mut App) -> Result
     inspector.update(cx, |view, cx| {
         let last = view.replay.as_ref().map_or(0, |r| r.steps.len());
         view.scrub(last, cx);
+        view.compare_completion(cx);
     });
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
     let opening = cx.open_window(
@@ -777,8 +791,11 @@ fn colors(title: &'static str, pair: Option<(Rgb, Rgb)>) -> impl IntoElement {
 impl Inspector {
     /// Applies one experiment step and forwards the effective values to the workspace.
     fn step_value(&mut self, value: Value, delta: i32, cx: &mut Context<'_, Self>) {
+        let before = self.tuning;
         value.step(&mut self.tuning, delta);
-        self.push(cx);
+        if self.tuning != before {
+            self.push(cx);
+        }
     }
 
     fn reset_value(&mut self, value: Option<Value>, cx: &mut Context<'_, Self>) {
@@ -790,6 +807,10 @@ impl Inspector {
     }
 
     fn push(&mut self, cx: &mut Context<'_, Self>) {
+        if self.replay.is_some() {
+            self.compare_completion(cx);
+            return;
+        }
         let tuning = self.tuning;
         let owner = self.owner.clone();
         cx.notify();
@@ -798,6 +819,33 @@ impl Inspector {
                 let _ = owner.update(cx, |view, cx| view.tune(tuning, cx));
             }
         });
+    }
+
+    fn compare_completion(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(replay) = &mut self.replay else {
+            return;
+        };
+        replay.comparison_reveal = None;
+        let capture = Arc::clone(&replay.capture);
+        let duration = self.tuning.motion_duration_ms;
+        cx.notify();
+        let comparison = cx.background_executor().spawn(async move {
+            replay_with_completion_duration(&capture, duration)
+                .completion_reveals()
+                .collect()
+        });
+        replay.comparison_task = Some(cx.spawn(async move |this, cx| {
+            let reveals = comparison.await;
+            let _ = this.update(cx, |view, cx| {
+                // A later click may already have changed the requested duration.
+                if view.tuning.motion_duration_ms == duration
+                    && let Some(replay) = &mut view.replay
+                {
+                    replay.comparison_reveal = Some(reveals);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Takes the outcome of a click in the editor while picking was armed.
@@ -936,6 +984,63 @@ impl Inspector {
             _ => {}
         }
     }
+}
+
+fn completion_comparison(
+    replay: &Replay,
+    step: usize,
+    tuning: &Tuning,
+    cx: &mut Context<'_, Inspector>,
+) -> impl IntoElement {
+    let at = step.checked_sub(1);
+    let reveal_text = |reveal: Option<CompletionReveal>| {
+        reveal.map_or_else(
+            || "No menu at this step".into(),
+            |r| format!("{} ms · {:.1}% opacity", r.duration_ms, 100.0 * r.opacity),
+        )
+    };
+    let recorded = reveal_text(at.and_then(|i| replay.recorded_reveal[i]));
+    let comparison = replay.comparison_reveal.as_ref().map_or_else(
+        || "Replaying recorded inputs…".into(),
+        |reveals| reveal_text(at.and_then(|i| reveals[i])),
+    );
+    let tick = at.map_or(0, |i| replay.steps[i].virtual_time_ms);
+    div()
+        .id("completion-comparison")
+        .role(Role::Group)
+        .aria_label("Completion reveal comparison")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_4()
+        .bg(rgb(PANEL))
+        .child(
+            div()
+                .text_base()
+                .child(format!("Completion reveal · {tick} ms")),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child("Recorded")
+                        .child(label("recorded-reveal", recorded)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child("Comparison")
+                        .child(label("compared-reveal", comparison)),
+                ),
+        )
+        .child(experiment_row(Value::MotionDuration, tuning, cx))
 }
 
 fn experiment_values() -> impl Iterator<Item = Value> {
@@ -1350,6 +1455,7 @@ impl Inspector {
                     }
                 },
             ));
+        let root = root.child(completion_comparison(replay, step, &self.tuning, cx));
         let Some(objects) = self.objects.as_ref() else {
             return root
                 .child(label(
