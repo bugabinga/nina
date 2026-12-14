@@ -9,6 +9,8 @@ Give each PR a title suitable for release notes and describe how you checked it.
 Before merge, choose exactly one `release:` label: `breaking`, `feature`, `fix` or `internal`.
 For breaking changes, describe the upgrade under `## Migration` in the PR body.
 Review the rendered entry in the **Classify release change** job summary before merging.
+Open PRs to `main` must not share a head commit because GitHub stores the required classification status per commit.
+If classification reports a shared head, push a distinct commit or close the duplicate, then rerun classification.
 Review each weekly batch as one change: Cargo workspace dependencies together, GitHub Actions together.
 Both start as internal; reclassify any user-visible change.
 If a batch fails, narrow it on a temporary branch and isolate breaking migrations.
@@ -31,7 +33,7 @@ Every other first-parent commit without a snapshot appears as a gap.
 Review gaps explicitly; do not move the baseline forward to hide them.
 After the first managed release, the next range starts at the last published release commit.
 If capture fails, rerun the original merge-event workflow rather than reconstructing metadata from today's labels.
-Metadata checks and merges are not atomic on GitHub; do not edit classification while merging.
+Classification checks and merges are not atomic on GitHub; do not edit classification or open another PR with the same head while merging.
 A retry can recover a pushed draft only if its recorded inputs reproduce the same tree.
 
 Never merge a preview-only draft.
