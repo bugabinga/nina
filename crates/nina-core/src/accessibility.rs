@@ -304,20 +304,27 @@ pub fn external_window(
     Some(node)
 }
 
-/// Derives the visible and spoken recovery offer without exposing launch arguments.
-pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> String {
-    use crate::state::DisconnectCause;
+/// Derives the banner's short recovery line and full diagnostic, in reading order.
+/// Launch arguments are not exposed.
+pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> (&'static str, String) {
+    use crate::state::{DisconnectCause, RetryOffer};
+    const NEW_SESSION: &str = "DISCONNECTED (read-only) · Ctrl+Shift+R: new session";
+    let recovery = match &info.retry {
+        RetryOffer::NewOwnedLaunch { .. } => NEW_SESSION,
+        RetryOffer::RetryServer { .. } => "DISCONNECTED (read-only) · Ctrl+Shift+R: reconnect",
+    };
     let cause = match &info.cause {
         DisconnectCause::ChildExited {
             exit_code, signal, ..
-        } => format!(
-            "child exited (code {exit_code:?}, signal {signal:?}); Ctrl+Shift+R: new session"
-        ),
+        } => format!("child exited (code {exit_code:?}, signal {signal:?})"),
+        DisconnectCause::ChildStatusUnknown { detail, .. } => {
+            format!("connection lost (child status unknown): {detail}")
+        }
         DisconnectCause::ServerStateUnknown { detail, .. } => {
-            format!("server state unknown: {detail}; Ctrl+Shift+R: reconnect")
+            format!("server state unknown: {detail}")
         }
     };
-    format!("DISCONNECTED ({}): read-only; {cause}", info.session_id)
+    (recovery, format!("{}: {cause}", info.session_id))
 }
 
 /// Tracks changes across presented frames, never pending redraw events.
@@ -325,6 +332,7 @@ pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> String {
 pub struct Announcements {
     surfaces: Vec<(Id, Role)>,
     known: Vec<Id>,
+    metadata_version: u64,
     busy: bool,
     eligible: bool,
     banner: Option<String>,
@@ -352,7 +360,8 @@ impl Announcements {
             messages.push("Editor ready".into());
         }
         self.eligible = eligible;
-        if self.flush != Some(frame.flush_index) {
+        let new_flush = self.flush != Some(frame.flush_index);
+        if new_flush {
             self.flush = Some(frame.flush_index);
             let vanished = frame
                 .sidebar_focus
@@ -362,23 +371,30 @@ impl Announcements {
                 messages.push("Focused item closed. Nothing activated.".into());
             }
             self.vanished = vanished;
-            let mut surfaces = Vec::new();
+        }
+        // Metadata replies can repaint the retained frame without publishing a redraw.
+        if new_flush || self.metadata_version != frame.buffer_metadata_version {
+            self.metadata_version = frame.buffer_metadata_version;
             let mut known = Vec::new();
-            for node in &root.children {
-                if node.id == Id::Buffers {
-                    for buffer in &node.children {
-                        if let Some(modified) = buffer.modified {
-                            if !self.known.contains(&buffer.id) {
-                                messages.push(format!(
-                                    "{}: {}",
-                                    buffer.name,
-                                    if modified { "modified" } else { "unmodified" }
-                                ));
-                            }
-                            known.push(buffer.id);
+            if let Some(list) = root.children.iter().find(|node| node.id == Id::Buffers) {
+                for buffer in &list.children {
+                    if let Some(modified) = buffer.modified {
+                        if !self.known.contains(&buffer.id) {
+                            messages.push(format!(
+                                "{}: {}",
+                                buffer.name,
+                                if modified { "modified" } else { "unmodified" }
+                            ));
                         }
+                        known.push(buffer.id);
                     }
                 }
+            }
+            self.known = known;
+        }
+        if new_flush {
+            let mut surfaces = Vec::new();
+            for node in &root.children {
                 if node.id == Id::Completion
                     || matches!(node.id, Id::Window(_))
                         && matches!(node.role, Role::Dialog | Role::Alert)
@@ -395,7 +411,6 @@ impl Announcements {
                 }
             }
             self.surfaces = surfaces;
-            self.known = known;
         }
         if frame.busy {
             messages.clear();
@@ -498,7 +513,10 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
     if let Some(list) = completion(frame, scene.popupmenu.as_ref()) {
         root.children.push(list);
     }
-    let disconnected = frame.disconnected.as_ref().map(disconnect_banner);
+    let disconnected = frame.disconnected.as_ref().map(|info| {
+        let (recovery, detail) = disconnect_banner(info);
+        format!("{recovery}. {detail}")
+    });
     if let Some(msg) = banner.or(disconnected.as_deref()) {
         root.children.push(Node::new(Id::Banner, Role::Alert, msg));
     }

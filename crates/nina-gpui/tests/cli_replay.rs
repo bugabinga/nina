@@ -1,4 +1,4 @@
-//! Integration tests for offline `nina replay` CLI diagnostics.
+//! Integration tests for offline `nina replay` and Frame lab's CLI boundary.
 
 #![expect(
     clippy::unwrap_used,
@@ -27,13 +27,48 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+fn canonical_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.system/research")
+        .join("NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling")
+        .join("assets/split-wide-grid.json")
+}
+
+#[test]
+fn frame_lab_requires_dev_mode_but_headless_replay_does_not() {
+    let fixture = canonical_fixture();
+    let missing = fixture.with_file_name("nonexistent-capture.json");
+    for (dev, diagnostic) in [
+        (None, "Frame lab requires development mode"),
+        (Some("0"), "Frame lab requires development mode"),
+        (Some("1"), "I/O error for"),
+    ] {
+        let mut command = Command::new(nina_bin());
+        command.env_clear();
+        if let Some(value) = dev {
+            command.env("NINA_DEV", value);
+        }
+        // Missing input distinguishes the dev gate from capture loading without opening a GUI.
+        let inspect = command.arg("--inspect").arg(&missing).output().unwrap();
+        assert_eq!(inspect.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&inspect.stderr);
+        assert!(stderr.contains(diagnostic), "NINA_DEV={dev:?}: {stderr}");
+
+        let mut command = Command::new(nina_bin());
+        command.env_clear();
+        if let Some(value) = dev {
+            command.env("NINA_DEV", value);
+        }
+        let replay = command.arg("replay").arg(&fixture).output().unwrap();
+        assert!(replay.status.success(), "NINA_DEV={dev:?}: {replay:?}");
+        assert!(String::from_utf8_lossy(&replay.stdout).contains("PASS:"));
+    }
+}
+
 #[test]
 fn cli_replay_verifies_canonical_fixture_with_rebatch_and_reports_first_divergence() {
     let dir = fresh_temp_dir("canonical");
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.system/research")
-        .join("NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling")
-        .join("assets/split-wide-grid.json");
+    let fixture = canonical_fixture();
 
     let good_exp = vec![
         Expectation::FlushCount { expected: 8 },

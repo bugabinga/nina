@@ -2538,6 +2538,83 @@ mod tests {
     }
 
     #[test]
+    fn held_buffer_metadata_is_announced_once_without_another_flush() {
+        use crate::accessibility::{Announcements, Id, tree};
+        use crate::protocol::BufferEntry;
+        use crate::state::{BufferMetadata, MetadataTarget};
+
+        for busy in [false, true] {
+            let mut core = active_core();
+            let mut events = vec![RedrawEvent::TablineUpdate {
+                current_tab: 1,
+                tabs: vec![],
+                current_buffer: 7,
+                buffers: vec![BufferEntry {
+                    buffer: 7,
+                    name: "notes.txt".into(),
+                }],
+            }];
+            if busy {
+                events.push(RedrawEvent::BusyStart);
+            }
+            events.push(RedrawEvent::Flush);
+            let effects = core.step(CoreInput::RedrawBatch { events });
+            let request_id = effects.iter().find_map(|effect| match effect {
+                CoreEffect::QueryMetadata {
+                    request_id,
+                    target: MetadataTarget::Buffer { buffer: 7 },
+                    ..
+                } => Some(*request_id),
+                _ => None,
+            });
+            let mut announcements = Announcements::default();
+            let mut memory = PresentationMemory::new();
+            let mut paint = |frame: &PresentedFrame, modified| {
+                let scene = PresentationScene::build(frame, &mut memory, default_params());
+                let root = tree(frame, &scene, None);
+                let list = root
+                    .children
+                    .iter()
+                    .find(|node| node.id == Id::Buffers)
+                    .unwrap();
+                assert_eq!(list.children[0].id, Id::Buffer(7));
+                assert_eq!(list.children[0].modified, modified);
+                announcements.update(frame, &root, false)
+            };
+            let flush = core.presented_frame().flush_index;
+            assert_eq!(paint(core.presented_frame(), None), Vec::<String>::new());
+
+            core.step(CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Metadata {
+                    request_id: request_id.unwrap(),
+                    result: Ok(BufferMetadata {
+                        modified: true,
+                        full_name: "notes.txt".into(),
+                    }),
+                },
+            });
+            let frame = core.presented_frame();
+            assert_eq!(frame.flush_index, flush);
+            let speech = paint(frame, Some(true));
+            if busy {
+                assert_eq!(speech, Vec::<String>::new());
+            } else {
+                assert_eq!(speech, ["notes.txt: modified"]);
+            }
+            assert_eq!(paint(frame, Some(true)), Vec::<String>::new());
+            core.step(CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::BusyStop, RedrawEvent::Flush],
+            });
+            let speech = paint(core.presented_frame(), Some(true));
+            if busy {
+                assert_eq!(speech, ["Ready"]);
+            } else {
+                assert_eq!(speech, Vec::<String>::new());
+            }
+        }
+    }
+
+    #[test]
     fn cmdheight_zero_vs_two_and_command_completion_stay_on_screen() {
         let mut core = active_core();
         core.step(CoreInput::RedrawBatch {

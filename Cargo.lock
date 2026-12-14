@@ -3439,6 +3439,7 @@ dependencies = [
  "smol_str",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-subscriber",
  "unicode-width 0.2.3",
 ]
 

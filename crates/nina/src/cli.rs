@@ -305,7 +305,7 @@ pub fn usage_text() -> &'static str {
     "Usage:\n\
   nina [OPTIONS] [--] [FILE ...]    Open the desktop editor\n\
   nina --check [OPTIONS]           Check session eligibility without a window\n\
-  nina --inspect <TRACE.json>      Open a capture in Frame lab\n\
+  nina --inspect <TRACE.json>      Open a capture in Frame lab (requires NINA_DEV=1)\n\
   nina replay <TRACE.json> [--expect <EXPECT.json>] [--check-rebatch]\n\
 \n\
 Options:\n\

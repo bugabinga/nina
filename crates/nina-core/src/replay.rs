@@ -784,17 +784,30 @@ pub fn scene_with_tuning(
     flush: usize,
     tuning: crate::presentation::scene::Tuning,
 ) -> Option<crate::presentation::scene::PresentationScene> {
-    use crate::presentation::scene::{PresentationMemory, PresentationScene};
-    let mut memory = PresentationMemory::new();
     let count = flush.max(1).min(frames.len());
     let (last, earlier) = frames.get(..count)?.split_last()?;
+    Some(scene_for_last(
+        earlier,
+        last,
+        layout,
+        transitions,
+        Some(tuning),
+    ))
+}
+
+fn scene_for_last(
+    earlier: &[PresentedFrame],
+    last: &PresentedFrame,
+    layout: &[crate::presentation::scene::LayoutParams],
+    transitions: &[Vec<crate::presentation::scene::Tuning>],
+    tuning: Option<crate::presentation::scene::Tuning>,
+) -> crate::presentation::scene::PresentationScene {
+    use crate::presentation::scene::{PresentationMemory, PresentationScene};
+    let mut memory = PresentationMemory::new();
+    let mut params = params_for(layout, earlier.len());
+    params.tuning = tuning;
     let Some((first, rest)) = earlier.split_first() else {
-        // Only one published frame: nothing to carry.
-        return Some(PresentationScene::build(
-            last,
-            &mut memory,
-            params_for(layout, count - 1).with_tuning(tuning),
-        ));
+        return PresentationScene::build(last, &mut memory, params);
     };
     let mut scratch = PresentationScene::build(first, &mut memory, params_for(layout, 0));
     apply_transitions(first, transitions, 0, layout, &mut memory, &mut scratch);
@@ -810,15 +823,12 @@ pub fn scene_with_tuning(
             &mut scratch,
         );
     }
-    Some(PresentationScene::build(
-        last,
-        &mut memory,
-        params_for(layout, count - 1).with_tuning(tuning),
-    ))
+    PresentationScene::build_into(last, &mut memory, params, &mut scratch);
+    scratch
 }
 
-/// Rebuilds the semantic tree at a one-based flush with fixed 1200 × 700 logical pixels
-/// and default metrics.
+/// Rebuilds the semantic tree at a one-based flush using its recorded layout and presentation
+/// history. Captures without layout use the default 1200 × 700 viewport and cell metrics.
 ///
 /// # Errors
 /// Returns a divergence for a missing flush.
@@ -826,20 +836,14 @@ pub fn accessible_tree(
     run: &ReplayRun,
     flush: usize,
 ) -> Result<crate::accessibility::Node, FirstDivergence> {
-    use crate::presentation::scene::{PresentationMemory, PresentationScene, SceneParams};
     let frame = get_flush(run, flush)?;
-    let params = SceneParams::baseline(
-        1200.0,
-        700.0,
-        crate::presentation::scene::CellMetrics::default(),
-    )
-    .with_font_size(crate::font::DEFAULT_FONT_SIZE_PX);
-    // Float classification pins the first observed handle for each ui2 role.
-    let mut memory = PresentationMemory::new();
-    let mut scene = PresentationScene::build(&run.published_frames[0], &mut memory, params);
-    for previous in &run.published_frames[1..flush] {
-        PresentationScene::build_into(previous, &mut memory, params, &mut scene);
-    }
+    let scene = scene_for_last(
+        &run.published_frames[..flush - 1],
+        frame,
+        &run.published_layout,
+        &run.tuning_transitions,
+        None,
+    );
     Ok(crate::accessibility::tree(frame, &scene, None))
 }
 
@@ -1328,6 +1332,103 @@ mod tests {
         let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
         assert_eq!(divergence.step_index, Some(2));
         assert!(divergence.subject.starts_with("layout"));
+    }
+
+    #[test]
+    fn accessible_completion_matches_the_recorded_viewport() {
+        use crate::accessibility::{Id, Node, Role};
+        use crate::presentation::scene::{CellMetrics, LayoutParams};
+        use crate::protocol::PopupmenuItem;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "completion viewport regression",
+        );
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuShow {
+                    items: (0..10)
+                        .map(|index| PopupmenuItem {
+                            word: format!("choice {index}"),
+                            kind: String::new(),
+                            menu: String::new(),
+                            info: String::new(),
+                        })
+                        .collect(),
+                    selected: 8,
+                    row: 0,
+                    col: 0,
+                    grid: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let without_layout = recorder.finish();
+        let expect_options = |visible: std::ops::Range<usize>| Expectation::AccessibleNode {
+            flush: 2,
+            path: vec![2],
+            expected: Box::new(Node {
+                id: Id::Completion,
+                role: Role::ListBox,
+                name: "Completion, 10 items".into(),
+                value: String::new(),
+                styles: vec![],
+                omitted_cells: 0,
+                selected: None,
+                modified: None,
+                count: Some(10),
+                active: Some(Id::Item(8)),
+                children: visible
+                    .map(|index| Node {
+                        id: Id::Item(index),
+                        role: Role::Option,
+                        name: format!("choice {index}"),
+                        value: String::new(),
+                        styles: vec![],
+                        omitted_cells: 0,
+                        selected: Some(index == 8),
+                        modified: None,
+                        count: None,
+                        active: None,
+                        children: vec![],
+                    })
+                    .collect(),
+            }),
+        };
+        let fallback = replay_capture(&without_layout);
+        verify_expectations(&fallback, &[expect_options(0..10)]).unwrap();
+
+        for (height, visible) in [(106.0, 6..9), (300.0, 0..10)] {
+            let mut capture = without_layout.clone();
+            let popup_step = capture.inputs.len() - 1;
+            capture.inputs.insert(
+                popup_step,
+                CoreInput::Presentation {
+                    layout: LayoutParams {
+                        viewport_height_px: height,
+                        metrics: CellMetrics {
+                            cell_width: 12.0,
+                            line_height: 24.0,
+                        },
+                        ..LayoutParams::default()
+                    },
+                },
+            );
+            let run = replay_capture(&capture);
+            verify_expectations(&run, &[expect_options(visible)]).unwrap();
+        }
     }
 
     #[test]
@@ -2895,17 +2996,27 @@ mod tests {
                     }),
                 },
             },
-            // Failed read for current buffer 3 (request_id 4) -> must NOT decorate buffer 3 or buffer 1!
-            CoreInput::AsyncCompletion {
-                completion: AsyncCompletion::Metadata {
-                    request_id: 4,
-                    result: Err("Invalid buffer id: 3".into()),
-                },
-            },
-            // Valid current reply for buffer 1 (request_id 3, epoch 2) -> accepted!
+            // Failed read for current buffer 3 (request_id 3) must not decorate any buffer.
             CoreInput::AsyncCompletion {
                 completion: AsyncCompletion::Metadata {
                     request_id: 3,
+                    result: Err("Invalid buffer id: 3".into()),
+                },
+            },
+            // Buffer 1 is still listed, so completing its stale read triggers a fresh request.
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Metadata {
+                    request_id: 1,
+                    result: Ok(BufferMetadata {
+                        modified: false,
+                        full_name: "/old/a.rs".into(),
+                    }),
+                },
+            },
+            // Current reply for buffer 1 (request_id 4, epoch 2) is accepted.
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Metadata {
+                    request_id: 4,
                     result: Ok(BufferMetadata {
                         modified: true,
                         full_name: "/work/a.rs".into(),
@@ -3003,6 +3114,138 @@ mod tests {
             target: MetadataTarget::Buffer { buffer: 2 },
             epoch: 1,
         }));
+    }
+
+    #[test]
+    fn delayed_buffer_metadata_coalesces_and_converges_without_warning() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(data)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        for input in active_owned_prefix() {
+            core.step(input);
+        }
+        let redraw = |revision: i32| CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: vec![],
+                    current_buffer: 1,
+                    buffers: (1..=3)
+                        .map(|buffer| BufferEntry {
+                            buffer,
+                            name: format!("revision-{revision}-{buffer}.rs"),
+                        })
+                        .collect(),
+                },
+                RedrawEvent::Flush,
+            ],
+        };
+        let queries = |effects: Vec<CoreEffect>| {
+            effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    CoreEffect::QueryMetadata {
+                        request_id,
+                        target: MetadataTarget::Buffer { buffer },
+                        epoch,
+                    } => Some((buffer, request_id, epoch)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let reply = |request_id, result| CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::Metadata { request_id, result },
+        };
+        let initial = queries(core.step(redraw(1)));
+        assert_eq!(
+            initial.iter().map(|query| query.0).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        for revision in 2..=8 {
+            assert_eq!(queries(core.step(redraw(revision))), []);
+        }
+        let stale_metadata = BufferMetadata {
+            modified: true,
+            full_name: "/stale-name.rs".into(),
+        };
+        let mut latest = Vec::new();
+        for (buffer, request, _) in initial {
+            let result = if buffer == 2 {
+                Err("read failed".into())
+            } else {
+                Ok(stale_metadata.clone())
+            };
+            let refresh = queries(core.step(reply(request, result)));
+            let [(target, replacement, epoch)] = refresh[..] else {
+                panic!("expected one refresh: {refresh:?}")
+            };
+            assert_eq!((target, epoch), (buffer, 8));
+            latest.push((buffer, replacement, request));
+        }
+        assert!(core.presented_frame().buffer_metadata.is_empty());
+        for (buffer, request, stale_request) in latest {
+            let current = BufferMetadata {
+                modified: buffer == 2,
+                full_name: format!("/work/revision-8-{buffer}.rs"),
+            };
+            assert_eq!(queries(core.step(reply(request, Ok(current.clone())))), []);
+            assert_eq!(
+                queries(core.step(reply(stale_request, Ok(stale_metadata.clone())))),
+                []
+            );
+            assert_eq!(
+                core.presented_frame().buffer_metadata.get(&buffer),
+                Some(&current)
+            );
+        }
+        let last_good = Arc::clone(&core.presented_frame().buffer_metadata);
+        let fresh = queries(core.step(redraw(9)));
+        assert_eq!(fresh.len(), 3);
+        for (_, request, _) in fresh {
+            assert_eq!(
+                queries(core.step(reply(request, Err("private API error text".into())))),
+                []
+            );
+        }
+        assert_eq!(core.presented_frame().buffer_metadata, last_good);
+        assert_eq!(
+            queries(core.step(redraw(10))).len(),
+            3,
+            "a failure must release its slot"
+        );
+
+        let log = log.0.lock().unwrap();
+        let log = String::from_utf8_lossy(&log);
+        assert!(!log.contains("WARN") && !log.contains("ERROR"), "{log}");
+        assert!(log.contains("discarded stale optional buffer metadata reply"));
+        assert!(log.contains("optional buffer metadata read failed"));
+        assert!(!log.contains("private API error text") && !log.contains("/stale-name.rs"));
     }
 
     #[test]

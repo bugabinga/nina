@@ -21,6 +21,7 @@ unicode-width = "0.2.3"
 
 [dev-dependencies]
 divan.workspace = true
+tracing-subscriber.workspace = true
 
 [[bench]]
 name = "presentation"
