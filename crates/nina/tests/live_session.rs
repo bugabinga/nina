@@ -384,6 +384,12 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
             == Some(true)
     }));
 
+    let old_channel = s1
+        .rpc_call_sync("nvim_get_api_info", vec![], Duration::from_secs(2))
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .clone();
     // Close attached view -> detaches cleanly without killing server or losing edits.
     s1.send_user_action(UserAction::RequestClose);
     assert_eq!(*s1.lifecycle(), SessionLifecycle::Detached);
@@ -394,6 +400,19 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
     assert_eq!(
         s2.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
+    );
+    assert!(
+        s2.wait_until(Duration::from_secs(2), |s| {
+            matches!(
+                s.rpc_call_sync(
+                    "nvim_get_chan_info",
+                    vec![old_channel.clone()],
+                    Duration::from_secs(1),
+                ),
+                Ok(Value::Map(fields)) if fields.is_empty()
+            )
+        }),
+        "detaching left Nina's old RPC channel open"
     );
     let lines = s2
         .rpc_call_sync(
@@ -505,7 +524,7 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("edit-replay");
     let target_file = dir.join("edited.txt");
-    let init = write_ui2_init(&dir, "vim.o.mouse = 'a'\n");
+    let init = write_ui2_init(&dir, "vim.o.mouse = 'a'\nvim.o.splitright = false\n");
     let config_file = dir.join("config.kdl");
     std::fs::write(&config_file, "high-contrast #true\n").unwrap();
 
@@ -552,9 +571,10 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let next = launch_config();
     assert!(!next.high_contrast.value);
     assert_eq!(next.server.value.as_deref(), Some("missing.sock"));
-    // Edit text containing a double-width glyph `界` followed by `Z`, save, and split vertically.
+    // Save then split with both cursors at column zero, starting in the left split.
+    // The click must move to a different window and a different column.
     session.send_user_action(UserAction::KeyInput {
-        keys: "inina界Z<Esc>:write<CR>:vsplit<CR>".into(),
+        keys: "inina界Z<Esc>:write<CR>0:vsplit<CR>".into(),
     });
 
     // Wait until saved bytes exist on disk AND both split windows show `界` and `Z` in the presented frame.
@@ -611,6 +631,36 @@ fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
             col: 6,
         }),
         "click after wide glyph must target exact split grid and col 6 ('Z'), got {click_effects:?}"
+    );
+
+    // Emitting SendMouse is not enough: verify the real editor moved to the right split
+    // and the byte column of `Z` (four ASCII bytes and three UTF-8 bytes before it).
+    assert!(
+        session.wait_until(Duration::from_secs(5), |s| {
+            s.rpc_call_sync(
+                "nvim_exec_lua",
+                vec![
+                    Value::Str(
+                        "return { vim.api.nvim_get_current_win(), vim.api.nvim_win_get_cursor(0) }"
+                            .into(),
+                    ),
+                    Value::Array(vec![]),
+                ],
+                Duration::from_secs(2),
+            )
+            .is_ok_and(|value| {
+                let Some([win, cursor]) = value.as_array() else {
+                    return false;
+                };
+                let Some([row, col]) = cursor.as_array() else {
+                    return false;
+                };
+                win.as_i64() == Some(right_split.win)
+                    && row.as_i64() == Some(1)
+                    && col.as_i64() == Some(7)
+            })
+        }),
+        "real Nvim did not place the cursor on Z in the right split"
     );
 
     // Promote the live capture to an offline deterministic replay test (no Nvim, window, or GPU).
@@ -763,8 +813,19 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
         session.core().last_quit_error()
     );
 
-    // Closing one split can succeed with unsaved edits still visible in another.
-    // The host window owns the entire editor, not just its current split.
+    // The host owns the editor, not just its current split. Enable Nvim's confirmation
+    // dialog and cancel the quit from Nina while two windows show the dirty buffer.
+    session
+        .rpc_call_sync(
+            "nvim_set_option_value",
+            vec![
+                Value::Str("confirm".into()),
+                Value::Bool(true),
+                Value::Map(vec![]),
+            ],
+            Duration::from_secs(2),
+        )
+        .unwrap();
     session.send_user_action(UserAction::KeyInput {
         keys: ":vsplit<CR>".into(),
     });
@@ -777,12 +838,35 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
             == 2
     }));
     session.send_user_action(UserAction::RequestClose);
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.lifecycle() == &SessionLifecycle::QuitPending
+            && s.presented_frame().grids.values().any(|grid| {
+                grid.rows_iter().any(|row| {
+                    let line: String = row.iter().map(|c| c.text.as_str()).collect();
+                    line.contains("ancel")
+                })
+            })
+    }));
+    session.send_user_action(UserAction::KeyInput { keys: "c".into() });
     assert!(
         session.wait_until(Duration::from_secs(5), |s| {
-            *s.lifecycle() == SessionLifecycle::Active && s.core().last_quit_error().is_some()
+            *s.lifecycle() == SessionLifecycle::Active
         }),
-        "a successful split close must not end the session: {:?}",
+        "canceling the quit prompt must not end the session: {:?}",
         session.lifecycle()
+    );
+    assert_eq!(
+        session
+            .presented_frame()
+            .placements
+            .values()
+            .filter(|p| !p.floating)
+            .count(),
+        2
+    );
+    assert!(
+        !file.exists(),
+        "canceling the quit prompt must not save the edit"
     );
 
     // Continue editing and save cleanly, then close cleanly.

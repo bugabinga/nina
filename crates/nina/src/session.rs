@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 #[cfg(unix)]
@@ -105,6 +105,7 @@ enum TransportHandle {
     Attach {
         endpoint: String,
         rpc: RpcClient,
+        shutdown: Box<dyn FnOnce() + Send>,
     },
     None,
 }
@@ -467,7 +468,7 @@ impl LiveSession {
                 }
             }
             LaunchMode::Attach { endpoint } => match connect_endpoint(&endpoint) {
-                Ok(rpc) => {
+                Ok((rpc, shutdown)) => {
                     // Check version BEFORE calling nvim_ui_attach so an unsupported server
                     // is never disturbed at all.
                     let version_check =
@@ -483,6 +484,7 @@ impl LiveSession {
                     self.transport = TransportHandle::Attach {
                         endpoint: endpoint.clone(),
                         rpc,
+                        shutdown,
                     };
                     match version_check {
                         Ok(val) => match parse_api_info_version(&val) {
@@ -771,11 +773,8 @@ impl LiveSession {
                         vec![Value::Int(win), Value::Bool(false)],
                     ));
                 }
-                CoreEffect::DetachUi => {
+                CoreEffect::DetachUi | CoreEffect::RefuseAndClose { .. } => {
                     flush_staged(&self.transport, &mut staged);
-                    if let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc.call_sync("nvim_ui_detach", vec![], Duration::from_secs(2));
-                    }
                     self.cleanup_transport();
                 }
                 CoreEffect::RequestQuit => {
@@ -788,13 +787,6 @@ impl LiveSession {
                             vec![Value::Str("qall".into())],
                         ));
                     }
-                }
-                CoreEffect::RefuseAndClose { detach_only, .. } => {
-                    flush_staged(&self.transport, &mut staged);
-                    if detach_only && let Some(rpc) = self.transport.rpc() {
-                        let _ = rpc.call_sync("nvim_ui_detach", vec![], Duration::from_secs(2));
-                    }
-                    self.cleanup_transport();
                 }
                 CoreEffect::RetrySession { offer } => {
                     staged.clear();
@@ -951,24 +943,16 @@ impl LiveSession {
                             });
                         }
                     }
-                    PendingRpc::Quit => match result {
-                        Ok(_) => {
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::QuitResult {
-                                    ok: true,
-                                    error: None,
-                                },
-                            });
-                        }
-                        Err(err) => {
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::QuitResult {
-                                    ok: false,
-                                    error: Some(err.to_string()),
-                                },
-                            });
-                        }
-                    },
+                    PendingRpc::Quit => {
+                        // A returned :qall can mean the user canceled confirmation without
+                        // an Ex error. Only a successful child exit proves the session ended.
+                        self.feed_core_input(CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::QuitResult {
+                                ok: false,
+                                error: result.err().map(|err| err.to_string()),
+                            },
+                        });
+                    }
                 }
             }
             RpcEvent::TransportClosed { detail } => {
@@ -1041,13 +1025,18 @@ impl LiveSession {
     }
 
     fn cleanup_transport(&mut self) {
-        let old = std::mem::replace(&mut self.transport, TransportHandle::None);
-        if let TransportHandle::Owned { mut child, rpc, .. } = old {
-            drop(rpc);
-            if wait_child_bounded(&mut child, Duration::from_millis(200)).is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
+        match std::mem::replace(&mut self.transport, TransportHandle::None) {
+            TransportHandle::Owned { mut child, rpc, .. } => {
+                drop(rpc);
+                if wait_child_bounded(&mut child, Duration::from_millis(200)).is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
+            // The reader thread still holds socket handles. Shut down the channel explicitly
+            // so Nvim detaches this UI and the reader unblocks even if the server is idle.
+            TransportHandle::Attach { shutdown, .. } => shutdown(),
+            TransportHandle::None => {}
         }
     }
 }
@@ -1091,24 +1080,40 @@ fn encode_notification(method: &str, params: Vec<Value>) -> Value {
     ])
 }
 
-fn connect_endpoint(endpoint: &str) -> io::Result<RpcClient> {
+type AttachedConnection = (RpcClient, Box<dyn FnOnce() + Send>);
+
+fn connect_endpoint(endpoint: &str) -> io::Result<AttachedConnection> {
     #[cfg(unix)]
     {
         if Path::new(endpoint).exists() || endpoint.starts_with('/') || endpoint.starts_with('.') {
             let stream = UnixStream::connect(endpoint)?;
             let reader = stream.try_clone()?;
+            let writer = stream.try_clone()?;
             #[cfg(target_os = "linux")]
-            return Ok(RpcClient::start_fd(reader, OwnedFd::from(stream)));
+            let rpc = RpcClient::start_fd(reader, OwnedFd::from(writer));
             #[cfg(not(target_os = "linux"))]
-            return Ok(RpcClient::start(reader, stream));
+            let rpc = RpcClient::start(reader, writer);
+            return Ok((
+                rpc,
+                Box::new(move || {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }),
+            ));
         }
     }
     let stream = TcpStream::connect(endpoint)?;
     let reader = stream.try_clone()?;
+    let writer = stream.try_clone()?;
     #[cfg(target_os = "linux")]
-    return Ok(RpcClient::start_fd(reader, OwnedFd::from(stream)));
+    let rpc = RpcClient::start_fd(reader, OwnedFd::from(writer));
     #[cfg(not(target_os = "linux"))]
-    Ok(RpcClient::start(reader, stream))
+    let rpc = RpcClient::start(reader, writer);
+    Ok((
+        rpc,
+        Box::new(move || {
+            let _ = stream.shutdown(Shutdown::Both);
+        }),
+    ))
 }
 
 fn encode_ui_attach_options(opts: &UiAttachOptions) -> Value {

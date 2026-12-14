@@ -14,7 +14,7 @@ use std::fs::OpenOptions;
 use std::path::PathBuf;
 
 use miette::Diagnostic;
-use nina_core::config::{LogFormat, ResolvedConfig};
+use nina_core::config::{ConfigSource, LogFormat, ResolvedConfig};
 use thiserror::Error;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
@@ -34,7 +34,7 @@ pub struct LogGuard {
 #[derive(Debug, Error, Diagnostic)]
 pub enum LoggingError {
     /// Configured `log` filter directive could not be parsed by `EnvFilter`.
-    #[error("invalid log filter `{filter}`: {source}")]
+    #[error("invalid `log` filter `{filter}` (source: {origin}): {source}")]
     #[diagnostic(
         code(nina::log::invalid_filter),
         help("use standard tracing directives such as `nina=debug,nina_core=info`")
@@ -42,16 +42,20 @@ pub enum LoggingError {
     InvalidFilter {
         /// Rejected filter string.
         filter: String,
+        /// Winning configuration source for `log`.
+        origin: ConfigSource,
         /// Underlying parse error.
         #[source]
         source: tracing_subscriber::filter::ParseError,
     },
     /// Failed to create parent directories or open the opt-in log file.
-    #[error("failed to open log file `{}`: {source}", path.display())]
+    #[error("failed to open `log-file` `{}` (source: {origin}): {source}", path.display())]
     #[diagnostic(code(nina::log::open_file))]
     OpenLogFile {
         /// Target log file path.
         path: PathBuf,
+        /// Winning configuration source for `log-file`.
+        origin: ConfigSource,
         /// Underlying OS I/O error.
         #[source]
         source: std::io::Error,
@@ -67,6 +71,7 @@ pub fn init_logging(config: &ResolvedConfig) -> Result<LogGuard, LoggingError> {
     let filter =
         EnvFilter::try_new(&config.log.value).map_err(|source| LoggingError::InvalidFilter {
             filter: config.log.value.clone(),
+            origin: config.log.source.clone(),
             source,
         })?;
 
@@ -76,6 +81,7 @@ pub fn init_logging(config: &ResolvedConfig) -> Result<LogGuard, LoggingError> {
         {
             std::fs::create_dir_all(parent).map_err(|source| LoggingError::OpenLogFile {
                 path: path.clone(),
+                origin: config.log_file.source.clone(),
                 source,
             })?;
         }
@@ -85,6 +91,7 @@ pub fn init_logging(config: &ResolvedConfig) -> Result<LogGuard, LoggingError> {
             .open(path)
             .map_err(|source| LoggingError::OpenLogFile {
                 path: path.clone(),
+                origin: config.log_file.source.clone(),
                 source,
             })?;
         let (non_blocking, guard) = tracing_appender::non_blocking(file);
