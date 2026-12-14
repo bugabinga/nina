@@ -757,8 +757,17 @@ impl LiveSession {
                 }
                 CoreEffect::SetCurrentBuf { buffer } => {
                     staged.push(encode_notification(
-                        "nvim_set_current_buf",
-                        vec![Value::Int(buffer)],
+                        "nvim_exec_lua",
+                        vec![
+                            Value::Str(
+                                "local ok, err = pcall(vim.api.nvim_set_current_buf, ...)
+                                 if not ok then
+                                   vim.api.nvim_echo({{tostring(err), 'ErrorMsg'}}, true, {})
+                                 end"
+                                .into(),
+                            ),
+                            Value::Array(vec![Value::Int(buffer)]),
+                        ],
                     ));
                 }
                 CoreEffect::SetCurrentWindow { win } => {
