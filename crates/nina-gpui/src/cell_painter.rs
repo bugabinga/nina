@@ -175,7 +175,7 @@ impl GlyphCache {
                         .chain(
                             user_fallbacks
                                 .into_iter()
-                                .flat_map(|f| f.fallback_list())
+                                .flat_map(FontFallbacks::fallback_list)
                                 .map(String::as_str),
                         )
                         .chain([DEFAULT_FONT_FAMILY, ICON_FAMILY])
@@ -1080,7 +1080,7 @@ mod tests {
             let next_tile = shade_tiles(next, dpi).next().unwrap();
             assert_eq!(tiles.len(), 16, "a solid bar would lose the sign's shading");
             assert_eq!(tiles[0].y, first.y);
-            for row in tiles.chunks_exact(2) {
+            for row in tiles.as_chunks::<2>().0 {
                 assert!(row[0].width > 0.0 && row[1].width > 0.0);
                 assert!(row[0].x + row[0].width < row[1].x);
                 assert!(row[1].x + row[1].width <= first.x + first.width + 0.5 / dpi);
@@ -1234,9 +1234,9 @@ mod tests {
             fallbacks: Some(&user_fallbacks),
             ..font
         };
-        let shaped = cache.shape_cell(&text, with_fallback, None, false, &shared);
-        assert_eq!(shaped.line.width, px(9.0));
-        let descriptor = text.get_font_for_id(shaped.line.runs[0].font_id).unwrap();
+        let glyph = cache.shape_cell(&text, with_fallback, None, false, &shared);
+        assert_eq!(glyph.line.width, px(9.0));
+        let descriptor = text.get_font_for_id(glyph.line.runs[0].font_id).unwrap();
         assert_eq!(descriptor.family.as_str(), DEFAULT_FONT_FAMILY);
         assert_eq!(
             descriptor.fallbacks.unwrap().fallback_list(),
