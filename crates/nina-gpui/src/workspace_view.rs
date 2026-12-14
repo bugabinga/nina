@@ -1942,6 +1942,33 @@ fn paint_completion(
     });
 }
 
+/// Budget shaped advances in priority order, positioning metadata from the right.
+fn completion_field_rects(row: Rect, gap: f32, [word, kind, menu]: [f32; 3]) -> [Rect; 3] {
+    let mut remaining = row.width - word.min(row.width);
+    let mut fit = |width: f32| {
+        if width > 0.0 && width + gap <= remaining {
+            remaining -= width + gap;
+            width
+        } else {
+            0.0
+        }
+    };
+    let kind_width = fit(kind);
+    let menu_width = if kind == 0.0 || kind_width > 0.0 {
+        fit(menu)
+    } else {
+        0.0
+    };
+    let menu_x = row.x + row.width - menu_width;
+    let kind_x = menu_x - kind_width - if menu_width > 0.0 { gap } else { 0.0 };
+    let word_end = if kind_width > 0.0 { kind_x } else { menu_x };
+    [
+        Rect::new(row.x, row.y, (word_end - row.x).max(0.0), row.height),
+        Rect::new(kind_x, row.y, kind_width, row.height),
+        Rect::new(menu_x, row.y, menu_width, row.height),
+    ]
+}
+
 fn paint_completion_rows(
     window: &mut Window,
     cx: &mut App,
@@ -1993,60 +2020,39 @@ fn paint_completion_rows(
             } else {
                 pum_surf.foreground
             };
-            // The word on the left; `kind` right-aligned before `menu`, dimmed, so entries that
-            // share a word stay distinguishable. All three clip to the row.
-            let row_bounds = Bounds {
-                origin: point(px(pum_surf.rect.x + 4.0), px(row_y)),
-                size: size(
-                    px((pum_surf.rect.width - 8.0).max(0.0)),
-                    px(pum_surf.row_height_px),
-                ),
-            };
-            window.with_content_mask(Some(gpui::ContentMask { bounds: row_bounds }), |window| {
-                let _ = paint_text_line(
-                    window,
-                    cx,
-                    &item.word,
-                    pum_surf.rect.x + 12.0,
-                    row_y,
-                    pum_surf.row_height_px,
-                    item_font.clone(),
-                    pum_text_px,
-                    fade(rgb_to_hsla(fg, 1.0)),
-                );
-                let metadata = fade(rgb_to_hsla(fg, 0.65));
-                let right = pum_surf.rect.x + pum_surf.rect.width - 12.0;
-                let menu_w =
-                    measure_text_width(window, glyph_cache, font_family, pum_text_px, &item.menu);
-                let kind_w =
-                    measure_text_width(window, glyph_cache, font_family, pum_text_px, &item.kind);
-                if !item.kind.is_empty() {
-                    let _ = paint_text_line(
-                        window,
-                        cx,
-                        &item.kind,
-                        right - menu_w - kind_w - pum_surf.cell_width_px,
-                        row_y,
-                        pum_surf.row_height_px,
-                        item_font.clone(),
-                        pum_text_px,
-                        metadata,
-                    );
-                }
-                if !item.menu.is_empty() {
-                    let _ = paint_text_line(
-                        window,
-                        cx,
-                        &item.menu,
-                        right - menu_w,
-                        row_y,
-                        pum_surf.row_height_px,
-                        item_font.clone(),
-                        pum_text_px,
-                        metadata,
-                    );
-                }
+            let fields = [item.word.as_str(), item.kind.as_str(), item.menu.as_str()];
+            let widths = fields.map(|text| {
+                measure_text_width(window, glyph_cache, font_family, pum_text_px, text)
             });
+            let inset = 12.0_f32.min(pum_surf.rect.width * 0.25);
+            let row = Rect::new(
+                pum_surf.rect.x + inset,
+                row_y,
+                pum_surf.rect.width - 2.0 * inset,
+                pum_surf.row_height_px,
+            );
+            let rects = completion_field_rects(row, pum_surf.cell_width_px, widths);
+            for ((text, rect), opacity) in fields.into_iter().zip(rects).zip([1.0, 0.65, 0.65]) {
+                if rect.width <= 0.0 || text.is_empty() {
+                    continue;
+                }
+                let mask = gpui::ContentMask {
+                    bounds: rect_to_bounds(rect),
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        text,
+                        rect.x,
+                        rect.y,
+                        rect.height,
+                        item_font.clone(),
+                        pum_text_px,
+                        fade(rgb_to_hsla(fg, opacity)),
+                    );
+                });
+            }
         }
         // Scrollbar once entries overflow the visible rows.
         if pum_surf.has_scrollbar
@@ -2751,6 +2757,24 @@ impl WheelAccumulator {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn completion_fields_keep_word_space_before_budgeting_metadata() {
+        let row = Rect::new(12.0, 0.0, 100.0, 20.0);
+        let [word, kind, menu] = completion_field_rects(row, 10.0, [40.0, 20.0, 20.0]);
+        assert_eq!(word, Rect::new(12.0, 0.0, 50.0, 20.0));
+        assert_eq!(kind, Rect::new(62.0, 0.0, 20.0, 20.0));
+        assert_eq!(menu, Rect::new(92.0, 0.0, 20.0, 20.0));
+
+        let [word, kind, menu] = completion_field_rects(row, 10.0, [65.0, 20.0, 20.0]);
+        assert_eq!(word, Rect::new(12.0, 0.0, 80.0, 20.0));
+        assert_eq!(kind, Rect::new(92.0, 0.0, 20.0, 20.0));
+        assert!(menu.width <= 0.0);
+
+        let [word, kind, menu] = completion_field_rects(row, 10.0, [120.0, 20.0, 20.0]);
+        assert_eq!(word, row);
+        assert!(kind.width <= 0.0 && menu.width <= 0.0);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

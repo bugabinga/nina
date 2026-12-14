@@ -12,6 +12,7 @@ use bumpalo::Bump;
 use bumpalo::collections::Vec as BumpVec;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use unicode_width::UnicodeWidthStr;
 
 use crate::presentation::sidebar::{
     MIN_CONTRAST_BASE, MIN_CONTRAST_DISTINGUISHING, MIN_CONTRAST_REMAINING, Rgb, SidebarLayout,
@@ -1798,13 +1799,15 @@ fn layout_popupmenu(
         0
     };
 
-    let max_item_chars = pum
+    // Deterministic preferred width in display cells. The native painter budgets
+    // against actual shaped advances, which can differ with font/fallback.
+    let max_item_columns = pum
         .items
         .iter()
-        .map(|it| it.word.chars().count() + it.kind.chars().count() + it.menu.chars().count() + 4)
+        .map(|it| it.word.width() + it.kind.width() + it.menu.width() + 4)
         .max()
         .unwrap_or(8);
-    let raw_w = col_px(u32::try_from(max_item_chars).unwrap_or(80), cell_width) + 28.0;
+    let raw_w = col_px(u32::try_from(max_item_columns).unwrap_or(80), cell_width) + 28.0;
     memory.pum_widest_px = memory.pum_widest_px.max(raw_w);
     let pw = memory.pum_widest_px.min(editor_rect.width);
     let ph =
@@ -3671,6 +3674,53 @@ mod tests {
             narrow.rect,
             wide.rect
         );
+    }
+
+    #[test]
+    fn popupmenu_preferred_width_accounts_for_wide_words_even_when_unselected() {
+        let width = |word: &str, selected| {
+            let mut core = active_core();
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::PopupmenuShow {
+                        items: vec![
+                            PopupmenuItem {
+                                word: word.into(),
+                                kind: "Type".into(),
+                                menu: "Source".into(),
+                                info: String::new(),
+                            },
+                            PopupmenuItem {
+                                word: "second".into(),
+                                kind: String::new(),
+                                menu: String::new(),
+                                info: String::new(),
+                            },
+                        ],
+                        selected,
+                        row: 1,
+                        col: 20,
+                        grid: 1,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(820.0, 500.0, CellMetrics::default()),
+            )
+            .popupmenu
+            .unwrap()
+            .rect
+            .width
+        };
+        let single = width(&"w".repeat(16), 0);
+        let double = width(&"w".repeat(32), 0);
+        assert!(double > single);
+        for selected in [0, 1] {
+            assert!((width(&"界".repeat(16), selected) - double).abs() < f32::EPSILON);
+        }
     }
 
     #[test]
