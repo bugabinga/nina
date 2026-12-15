@@ -1309,19 +1309,16 @@ impl LiveSession {
             },
             TransportHandle::None => return,
         };
-        let restart_args = self.restart_args.take();
         if eof && self.is_owned() {
             let is_child = matches!(self.transport, TransportHandle::Owned { .. });
             // VimLeave distinguishes a canceled restart followed by a normal quit.
             // The original child additionally has an independently observable exit status.
-            let restarting = if let Some((success, restarting)) = leaving {
-                success && restarting
-            } else {
-                is_child && restart_args.is_some()
-            };
+            // An announcement alone may be left over from an earlier E37.
+            let restarting = leaving == Some((true, true));
             #[cfg(target_os = "linux")]
             if restarting && (!is_child || clean) {
-                self.reconnect_after_restart(restart_args.as_deref().unwrap_or_default());
+                let args = self.restart_args.take().unwrap_or_default();
+                self.reconnect_after_restart(&args);
                 return;
             }
             clean = !restarting
@@ -1507,7 +1504,12 @@ type AttachedConnection = (RpcClient, Box<dyn FnOnce() + Send>);
 #[cfg(target_os = "linux")]
 fn observe_exit_args(channel: u64) -> Vec<Value> {
     vec![
-        Value::Str("VimLeave".into()),
+        // Either event may be suppressed by 'eventignore'. Both run after
+        // Nvim sets v:exiting and v:exitreason, not on a canceled quit.
+        Value::Array(vec![
+            Value::Str("VimLeavePre".into()),
+            Value::Str("VimLeave".into()),
+        ]),
         Value::Map(vec![
             (Value::Str("once".into()), Value::Bool(true)),
             (

@@ -328,6 +328,7 @@ impl NinaWorkspaceView {
         let events = self.session.poll();
         if self.session.restart_count() != before {
             // Old window and grid IDs can be reused by the successor.
+            self.memory = PresentationMemory::new();
             // Drop native gestures without sending their release to the new editor.
             self.pointer_gesture = None;
             self.pointer_hover = None;

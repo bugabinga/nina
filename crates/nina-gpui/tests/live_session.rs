@@ -1356,7 +1356,7 @@ fn owned_restart_reattaches_to_nvim_successor_and_can_edit_then_quit() {
         std::fs::read_to_string(&file).ok().as_deref() == Some("After: before\n")
     }));
     session.send_user_action(UserAction::KeyInput {
-        keys: ":only<CR>:quit<CR>".into(),
+        keys: ":set eventignore+=VimLeave<CR>:only<CR>:quit<CR>".into(),
     });
     assert!(session.wait_until(timeout, |s| s.lifecycle()
         == &SessionLifecycle::ExitedCleanly));
@@ -1422,7 +1422,7 @@ fn owned_restart_refused_for_unsaved_edits_does_not_intercept_a_later_quit() {
 
     // Nvim sends the restart announcement before refusing to quit with a dirty buffer.
     session.send_user_action(UserAction::KeyInput {
-        keys: "idraft<Esc>:restart<CR>".into(),
+        keys: ":set eventignore+=VimLeave,VimLeavePre<CR>idraft<Esc>:restart<CR>".into(),
     });
     assert!(session.wait_until(timeout, |s| {
         matches!(s.rpc_call_sync("nvim_eval", vec![Value::Str("v:errmsg".into())], timeout),
