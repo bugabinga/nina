@@ -357,13 +357,27 @@ fn classify_float_with_handles(
     placement: &GridPlacement,
 ) -> FloatRole {
     if ui2_candidate(frame, placement) {
-        if let Some(&known_win) = role_handles.get(&placement.zindex) {
-            if known_win != placement.win {
+        if role_handles
+            .get(&placement.zindex)
+            .is_some_and(|&win| win != placement.win)
+        {
+            // Nvim 0.13 ui2 closes and recreates its command window on dismissal.
+            // check_targets() uses a 10,000-column NW laststatus float; set_pos()
+            // moves its anchor from column 0 to 10,000 for expanded output.
+            // This is a ui2 heuristic, not a reserved protocol z-index.
+            let replacement = placement.zindex == 200
+                && placement.anchor.as_deref() == Some("NW")
+                && placement.anchor_grid == Some(1)
+                && matches!(placement.anchor_col, Some(0 | 10_000))
+                && frame
+                    .grids
+                    .get(&placement.grid)
+                    .is_some_and(|grid| grid.width == 10_000);
+            if !replacement {
                 return FloatRole::UnknownFloat;
             }
-        } else {
-            role_handles.insert(placement.zindex, placement.win);
         }
+        role_handles.insert(placement.zindex, placement.win);
         return match placement.zindex {
             200 => FloatRole::Command,
             199 => FloatRole::Dialog,
@@ -1417,6 +1431,26 @@ impl PresentationScene {
             }
         }
 
+        // Starting another command can move the preceding output into a dialog.
+        // Keep even a one-cell prompt clear of it. Prefer moving the dialog
+        // over moving the prompt away from the editor cursor.
+        if wrapped_prompt_rect.is_none()
+            && let Some(prompt) = active_cmd_rect
+            && let Some(dialog) = out.floats.iter_mut().find(|f| f.role == FloatRole::Dialog)
+            && dialog.rect.y < prompt.y + prompt.height
+            && dialog.rect.y + dialog.rect.height > prompt.y
+        {
+            if dialog.rect.height <= prompt.y {
+                dialog.rect.y = prompt.y - dialog.rect.height;
+            } else if prompt.y + prompt.height + dialog.rect.height <= editor_rect.height {
+                dialog.rect.y = prompt.y + prompt.height;
+            } else if let Some(cmd) = out.floats.iter_mut().find(|f| f.role == FloatRole::Command) {
+                cmd.rect.y = editor_rect.height - prompt.height;
+                active_cmd_rect = Some(cmd.rect);
+                wrapped_prompt_rect = Some(cmd.rect);
+            }
+        }
+
         // A dialog without a cursor cannot scroll to rows we crop locally.
         // If stacking would hide choices, borrow the sidebar for the prompt
         // instead. Keep the dialog's entire Nvim viewport and scrolling intact.
@@ -1770,8 +1804,8 @@ fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut 
     };
     let backlog = params.pending_redraw_backlog.max(frame.feedback.backlog);
     let effects_shed = backlog >= LOAD_SHED_BACKLOG_THRESHOLD;
-    if effects_shed {
-        tracing::warn!(
+    if effects_shed && !out.effects_shed {
+        tracing::debug!(
             backlog,
             threshold = LOAD_SHED_BACKLOG_THRESHOLD,
             "shedding nonessential decorative effects under redraw load"

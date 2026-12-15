@@ -615,6 +615,73 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
 }
 
 #[test]
+fn command_reopens_after_dismissing_expanded_output() {
+    let dir = fresh_temp_dir("command-reopen");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.o.cmdheight = 0
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+            vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.fn['repeat']({''}, 20))
+            vim.api.nvim_win_set_cursor(0, {12, 0})
+            vim.cmd('badd second.txt')
+            vim.cmd('badd third.txt')
+        end })
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let mut memory = PresentationMemory::new();
+    for (keys, expected) in [
+        (":echo 42<CR>", "42"),
+        ("0:ls<CR>", "third.txt"),
+        (":", ":"),
+    ] {
+        session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+        assert!(
+            session.wait_until(Duration::from_secs(5), |s| {
+                let frame = s.presented_frame();
+                let metrics = CellMetrics::default();
+                let params = SceneParams::baseline(1000.0, 500.0, metrics);
+                let scene = PresentationScene::build(frame, &mut memory, params);
+                let Some(cmd) = scene.command_area.active_rect else {
+                    return false;
+                };
+                let tree = nina_core::accessibility::tree(frame, &scene, None);
+                if !tree
+                    .children
+                    .iter()
+                    .any(|node| node.name == "Command" && node.value.contains(expected))
+                {
+                    return false;
+                }
+                // The final colon moves the previous output to ui2's dialog.
+                // Keep the command on row 12 without covering any of the list.
+                if keys == ":" {
+                    let Some(dialog) = scene
+                        .floats
+                        .iter()
+                        .find(|f| f.role == nina_core::presentation::scene::FloatRole::Dialog)
+                    else {
+                        return false;
+                    };
+                    if !(dialog.rect.y + dialog.rect.height <= cmd.y
+                        || cmd.y + cmd.height <= dialog.rect.y)
+                    {
+                        return false;
+                    }
+                }
+                let cursor_y = 11.5 * metrics.line_height;
+                cmd.y <= cursor_y && cursor_y < cmd.y + cmd.height
+            }),
+            "missing or misplaced command: {expected}"
+        );
+    }
+}
+
+#[test]
 fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
     let _ = nina::test_logging::init_test_logging();
     for (setup, cmdheight) in [("", 1), ("vim.o.cmdheight = 0", 0)] {
