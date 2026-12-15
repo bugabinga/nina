@@ -227,7 +227,7 @@ impl NinaWorkspaceView {
         cx.spawn(async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
                 let keep_going = this.update(cx, |view, cx| {
-                    if view.session.poll() > 0 {
+                    if view.poll_session() > 0 {
                         cx.notify();
                     }
                     // A deferred `ui2` probe has its own deadline; RPC silence must not park it.
@@ -313,7 +313,7 @@ impl NinaWorkspaceView {
             "window close requested; asking the session to quit"
         );
         self.session.send_user_action(UserAction::RequestClose);
-        self.session.poll();
+        self.poll_session();
         // Detaching answers synchronously and needs no further RPC traffic, so the waker loop
         // would never run: finalize here and let the window close.
         if self.finish_ended_session() {
@@ -321,6 +321,19 @@ impl NinaWorkspaceView {
         }
         cx.notify();
         false
+    }
+
+    fn poll_session(&mut self) -> usize {
+        let before = self.session.restart_count();
+        let events = self.session.poll();
+        if self.session.restart_count() != before {
+            // Old window and grid IDs can be reused by the successor.
+            // Drop native gestures without sending their release to the new editor.
+            self.pointer_gesture = None;
+            self.pointer_hover = None;
+            self.wheel = WheelAccumulator::default();
+        }
+        events
     }
 
     /// Finalizes the capture once the session has ended; returns `true` when it has.
@@ -370,7 +383,7 @@ impl NinaWorkspaceView {
         self.session.send_user_action(UserAction::ImePreedit {
             text: text.to_string(),
         });
-        self.session.poll();
+        self.poll_session();
         cx.notify();
     }
 
@@ -380,7 +393,7 @@ impl NinaWorkspaceView {
         self.session.send_user_action(UserAction::ImeCommit {
             text: text.to_string(),
         });
-        self.session.poll();
+        self.poll_session();
         cx.notify();
     }
 
@@ -390,7 +403,7 @@ impl NinaWorkspaceView {
             return;
         }
         self.session.send_user_action(UserAction::ImeCancel);
-        self.session.poll();
+        self.poll_session();
         cx.notify();
     }
 
@@ -459,7 +472,7 @@ impl NinaWorkspaceView {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |view, cx| {
                 view.recheck_timer_armed = false;
-                if view.session.poll() > 0 {
+                if view.poll_session() > 0 {
                     cx.notify();
                 }
                 view.arm_recheck_wakeup(cx);
@@ -572,7 +585,7 @@ impl NinaWorkspaceView {
                 self.session.config().lines.value,
             );
             self.session.send_user_action(UserAction::RequestRetry);
-            self.session.poll();
+            self.poll_session();
             cx.notify();
         } else if is_paste(event) {
             if !event.is_held
@@ -593,7 +606,7 @@ impl NinaWorkspaceView {
                     .and_then(|item| item.text())
                     .ok_or_else(|| "clipboard has no text".to_owned());
                 self.session.complete_clipboard_read(*request_id, text);
-                self.session.poll();
+                self.poll_session();
                 cx.notify();
             }
         } else if !self.handle_sidebar_key(event, cx)
@@ -685,7 +698,7 @@ impl NinaWorkspaceView {
     }
 
     fn after_sidebar_action(&mut self, cx: &mut Context<'_, Self>) {
-        self.session.poll();
+        self.poll_session();
         // Reveal the newly focused item and keep the sidebar layout in sync with focus.
         self.sync_sidebar_scroll_to_focus();
         cx.notify();
@@ -808,7 +821,7 @@ impl NinaWorkspaceView {
                 return self.press_cell(event, target, cx);
             }
         }
-        self.session.poll();
+        self.poll_session();
         cx.notify();
     }
 
@@ -829,7 +842,7 @@ impl NinaWorkspaceView {
                 flush_index,
                 external_grid,
             });
-            self.session.poll();
+            self.poll_session();
             cx.notify();
         }
     }
@@ -869,7 +882,7 @@ impl NinaWorkspaceView {
             button,
             last: target,
         });
-        self.session.poll();
+        self.poll_session();
         cx.notify();
     }
 
@@ -909,7 +922,7 @@ impl NinaWorkspaceView {
         };
         let target = hit.unwrap_or(gesture.last);
         self.send_pointer_event(gesture.button, "release", event.modifiers, &target);
-        self.session.poll();
+        self.poll_session();
         cx.notify();
     }
 
@@ -973,7 +986,7 @@ impl NinaWorkspaceView {
         gesture.last = target.clone();
         let button = gesture.button;
         self.send_pointer_event(button, "drag", event.modifiers, &target);
-        self.session.poll();
+        self.poll_session();
         cx.notify();
     }
 
@@ -992,7 +1005,7 @@ impl NinaWorkspaceView {
             gpui::Modifiers::default(),
             &gesture.last,
         );
-        self.session.poll();
+        self.poll_session();
         cx.notify();
     }
 
@@ -1127,7 +1140,7 @@ impl NinaWorkspaceView {
         for action in actions {
             self.send_pointer_event("wheel", action, event.modifiers, target);
         }
-        self.session.poll();
+        self.poll_session();
         cx.notify();
     }
 

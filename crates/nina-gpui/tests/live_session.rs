@@ -1248,6 +1248,200 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn owned_restart_reattaches_to_nvim_successor_and_can_edit_then_quit() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("owned-restart");
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    let init = write_ui2_init(
+        &dir,
+        "vim.api.nvim_create_autocmd('UIEnter', { callback = function()
+            local channel = vim.api.nvim_get_chan_info(vim.v.event.chan)
+            vim.g.restart_channel = { channel.detach, channel.addr }
+        end })",
+    );
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+                file.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let recorder = Recorder::new(
+        cfg.launch_mode(),
+        cfg.columns.value,
+        cfg.lines.value,
+        "clean+ui2",
+        "live_session::owned_restart_reattaches_to_nvim_successor_and_can_edit_then_quit",
+    );
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    let rpc = |s: &LiveSession, method, params| s.rpc_call_sync(method, params, timeout).unwrap();
+    let eval = |s: &LiveSession, expr: &str| rpc(s, "nvim_eval", vec![Value::Str(expr.into())]);
+    let original_pid = eval(&session, "getpid()");
+    let addr = Value::Str("nina-restart-test-address".into());
+    rpc(
+        &session,
+        "nvim_chan_set",
+        vec![
+            Value::Int(0),
+            Value::Map(vec![(Value::Str("addr".into()), addr.clone())]),
+        ],
+    );
+    rpc(&session, "nvim_command", vec![Value::Str("vsplit".into())]);
+
+    let paste = session.send_user_action(UserAction::RequestPaste);
+    let [CoreEffect::ClipboardRead { request_id }] = paste.as_slice() else {
+        panic!("expected a pending clipboard read");
+    };
+    let mut previous_pid = original_pid;
+    for count in 1..=2 {
+        session.send_user_action(UserAction::KeyInput {
+            keys: ":restart<CR>".into(),
+        });
+        assert!(
+            session.wait_until(timeout, |s| {
+                s.restart_count() == count && s.lifecycle() == &SessionLifecycle::Active
+            }),
+            "restart {count} ended in {:?}",
+            session.lifecycle()
+        );
+        assert_eq!(
+            eval(&session, "v:startreason"),
+            Value::Str("restart".into())
+        );
+        let pid = eval(&session, "getpid()");
+        assert_ne!(pid, previous_pid);
+        if count == 1 {
+            assert!(
+                !Path::new(&format!("/proc/{}", previous_pid.as_u64().unwrap())).exists(),
+                "original child was not reaped"
+            );
+        }
+        previous_pid = pid;
+        assert_eq!(eval(&session, "winnr('$')"), Value::Uint(2));
+        assert_eq!(
+            eval(&session, "expand('%:p')"),
+            Value::Str(file.display().to_string())
+        );
+        assert_eq!(
+            rpc(
+                &session,
+                "nvim_get_var",
+                vec![Value::Str("restart_channel".into())]
+            ),
+            Value::Array(vec![Value::Bool(false), addr.clone()]),
+            "channel properties must already be restored at UIEnter"
+        );
+    }
+
+    session.complete_clipboard_read(*request_id, Ok("stale paste".into()));
+    session.send_user_action(UserAction::KeyInput {
+        keys: "gg0iAfter: <Esc>:write<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |_| {
+        std::fs::read_to_string(&file).ok().as_deref() == Some("After: before\n")
+    }));
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":only<CR>:quit<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| s.lifecycle()
+        == &SessionLifecycle::ExitedCleanly));
+
+    let capture = session.finish_capture().unwrap();
+    let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+    let lifecycles: Vec<_> = run.steps.iter().map(|step| step.lifecycle).collect();
+    assert_eq!(
+        lifecycles.last(),
+        Some(&SessionLifecycleKind::ExitedCleanly)
+    );
+    assert!(
+        lifecycles[..lifecycles.len() - 1]
+            .iter()
+            .all(|lifecycle| !matches!(
+                lifecycle,
+                SessionLifecycleKind::ExitedCleanly
+                    | SessionLifecycleKind::Detached
+                    | SessionLifecycleKind::Disconnected
+                    | SessionLifecycleKind::Refused
+            ))
+    );
+    assert_eq!(
+        lifecycles
+            .windows(2)
+            .filter(|pair| matches!(
+                pair,
+                [SessionLifecycleKind::Active, SessionLifecycleKind::Starting]
+            ))
+            .count(),
+        2
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owned_restart_refused_for_unsaved_edits_does_not_intercept_a_later_quit() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("restart-refused");
+    let init = write_ui2_init(&dir, "");
+    let file = dir.join("draft.txt");
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+                file.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+
+    // Nvim sends the restart announcement before refusing to quit with a dirty buffer.
+    session.send_user_action(UserAction::KeyInput {
+        keys: "idraft<Esc>:restart<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        matches!(s.rpc_call_sync("nvim_eval", vec![Value::Str("v:errmsg".into())], timeout),
+            Ok(Value::Str(err)) if err.contains("E37"))
+    }));
+    assert_eq!(session.lifecycle(), &SessionLifecycle::Active);
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":write<CR>:qall<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| matches!(
+        s.lifecycle(),
+        SessionLifecycle::ExitedCleanly | SessionLifecycle::Disconnected { .. }
+    )));
+    assert_eq!(session.lifecycle(), &SessionLifecycle::ExitedCleanly);
+    assert_eq!(session.restart_count(), 0);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "draft\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops_stale_input() {
     let _ = nina::test_logging::init_test_logging();

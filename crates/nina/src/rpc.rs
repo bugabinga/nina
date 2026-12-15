@@ -64,6 +64,18 @@ pub enum RpcError {
 pub enum RpcEvent {
     /// Decoded batch of ordered Neovim UI redraw events.
     Redraw(Vec<RedrawEvent>),
+    /// Nvim announced a restart in the UI stream, before attempting to quit.
+    Restart {
+        /// Wire arguments `[listen_addr, chan_config]`, validated by the owned session host.
+        args: Vec<Value>,
+    },
+    /// Owned Nvim reached `VimLeave`; EOF is still needed to complete the handoff or quit.
+    NvimLeaving {
+        /// Nvim reported an exit status of zero.
+        success: bool,
+        /// Nvim reported `restart` or `restart!` as its exit reason.
+        restarting: bool,
+    },
     /// Response to an asynchronous request sent via [`RpcClient::send_request_async`].
     AsyncResponse {
         /// RPC message ID returned by [`RpcClient::send_request_async`].
@@ -73,6 +85,8 @@ pub enum RpcEvent {
     },
     /// Underlying stream hit EOF or an I/O error.
     TransportClosed {
+        /// The reader reached EOF rather than encountering another transport or decode error.
+        eof: bool,
         /// Reason string describing EOF or error.
         detail: String,
     },
@@ -141,7 +155,8 @@ impl RpcClient {
                         }
                     }
                     Err(err) => {
-                        let detail = if err.kind() == io::ErrorKind::UnexpectedEof {
+                        let eof = err.kind() == io::ErrorKind::UnexpectedEof;
+                        let detail = if eof {
                             "EOF".to_string()
                         } else {
                             err.to_string()
@@ -155,7 +170,7 @@ impl RpcClient {
                             }
                         }
                         tracing::debug!(detail = %detail, "RPC reader stream closed");
-                        let _ = events_tx.send(RpcEvent::TransportClosed { detail });
+                        let _ = events_tx.send(RpcEvent::TransportClosed { eof, detail });
                         notify_waker(&waker_for_reader);
                         break;
                     }
@@ -380,18 +395,17 @@ fn dispatch_frame(
             }
         }
         // Notification: [2, method, params]
-        2 if arr.len() >= 3 => {
-            if arr[1].as_str() == Some("redraw")
-                && let Some(params) = arr[2].as_array()
-            {
-                let events = decode_redraw_batch(params);
-                if !events.is_empty() {
-                    let _ = events_tx.send(RpcEvent::Redraw(events));
-                    return true;
-                }
+        2 if arr.len() >= 3 => match (arr[1].as_str(), arr[2].as_array()) {
+            (Some("redraw"), Some(params)) => dispatch_redraw(params, events_tx),
+            (Some("nina_nvim_leaving"), Some([status, reason])) => {
+                let _ = events_tx.send(RpcEvent::NvimLeaving {
+                    success: status.as_i64() == Some(0),
+                    restarting: matches!(reason.as_str(), Some("restart" | "restart!")),
+                });
+                true
             }
-            false
-        }
+            _ => false,
+        },
         // Server-to-client request: [0, msgid, method, params] -> reject cleanly so Nvim never blocks.
         0 if arr.len() >= 4 => {
             if let Some(msgid) = arr[1].as_u64() {
@@ -413,6 +427,31 @@ fn dispatch_frame(
     }
 }
 
+fn dispatch_redraw(params: &[Value], events_tx: &mpsc::Sender<RpcEvent>) -> bool {
+    let send_redraw = |events: Vec<RedrawEvent>| {
+        if events.is_empty() {
+            return false;
+        }
+        let _ = events_tx.send(RpcEvent::Redraw(events));
+        true
+    };
+    let mut events = Vec::new();
+    let mut wake = false;
+    for (name, calls) in redraw_groups(params) {
+        if name == "restart" {
+            wake |= send_redraw(std::mem::take(&mut events));
+            for call in calls {
+                let args = call.as_array().unwrap_or_default().to_vec();
+                let _ = events_tx.send(RpcEvent::Restart { args });
+                wake = true;
+            }
+        } else {
+            decode_redraw_group(name, calls, &mut events);
+        }
+    }
+    send_redraw(events) || wake
+}
+
 fn format_rpc_error(err: &Value) -> String {
     if let Some(arr) = err.as_array() {
         // Nvim RPC errors are typically [error_type_id, message_string].
@@ -432,23 +471,25 @@ fn format_rpc_error(err: &Value) -> String {
 /// into ordered [`RedrawEvent`] values.
 pub fn decode_redraw_batch(params: &[Value]) -> Vec<RedrawEvent> {
     let mut out = Vec::new();
-    for group in params {
-        let Some(items) = group.as_array() else {
-            continue;
-        };
-        let Some(name) = items.first().and_then(Value::as_str) else {
-            continue;
-        };
-        for raw_args in items.iter().skip(1) {
-            let Some(args) = raw_args.as_array() else {
-                continue;
-            };
-            if let Some(ev) = decode_single_redraw(name, args) {
-                out.push(ev);
-            }
-        }
+    for (name, calls) in redraw_groups(params) {
+        decode_redraw_group(name, calls, &mut out);
     }
     out
+}
+
+fn redraw_groups(params: &[Value]) -> impl Iterator<Item = (&str, &[Value])> {
+    params.iter().filter_map(|group| {
+        let (name, calls) = group.as_array()?.split_first()?;
+        Some((name.as_str()?, calls))
+    })
+}
+
+fn decode_redraw_group(name: &str, calls: &[Value], out: &mut Vec<RedrawEvent>) {
+    out.extend(
+        calls
+            .iter()
+            .filter_map(|call| decode_single_redraw(name, call.as_array()?)),
+    );
 }
 
 fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
