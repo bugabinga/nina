@@ -1804,8 +1804,8 @@ fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut 
     };
     let backlog = params.pending_redraw_backlog.max(frame.feedback.backlog);
     let effects_shed = backlog >= LOAD_SHED_BACKLOG_THRESHOLD;
-    if effects_shed {
-        tracing::warn!(
+    if effects_shed && !out.effects_shed {
+        tracing::debug!(
             backlog,
             threshold = LOAD_SHED_BACKLOG_THRESHOLD,
             "shedding nonessential decorative effects under redraw load"
