@@ -975,6 +975,9 @@ pub enum UserAction {
 pub enum AsyncCompletion {
     /// A new transport is ready for UI attachment, including after an explicit retry.
     TransportReady,
+    /// Nvim's own restart succeeded and its successor transport is ready for UI attachment.
+    /// Old editor state and pending work no longer refer to this transport.
+    RestartTransportReady,
     /// Initial `nvim_ui_attach` succeeded.
     UiAttached,
     /// Session startup/connect failed before attach completed.
@@ -3151,31 +3154,34 @@ impl SessionCore {
                         dropped_inputs = info.dropped_inputs,
                         "retrying disconnected session cleanly"
                     );
-                    // Only host observations and trace-wide counters survive replacement.
-                    // In particular, never make the disconnected grids editable during startup.
-                    let mut fresh = Self::new(
-                        self.launch_mode.clone(),
-                        self.environment.columns,
-                        self.environment.lines,
-                    );
-                    fresh.environment = self.environment.clone();
-                    fresh.system_background = self.system_background;
-                    fresh.editor_focused = self.editor_focused;
-                    fresh.virtual_time_ms = self.virtual_time_ms;
-                    fresh.resources = std::mem::take(&mut self.resources);
-                    fresh.next_request_id = self.next_request_id;
-                    fresh.last_clipboard_read = self.last_clipboard_read.take();
-                    fresh.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
-                    let frame = Arc::make_mut(&mut fresh.presented);
-                    frame.flush_index = self.presented.flush_index;
-                    frame.buffer_metadata_version = fresh.buffer_metadata_version;
-                    frame.tuning = self.environment.tuning;
-                    frame.high_contrast = self.environment.high_contrast;
-                    *self = fresh;
+                    self.reset_editor();
                     effects.push(CoreEffect::RetrySession { offer });
                 }
             }
         }
+    }
+
+    fn reset_editor(&mut self) {
+        // Only host observations and trace-wide counters survive replacement.
+        let mut fresh = Self::new(
+            self.launch_mode.clone(),
+            self.environment.columns,
+            self.environment.lines,
+        );
+        fresh.environment = self.environment.clone();
+        fresh.system_background = self.system_background;
+        fresh.editor_focused = self.editor_focused;
+        fresh.virtual_time_ms = self.virtual_time_ms;
+        fresh.resources = std::mem::take(&mut self.resources);
+        fresh.next_request_id = self.next_request_id;
+        fresh.last_clipboard_read = self.last_clipboard_read.take();
+        fresh.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
+        let frame = Arc::make_mut(&mut fresh.presented);
+        frame.flush_index = self.presented.flush_index;
+        frame.buffer_metadata_version = fresh.buffer_metadata_version;
+        frame.tuning = self.environment.tuning;
+        frame.high_contrast = self.environment.high_contrast;
+        *self = fresh;
     }
 
     fn apply_async_completion(
@@ -3195,6 +3201,12 @@ impl SessionCore {
         match completion {
             AsyncCompletion::TransportReady => {
                 if self.lifecycle == SessionLifecycle::Starting {
+                    effects.extend(self.begin_launch());
+                }
+            }
+            AsyncCompletion::RestartTransportReady => {
+                if matches!(self.launch_mode, LaunchMode::Owned { .. }) {
+                    self.reset_editor();
                     effects.extend(self.begin_launch());
                 }
             }

@@ -147,14 +147,26 @@ pub struct SpawnEnv {
 #[derive(Debug)]
 enum PendingRpc {
     SeedInitSettings,
+    #[cfg(target_os = "linux")]
+    ObserveExit,
     InitSettings,
     UiAttach,
     ApiInfo,
-    Ui2Probe { version: NvimVersion },
-    Metadata { core_request_id: u64 },
-    SplitBuffers { epoch: usize },
-    OptionValue { name: String },
-    SyncBackground { requested: &'static str },
+    Ui2Probe {
+        version: NvimVersion,
+    },
+    Metadata {
+        core_request_id: u64,
+    },
+    SplitBuffers {
+        epoch: usize,
+    },
+    OptionValue {
+        name: String,
+    },
+    SyncBackground {
+        requested: &'static str,
+    },
     Quit,
 }
 
@@ -164,7 +176,7 @@ enum TransportHandle {
         child: Child,
         rpc: RpcClient,
     },
-    Attach {
+    Socket {
         endpoint: String,
         rpc: RpcClient,
         shutdown: Box<dyn FnOnce() + Send>,
@@ -175,7 +187,7 @@ enum TransportHandle {
 impl TransportHandle {
     fn rpc(&self) -> Option<&RpcClient> {
         match self {
-            Self::Owned { rpc, .. } | Self::Attach { rpc, .. } => Some(rpc),
+            Self::Owned { rpc, .. } | Self::Socket { rpc, .. } => Some(rpc),
             Self::None => None,
         }
     }
@@ -188,6 +200,9 @@ pub struct LiveSession {
     core: SessionCore,
     transport: TransportHandle,
     channel: Option<u64>,
+    restart_args: Option<Vec<Value>>,
+    nvim_leaving: Option<(bool, bool)>,
+    restart_count: u64,
     pending_rpcs: HashMap<u64, PendingRpc>,
     pending_ui2_recheck: Option<(NvimVersion, Instant)>,
     recorder: Option<Recorder>,
@@ -210,6 +225,9 @@ impl LiveSession {
             core,
             transport: TransportHandle::None,
             channel: None,
+            restart_args: None,
+            nvim_leaving: None,
+            restart_count: 0,
             pending_rpcs: HashMap::new(),
             pending_ui2_recheck: None,
             recorder: recorder.map(Recorder::with_recorded_transport),
@@ -235,7 +253,7 @@ impl LiveSession {
     pub fn set_system_background(&mut self, background: Option<SystemBackground>) {
         tracing::debug!(
             ?background,
-            owned = matches!(self.transport, TransportHandle::Owned { .. }),
+            owned = self.is_owned(),
             "observed desktop background preference"
         );
         self.feed_core_input(CoreInput::SystemBackground { background });
@@ -472,12 +490,27 @@ impl LiveSession {
         self.recorder.take().map(Recorder::finish)
     }
 
-    fn connect_current_mode(&mut self) {
-        self.cleanup_transport();
+    /// Counts accepted Nvim restart handoffs so native hosts can discard old surface gestures.
+    pub fn restart_count(&self) -> u64 {
+        self.restart_count
+    }
+
+    fn is_owned(&self) -> bool {
+        matches!(self.core.launch_mode(), LaunchMode::Owned { .. })
+    }
+
+    fn clear_transport_work(&mut self) {
         self.channel = None;
+        self.restart_args = None;
+        self.nvim_leaving = None;
         self.pending_rpcs.clear();
         self.held_metadata_replies.clear();
         self.pending_ui2_recheck = None;
+    }
+
+    fn connect_current_mode(&mut self) {
+        self.cleanup_transport();
+        self.clear_transport_work();
 
         match self.core.launch_mode().clone() {
             LaunchMode::Owned { executable, args } => {
@@ -562,7 +595,7 @@ impl LiveSession {
                         writer = rpc.writer_backend_name(),
                         "connected to Neovim server"
                     );
-                    self.transport = TransportHandle::Attach {
+                    self.transport = TransportHandle::Socket {
                         endpoint: endpoint.clone(),
                         rpc,
                         shutdown,
@@ -731,7 +764,7 @@ impl LiveSession {
                     options,
                 } => {
                     if let Some(rpc) = self.transport.rpc() {
-                        if matches!(self.transport, TransportHandle::Owned { .. }) {
+                        if self.is_owned() {
                             // --embed waits for nvim_ui_attach before sourcing user init.
                             let msgid = rpc.alloc_msgid();
                             self.pending_rpcs
@@ -746,6 +779,17 @@ impl LiveSession {
                                         Value::Bool(self.config.high_contrast.value),
                                     )]),
                                 ],
+                            ));
+                        }
+                        #[cfg(target_os = "linux")]
+                        if matches!(self.transport, TransportHandle::Owned { .. }) {
+                            // Nvim reserves channel 1 for stdio (see :help channel-stdio).
+                            let msgid = rpc.alloc_msgid();
+                            self.pending_rpcs.insert(msgid, PendingRpc::ObserveExit);
+                            staged.push(encode_request(
+                                msgid,
+                                "nvim_create_autocmd",
+                                observe_exit_args(1),
                             ));
                         }
                         let msgid = rpc.alloc_msgid();
@@ -769,8 +813,8 @@ impl LiveSession {
                     }
                 }
                 CoreEffect::SyncBackground { background } => {
-                    if let (TransportHandle::Owned { rpc, .. }, Some(channel)) =
-                        (&self.transport, self.channel)
+                    if self.is_owned()
+                        && let (Some(rpc), Some(channel)) = (self.transport.rpc(), self.channel)
                     {
                         let requested = match background {
                             SystemBackground::Light => "light",
@@ -1001,6 +1045,20 @@ impl LiveSession {
             RpcEvent::Redraw(events) => {
                 self.feed_core_input(CoreInput::RedrawBatch { events });
             }
+            RpcEvent::Restart { args } => {
+                if cfg!(target_os = "linux") && self.is_owned() {
+                    // The announcement precedes QuitPre and may still be canceled.
+                    self.restart_args = Some(args);
+                }
+            }
+            RpcEvent::NvimLeaving {
+                success,
+                restarting,
+            } => {
+                if cfg!(target_os = "linux") && self.is_owned() {
+                    self.nvim_leaving = Some((success, restarting));
+                }
+            }
             RpcEvent::AsyncResponse { msgid, result } => {
                 let Some(pending) = self.pending_rpcs.remove(&msgid) else {
                     return;
@@ -1009,6 +1067,12 @@ impl LiveSession {
                     PendingRpc::SeedInitSettings => {
                         if result.is_err() {
                             tracing::warn!("could not initialize vim.g.nina before Neovim startup");
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    PendingRpc::ObserveExit => {
+                        if result.is_err() {
+                            tracing::warn!("could not observe owned Neovim exit intent");
                         }
                     }
                     PendingRpc::InitSettings => self.apply_init_settings(result.as_ref().ok()),
@@ -1117,7 +1181,8 @@ impl LiveSession {
                                 }
                                 tracing::debug!(ui2 = ?ui2, "ui2 eligibility probe finished");
                                 if matches!(ui2, Ui2ProbeStatus::Active)
-                                    && let TransportHandle::Owned { rpc, .. } = &self.transport
+                                    && self.is_owned()
+                                    && let Some(rpc) = self.transport.rpc()
                                     && let Ok(msgid) = rpc.send_request_async(
                                         "nvim_get_var",
                                         vec![Value::Str("nina".into())],
@@ -1211,50 +1276,104 @@ impl LiveSession {
                     }
                 }
             }
-            RpcEvent::TransportClosed { detail } => {
-                let cause = match &mut self.transport {
-                    TransportHandle::Owned {
-                        executable, child, ..
-                    } => {
-                        let status = wait_child_bounded(child, Duration::from_millis(500));
-                        // A user can also quit from inside Nvim. EOF alone is not proof.
-                        if status.is_some_and(|s| s.success())
-                            && self.core.lifecycle().accepts_input()
-                        {
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::QuitResult {
-                                    ok: true,
-                                    error: None,
-                                },
-                            });
-                            return;
-                        }
-                        match status {
-                            Some(status) => DisconnectCause::ChildExited {
-                                executable: executable.clone(),
-                                exit_code: status.code(),
-                                #[cfg(unix)]
-                                signal: status.signal(),
-                                #[cfg(not(unix))]
-                                signal: None,
-                            },
-                            None => DisconnectCause::ChildStatusUnknown {
-                                executable: executable.clone(),
-                                detail,
-                            },
-                        }
-                    }
-                    TransportHandle::Attach { endpoint, .. } => {
-                        DisconnectCause::ServerStateUnknown {
-                            endpoint: endpoint.clone(),
-                            detail,
-                        }
-                    }
-                    TransportHandle::None => return,
-                };
+            RpcEvent::TransportClosed { eof, detail } => self.transport_closed(eof, detail),
+        }
+    }
 
+    fn transport_closed(&mut self, eof: bool, detail: String) {
+        let leaving = self.nvim_leaving.take();
+        let mut clean = false;
+        let cause = match &mut self.transport {
+            TransportHandle::Owned {
+                executable, child, ..
+            } => match wait_child_bounded(child, Duration::from_millis(500)) {
+                Some(status) => {
+                    clean = status.success();
+                    DisconnectCause::ChildExited {
+                        executable: executable.clone(),
+                        exit_code: status.code(),
+                        #[cfg(unix)]
+                        signal: status.signal(),
+                        #[cfg(not(unix))]
+                        signal: None,
+                    }
+                }
+                None => DisconnectCause::ChildStatusUnknown {
+                    executable: executable.clone(),
+                    detail,
+                },
+            },
+            TransportHandle::Socket { endpoint, .. } => DisconnectCause::ServerStateUnknown {
+                endpoint: endpoint.clone(),
+                detail,
+            },
+            TransportHandle::None => return,
+        };
+        if eof && self.is_owned() {
+            let is_child = matches!(self.transport, TransportHandle::Owned { .. });
+            // VimLeave distinguishes a canceled restart followed by a normal quit.
+            // The original child additionally has an independently observable exit status.
+            // An announcement alone may be left over from an earlier E37.
+            let restarting = leaving == Some((true, true));
+            #[cfg(target_os = "linux")]
+            if restarting && (!is_child || clean) {
+                let args = self.restart_args.take().unwrap_or_default();
+                self.reconnect_after_restart(&args);
+                return;
+            }
+            clean = !restarting
+                && if is_child {
+                    clean
+                } else {
+                    leaving == Some((true, false))
+                };
+            if clean && self.lifecycle().accepts_input() {
                 self.feed_core_input(CoreInput::AsyncCompletion {
-                    completion: AsyncCompletion::TransportLost { cause },
+                    completion: AsyncCompletion::QuitResult {
+                        ok: true,
+                        error: None,
+                    },
+                });
+                return;
+            }
+        }
+        self.feed_core_input(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::TransportLost { cause },
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reconnect_after_restart(&mut self, args: &[Value]) {
+        self.cleanup_transport();
+        self.clear_transport_work();
+        let endpoint = args.first().and_then(Value::as_str).unwrap_or_default();
+        match connect_restarted_nvim(endpoint, args.get(1)) {
+            Ok((rpc, shutdown)) => {
+                if let Some(waker) = &self.waker {
+                    rpc.set_waker(Arc::clone(waker));
+                }
+                self.transport = TransportHandle::Socket {
+                    endpoint: endpoint.to_owned(),
+                    rpc,
+                    shutdown,
+                };
+                self.restart_count = self.restart_count.wrapping_add(1);
+                tracing::info!(%endpoint, "reconnected to Neovim's restart successor");
+                if self.core.environment().high_contrast != self.config.high_contrast.value {
+                    self.set_high_contrast(self.config.high_contrast.value);
+                }
+                self.feed_core_input(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::RestartTransportReady,
+                });
+            }
+            Err(err) => {
+                self.feed_core_input(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::TransportLost {
+                        cause: DisconnectCause::ServerStateUnknown {
+                            endpoint: endpoint.to_owned(),
+                            detail: format!("Neovim restart handoff failed: {err}"),
+                        },
+                    },
                 });
             }
         }
@@ -1335,7 +1454,7 @@ impl LiveSession {
             }
             // The reader thread still holds socket handles. Shut down the channel explicitly
             // so Nvim detaches this UI and the reader unblocks even if the server is idle.
-            TransportHandle::Attach { shutdown, .. } => shutdown(),
+            TransportHandle::Socket { shutdown, .. } => shutdown(),
             TransportHandle::None => {}
         }
     }
@@ -1381,6 +1500,76 @@ fn encode_notification(method: &str, params: Vec<Value>) -> Value {
 }
 
 type AttachedConnection = (RpcClient, Box<dyn FnOnce() + Send>);
+
+#[cfg(target_os = "linux")]
+fn observe_exit_args(channel: u64) -> Vec<Value> {
+    vec![
+        // Either event may be suppressed by 'eventignore'. Both run after
+        // Nvim sets v:exiting and v:exitreason, not on a canceled quit.
+        Value::Array(vec![
+            Value::Str("VimLeavePre".into()),
+            Value::Str("VimLeave".into()),
+        ]),
+        Value::Map(vec![
+            (Value::Str("once".into()), Value::Bool(true)),
+            (
+                Value::Str("command".into()),
+                Value::Str(format!(
+                    "call rpcnotify({channel}, 'nina_nvim_leaving', v:exiting, v:exitreason)"
+                )),
+            ),
+        ]),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn connect_restarted_nvim(
+    endpoint: &str,
+    config: Option<&Value>,
+) -> Result<AttachedConnection, String> {
+    // Never follow a network address from a redraw or treat a restart as permission to spawn.
+    if !Path::new(endpoint).is_absolute() {
+        return Err("expected a local Unix socket address".into());
+    }
+    let Some(config @ Value::Map(_)) = config else {
+        return Err("missing channel properties".into());
+    };
+    let (rpc, shutdown) = connect_endpoint(endpoint).map_err(|err| err.to_string())?;
+    let handshake = || {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let call = |method, params| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("restart handshake timed out".into());
+            }
+            rpc.call_sync(method, params, remaining)
+                .map_err(|err| err.to_string())
+        };
+        let reason = call("nvim_get_vvar", vec![Value::Str("startreason".into())])?;
+        if !matches!(reason.as_str(), Some("restart" | "restart!")) {
+            return Err("endpoint is not a Neovim restart successor".into());
+        }
+        let info = call("nvim_get_api_info", vec![])?;
+        if !parse_api_info_version(&info)?.is_supported() {
+            return Err("restart successor is below Nina's minimum Neovim version".into());
+        }
+        let channel = info
+            .as_array()
+            .and_then(|values| values.first())
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "restart successor did not report a channel ID".to_string())?;
+        call("nvim_create_autocmd", observe_exit_args(channel))?;
+        call("nvim_chan_set", vec![Value::Uint(0), config.clone()])?;
+        Ok(())
+    };
+    match handshake() {
+        Ok(()) => Ok((rpc, shutdown)),
+        Err(err) => {
+            shutdown();
+            Err(err)
+        }
+    }
+}
 
 fn connect_endpoint(endpoint: &str) -> io::Result<AttachedConnection> {
     #[cfg(unix)]
