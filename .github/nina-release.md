@@ -6,7 +6,7 @@
 Proposed version: **0.2.0**
 Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
 History through the baseline is excluded prehistory.
-Main: `d6087db4e60f9d8844a2247cb35721771407d173`
+Main: `6206f4e097df6e67d8703883afb276c70de58711`
 
 ## Breaking
 
@@ -18,6 +18,7 @@ None.
 - Respect Neovim cursor styles, pointer reporting and completion limits ([#92](https://github.com/bugabinga/nina/pull/92))
 - Compare completion motion at the same recorded tick ([#90](https://github.com/bugabinga/nina/pull/90))
 - Identify Nina during Neovim startup with vim\.g\.nina ([#86](https://github.com/bugabinga/nina/pull/86))
+- Follow desktop light and dark preferences in owned sessions ([#91](https://github.com/bugabinga/nina/pull/91))
 
 ## Fix
 
