@@ -1036,6 +1036,16 @@ pub enum AsyncCompletion {
     },
 }
 
+/// Desktop color preference, independent of the current Nvim highlights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemBackground {
+    /// A light desktop color scheme.
+    Light,
+    /// A dark desktop color scheme.
+    Dark,
+}
+
 /// Explicit external input fed into [`SessionCore::step`] in observed order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "input")]
@@ -1086,6 +1096,11 @@ pub enum CoreInput {
     HighContrast {
         /// False restores the original editor palette.
         enabled: bool,
+    },
+    /// Desktop color preference observed by the host.
+    SystemBackground {
+        /// `None` leaves Nvim's current value alone.
+        background: Option<SystemBackground>,
     },
     /// Session-local presentation override tried from the development inspector.
     ///
@@ -1142,6 +1157,11 @@ pub enum CoreEffect {
     },
     /// Verify Nvim version (`>= 0.13`) and read-only `ui2` activation without enabling `ui2`.
     CheckEligibility,
+    /// Ask an owned Nvim to adopt a desktop preference if no other UI or explicit setting wins.
+    SyncBackground {
+        /// Requested Nvim background variant.
+        background: SystemBackground,
+    },
     /// Forward keystrokes via `nvim_input`.
     SendInput {
         /// Neovim key notation string.
@@ -1457,6 +1477,7 @@ impl PendingWorkspace {
 pub struct SessionCore {
     launch_mode: LaunchMode,
     lifecycle: SessionLifecycle,
+    system_background: Option<SystemBackground>,
     environment: EnvironmentState,
     editor_focused: bool,
     contrast_attrs: Option<Arc<BTreeMap<u64, HlAttr>>>,
@@ -1556,6 +1577,7 @@ impl SessionCore {
         Self {
             launch_mode,
             lifecycle: SessionLifecycle::Starting,
+            system_background: None,
             environment,
             editor_focused: false,
             contrast_attrs: None,
@@ -1786,6 +1808,16 @@ impl SessionCore {
             .and_then(OptionValue::as_bool)
     }
 
+    fn eligible_system_background(&self) -> Option<SystemBackground> {
+        if matches!(self.launch_mode, LaunchMode::Owned { .. })
+            && self.lifecycle == SessionLifecycle::Active
+            && !self.environment.high_contrast
+        {
+            self.system_background
+        } else {
+            None
+        }
+    }
     /// The current menu opening received from Nvim but not yet published by a flush.
     pub(crate) fn unpublished_popupmenu(&self) -> Option<&PopupmenuState> {
         self.pending
@@ -1797,6 +1829,7 @@ impl SessionCore {
     /// Advances the state machine by one observed [`CoreInput`] and returns all outbound
     /// [`CoreEffect`] requests in deterministic order.
     pub fn step(&mut self, input: CoreInput) -> Vec<CoreEffect> {
+        let previous_background = self.eligible_system_background();
         let mut effects = Vec::new();
         self.last_hit_target = None;
 
@@ -1880,6 +1913,9 @@ impl SessionCore {
             CoreInput::HighContrast { enabled } => {
                 self.environment.high_contrast = enabled;
             }
+            CoreInput::SystemBackground { background } => {
+                self.system_background = background;
+            }
             CoreInput::Tuning { value } => {
                 self.environment.tuning = value;
                 // Presentation overrides change nothing Nvim owns, so they take effect on the
@@ -1911,6 +1947,11 @@ impl SessionCore {
             }
         }
 
+        if let Some(background) = self.eligible_system_background()
+            && Some(background) != previous_background
+        {
+            effects.push(CoreEffect::SyncBackground { background });
+        }
         effects
     }
 
@@ -2349,6 +2390,9 @@ impl SessionCore {
                 Arc::make_mut(&mut self.pending.options).insert(name, value);
             }
             RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
+                if self.pending.default_colors != Some((fg, bg, sp)) {
+                    tracing::debug!(fg, bg, sp, "received Neovim default colors");
+                }
                 self.contrast_attrs = None;
                 self.pending.default_colors = Some((fg, bg, sp));
             }
@@ -3128,6 +3172,7 @@ impl SessionCore {
                         self.environment.lines,
                     );
                     fresh.environment = self.environment.clone();
+                    fresh.system_background = self.system_background;
                     fresh.editor_focused = self.editor_focused;
                     fresh.virtual_time_ms = self.virtual_time_ms;
                     fresh.resources = std::mem::take(&mut self.resources);

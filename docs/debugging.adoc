@@ -74,6 +74,15 @@ To log from a new integration test file, add `let _ = nina::test_logging::init_t
 * Include GPUI/Wayland internals (bridged via `tracing-log`): `nina=debug,gpui=info`.
 * Precedence matches all Nina launch settings: `--log` > `NINA_LOG` / `RUST_LOG` > KDL `log` > default.
 
+== Trace desktop appearance
+
+At `debug`, compare the Linux portal preference and contrast (or GPUI window appearance on other platforms), the requested and effective Neovim background, and the next Neovim default colors.
+A missing portal preference does not request a background change; `explicit`, `unchanged`, and `shared` in the RPC result mean a preference arrived but no write was needed or allowed.
+Nina does not select a colorscheme; if Neovim changes or clears the scheme when it reloads for a new background, Nina logs a warning.
+
+Development captures record `SystemBackground` with `light`, `dark`, or `null` (no suggestion).
+Replay emits the same logical `SyncBackground` request without querying the desktop or changing an editor; recorded redraw events, not the preference itself, supply the colors.
+
 == Correlation fields (for diagnosis and future :NinaBug)
 
 Keep structured field names stable across crates so log lines match replay traces:

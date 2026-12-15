@@ -31,6 +31,7 @@ use crate::cell_painter::{
     rect_to_bounds, rgb_to_hsla,
 };
 
+mod appearance;
 mod external;
 
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
@@ -63,6 +64,7 @@ pub struct NinaWorkspaceView {
     pointer_gesture: Option<PointerGesture>,
     pointer_hover: Option<(u64, Option<i64>, u32, u32)>,
     _activation_subscription: Subscription,
+    appearance_observer: Option<appearance::Observer>,
     _window_close_subscription: Subscription,
     active_editor_window: Option<gpui::WindowId>,
     pending_editor_blur: Option<gpui::Task<()>>,
@@ -273,6 +275,7 @@ impl NinaWorkspaceView {
             pointer_gesture: None,
             pointer_hover: None,
             _activation_subscription: activation_subscription,
+            appearance_observer: None,
             _window_close_subscription: window_close_subscription,
             active_editor_window,
             pending_editor_blur: None,
@@ -285,6 +288,14 @@ impl NinaWorkspaceView {
         };
         view.arm_recheck_wakeup(cx);
         view
+    }
+
+    /// Starts observing the desktop appearance for this native workspace window.
+    ///
+    /// Keep OS subscriptions out of [`Self::new`] so deterministic view tests never query the
+    /// desktop or schedule work from platform I/O threads.
+    pub fn follow_desktop_appearance(&mut self, window: &mut Window, cx: &Context<'_, Self>) {
+        self.appearance_observer = Some(appearance::observe(&mut self.session, window, cx));
     }
 
     /// Intercepts the native close request so the session decides, not `Drop`.

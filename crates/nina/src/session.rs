@@ -24,7 +24,8 @@ use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOp
 use nina_core::replay::{Capture, Recorder};
 use nina_core::state::{
     AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, MetadataTarget,
-    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SplitBuffer, UserAction,
+    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SplitBuffer, SystemBackground,
+    UserAction,
 };
 
 use crate::msgpack::Value;
@@ -115,6 +116,23 @@ end
 return result
 ";
 
+// Use VimL via nvim_call_function so the option setter retains our RPC script context.
+// Neovim's SID_API_CLIENT (-9) and last_set_chan distinguish our writes from local scripts,
+// including a user setting the same value again. Check provenance and UI ownership in the
+// same request as the write; a Rust-side read followed by a write would race with either.
+fn sync_background_expression(channel: u64, background: &'static str) -> String {
+    format!(
+        "({{uis, info, scheme -> \
+          len(uis) != 1 || uis[0].chan != {channel} ? ['shared', &background] : \
+          info.was_set && (info.last_set_chan != {channel} || info.last_set_sid != -9) \
+            ? ['explicit', &background] : \
+          &background ==# '{background}' ? ['unchanged', &background] : \
+          [nvim_set_option_value('background', '{background}', {{}}), \
+           [scheme ==# get(g:, 'colors_name', '') ? 'applied' : 'scheme-changed', &background]][1] \
+        }})(nvim_list_uis(), nvim_get_option_info2('background', {{}}), get(g:, 'colors_name', ''))"
+    )
+}
+
 /// Environment overrides used when spawning an owned Nvim child process (primarily for isolated tests).
 #[derive(Debug, Default, Clone)]
 pub struct SpawnEnv {
@@ -136,6 +154,7 @@ enum PendingRpc {
     Metadata { core_request_id: u64 },
     SplitBuffers { epoch: usize },
     OptionValue { name: String },
+    SyncBackground { requested: &'static str },
     Quit,
 }
 
@@ -168,6 +187,7 @@ pub struct LiveSession {
     spawn_env: SpawnEnv,
     core: SessionCore,
     transport: TransportHandle,
+    channel: Option<u64>,
     pending_rpcs: HashMap<u64, PendingRpc>,
     pending_ui2_recheck: Option<(NvimVersion, Instant)>,
     recorder: Option<Recorder>,
@@ -189,6 +209,7 @@ impl LiveSession {
             spawn_env,
             core,
             transport: TransportHandle::None,
+            channel: None,
             pending_rpcs: HashMap::new(),
             pending_ui2_recheck: None,
             recorder: recorder.map(Recorder::with_recorded_transport),
@@ -206,6 +227,18 @@ impl LiveSession {
     /// Records a user-selected palette change for the next published frame.
     pub fn set_high_contrast(&mut self, enabled: bool) {
         self.feed_core_input(CoreInput::HighContrast { enabled });
+    }
+
+    /// Records a desktop color preference for this session and its replay.
+    ///
+    /// `None` means no automatic write. Explicit Nvim settings and shared UIs take precedence.
+    pub fn set_system_background(&mut self, background: Option<SystemBackground>) {
+        tracing::debug!(
+            ?background,
+            owned = matches!(self.transport, TransportHandle::Owned { .. }),
+            "observed desktop background preference"
+        );
+        self.feed_core_input(CoreInput::SystemBackground { background });
     }
 
     /// Applies session-local presentation overrides from the development inspector.
@@ -441,6 +474,7 @@ impl LiveSession {
 
     fn connect_current_mode(&mut self) {
         self.cleanup_transport();
+        self.channel = None;
         self.pending_rpcs.clear();
         self.held_metadata_replies.clear();
         self.pending_ui2_recheck = None;
@@ -734,6 +768,29 @@ impl LiveSession {
                         staged.push(encode_request(msgid, "nvim_get_api_info", vec![]));
                     }
                 }
+                CoreEffect::SyncBackground { background } => {
+                    if let (TransportHandle::Owned { rpc, .. }, Some(channel)) =
+                        (&self.transport, self.channel)
+                    {
+                        let requested = match background {
+                            SystemBackground::Light => "light",
+                            SystemBackground::Dark => "dark",
+                        };
+                        let msgid = rpc.alloc_msgid();
+                        self.pending_rpcs
+                            .insert(msgid, PendingRpc::SyncBackground { requested });
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_call_function",
+                            vec![
+                                Value::Str("eval".into()),
+                                Value::Array(vec![Value::Str(sync_background_expression(
+                                    channel, requested,
+                                ))]),
+                            ],
+                        ));
+                    }
+                }
                 CoreEffect::Paste { text } => {
                     staged.push(encode_notification(
                         "nvim_paste",
@@ -984,6 +1041,12 @@ impl LiveSession {
                         }
                     },
                     PendingRpc::ApiInfo => {
+                        self.channel = result
+                            .as_ref()
+                            .ok()
+                            .and_then(Value::as_array)
+                            .and_then(|values| values.first())
+                            .and_then(Value::as_u64);
                         let parsed = result
                             .map_err(|e| e.to_string())
                             .and_then(|v| parse_api_info_version(&v));
@@ -1069,6 +1132,27 @@ impl LiveSession {
                                     },
                                 });
                             }
+                        }
+                    }
+                    PendingRpc::SyncBackground { requested } => {
+                        let outcome = result.as_ref().ok().and_then(Value::as_array);
+                        if let Some([status, effective]) = outcome {
+                            let effective = effective.as_str();
+                            match status.as_str() {
+                                Some("scheme-changed") => tracing::warn!(
+                                    requested,
+                                    ?effective,
+                                    "Neovim changed the colorscheme while applying background"
+                                ),
+                                status => tracing::debug!(
+                                    requested,
+                                    ?effective,
+                                    ?status,
+                                    "Neovim background sync result"
+                                ),
+                            }
+                        } else {
+                            tracing::warn!(requested, "Neovim background sync failed");
                         }
                     }
                     PendingRpc::Metadata { core_request_id } => {
