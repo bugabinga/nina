@@ -10,7 +10,7 @@
 <a class="skip" href="#topic">Skip to topic</a>
 <header>
 <img src="assets/seal.svg" width="48" height="48" alt="">
-<div><strong>Nina User Manual</strong><small>Version 0.1.0</small></div>
+<div><strong>Nina User Manual</strong><small>Version 0.2.0</small></div>
 </header>
 <div class="layout">
 <nav aria-label="Manual topics"><ul>
@@ -46,6 +46,16 @@
 <p>If it cannot find nvim, check that Neovim is on your PATH or pass its full executable path with --nvim.</p>
 <p>Use :w in Neovim to save your edit.</p>
 <pre><code>nina notes.md</code></pre>
+</section>
+<section><h2>Follow desktop appearance</h2>
+<p>Nina suggests a light or dark background to its own Neovim after startup, then follows desktop changes without restarting the editor.</p>
+<p>Neovim supplies the colors, so the active colorscheme must support both variants for a switch to work.</p>
+<p>To pin a variant, set Neovim&#x27;s background option in your config or during the session.</p>
+<p>Nina leaves the current background alone for attached sessions, when another UI is attached, or when Nina&#x27;s high-contrast palette is enabled.</p>
+<p>On Linux, Nina uses the desktop portal: no preference, no portal signal, or a request for higher contrast leaves the current background alone.</p>
+<p>Other platforms use GPUI&#x27;s window appearance, which does not report a separate no-preference or high-contrast signal.</p>
+<p>Settings that select a different colorscheme only during Neovim startup still run before Nina sends its first suggestion.</p>
+<p>Inactive tab previews retain the colors of their last rendered frame until you visit them again.</p>
 </section>
 <section><h2>Attach to an existing editor</h2>
 <p>For a local example, start the first command in one terminal and leave it running, then start Nina in another.</p>

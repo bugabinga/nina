@@ -10,7 +10,7 @@
 <a class="skip" href="#topic">Skip to topic</a>
 <header>
 <img src="assets/seal.svg" width="48" height="48" alt="">
-<div><strong>Nina User Manual</strong><small>Version 0.1.0</small></div>
+<div><strong>Nina User Manual</strong><small>Version 0.2.0</small></div>
 </header>
 <div class="layout">
 <nav aria-label="Manual topics"><ul>
@@ -46,6 +46,31 @@ nina replay &lt;TRACE.json&gt; [--expect &lt;EXPECT.json&gt;] [--check-rebatch]<
 <p>Nina chooses each value in this order: command-line flag, environment variable, per-user KDL file, built-in default.</p>
 <p>Use --config &lt;PATH&gt; to read a different KDL file.</p>
 <pre><code>nina --print-config --columns 100</code></pre>
+</section>
+<section><h2>Nina settings in init.lua</h2>
+<p>When Nina starts Neovim, vim.g.nina is a table before your init runs, so if vim.g.nina identifies an owned Nina session.</p>
+<p>Attaching to an existing server never reads, creates or clears this variable, even when multiple UIs are connected.</p>
+<p>The table starts with the resolved launch value for high-contrast: a boolean, false by default, just like the KDL setting.</p>
+<p>An init assignment overrides the built-in default only: command line, environment and KDL all take precedence over Lua.</p>
+<p>In Lua, change a local copy and assign the whole table back to vim.g.nina.</p>
+<p>Nina reads the table once after startup and eligibility checks, then publishes any palette change on the next redraw and records it in an opt-in replay capture.</p>
+<p>Later writes do not affect Nina, and Nina does not write the final value back into your table.</p>
+<p>Keep guifont, guicursor and other editor options in Neovim; executable, arguments, server, initial dimensions and logging are launch-only.</p>
+<p>Use --print-config for the launch baseline and --log nina=warn for warnings from ignored conflicts, unknown keys or invalid types.</p>
+<pre><code>if vim.g.nina then
+  local settings = vim.g.nina
+  settings[&#x27;high-contrast&#x27;] = true
+  vim.g.nina = settings
+end</code></pre>
+</section>
+<section><h2>Editor fonts</h2>
+<p>Nina bundles Nugu Code, used when guifont is unset, empty, or names no available family.</p>
+<p>Set Neovim&#x27;s guifont to choose the editor family and size; the first available family sets the grid metrics and the base size for native chrome.</p>
+<p>Later available guifont families are offered to the graphics backend for missing grid glyphs, at the selected grid size, before bundled and platform fallback.</p>
+<p>Exact glyph coverage and fallback of symbols-only families depend on the platform backend.</p>
+<p>Guifontwide applies only to Neovim&#x27;s two-cell spans and never sets grid metrics; choose a wide face with matching height and twice the advance.</p>
+<p>If the protocol supplies a highlight font, Nina uses the family when installed, but still fits its glyphs to the grid span rather than moving later cells.</p>
+<p>Arbitrary variable-font axes and Nina-specific family syntax are not supported.</p>
 </section>
 <section><h2>Replay</h2>
 <p>Use nina replay to read an existing capture without Neovim, a window or a GPU.</p>
