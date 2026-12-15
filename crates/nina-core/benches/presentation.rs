@@ -168,6 +168,64 @@ fn flush_single_line_edit_on_200x60_split(bencher: divan::Bencher<'_, '_>) {
     });
 }
 
+/// Alternate real edits with both splits populated and a nontrivial highlight table.
+#[divan::bench]
+fn flush_highlighted_split_edit(bencher: divan::Bencher<'_, '_>) {
+    use nina_core::protocol::OptionValue;
+
+    let mut core = setup_200x60_core();
+    let mut events = Vec::new();
+    for id in 1..=128 {
+        events.push(RedrawEvent::HlAttrDefine {
+            id,
+            sign_column: false,
+            rgb_attr: [("foreground".into(), OptionValue::Int(0x00ab_cdef))].into(),
+        });
+    }
+    for grid in [2, 4] {
+        for row in 0..58 {
+            let cells = "    let total = items.iter().map(|item| item.value).sum::<usize>();"
+                .chars()
+                .zip(0_u64..)
+                .map(|(c, col)| GridLineCell {
+                    text: c.to_string(),
+                    hl_id: Some(1 + (u64::from(row) + col) % 128),
+                    repeat: 1,
+                })
+                .collect();
+            events.push(RedrawEvent::GridLine {
+                grid,
+                row,
+                col_start: 0,
+                cells,
+                wrap: false,
+            });
+        }
+    }
+    events.push(RedrawEvent::Flush);
+    core.step(CoreInput::RedrawBatch { events });
+
+    let mut letters = ["s", "t"].into_iter().cycle();
+    bencher.bench_local(|| {
+        divan::black_box(core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridLine {
+                    grid: 4,
+                    row: 25,
+                    col_start: 8,
+                    cells: vec![GridLineCell {
+                        text: letters.next().unwrap().into(),
+                        hl_id: Some(34),
+                        repeat: 1,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::Flush,
+            ],
+        }));
+    });
+}
+
 #[divan::bench]
 fn scene_build_and_hit_test_14tabs_60bufs(bencher: divan::Bencher<'_, '_>) {
     let core = setup_200x60_core();

@@ -2439,6 +2439,80 @@ mod tests {
     }
 
     #[test]
+    fn tab_preview_uses_the_first_ink_color_until_a_gap_or_row_end() {
+        let mut core = active_core();
+        let line = [
+            (" ", 7),
+            ("a", 7),
+            ("界", 0),
+            ("", 7),
+            ("b", 0),
+            (" ", 0),
+            ("c", 7),
+        ];
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: vec![],
+                    current_buffer: 1,
+                    buffers: vec![],
+                },
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 7,
+                    height: 1,
+                },
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 1,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 7,
+                    height: 1,
+                },
+                RedrawEvent::HlAttrDefine {
+                    id: 7,
+                    sign_column: false,
+                    rgb_attr: BTreeMap::from([(
+                        "foreground".into(),
+                        OptionValue::Int(0x0012_3456),
+                    )]),
+                },
+                RedrawEvent::GridLine {
+                    grid: 2,
+                    row: 0,
+                    col_start: 0,
+                    wrap: false,
+                    cells: line
+                        .into_iter()
+                        .map(|(text, id)| GridLineCell {
+                            text: text.into(),
+                            hl_id: Some(id),
+                            repeat: 1,
+                        })
+                        .collect(),
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let preview = &core.presented_frame().tab_snapshots[&1];
+        let spans: Vec<_> = preview.windows[0]
+            .spans
+            .iter()
+            .map(|s| (s.col, s.len, s.fg_rgb))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (1, 2, 0x0012_3456),
+                (4, 1, 0x00d4_d4d4),
+                (6, 1, 0x0012_3456)
+            ]
+        );
+    }
+
+    #[test]
     fn warmed_sidebar_uses_rebound_tabline_fill() {
         let mut core = active_core();
         let bind = |id| RedrawEvent::HlGroupSet {
