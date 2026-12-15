@@ -557,6 +557,61 @@ fn shade_tiles(cell: Rect, dpi: f32) -> impl Iterator<Item = Rect> {
     })
 }
 
+// Light box-drawing glyphs must reach the cell edges, even when Nvim's
+// linespace or the selected font leaves gaps between font outlines.
+fn box_strokes(text: &str, cell: Rect, dpi: f32) -> Option<impl Iterator<Item = Rect>> {
+    let (left, right, up, down) = match text {
+        "─" => (true, true, false, false),
+        "│" => (false, false, true, true),
+        "┌" => (false, true, false, true),
+        "┐" => (true, false, false, true),
+        "└" => (false, true, true, false),
+        "┘" => (true, false, true, false),
+        "┬" => (true, true, false, true),
+        "┴" => (true, true, true, false),
+        "├" => (false, true, true, true),
+        "┤" => (true, false, true, true),
+        "┼" => (true, true, true, true),
+        _ => return None,
+    };
+    let snap = |p: f32| (p * dpi).round();
+    let x0 = snap(cell.x);
+    let x1 = snap(cell.x + cell.width);
+    let y0 = snap(cell.y);
+    let y1 = snap(cell.y + cell.height);
+    let weight = dpi.round().max(1.0);
+    let w = weight.min(x1 - x0);
+    let h = weight.min(y1 - y0);
+    let x = ((x0 + x1 - w) * 0.5).floor();
+    let y = ((y0 + y1 - h) * 0.5).floor();
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        Rect::new(x0 / dpi, y0 / dpi, (x1 - x0) / dpi, (y1 - y0) / dpi)
+    };
+    if !(left || right) {
+        return Some(
+            [Some(rect(x, y0, x + w, y1)), None, None]
+                .into_iter()
+                .flatten(),
+        );
+    }
+    let main = rect(
+        if left { x0 } else { x },
+        y,
+        if right { x1 } else { x + w },
+        y + h,
+    );
+    // Avoid painting the joint twice on translucent surfaces.
+    Some(
+        [
+            Some(main),
+            up.then(|| rect(x, y0, x + w, y)),
+            down.then(|| rect(x, y + h, x + w, y1)),
+        ]
+        .into_iter()
+        .flatten(),
+    )
+}
+
 /// Paints a single Neovim grid row directly via GPUI `paint_quad` + `paint_glyph`/`paint_emoji`,
 /// locking every cell origin strictly to `row_origin_x + col * metrics.cell_width`.
 #[expect(
@@ -659,6 +714,18 @@ pub fn paint_grid_row(
                 window.paint_quad(fill(rect_to_bounds(tile), color));
             }
             continue;
+        }
+        if cell.text.len() == 3 && attr.is_none_or(|attr| attr.font.is_none()) {
+            #[expect(clippy::cast_precision_loss, reason = "grid column indices fit in f32")]
+            let next_col = (rel_idx + if is_wide { 2 } else { 1 }) as f32;
+            let right = row_origin_x + next_col * metrics.cell_width;
+            let bounds = Rect::new(cell_x, row_origin_y, right - cell_x, metrics.line_height);
+            if let Some(strokes) = box_strokes(&cell.text, bounds, dpi) {
+                for stroke in strokes {
+                    window.paint_quad(fill(rect_to_bounds(stroke), color));
+                }
+                continue;
+            }
         }
         let glyph =
             glyph_cache.shape_cell(window.text_system(), grid_font, attr, is_wide, &cell.text);
@@ -1171,6 +1238,69 @@ mod tests {
     use nina_core::state::{AsyncCompletion, CoreInput, SessionCore};
 
     use super::*;
+
+    #[test]
+    fn box_strokes_connect_at_edges_without_overpainting_the_joint() {
+        let cell = Rect::new(8.7, 7.3, 9.2, 19.4);
+        for (dpi, thickness) in [(1.0, 1), (1.25, 1), (2.0, 2)] {
+            let snap = |p: f32| (p * dpi).round();
+            let x0 = snap(cell.x);
+            let x1 = snap(cell.x + cell.width);
+            let y0 = snap(cell.y);
+            let y1 = snap(cell.y + cell.height);
+            for (symbol, arms) in [
+                ("─", "LR"),
+                ("│", "UD"),
+                ("┌", "RD"),
+                ("┐", "LD"),
+                ("└", "RU"),
+                ("┘", "LU"),
+                ("┬", "LRD"),
+                ("┴", "LRU"),
+                ("├", "RUD"),
+                ("┤", "LUD"),
+                ("┼", "LRUD"),
+            ] {
+                let strokes: Vec<_> = box_strokes(symbol, cell, dpi).unwrap().collect();
+                let coverage = |x: f32, y: f32| {
+                    strokes
+                        .iter()
+                        .filter(|s| s.contains(x / dpi, y / dpi))
+                        .count()
+                };
+                for (arm, x, y, dx, dy) in [
+                    ('L', x0, y0, 0.0, 1.0),
+                    ('R', x1 - 1.0, y0, 0.0, 1.0),
+                    ('U', x0, y0, 1.0, 0.0),
+                    ('D', x0, y1 - 1.0, 1.0, 0.0),
+                ] {
+                    let pixels = (0_u8..64)
+                        .map(f32::from)
+                        .map(|n| (x + dx * n + 0.5, y + dy * n + 0.5))
+                        .take_while(|&(x, y)| x < x1 && y < y1)
+                        .map(|(x, y)| coverage(x, y))
+                        .sum::<usize>();
+                    assert_eq!(
+                        pixels,
+                        usize::from(arms.contains(arm)) * thickness,
+                        "{symbol} arm {arm} at {dpi}×"
+                    );
+                }
+                for x in (0_u8..32)
+                    .map(|p| x0 + f32::from(p) + 0.5)
+                    .take_while(|x| *x < x1)
+                {
+                    for y in (0_u8..64)
+                        .map(|p| y0 + f32::from(p) + 0.5)
+                        .take_while(|y| *y < y1)
+                    {
+                        assert!(coverage(x, y) <= 1, "{symbol} draws joint twice at {dpi}×");
+                    }
+                }
+            }
+        }
+        assert!(box_strokes("|", cell, 1.0).is_none());
+    }
 
     #[test]
     fn medium_shade_stipples_the_full_cell_without_row_seams() {
