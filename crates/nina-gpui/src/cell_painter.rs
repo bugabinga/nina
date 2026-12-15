@@ -36,7 +36,7 @@ struct GlyphKey {
 struct CachedGlyph {
     line: ShapedLine,
     missing: bool,
-    icon_fit: Option<IconFit>,
+    icon_fit: Option<(IconCell, Option<IconFit>)>,
 }
 
 /// Native rasterizer shared by GPUI's text system and Nina's icon fitting.
@@ -44,13 +44,17 @@ pub struct GridRasterizer(pub Arc<dyn gpui::PlatformTextSystem>);
 
 impl gpui::Global for GridRasterizer {}
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct IconCell {
+    dpi: f32,
+    span: Size<f32>,
+    dilation: u8,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct IconFit {
-    dpi: f32,
-    width: f32,
-    max_size: Pixels,
     size: Pixels,
-    x: f32,
+    offset: Point<f32>,
 }
 
 /// Shaping evidence from the glyphs submitted by the grid painter, not a font request.
@@ -241,14 +245,26 @@ impl GlyphCache {
     }
 }
 
-// A Nerd icon can have a one-cell advance but a wider outline. Measure the
-// actual raster, not the advance (which Linux also reports as typographic bounds).
+fn icon_raster_bounds(
+    rasterizer: &dyn gpui::PlatformTextSystem,
+    params: &gpui::RenderGlyphParams,
+) -> Option<Bounds<gpui::DevicePixels>> {
+    let bounds = rasterizer.glyph_raster_bounds(params).ok()?;
+    if bounds.is_empty() {
+        return None;
+    }
+    // Linux retains the bitmap until consumed; sizing probes are not atlas lookups.
+    rasterizer.rasterize_glyph(params, bounds).ok()?;
+    Some(bounds)
+}
+
+// Fit ink, not advance or ascent/descent: a symbol face can reserve an em of
+// advance for an outline much narrower than that. Never exceed the requested size.
 fn fit_icon(
     rasterizer: &dyn gpui::PlatformTextSystem,
     font_id: FontId,
     glyph_id: gpui::GlyphId,
-    dpi: f32,
-    width: f32,
+    cell: IconCell,
     max_size: Pixels,
 ) -> Option<IconFit> {
     let mut params = gpui::RenderGlyphParams {
@@ -256,42 +272,56 @@ fn fit_icon(
         glyph_id,
         font_size: max_size,
         subpixel_variant: point(0, 0),
-        scale_factor: dpi,
+        scale_factor: cell.dpi,
         is_emoji: false,
         subpixel_rendering: false,
-        dilation: 0,
+        dilation: cell.dilation,
     };
-    for _ in 0..4 {
-        let bounds = rasterizer.glyph_raster_bounds(&params).ok()?;
-        let ink = bounds.size.width.0;
-        if ink == 0 {
-            return None;
-        }
-        // Linux holds the bitmap until rasterize_glyph consumes it. The paint
-        // lookup may use different AA parameters, so don't leave a pending image.
-        let _ = rasterizer.rasterize_glyph(&params, bounds);
+    let mut lo = px(0.0);
+    let mut hi = max_size;
+    let mut best = None;
+    for _ in 0..8 {
+        params.subpixel_rendering = false;
+        let bounds = icon_raster_bounds(rasterizer, &params).and_then(|bounds| {
+            // GPUI can switch to grayscale on nonopaque windows or unsupported displays.
+            if rasterizer.recommended_rendering_mode(font_id, params.font_size)
+                == gpui::TextRenderingMode::Subpixel
+            {
+                params.subpixel_rendering = true;
+                Some(bounds.union(&icon_raster_bounds(rasterizer, &params)?))
+            } else {
+                Some(bounds)
+            }
+        });
         #[expect(
             clippy::cast_precision_loss,
             reason = "icon extents are small device pixel counts"
         )]
-        let (ink, left) = (ink as f32, bounds.origin.x.0 as f32);
-        if ink <= width {
-            return Some(IconFit {
-                dpi,
-                width,
-                max_size,
-                size: params.font_size,
-                x: 0.0_f32.clamp(-left, width - ink - left),
-            });
+        if let Some(bounds) = bounds {
+            let w = bounds.size.width.0 as f32;
+            let h = bounds.size.height.0 as f32;
+            if w <= cell.span.width && h <= cell.span.height {
+                best = Some(IconFit {
+                    size: params.font_size,
+                    offset: point(
+                        ((cell.span.width - w) * 0.5).floor() - bounds.origin.x.0 as f32,
+                        ((cell.span.height - h) * 0.5).floor() - bounds.origin.y.0 as f32,
+                    ),
+                });
+                lo = params.font_size;
+            } else {
+                hi = params.font_size;
+            }
+        } else {
+            // At a tiny size hinting can erase a glyph; try larger, not smaller.
+            lo = params.font_size;
         }
-        // Hinting rounds raster bounds; reducing by at least one device pixel
-        // also makes progress when a narrow cell is only just overflowing.
-        params.font_size = (params.font_size * (width / ink)) - px(1.0 / dpi);
-        if params.font_size <= px(0.0) {
-            return None;
+        if hi - lo <= px(0.25 / cell.dpi) {
+            break;
         }
+        params.font_size = (lo + hi) * 0.5;
     }
-    None
+    best
 }
 
 /// Default monospace font family requested from the host font system (single source: `nina_core::font`).
@@ -755,7 +785,7 @@ pub fn paint_grid_row(
             .min(span_w / advance)
             .min(metrics.line_height / height);
         let mut glyph_size = shaped.font_size * scale;
-        let mut icon_x = None;
+        let mut icon_origin = None;
         if let Some(rasterizer) = rasterizer.as_deref()
             && cell
                 .text
@@ -766,20 +796,23 @@ pub fn paint_grid_row(
             && let [icon] = &*run.glyphs
             && !icon.is_emoji
         {
-            let left = (cell_x * dpi).round();
-            // Use the narrowest snapped cell at this scale. Adjacent columns can
-            // differ by one device pixel, but the icon's size must not vary by column.
-            let width = (span_w * dpi).floor();
-            if !glyph.icon_fit.is_some_and(|fit| {
-                fit.dpi.to_bits() == dpi.to_bits()
-                    && fit.width.to_bits() == width.to_bits()
-                    && fit.max_size == glyph_size
-            }) {
-                glyph.icon_fit = fit_icon(rasterizer, run.font_id, icon.id, dpi, width, glyph_size);
+            // Snapped spans can vary by one device pixel. Size to the smallest,
+            // and paint at an integer device origin to match the measured raster.
+            let cell = IconCell {
+                dpi,
+                span: size((span_w * dpi).floor(), (metrics.line_height * dpi).floor()),
+                dilation: rasterizer.glyph_dilation_for_color(color),
+            };
+            if glyph.icon_fit.is_none_or(|(cached, _)| cached != cell) {
+                let fit = fit_icon(rasterizer, run.font_id, icon.id, cell, shaped.font_size);
+                glyph.icon_fit = Some((cell, fit));
             }
-            if let Some(fit) = glyph.icon_fit {
+            if let Some((_, Some(fit))) = glyph.icon_fit {
                 glyph_size = fit.size;
-                icon_x = Some((left + fit.x) / dpi);
+                icon_origin = Some(point(
+                    px(((cell_x * dpi).round() + fit.offset.x) / dpi),
+                    px(((row_origin_y * dpi).round() + fit.offset.y) / dpi),
+                ));
             }
         }
         let scale = f32::from(glyph_size) / f32::from(shaped.font_size);
@@ -817,10 +850,12 @@ pub fn paint_grid_row(
         let draw = |window: &mut Window| {
             for shaped_run in &shaped.runs {
                 for glyph in &shaped_run.glyphs {
-                    let origin: Point<Pixels> = point(
-                        px(icon_x.unwrap_or(cell_x + extra_x)) + glyph.position.x * scale,
-                        px(baseline_y) + glyph.position.y * scale,
-                    );
+                    let origin = icon_origin.unwrap_or_else(|| {
+                        point(
+                            px(cell_x + extra_x) + glyph.position.x * scale,
+                            px(baseline_y) + glyph.position.y * scale,
+                        )
+                    });
                     if glyph.is_emoji {
                         let _ =
                             window.paint_emoji(origin, shaped_run.font_id, glyph.id, glyph_size);
@@ -1364,7 +1399,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn fallback_file_icon_fits_the_cell_by_raster_width() {
+    fn fallback_file_icon_uses_ink_room_beyond_its_advance_and_fits_both_axes() {
         use gpui::PlatformTextSystem as _;
         let platform = Arc::new(
             gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
@@ -1381,33 +1416,65 @@ mod tests {
                 None,
                 GridFace::default(),
                 15.0,
-                &"\u{f4a5}".into(),
+                &"\u{f0214}".into(),
             )
             .line;
         let run = &line.runs[0];
         let glyph_id = run.glyphs[0].id;
         assert_ne!(glyph_id.0, 0);
-        let fit = fit_icon(platform.as_ref(), run.font_id, glyph_id, 1.0, 6.0, px(15.0))
-            .expect("a narrow span still fits a scaled file icon");
-        assert!(fit.size < px(15.0));
-        let bounds = platform
-            .glyph_raster_bounds(&gpui::RenderGlyphParams {
-                font_id: run.font_id,
-                glyph_id,
-                font_size: fit.size,
-                subpixel_variant: point(0, 0),
-                scale_factor: 1.0,
-                is_emoji: false,
-                subpixel_rendering: false,
+        for (dpi, width, height) in [
+            (1.0, 9.0, 22.0),
+            (1.25, 11.0, 27.0),
+            (2.0, 18.0, 44.0),
+            (1.0, 9.0, 6.0),
+        ] {
+            let cell = IconCell {
+                dpi,
+                span: size(width, height),
                 dilation: 0,
-            })
-            .unwrap();
-        assert!(bounds.size.width.0 > 0);
-        #[expect(clippy::cast_precision_loss, reason = "small device pixel counts")]
-        let left = fit.x + bounds.origin.x.0 as f32;
-        #[expect(clippy::cast_precision_loss, reason = "small device pixel counts")]
-        let right = left + bounds.size.width.0 as f32;
-        assert!(left >= 0.0 && right <= 6.0);
+            };
+            let fit = fit_icon(
+                platform.as_ref(),
+                run.font_id,
+                glyph_id,
+                cell,
+                line.font_size,
+            )
+            .expect("the file icon should fit at a legible size");
+            assert!(fit.size <= line.font_size);
+            let advance_cap = line.font_size * (width / dpi / f32::from(line.width));
+            if height > width {
+                assert!(
+                    fit.size > advance_cap,
+                    "the file outline fits at a larger size than its advance"
+                );
+            } else {
+                assert!(
+                    fit.size < advance_cap,
+                    "short rows must limit the icon height"
+                );
+            }
+            for subpixel_rendering in [false, true] {
+                let params = gpui::RenderGlyphParams {
+                    font_id: run.font_id,
+                    glyph_id,
+                    font_size: fit.size,
+                    subpixel_variant: point(0, 0),
+                    scale_factor: dpi,
+                    is_emoji: false,
+                    subpixel_rendering,
+                    dilation: 0,
+                };
+                let bounds = platform.glyph_raster_bounds(&params).unwrap();
+                assert!(!bounds.is_empty());
+                platform.rasterize_glyph(&params, bounds).unwrap();
+                #[expect(clippy::cast_precision_loss, reason = "small device pixel counts")]
+                let origin = fit.offset + bounds.origin.map(|p| p.0 as f32);
+                #[expect(clippy::cast_precision_loss, reason = "small device pixel counts")]
+                let end = fit.offset + bounds.bottom_right().map(|p| p.0 as f32);
+                assert!(origin.x >= 0.0 && origin.y >= 0.0 && end.x <= width && end.y <= height);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
