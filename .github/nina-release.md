@@ -6,7 +6,7 @@
 Proposed version: **0.2.0**
 Baseline: `3ade5be82229ca33afa84445eda13928a3e4e654` (v0.1.0)
 History through the baseline is excluded prehistory.
-Main: `6206f4e097df6e67d8703883afb276c70de58711`
+Main: `11b754ea9c3c2f74f23af3fb4db317d648249006`
 
 ## Breaking
 
@@ -30,12 +30,14 @@ None.
 - Keep command entry anchored and long manual previews readable ([#85](https://github.com/bugabinga/nina/pull/85))
 - Inspect the painted cell and keep the same selection when scrubbing ([#89](https://github.com/bugabinga/nina/pull/89))
 - Report editor focus changes to Neovim across native windows ([#93](https://github.com/bugabinga/nina/pull/93))
+- Reduce the cost of tab previews while editing highlighted splits ([#95](https://github.com/bugabinga/nina/pull/95))
 
 ## Audit (not release notes)
 
 - [#48](https://github.com/bugabinga/nina/pull/48)
 - [#49](https://github.com/bugabinga/nina/pull/49)
 - [#83](https://github.com/bugabinga/nina/pull/83)
+- [#94](https://github.com/bugabinga/nina/pull/94)
 
 ## Unclassified first-parent commits
 
