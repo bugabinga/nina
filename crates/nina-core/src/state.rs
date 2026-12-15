@@ -1415,35 +1415,22 @@ impl PendingWorkspace {
             let max_rows = (placement.height as usize).min(grid.height as usize);
             for (r_idx, row) in grid.rows_iter().take(max_rows).enumerate() {
                 let row_u32 = u32::try_from(r_idx).unwrap_or(u32::MAX);
-                let mut run_start: Option<(u32, u32)> = None;
-                for (c_idx, cell) in row.iter().enumerate() {
-                    let is_ink = !cell.text.is_empty() && cell.text != " ";
-                    let fg = self
-                        .hl_attrs
-                        .get(&cell.hl_id)
-                        .and_then(|a| a.foreground)
-                        .unwrap_or(default_ink);
-                    let col_u32 = u32::try_from(c_idx).unwrap_or(u32::MAX);
-                    if is_ink {
-                        if run_start.is_none() {
-                            run_start = Some((col_u32, fg));
-                        }
-                    } else if let Some((start, run_fg)) = run_start.take() {
-                        spans.push(SnapshotSpan {
-                            row: row_u32,
-                            col: start,
-                            len: col_u32.saturating_sub(start),
-                            fg_rgb: run_fg,
-                        });
-                    }
-                }
-                if let Some((start, run_fg)) = run_start.take() {
-                    let end = u32::try_from(row.len()).unwrap_or(u32::MAX);
+                // A span inherits only its first cell's ink, even across highlight changes.
+                let gap = |cell: &GridCell| matches!(cell.text.as_str(), "" | " ");
+                let mut cells = row.iter().enumerate();
+                while let Some((start, first)) = cells.find(|(_, cell)| !gap(cell)) {
+                    let end = cells
+                        .find(|(_, cell)| gap(cell))
+                        .map_or(row.len(), |(col, _)| col);
                     spans.push(SnapshotSpan {
                         row: row_u32,
-                        col: start,
-                        len: end.saturating_sub(start),
-                        fg_rgb: run_fg,
+                        col: u32::try_from(start).unwrap_or(u32::MAX),
+                        len: u32::try_from(end - start).unwrap_or(u32::MAX),
+                        fg_rgb: self
+                            .hl_attrs
+                            .get(&first.hl_id)
+                            .and_then(|a| a.foreground)
+                            .unwrap_or(default_ink),
                     });
                 }
             }
