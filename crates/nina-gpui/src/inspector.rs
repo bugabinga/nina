@@ -10,7 +10,7 @@ use gpui::{
 };
 use nina_core::inspection::{Inspection, Object, ObjectId, Provenance};
 use nina_core::presentation::ChromeRole;
-use nina_core::presentation::scene::{MotionMode, PresentationScene, Tuning};
+use nina_core::presentation::scene::{EffectsConfig, MotionMode, PresentationScene, Tuning};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::replay::{
     Capture, CompletionReveal, PopupmenuReceipt, replay_with_completion_duration,
@@ -24,20 +24,121 @@ const LIME: u32 = 0x00c8_f487;
 const MUTED: u32 = 0x00a4_b1a7;
 const PANEL: u32 = 0x001c_211f;
 
-/// One tunable value in the experiment panel.
-///
-/// Each variant has a stable accessible id so the UI driver can address it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Stable accessible ID, visible title and setting, in panel order.
+#[derive(Clone, Copy)]
+struct Control(&'static str, &'static str, Value);
+
+const COMPLETION_FADE: Control =
+    Control("motion-duration", "Completion fade", Value::MotionDuration);
+const CONTROLS: &[Control] = {
+    use self::Contrast::{Base, Distinguishing, Remaining};
+    use self::Effect::{
+        BellRipple, BusyShimmer, ChangeGlow, CursorTrail, Elevation, FocusDim, ModeTint,
+        ScrollFade, TypingGhost,
+    };
+    use self::Response::{CursorGlide, GlowLimit, ScrollHold, ScrollSettle};
+    use ChromeRole::{Header, Label, Popupmenu, Status, Title};
+    use Value::{Contrast, Effect, Motion, Response, Scale, SidebarScale};
+
+    &[
+        Control("title-scale", "Title scale", Scale(Title)),
+        Control("label-scale", "Label scale", Scale(Label)),
+        Control("header-scale", "Header scale", Scale(Header)),
+        Control("status-scale", "Status scale", Scale(Status)),
+        Control("popupmenu-scale", "Popup scale", Scale(Popupmenu)),
+        Control("sidebar-scale", "Sidebar scale", SidebarScale),
+        Control("contrast-base", "Contrast floor · base", Contrast(Base)),
+        Control(
+            "contrast-distinguishing",
+            "Contrast floor · distinguishing",
+            Contrast(Distinguishing),
+        ),
+        Control(
+            "contrast-remaining",
+            "Contrast floor · remaining",
+            Contrast(Remaining),
+        ),
+        Control("motion", "Motion", Motion),
+        COMPLETION_FADE,
+        Control("scroll-hold", "Wheel hold", Response(ScrollHold)),
+        Control("scroll-settle", "Scroll settle", Response(ScrollSettle)),
+        Control("cursor-glide", "Cursor glide", Response(CursorGlide)),
+        Control("glow-cell-limit", "Change glow cutoff", Response(GlowLimit)),
+        Control("cursor-trail", "Cursor trail", Effect(CursorTrail)),
+        Control("focus-dim", "Focus dim", Effect(FocusDim)),
+        Control("mode-tint", "Mode tint", Effect(ModeTint)),
+        Control("elevation", "Elevation", Effect(Elevation)),
+        Control("scroll-fade", "Scroll fade", Effect(ScrollFade)),
+        Control("busy-shimmer", "Busy shimmer", Effect(BusyShimmer)),
+        Control("bell-ripple", "Bell ripple", Effect(BellRipple)),
+        Control("change-glow", "Change glow", Effect(ChangeGlow)),
+        Control("typing-ghost", "Typing ghost", Effect(TypingGhost)),
+    ]
+};
+
+#[derive(Clone, Copy)]
 enum Value {
     Scale(ChromeRole),
     SidebarScale,
-    ContrastBase,
-    ContrastDistinguishing,
-    ContrastRemaining,
+    Contrast(Contrast),
     Motion,
     MotionDuration,
     Response(Response),
     Effect(Effect),
+}
+
+#[derive(Clone, Copy)]
+enum Effect {
+    CursorTrail,
+    FocusDim,
+    ModeTint,
+    Elevation,
+    ScrollFade,
+    BusyShimmer,
+    BellRipple,
+    ChangeGlow,
+    TypingGhost,
+}
+
+impl Effect {
+    fn field(self, effects: &mut EffectsConfig) -> &mut bool {
+        match self {
+            Self::CursorTrail => &mut effects.cursor_trail,
+            Self::FocusDim => &mut effects.focus_dim,
+            Self::ModeTint => &mut effects.mode_tint,
+            Self::Elevation => &mut effects.elevation,
+            Self::ScrollFade => &mut effects.scroll_fade,
+            Self::BusyShimmer => &mut effects.busy_shimmer,
+            Self::BellRipple => &mut effects.bell_ripple,
+            Self::ChangeGlow => &mut effects.change_glow,
+            Self::TypingGhost => &mut effects.typing_ghost,
+        }
+    }
+
+    fn get(self, mut effects: EffectsConfig) -> bool {
+        *self.field(&mut effects)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Contrast {
+    Base,
+    Distinguishing,
+    Remaining,
+}
+
+impl Contrast {
+    fn field(self, tuning: &mut Tuning) -> &mut f64 {
+        match self {
+            Self::Base => &mut tuning.contrast_base,
+            Self::Distinguishing => &mut tuning.contrast_distinguishing,
+            Self::Remaining => &mut tuning.contrast_remaining,
+        }
+    }
+
+    fn get(self, mut tuning: Tuning) -> f64 {
+        *self.field(&mut tuning)
+    }
 }
 
 /// Independently tunable motion timings and the local-change cutoff.
@@ -48,13 +149,6 @@ enum Response {
     CursorGlide,
     GlowLimit,
 }
-
-const RESPONSES: [Response; 4] = [
-    Response::ScrollHold,
-    Response::ScrollSettle,
-    Response::CursorGlide,
-    Response::GlowLimit,
-];
 
 impl Response {
     fn field(self, tuning: &mut Tuning) -> &mut u16 {
@@ -71,148 +165,7 @@ impl Response {
     }
 }
 
-/// Toggleable feedback effects, addressable one at a time.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Effect {
-    CursorTrail,
-    FocusDim,
-    ModeTint,
-    Elevation,
-    ScrollFade,
-    BusyShimmer,
-    BellRipple,
-    ChangeGlow,
-    TypingGhost,
-}
-
-const EFFECTS: [Effect; 9] = [
-    Effect::CursorTrail,
-    Effect::FocusDim,
-    Effect::ModeTint,
-    Effect::Elevation,
-    Effect::ScrollFade,
-    Effect::BusyShimmer,
-    Effect::BellRipple,
-    Effect::ChangeGlow,
-    Effect::TypingGhost,
-];
-
-const SCALES: [ChromeRole; 5] = [
-    ChromeRole::Title,
-    ChromeRole::Label,
-    ChromeRole::Header,
-    ChromeRole::Status,
-    ChromeRole::Popupmenu,
-];
-
-impl Effect {
-    const fn id(self) -> &'static str {
-        match self {
-            Self::CursorTrail => "cursor-trail",
-            Self::FocusDim => "focus-dim",
-            Self::ModeTint => "mode-tint",
-            Self::Elevation => "elevation",
-            Self::ScrollFade => "scroll-fade",
-            Self::BusyShimmer => "busy-shimmer",
-            Self::BellRipple => "bell-ripple",
-            Self::ChangeGlow => "change-glow",
-            Self::TypingGhost => "typing-ghost",
-        }
-    }
-
-    const fn title(self) -> &'static str {
-        match self {
-            Self::CursorTrail => "Cursor trail",
-            Self::FocusDim => "Focus dim",
-            Self::ModeTint => "Mode tint",
-            Self::Elevation => "Elevation",
-            Self::ScrollFade => "Scroll fade",
-            Self::BusyShimmer => "Busy shimmer",
-            Self::BellRipple => "Bell ripple",
-            Self::ChangeGlow => "Change glow",
-            Self::TypingGhost => "Typing ghost",
-        }
-    }
-
-    fn read(self, tuning: &Tuning) -> bool {
-        let effects = tuning.effects;
-        match self {
-            Self::CursorTrail => effects.cursor_trail,
-            Self::FocusDim => effects.focus_dim,
-            Self::ModeTint => effects.mode_tint,
-            Self::Elevation => effects.elevation,
-            Self::ScrollFade => effects.scroll_fade,
-            Self::BusyShimmer => effects.busy_shimmer,
-            Self::BellRipple => effects.bell_ripple,
-            Self::ChangeGlow => effects.change_glow,
-            Self::TypingGhost => effects.typing_ghost,
-        }
-    }
-
-    fn write(self, tuning: &mut Tuning, on: bool) {
-        let effects = &mut tuning.effects;
-        match self {
-            Self::CursorTrail => effects.cursor_trail = on,
-            Self::FocusDim => effects.focus_dim = on,
-            Self::ModeTint => effects.mode_tint = on,
-            Self::Elevation => effects.elevation = on,
-            Self::ScrollFade => effects.scroll_fade = on,
-            Self::BusyShimmer => effects.busy_shimmer = on,
-            Self::BellRipple => effects.bell_ripple = on,
-            Self::ChangeGlow => effects.change_glow = on,
-            Self::TypingGhost => effects.typing_ghost = on,
-        }
-    }
-}
-
 impl Value {
-    /// Stable accessible identifier, unique within the experiment panel.
-    const fn id(self) -> &'static str {
-        match self {
-            Self::Scale(ChromeRole::Title) => "title-scale",
-            Self::Scale(ChromeRole::Label) => "label-scale",
-            Self::Scale(ChromeRole::Header) => "header-scale",
-            Self::Scale(ChromeRole::Status) => "status-scale",
-            Self::Scale(ChromeRole::Popupmenu) => "popupmenu-scale",
-            Self::SidebarScale => "sidebar-scale",
-            Self::ContrastBase => "contrast-base",
-            Self::ContrastDistinguishing => "contrast-distinguishing",
-            Self::ContrastRemaining => "contrast-remaining",
-            Self::Motion => "motion",
-            Self::MotionDuration => "motion-duration",
-            Self::Response(response) => match response {
-                Response::ScrollHold => "scroll-hold",
-                Response::ScrollSettle => "scroll-settle",
-                Response::CursorGlide => "cursor-glide",
-                Response::GlowLimit => "glow-cell-limit",
-            },
-            Self::Effect(effect) => effect.id(),
-        }
-    }
-
-    const fn title(self) -> &'static str {
-        match self {
-            Self::Scale(ChromeRole::Title) => "Title scale",
-            Self::Scale(ChromeRole::Label) => "Label scale",
-            Self::Scale(ChromeRole::Header) => "Header scale",
-            Self::Scale(ChromeRole::Status) => "Status scale",
-            Self::Scale(ChromeRole::Popupmenu) => "Popup scale",
-            Self::SidebarScale => "Sidebar scale",
-            Self::ContrastBase => "Contrast floor · base",
-            Self::ContrastDistinguishing => "Contrast floor · distinguishing",
-            Self::ContrastRemaining => "Contrast floor · remaining",
-            Self::Motion => "Motion",
-            Self::MotionDuration => "Completion fade",
-            Self::Response(response) => match response {
-                Response::ScrollHold => "Wheel hold",
-                Response::ScrollSettle => "Scroll settle",
-                Response::CursorGlide => "Cursor glide",
-                Response::GlowLimit => "Change glow cutoff",
-            },
-            Self::Effect(effect) => effect.title(),
-        }
-    }
-
     /// `true` when the value differs from its built-in baseline.
     fn overridden(self, tuning: &Tuning) -> bool {
         let base = Tuning::default();
@@ -227,13 +180,11 @@ impl Value {
                 f64::from(base.sidebar_scale),
                 0.05,
             ),
-            Self::ContrastBase | Self::ContrastDistinguishing | Self::ContrastRemaining => {
-                differs(self.contrast(tuning), self.contrast(&base), 0.5)
-            }
+            Self::Contrast(contrast) => differs(contrast.get(*tuning), contrast.get(base), 0.5),
             Self::Motion => tuning.motion_mode != base.motion_mode,
             Self::MotionDuration => tuning.motion_duration_ms != base.motion_duration_ms,
             Self::Response(response) => response.get(*tuning) != response.get(base),
-            Self::Effect(effect) => effect.read(tuning) != effect.read(&base),
+            Self::Effect(effect) => effect.get(tuning.effects) != effect.get(base.effects),
         }
     }
 
@@ -250,13 +201,11 @@ impl Value {
                 "{:.2} · baseline {:.2}",
                 tuning.sidebar_scale, base.sidebar_scale
             ),
-            Self::ContrastBase | Self::ContrastDistinguishing | Self::ContrastRemaining => {
-                format!(
-                    "{:.1}:1 · baseline {:.1}:1",
-                    self.contrast(tuning),
-                    self.contrast(&base)
-                )
-            }
+            Self::Contrast(contrast) => format!(
+                "{:.1}:1 · baseline {:.1}:1",
+                contrast.get(*tuning),
+                contrast.get(base)
+            ),
             Self::Motion => format!("{:?} · baseline {:?}", tuning.motion_mode, base.motion_mode),
             Self::MotionDuration => format!(
                 "{} ms · baseline {} ms",
@@ -276,25 +225,9 @@ impl Value {
             }
             Self::Effect(effect) => format!(
                 "{} · baseline {}",
-                on_off(effect.read(tuning)),
-                on_off(effect.read(&base))
+                on_off(effect.get(tuning.effects)),
+                on_off(effect.get(base.effects))
             ),
-        }
-    }
-
-    fn contrast(self, tuning: &Tuning) -> f64 {
-        match self {
-            Self::ContrastBase => tuning.contrast_base,
-            Self::ContrastDistinguishing => tuning.contrast_distinguishing,
-            _ => tuning.contrast_remaining,
-        }
-    }
-
-    fn set_contrast(self, tuning: &mut Tuning, next: f64) {
-        match self {
-            Self::ContrastBase => tuning.contrast_base = next,
-            Self::ContrastDistinguishing => tuning.contrast_distinguishing = next,
-            _ => tuning.contrast_remaining = next,
         }
     }
 
@@ -304,56 +237,27 @@ impl Value {
         match self {
             Self::SidebarScale => tuning.sidebar_scale = base.sidebar_scale,
             Self::Scale(role) => {
-                let mut scale = tuning.type_scale();
-                let factor = base.type_scale().factor(role);
-                match role {
-                    ChromeRole::Title => scale.title = factor,
-                    ChromeRole::Label => scale.label = factor,
-                    ChromeRole::Header => scale.header = factor,
-                    ChromeRole::Status => scale.status = factor,
-                    ChromeRole::Popupmenu => scale.popupmenu = factor,
-                }
-                *tuning = tuning.with_type_scale(scale);
+                *tuning = tuning.with_role_scale(role, base.type_scale().factor(role));
             }
-            Self::ContrastBase | Self::ContrastDistinguishing | Self::ContrastRemaining => {
-                let baseline = self.contrast(&base);
-                self.set_contrast(tuning, baseline);
-            }
+            Self::Contrast(contrast) => *contrast.field(tuning) = contrast.get(base),
             Self::Motion => tuning.motion_mode = base.motion_mode,
             Self::MotionDuration => tuning.motion_duration_ms = base.motion_duration_ms,
             Self::Response(response) => *response.field(tuning) = response.get(base),
-            Self::Effect(effect) => effect.write(tuning, effect.read(&base)),
+            Self::Effect(effect) => *effect.field(&mut tuning.effects) = effect.get(base.effects),
         }
     }
 
     /// One step of the experiment: `delta` is `-1`, `0` or `1`.
-    fn step(self, tuning: &mut Tuning, delta: i32) {
+    fn step(self, tuning: &mut Tuning, delta: i16) {
         match self {
-            Self::SidebarScale => {
-                let current = tuning.sidebar_scale;
-                let next =
-                    (current + f32::from(i16::try_from(delta).unwrap_or(0)) * 0.05).clamp(0.5, 2.0);
-                tuning.sidebar_scale = next;
-            }
+            Self::SidebarScale => tuning.sidebar_scale = step_scale(tuning.sidebar_scale, delta),
             Self::Scale(role) => {
-                let current = tuning.type_scale().factor(role);
-                let next =
-                    (current + f32::from(i16::try_from(delta).unwrap_or(0)) * 0.05).clamp(0.5, 2.0);
-                let mut scale = tuning.type_scale();
-                match role {
-                    ChromeRole::Title => scale.title = next,
-                    ChromeRole::Label => scale.label = next,
-                    ChromeRole::Header => scale.header = next,
-                    ChromeRole::Status => scale.status = next,
-                    ChromeRole::Popupmenu => scale.popupmenu = next,
-                }
-                *tuning = tuning.with_type_scale(scale);
+                let next = step_scale(tuning.type_scale().factor(role), delta);
+                *tuning = tuning.with_role_scale(role, next);
             }
-            Self::ContrastBase | Self::ContrastDistinguishing | Self::ContrastRemaining => {
-                let next = (self.contrast(tuning)
-                    + f64::from(i16::try_from(delta).unwrap_or(0)) * 0.5)
-                    .max(1.0);
-                self.set_contrast(tuning, next);
+            Self::Contrast(contrast) => {
+                let current = contrast.field(tuning);
+                *current = (*current + f64::from(delta) * 0.5).max(1.0);
             }
             Self::Motion => {
                 tuning.motion_mode = match (delta, tuning.motion_mode) {
@@ -364,7 +268,7 @@ impl Value {
                 };
             }
             Self::MotionDuration => {
-                let step = delta * 40;
+                let step = i32::from(delta) * 40;
                 tuning.motion_duration_ms = i32::try_from(tuning.motion_duration_ms)
                     .unwrap_or(0)
                     .saturating_add(step)
@@ -378,15 +282,23 @@ impl Value {
                     (20, 1000)
                 };
                 let current = response.field(tuning);
-                *current = u16::try_from((i32::from(*current) + delta * step).clamp(0, max))
-                    .unwrap_or_default();
+                *current =
+                    u16::try_from((i32::from(*current) + i32::from(delta) * step).clamp(0, max))
+                        .unwrap_or_default();
             }
-            Self::Effect(effect) => effect.write(tuning, !effect.read(tuning)),
+            Self::Effect(effect) => {
+                let enabled = effect.field(&mut tuning.effects);
+                *enabled = !*enabled;
+            }
         }
     }
 }
 
-/// `true` when `current` is at least half of one `step` away from `baseline`.
+fn step_scale(current: f32, delta: i16) -> f32 {
+    (current + f32::from(delta) * 0.05).clamp(0.5, 2.0)
+}
+
+/// `true` when `current` is more than half of one `step` away from `baseline`.
 ///
 /// Stepping accumulates float error, so an exact comparison would report a value that was
 /// stepped back to its baseline as still overridden.
@@ -869,7 +781,7 @@ fn colors(title: &'static str, pair: Option<(Rgb, Rgb)>) -> impl IntoElement {
 
 impl Inspector {
     /// Applies one experiment step and forwards the effective values to the workspace.
-    fn step_value(&mut self, value: Value, delta: i32, cx: &mut Context<'_, Self>) {
+    fn step_value(&mut self, value: Value, delta: i16, cx: &mut Context<'_, Self>) {
         let before = self.tuning;
         value.step(&mut self.tuning, delta);
         if self.tuning != before {
@@ -1085,38 +997,17 @@ fn completion_comparison(
                         .child(label("compared-reveal", comparison)),
                 ),
         )
-        .child(experiment_row(Value::MotionDuration, tuning, cx))
-}
-
-fn experiment_values() -> impl Iterator<Item = Value> {
-    SCALES
-        .into_iter()
-        .map(Value::Scale)
-        .chain([
-            Value::SidebarScale,
-            Value::ContrastBase,
-            Value::ContrastDistinguishing,
-            Value::ContrastRemaining,
-            Value::Motion,
-            Value::MotionDuration,
-        ])
-        .chain(RESPONSES.into_iter().map(Value::Response))
-        .chain(EFFECTS.into_iter().map(Value::Effect))
+        .child(experiment_row(COMPLETION_FADE, tuning, cx))
 }
 
 /// Builds one experiment row: title, current vs baseline, step controls and per-value reset.
-fn experiment_row(value: Value, tuning: &Tuning, cx: &mut Context<'_, Inspector>) -> AnyElement {
-    experiment_row_inner(value, tuning, cx).into_any_element()
-}
-
-fn experiment_row_inner(
-    value: Value,
+fn experiment_row(
+    Control(id, name, value): Control,
     tuning: &Tuning,
     cx: &mut Context<'_, Inspector>,
-) -> impl IntoElement {
+) -> AnyElement {
     let changed = value.overridden(tuning);
-    let name = value.title();
-    let step = |delta: i32| {
+    let step = |delta: i16| {
         move |this: &mut Inspector, cx: &mut Context<'_, Inspector>| {
             this.step_value(value, delta, cx);
         }
@@ -1125,15 +1016,17 @@ fn experiment_row_inner(
     let controls = match value {
         Value::Scale(_)
         | Value::SidebarScale
-        | Value::ContrastBase
-        | Value::ContrastDistinguishing
-        | Value::ContrastRemaining
+        | Value::Contrast(_)
         | Value::MotionDuration
         | Value::Response(_) => controls
             .child(button("−", "decrement", cx, step(-1)))
             .child(button("+", "increment", cx, step(1))),
         Value::Effect(effect) => controls.child(button(
-            if effect.read(tuning) { "Off" } else { "On" },
+            if effect.get(tuning.effects) {
+                "Off"
+            } else {
+                "On"
+            },
             "toggle",
             cx,
             step(0),
@@ -1150,7 +1043,7 @@ fn experiment_row_inner(
         controls
     };
     div()
-        .id(value.id())
+        .id(id)
         .role(Role::Group)
         .aria_label(name)
         .flex()
@@ -1172,14 +1065,17 @@ fn experiment_row_inner(
                 )),
         )
         .child(div().pl(px(140.)).child(controls))
+        .into_any_element()
 }
 
 #[cfg(test)]
 #[test]
 fn response_controls_reset_only_the_selected_value() {
     let mut tuning = Tuning::default();
-    for response in RESPONSES {
-        Value::Response(response).step(&mut tuning, 1);
+    for &Control(_, _, value) in CONTROLS {
+        if let Value::Response(_) = value {
+            value.step(&mut tuning, 1);
+        }
     }
     let stepped = tuning;
     assert_eq!(
@@ -1580,7 +1476,9 @@ impl Inspector {
     fn render_live(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let tuning = self.tuning;
         let mut rows = Vec::new();
-        let any_override = experiment_values().any(|value| value.overridden(&tuning));
+        let any_override = CONTROLS
+            .iter()
+            .any(|Control(_, _, value)| value.overridden(&tuning));
         let root = div()
             .id("frame-lab")
             .role(Role::Group)
@@ -1700,8 +1598,8 @@ impl Inspector {
                 "No cursor row in this frame"
             });
         }
-        for value in experiment_values() {
-            rows.push(experiment_row(value, &tuning, cx));
+        for &control in CONTROLS {
+            rows.push(experiment_row(control, &tuning, cx));
         }
         let experiment = div()
             .flex()
