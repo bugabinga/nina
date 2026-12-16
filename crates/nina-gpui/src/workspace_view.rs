@@ -3445,8 +3445,7 @@ mod tests {
     #[gpui::test]
     fn editor_mappings_distinguish_extended_keys_and_platform_chords(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("nina-chords-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         assert_eq!(
             session.wait_for_eligibility(Duration::from_secs(10)),
             SessionLifecycle::Active
@@ -3473,15 +3472,13 @@ mod tests {
                     && row_texts(frame, 0).iter().any(|row| row.trim() == "aXYZLb")
             }));
         });
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn key_burst_preserves_order_without_per_key_invalidations(cx: &mut TestAppContext) {
         use std::{cell::Cell, time::Duration};
 
-        let dir = std::env::temp_dir().join(format!("nina-key-burst-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         assert_eq!(
             session.wait_for_eligibility(Duration::from_secs(10)),
             SessionLifecycle::Active
@@ -3526,7 +3523,6 @@ mod tests {
                 .unwrap();
             assert_eq!(line, nina::msgpack::Value::Str(expected));
         });
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn test_view(
@@ -3542,20 +3538,15 @@ mod tests {
     }
 
     /// Starts a clean Nvim with ui2 and isolated config, state and swap files.
-    fn ui2_session(dir: &std::path::Path) -> LiveSession {
-        ui2_session_with_recorder(dir, None)
-    }
-
-    fn ui2_session_with_recorder(
-        dir: &std::path::Path,
+    fn ui2_session(
         recorder: Option<nina_core::replay::Recorder>,
-    ) -> LiveSession {
+    ) -> (tempfile::TempDir, LiveSession) {
         use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
         use std::collections::BTreeMap;
 
         let _ = nina::test_logging::init_test_logging();
-        std::fs::create_dir_all(dir).unwrap();
-        let init = dir.join("init-ui2.lua");
+        let dir = tempfile::tempdir().unwrap();
+        let init = dir.path().join("init-ui2.lua");
         std::fs::write(
             &init,
             concat!(
@@ -3577,11 +3568,8 @@ mod tests {
             ..Default::default()
         };
         let config = resolve_launch_config_from_parts(&overrides, &BTreeMap::new(), None).unwrap();
-        LiveSession::start(
-            config,
-            crate::test_nvim::isolated_spawn_env(dir, None),
-            recorder,
-        )
+        let env = crate::test_nvim::isolated_spawn_env(dir.path(), None);
+        (dir, LiveSession::start(config, env, recorder))
     }
 
     /// Pumps until the painted scene matches the flushed frame; returns the first window rect.
@@ -3619,8 +3607,7 @@ mod tests {
         use nina::msgpack::Value;
         use std::time::Duration;
 
-        let dir = std::env::temp_dir().join(format!("nina-swap-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (dir, mut session) = ui2_session(None);
         let timeout = Duration::from_secs(5);
         assert_eq!(
             session.wait_for_eligibility(timeout),
@@ -3636,18 +3623,15 @@ mod tests {
             .unwrap();
         let path = std::path::Path::new(swap.as_str().unwrap());
         assert!(
-            path.is_file() && path.starts_with(dir.join("state")),
+            path.is_file() && path.starts_with(dir.path().join("state")),
             "swap: {path:?}"
         );
-        drop(session);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
     fn paste_keeps_key_notation_literal_and_inserts_each_line_once(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("nina-paste-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         assert_eq!(
             session.wait_for_eligibility(Duration::from_secs(10)),
             SessionLifecycle::Active
@@ -3697,14 +3681,12 @@ mod tests {
                 ])
             );
         });
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn trackpad_click_uses_painted_row_and_cancel_discards_partial_input(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("nina-trackpad-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         let timeout = Duration::from_secs(10);
         assert_eq!(
             session.wait_for_eligibility(timeout),
@@ -3795,14 +3777,12 @@ mod tests {
             );
         });
         drop(view);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn pointer_options_forward_hover_and_disable_typing_hide(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("nina-hover-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         let timeout = Duration::from_secs(5);
         assert_eq!(
             session.wait_for_eligibility(timeout),
@@ -3866,14 +3846,12 @@ mod tests {
             }));
         });
         drop(view);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn native_title_tracks_the_neovim_title_event(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("nina-title-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         let timeout = Duration::from_secs(5);
         assert_eq!(
             session.wait_for_eligibility(timeout),
@@ -3899,14 +3877,12 @@ mod tests {
         let _ = painted_window_rect(&view, cx);
         assert_eq!(cx.window_title().as_deref(), Some("WorkspaceB"));
         drop(view);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn pointer_release_outside_and_mouse_off_return_control_to_editor(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("nina-pointer-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         assert_eq!(
             session.wait_for_eligibility(Duration::from_secs(10)),
             SessionLifecycle::Active
@@ -3962,7 +3938,6 @@ mod tests {
             );
             assert!(view.pointer_gesture.is_none());
         });
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
@@ -3981,8 +3956,6 @@ mod tests {
         };
         use std::time::Duration;
 
-        let dir =
-            std::env::temp_dir().join(format!("nina-completion-{external}-{}", std::process::id()));
         let recorder = replay::Recorder::new(
             LaunchMode::Owned {
                 executable: None,
@@ -3993,7 +3966,7 @@ mod tests {
             "clean+ui2",
             "completion pointer routing",
         );
-        let mut session = ui2_session_with_recorder(&dir, Some(recorder));
+        let (_dir, mut session) = ui2_session(Some(recorder));
         let timeout = Duration::from_secs(10);
         assert_eq!(
             session.wait_for_eligibility(timeout),
@@ -4107,14 +4080,12 @@ mod tests {
                 [CoreEffect::SelectPopupmenuItem { item: 6 }]
             );
         });
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn external_scroll_routes_input_using_the_childs_painted_viewport(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("nina-external-scroll-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         let timeout = Duration::from_secs(10);
         assert_eq!(
             session.wait_for_eligibility(timeout),
@@ -4247,7 +4218,6 @@ mod tests {
                 .is_some_and(|gesture| (gesture.last.grid, gesture.last.row) == (grid, 1))
         }));
         child.simulate_mouse_up(pos(1.25), MouseButton::Left, mods);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
@@ -4257,8 +4227,7 @@ mod tests {
 
         let executor = cx.executor();
         let timeout = Duration::from_secs(5);
-        let dir = std::env::temp_dir().join(format!("nina-ui-focus-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         assert_eq!(
             session.wait_for_eligibility(timeout),
             SessionLifecycle::Active
@@ -4328,14 +4297,12 @@ mod tests {
         main.update(|window, _| window.activate_window());
         main.run_until_parked();
         assert_eq!(view.update(main, focus_events), Value::Str("GLG".into()));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn external_activation_restores_the_editor_for_composition(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("nina-external-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         assert_eq!(
             session.wait_for_eligibility(Duration::from_secs(10)),
             SessionLifecycle::Active
@@ -4462,14 +4429,12 @@ mod tests {
                     .is_some_and(|p| !p.floating)
             }));
         });
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn sidebar_focus_isolates_the_editor_from_keys_and_stale_ime(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("nina-sidebar-ime-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         assert_eq!(
             session.wait_for_eligibility(Duration::from_secs(10)),
             SessionLifecycle::Active
@@ -4507,13 +4472,11 @@ mod tests {
                     .any(|row| row.trim() == "ab")
             );
         });
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn window_deactivation_ends_drag_and_composition(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("nina-blur-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         assert_eq!(
             session.wait_for_eligibility(std::time::Duration::from_secs(10)),
             SessionLifecycle::Active
@@ -4554,7 +4517,6 @@ mod tests {
                     })
             );
         });
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
@@ -4563,8 +4525,7 @@ mod tests {
         use nina_core::inspection::ObjectId;
         use std::time::Duration;
 
-        let dir = std::env::temp_dir().join(format!("nina-gpui-pick-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
         assert!(
             matches!(lifecycle, SessionLifecycle::Active),
@@ -4692,7 +4653,6 @@ mod tests {
             view.session.poll();
             assert_eq!(view.session.presented_frame().cursor, cursor);
         });
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -4700,8 +4660,7 @@ mod tests {
         use nina_core::inspection::ObjectId;
         use std::time::Duration;
 
-        let dir = std::env::temp_dir().join(format!("nina-gpui-lab-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         assert!(
             matches!(
                 session.wait_for_eligibility(Duration::from_secs(10)),
@@ -4893,7 +4852,6 @@ mod tests {
             !cx.update(|_, cx| view.read(cx).pick_armed()),
             "closing the lab disarms picking"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn input_handler(view: &gpui::Entity<NinaWorkspaceView>) -> NinaInputHandler {
@@ -4921,8 +4879,7 @@ mod tests {
     fn ime_handler_routes_composition_to_the_core_and_nvim(cx: &mut TestAppContext) {
         use std::time::Duration;
 
-        let dir = std::env::temp_dir().join(format!("nina-gpui-ime-{}", std::process::id()));
-        let mut session = ui2_session(&dir);
+        let (_dir, mut session) = ui2_session(None);
         let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
         assert!(
             matches!(lifecycle, SessionLifecycle::Active),
@@ -5052,6 +5009,5 @@ mod tests {
             );
         });
         drop(view);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

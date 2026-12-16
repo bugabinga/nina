@@ -3460,6 +3460,7 @@ dependencies = [
  "profiling",
  "serde_json",
  "smol_str",
+ "tempfile",
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tracing",
