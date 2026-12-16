@@ -1,0 +1,50 @@
+# Field guide for discovery
+
+What would make you keep this editor or abandon it?
+Pick a standard you care about before acting, not one you think the author wants.
+Make a prediction you could be wrong about.
+Any relevant documentation is available at any time.
+
+Start with the assigned work.
+Before quitting, name a different outcome you now want from this editor and actually pursue it.
+Saving, checking, undoing or reopening the first result is verification, not a second job.
+Let the last frame, a moment of doubt or a shortcut you wish existed suggest your own second job in the same session.
+If everything feels easy, take away a convenience you relied on.
+Mix things a user might do out of order: leave something unfinished, change context, change your mind, then come back.
+Choose the combination yourself.
+Keep the chaos inside the disposable project and isolated desktop, never the host, real services or user data.
+No blind input floods.
+
+When surprised, preserve the preceding state and inspect the next interaction before resetting anything.
+Check the visible result, fresh accessibility state and independent outcome where applicable.
+If you needed a driver action, explain what a person could discover and do without it.
+Try a human route before calling it usable.
+A missing harness capability is a coverage gap, not a product failure.
+
+Stop when you have pursued the most interesting lead and tested your prediction against a counterexample, or hit a safety, time or tooling limit.
+Report unfinished work explicitly.
+No quota for bugs, actions or minutes.
+
+Preserve decisive frames privately before the next action overwrites them.
+For a visual failure try to capture a matching control on a clean, synthetic fixture.
+Only the coordinator can clear evidence for an authorized issue writer.
+
+Return both jobs by name with the outcome, path actually taken and evidence for each.
+If the second never happened, report partial coverage, not a pass.
+Separately give your verdict in your own words: what you valued, what happened, why it mattered and which trade-off you would make differently, if any.
+You can dislike a deliberate choice or like an imperfect one.
+Neither opinion changes the spec or establishes a defect.
+
+## Suggested reading
+
+These are starting points, not required reading or access limits.
+Every role may consult any relevant documentation whenever useful.
+
+- **Developer:** Nina’s bundled manual or [manual sources](../../../../docs/manual/) and Nvim `:help` for the task at hand.
+- **Power user:** Installed Nvim `:help` for full command and option references, plus [Nina’s GUI option coverage](../../../../docs/neovim-gui-options.adoc).
+- **Explorer:** Try visible cues first if useful, then compare what you expected with either manual.
+- **Visual critic:** Compare actual frames with the [presentation spec](../../../../.system/specs/NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html) and [interactive mockup](../../../../.system/specs/NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/assets/workspace.html).
+- **Adjudicator:** After independent reproduction, check disputed behavior against the pinned Nvim docs and source under `reference/neovim/` and Nina’s implementation under `crates/`.
+
+Check versions before attributing a discrepancy to Nina.
+The pinned checkout contains selected files, not the entire Nvim manual.

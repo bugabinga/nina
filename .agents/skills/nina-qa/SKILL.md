@@ -20,27 +20,35 @@ A green suite is not a campaign.
 1. Pin source revision, build identity, OS, Nvim version and configuration.
    Run the project gates and identify the binary before sharing it with testers.
    If a candidate cannot be verified, report that gap rather than substituting a build.
-2. Read [issue memory](references/issues.md) and search before assigning work.
-   Give each tester a different user goal from [journeys](references/journeys.md), not a sequence of keys or the suspected cause.
-3. Start fresh PiPi sessions in parallel for independent roles, with explicit medium tier, no nested delegation and separate temporary workspaces.
-   Give each the [live desktop guide](references/desktop.md), binary, time budget, goal, applicable issue history and read-only tracker scope.
-   Workers follow the assignment only; do not recursively start a campaign.
-   Include the [suggested reading](references/journeys.md#suggested-reading) in each brief and make clear that every tester may consult any relevant documentation at any time.
-   Discovery starts without inspecting implementation code.
-   If presets are unavailable, pass the role brief directly to ordinary children or run sequentially and disclose any lost independence.
-4. Keep each editor alive across tasks, mistakes and retries.
-   Require actual interaction, fresh accessibility observations, inspected screenshots and independent outcomes.
-   Follow surprises before consulting implementation or logs.
-5. Give a fresh `qa-adjudicator` the smallest credible reproduction including preceding state.
-   Have it try to disprove the finding on the same build.
-   Publish only confirmed, deduplicated evidence under the issue rules.
-6. Verify teardown, remove disposable artifacts after review and retain no tester registry or journals.
-   After a fix, retest the original sequence and the next operation, not a related symptom.
+2. Search [issue memory](references/issues.md) privately and choose distinct [assignments](references/journeys.md).
+   Reserve time for follow-up and independent challenges.
+   Keep prior reports, expected failures and other testers’ conclusions out of discovery briefs.
+3. Start fresh medium-tier PiPi sessions in parallel with separate temporary workspaces and no nested delegation or recursive campaigns.
+   Send each the [live desktop guide](references/desktop.md), [field guide](references/explore.md), binary, time budget, goal and read-only tracker scope.
+   Any relevant documentation is fair game at any time; discovery starts without inspecting implementation code.
+   If presets are unavailable, pass the role brief to ordinary children or run sequentially and disclose lost independence.
+4. Require the tester’s own quality standard and a self-directed second journey in the same editor, not just completion of the assignment.
+   Ask for both job names, evidence for each and a personal verdict in the brief.
+   Review actual frames, accessibility observations and outcomes.
+   A recheck of the first job is not a second job; send incomplete work back if feasible or report partial coverage.
+   Follow surprises before diagnosis.
+   For visual work compare the tester’s observations with the presentation spec and mockup; distinguish design intent from personal judgment.
+5. After independent reports, share relevant issue history and controls for targeted regression work.
+   Check the original path, preceding state and next operation against evidence, not the tester’s verdict.
+   Fill coverage gaps or name them.
+6. Have a fresh `qa-adjudicator` challenge credible defects and a consequential apparent success even if nobody reports a bug.
+   Give the goal, preceding state and evidence without the proposed cause or verdict.
+   Require independent reproduction on the same build and a control that could contradict the claim.
+   Publish only confirmed, deduplicated defects under the issue rules.
+7. Verify teardown and remove disposable artifacts after review.
+   Keep no tester registry or journals.
 
 ## Verdict
 
 Report build, journeys actually completed, issue links, controls, unresolved observations and untested environments.
-Distinguish failures from a blocked harness or an inconclusive comparison.
+Separate confirmed defects, untested paths and inconclusive or blocked comparisons.
+Give outside perspectives their own space, including disagreements and friction in spec-compliant behavior.
+The spec remains authoritative; preferences alone never become bugs, release blockers or requirements.
 For release QA verify installed startup, a real edit/save/reopen, offline help and normal shutdown in addition to the journeys.
 Name missing platform evidence explicitly.
 Stop publication for missing required evidence, data loss, wrong input targets, hangs or unresolved release blockers and return the decision to the user.

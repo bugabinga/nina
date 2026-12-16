@@ -20,16 +20,16 @@ A test of one code action does not clear an unidentified action.
 Use the normal release profile and a representative customized fixture where available, never the user's live project or unrestricted init.
 Compare an older revision only in its own isolated environment.
 
-## Suggested reading
+## Keep discovery independent
 
-These are starting points, not required reading or access limits.
-Every role may consult any relevant documentation whenever useful.
+Keep this assignment bank and issue history with the coordinator.
+Give each tester a different situation with stakes, not the table, a quality rubric or a list of interactions to cover.
+For example: “A colleague needs the corrected setup guide before lunch, but the project has two editions and only one should change.”
+Vary the starting conditions and constraints across campaigns.
+Let testers disagree about what makes the result good.
 
-- **Developer:** Nina’s bundled manual or [manual sources](../../../../docs/manual/) and Nvim `:help` for the task at hand.
-- **Power user:** Installed Nvim `:help` for full command and option references, plus [Nina’s GUI option coverage](../../../../docs/neovim-gui-options.adoc).
-- **Explorer:** Try visible cues first if useful, then compare what you expected with either manual.
-- **Visual critic:** Compare actual frames with the [presentation spec](../../../../.system/specs/NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html) and [interactive mockup](../../../../.system/specs/NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/assets/workspace.html).
-- **Adjudicator:** After independent reproduction, check disputed behavior against the pinned Nvim docs and source under `reference/neovim/` and Nina’s implementation under `crates/`.
-
-Check versions before attributing a discrepancy to Nina.
-The pinned checkout contains selected files, not the entire Nvim manual.
+After discovery, compare actual exposures with the coverage above and assign missing work directly.
+For a regression, name the distinguishing observation before accepting a pass.
+For example, a manual in a split cannot verify a shell keyword lookup in the ui2 command preview.
+Check the active mapping, filetype and lookup provider, the actual surface, the preceding output and the next interaction.
+Mark a different route as untested even if it succeeded.
