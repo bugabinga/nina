@@ -12,7 +12,10 @@ saves a separate observation.
 
 - `act` returns the node as seen before dispatch, with its `path`.
 - `wait`, `absent` and `resolve` return the matched node, or the snapshot that proved absence.
-- `tree` returns every match with `path`, `role`, `name`, `states`, `actions`, `readable`.
+- `tree` returns every match with `path`, `role`, `name`, `description`, `states`, `actions`, `readable`.
+- `description` is the native AT-SPI Accessible description, not a state or selector.
+  `""` means the provider returned an empty string; `null` means unavailable (including on other platforms).
+  On Linux it is fetched with Name in the same properties request, not read again before dispatch.
 - `text` and `styles` return the value and record the node they read it from in the step.
 - `check` and `advise` return the condition, so they compose into a single expression.
 - A run that breaks outside the scenario API still reports every step it finished.
@@ -56,7 +59,7 @@ A reader should learn the UI's actual shape from the failure alone.
   a matching node that lacked the requested action or state.
 - Say why an action was refused: not advertised, rejected by the application, or the node
   changed or vanished before dispatch.
-- Keep private data out: names and text appear in `detail` for the caller, never in a
+- Keep private data out: names, descriptions and text appear in results for the caller, never in a
   shared log; native exceptions are summarized by type unless the driver raised them.
 - Exit codes carry meaning: `0` pass, `1` a step failed, `2` usage error.
 

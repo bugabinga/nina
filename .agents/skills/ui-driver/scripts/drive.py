@@ -80,7 +80,7 @@ def main():
   --pid 123 text --role entry --name Search
   --pid 123 styles --role entry --name Search --offset 0
 
-Tree includes accessible names, which may themselves contain private data.
+Tree includes accessible names and descriptions, which may contain private data.
 Paths are snapshot-local; inspect again after UI changes. Selectors match exactly.
 Use wait after act: dispatch is not confirmation. Do not retry blindly on timeout.
 Linux requires an enabled AT-SPI session. macOS requires Accessibility permission.

@@ -5,6 +5,8 @@ Assumes the headless fixture: two tabs (`alpha.txt`, `beta.txt`), `alpha.txt` ho
 High contrast substitutes both runs; pass `high_contrast=True` to expect that palette.
 """
 
+import sys
+
 WIDE = {
     "fg-color": "18,171,52",
     "bg-color": "18,35,52",
@@ -59,7 +61,10 @@ def run(s, high_contrast=False):
     s.step("tab activation reaches Nvim and is observed")
     s.act("activate", role="tab", name="alpha.txt")
     selected("tab", "alpha.txt")
-    selected("item", "alpha.txt")
+    buffer = selected("item", "alpha.txt")
+    if sys.platform == "linux":
+        s.step("buffer item reports its native description")
+        s.check(buffer["description"] == "Unmodified", "clean buffer description missing")
 
     s.step("editor text exposes no activate action")
     s.expect_error(

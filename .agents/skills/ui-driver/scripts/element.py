@@ -15,12 +15,14 @@ class Element:
     # Reads role, name, states and actions again on the same native handle. An action is
     # dispatched on a re-read, so a node that changed since it was observed is not acted on.
     refresh: Callable[[], "Element"] | None = None
+    description: str | None = None
 
     def describe(self, path):
         return {
             "path": path,
             "role": self.role,
             "name": self.name,
+            "description": self.description,
             "states": self.states,
             "actions": list(self.actions),
             "readable": self.read is not None,
