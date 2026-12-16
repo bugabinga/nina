@@ -15,6 +15,12 @@ For live or test diagnosis, use Nina's structured `tracing` logs (`--log`, `--lo
 Never log buffer text, keystrokes, or clipboard contents, and never emit logs inside per-cell loops.
 Diagnose in this order: tests and `mise run check` → `--log` → `nina replay` → `mise run bench` → `profile:*` → `debug:gdb`; never start with a debugger or profiler.
 
+## Release QA
+
+Before publishing a Nina release, run [release QA](.agents/skills/nina-qa/SKILL.md) on the exact candidate unless the user explicitly waives it.
+Report blockers and missing coverage before proceeding.
+Ordinary fixes, automated tests, pushes and merges do not trigger a campaign.
+
 ## GUI verification
 
 - Default to isolated headless Weston on Linux (`--fake-seat`, GL renderer).
