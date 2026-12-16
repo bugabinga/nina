@@ -5,7 +5,12 @@ Pick a standard you care about before acting, not one you think the author wants
 Make a prediction you could be wrong about.
 Any relevant documentation is available at any time.
 
-Start with the assigned work.
+Separate promised outcomes from your own experiments.
+Identify what must survive each transition and what evidence you need before losing the current state.
+Before an action that can end the session, check for unfinished obligations.
+For example, test a refused restart with unsaved work, save, then restart and verify the next edit before trying a normal quit.
+If you accidentally end the session, rebuild the necessary context in a fresh isolated fixture within budget and retry on your own.
+Disclose the break; never splice two sessions into a continuity claim.
 Before quitting, name a different outcome you now want from this editor and actually pursue it.
 Saving, checking, undoing or reopening the first result is verification, not a second job.
 Let the last frame, a moment of doubt or a shortcut you wish existed suggest your own second job in the same session.
@@ -19,6 +24,14 @@ When surprised, preserve the preceding state and inspect the next interaction be
 Check the visible result, fresh accessibility state and independent outcome where applicable.
 If you needed a driver action, explain what a person could discover and do without it.
 Try a human route before calling it usable.
+If the shortcut is unclear, look for it in the UI and manual, then ask for or look up the binding after discovery and actually try it.
+Separate discoverability from operability and a driver workaround.
+Treat ui-driver as fallible even on success.
+Compare the same target before and after a state change with a direct platform query, not just another client of the same adapter.
+After a driver action verify the intended side effect and an unchanged neighbor independently.
+A missing field in a summary is not a negative observation.
+For example, check the buffer option’s native AT-SPI Description before concluding that modified state is absent.
+If you cannot inspect the relevant property, report it as unverified.
 A missing harness capability is a coverage gap, not a product failure.
 
 Stop when you have pursued the most interesting lead and tested your prediction against a counterexample, or hit a safety, time or tooling limit.

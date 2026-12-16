@@ -31,6 +31,9 @@ A green suite is not a campaign.
    Ask for both job names, evidence for each and a personal verdict in the brief.
    Review actual frames, accessibility observations and outcomes.
    A recheck of the first job is not a second job; send incomplete work back if feasible or report partial coverage.
+   Treat ui-driver as a second product under test.
+   Assign a fresh tester to cross-check a consequential driver observation and action against an independent native client and actual outcome, including a control where the state changes.
+   Use the [attribution guide](../ui-driver/references/attribution.md) with isolated, authorized processes only.
    Follow surprises before diagnosis.
    For visual work compare the tester’s observations with the presentation spec and mockup; distinguish design intent from personal judgment.
 5. After independent reports, share relevant issue history and controls for targeted regression work.
@@ -45,10 +48,19 @@ A green suite is not a campaign.
 7. Verify teardown and remove disposable artifacts after review.
    Keep no tester registry or journals.
 
+## Learn from interventions
+
+Whenever you have to correct a tester, identify the missed judgment, not just the missing result.
+Teach it at the narrowest reusable level: role habit, shared field guide or tool instructions.
+Check existing guidance first; if it failed, improve the decision point or evidence check rather than repeating the rule.
+Try a different case with a fresh tester without prompting the answer.
+Report what transferred and what still needed help.
+Do not change specs, expand permissions or keep tester dossiers.
+
 ## Verdict
 
 Report build, journeys actually completed, issue links, controls, unresolved observations and untested environments.
-Separate confirmed defects, untested paths and inconclusive or blocked comparisons.
+Report Nina and ui-driver findings separately, distinguishing confirmed defects, unsupported observations, untested paths and inconclusive or blocked comparisons.
 Give outside perspectives their own space, including disagreements and friction in spec-compliant behavior.
 The spec remains authoritative; preferences alone never become bugs, release blockers or requirements.
 For release QA verify installed startup, a real edit/save/reopen, offline help and normal shutdown in addition to the journeys.
