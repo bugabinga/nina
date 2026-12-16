@@ -25,7 +25,8 @@ A green suite is not a campaign.
 3. Start fresh PiPi sessions in parallel for independent roles, with explicit medium tier, no nested delegation and separate temporary workspaces.
    Give each the [live desktop guide](references/desktop.md), binary, time budget, goal, applicable issue history and read-only tracker scope.
    Workers follow the assignment only; do not recursively start a campaign.
-   Discovery starts without source inspection.
+   Include the [suggested reading](references/journeys.md#suggested-reading) in each brief and make clear that every tester may consult any relevant documentation at any time.
+   Discovery starts without inspecting implementation code.
    If presets are unavailable, pass the role brief directly to ordinary children or run sequentially and disclose any lost independence.
 4. Keep each editor alive across tasks, mistakes and retries.
    Require actual interaction, fresh accessibility observations, inspected screenshots and independent outcomes.
