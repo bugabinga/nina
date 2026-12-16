@@ -8,7 +8,7 @@
 def main [] {
     let root = ($env.FILE_PWD | path join '../..' | path expand)
     let checker = ($env.FILE_PWD | path join '../replay.nu' | path expand)
-    let fixture = ($root | path join '.system' 'research' 'NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling' 'assets' 'split-wide-grid.json')
+    let fixture = ($root | path join 'tests' 'fixtures' 'split-wide-grid.json')
     let temp = (mktemp -d | str trim)
     let failure = (try {
         let summary = ($temp | path join 'summary')
