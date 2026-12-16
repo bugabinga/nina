@@ -12,10 +12,14 @@ saves a separate observation.
 
 - `act` returns the node as seen before dispatch, with its `path`.
 - `wait`, `absent` and `resolve` return the matched node, or the snapshot that proved absence.
-- `tree` returns every match with `path`, `role`, `name`, `description`, `states`, `actions`, `readable`.
+- `tree` returns every match with `path`, `role`, `name`, `description`, `states`, `selection_container`, `actions`, `readable`.
 - `description` is the native AT-SPI Accessible description, not a state or selector.
   `""` means the provider returned an empty string; `null` means unavailable (including on other platforms).
   On Linux it is fetched with Name in the same properties request, not read again before dispatch.
+- `selection_container` reports whether the node advertises AT-SPI Selection (`null` on other platforms).
+  It is not an action or a promise that a native selection request would succeed.
+  Inspect `selected` in item `states` for the observed selection, and each item's `actions` separately.
+  The driver does not issue Selection requests.
 - `text` and `styles` return the value and record the node they read it from in the step.
 - `check` and `advise` return the condition, so they compose into a single expression.
 - A run that breaks outside the scenario API still reports every step it finished.

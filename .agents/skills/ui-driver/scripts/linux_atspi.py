@@ -222,6 +222,7 @@ class Driver:
             partial(self.styles, obj) if read else None,
             partial(self._refresh, obj),
             description=description,
+            selection_container=ATSPI + "Selection" in interfaces,
         )
 
     def styles(self, obj, offset):

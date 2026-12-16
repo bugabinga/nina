@@ -124,6 +124,17 @@ def run(s, high_contrast=False):
     first = s.text(role="entry", name="beta.txt").splitlines()[0].rstrip()
     s.check(first == "Beta", "buffer switch left stale accessible text", first=first)
 
+    if sys.platform == "linux":
+        s.step("Selection belongs to the buffer list, not its actionable items")
+        tree = s.tree()
+        parent = s.select(tree, role="listbox", name="Buffers")
+        item = s.select(tree, path=parent["path"], role="item", name="beta.txt")
+        s.check(parent["selection_container"] is True, "buffer list lacks Selection")
+        s.check(
+            item["selection_container"] is False and "activate" in item["actions"],
+            "buffer item should advertise activation, not Selection",
+        )
+
     s.step("focusing another buffer leaves the active buffer selected")
     s.act(
         "focus",
