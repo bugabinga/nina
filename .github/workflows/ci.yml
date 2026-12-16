@@ -16,8 +16,13 @@ env:
   MISE_YES: 1
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   rust:
     name: rust
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.metadata != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -70,6 +75,8 @@ jobs:
 
   nushell:
     name: nushell
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.metadata != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -83,6 +90,7 @@ jobs:
           cache_key_prefix: mise-nushell-v1
       - name: Install librsvg for brand kit
         run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+      - run: mise run test:ci-scope
       - run: mise run test:workshop
       - run: mise run test:replay
       - run: mise run test:record

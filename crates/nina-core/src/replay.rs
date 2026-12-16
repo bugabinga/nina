@@ -2547,9 +2547,7 @@ mod tests {
     #[test]
     fn canonical_research_fixture_replays_deterministically_and_detects_first_divergence() {
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.system/research")
-            .join("NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling")
-            .join("assets/split-wide-grid.json");
+            .join("../../tests/fixtures/split-wide-grid.json");
         let raw = std::fs::read_to_string(&fixture_path).expect("canonical fixture exists");
         let capture = capture_from_research_redraw_json(&raw, "canonical split-wide-grid.json")
             .expect("parses research fixture");

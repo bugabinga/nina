@@ -78,7 +78,7 @@ def check [fixture: path] {
 }
 
 def main [fixture?: path] {
-    let canonical = ($env.FILE_PWD | path join '..' '.system' 'research' 'NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling' 'assets' 'split-wide-grid.json' | path expand)
+    let canonical = ($env.FILE_PWD | path join '..' 'tests' 'fixtures' 'split-wide-grid.json' | path expand)
     let path = ($fixture | default $canonical)
     let reproduction = if $fixture == null { 'mise run replay' } else { $"mise run replay -- ($path | to nuon)" }
     let failure = (try { check $path; null } catch {|err| $err.msg })

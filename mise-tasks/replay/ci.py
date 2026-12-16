@@ -5,10 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 
-FIXTURE = (
-    ".system/research/NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling/"
-    "assets/split-wide-grid.json"
-)
+FIXTURE = "tests/fixtures/split-wide-grid.json"
 COMMAND = "mise run --skip-tools replay:ci"
 print(f"Replay fixture: {FIXTURE}\nReproduce from repository root: {COMMAND}", flush=True)
 result = subprocess.run(["cargo", "test", "--locked", "-p", "nina-gpui", "--test", "cli_replay", "--", "--nocapture"])
