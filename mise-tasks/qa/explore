@@ -1,0 +1,184 @@
+#!/usr/bin/env -S uv run --no-project --script
+# MISE description="Explore one disposable Nina session on Linux with native keys, AT-SPI and screenshots"
+# USAGE flag "--binary <path>" help="Absolute path to a verified Nina executable instead of target/debug/nina"
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["jeepney==0.9.0", "python-xlib==0.33"]
+# ///
+"""One private desktop per tester. See the nina-qa skill for the stdin format."""
+
+import json
+import os
+import runpy
+import select
+import signal
+import socket
+import subprocess as sp
+import sys
+import termios
+import time
+from collections import Counter
+from pathlib import Path
+
+from Xlib import X, XK, display
+from Xlib.ext import xtest
+
+ROOT = Path(__file__).resolve().parents[2]
+desktop = runpy.run_path(str(ROOT / 'mise-tasks/verify/ui-driver'))['desktop']
+sys.path.insert(0, str(ROOT / '.agents/skills/ui-driver/scripts'))
+import scenario
+import session
+
+
+def keyboard(work, env, start, cleanup):
+    # XTEST targets only the nested Weston host, never the user's X server.
+    # Nina itself is a Wayland client. Keep the cookie outside the fixture.
+    def field(data):
+        return len(data).to_bytes(2, 'big') + data
+
+    auth = work / 'Xauthority'
+    secret = field(b'MIT-MAGIC-COOKIE-1') + field(os.urandom(16))
+    auth.write_bytes(b'\xff\xff' + field(b'') + field(b'') + secret)
+    read, write = os.pipe()
+    with os.fdopen(read, 'rb') as pipe:
+        with os.fdopen(write, 'wb'):
+            server = start('Xwayland', '-displayfd', str(write), '-auth', auth,
+                           '-nolisten', 'tcp', '-geometry', '1200x760', '-noreset',
+                           pass_fds=(write,), stderr=sp.DEVNULL)
+        if not select.select([pipe], [], [], 10)[0]:
+            raise RuntimeError('private Xwayland did not start')
+        number = pipe.readline().strip()
+    if not number.isdigit() or server.poll() is not None:
+        raise RuntimeError('missing private display')
+    auth.write_bytes(b'\x01\x00' + field(socket.gethostname().encode()) + field(number) + secret)
+    os.environ['XAUTHORITY'] = env['XAUTHORITY'] = str(auth)
+    env['DISPLAY'] = ':' + number.decode()
+    conn = display.Display(env['DISPLAY'])
+    cleanup.callback(conn.close)
+    del env['WAYLAND_DISPLAY']
+    inner = start('weston', '-B', 'x11', '--debug', '--renderer=gl', '--shell=kiosk',
+                  '--width=1140', '--height=704', '--idle-time=0', '-S', 'inner',
+                  '--no-config', stderr=sp.DEVNULL)
+    for _ in range(150):
+        hosts = [w for w in conn.screen().root.query_tree().children
+                 if w.get_attributes().map_state == X.IsViewable]
+        if len(hosts) == 1 and (work / 'inner').is_socket():
+            break
+        time.sleep(.05)
+    else:
+        raise RuntimeError('no unique nested Weston host')
+    host = hosts[0]
+    host.set_input_focus(X.RevertToParent, X.CurrentTime)
+    conn.sync()
+    del env['DISPLAY'], env['XAUTHORITY']
+    env['WAYLAND_DISPLAY'] = 'inner'
+
+    def send(chord):
+        if server.poll() is not None or inner.poll() is not None or conn.get_input_focus().focus != host:
+            raise RuntimeError('private keyboard focus lost')
+        for event, keys in [(X.KeyPress, chord), (X.KeyRelease, reversed(chord))]:
+            for key in keys:
+                xtest.fake_input(conn, event, key)
+        conn.sync()
+        time.sleep(.015)
+
+    return conn, send
+
+
+def chords(conn, groups):
+    # Validate the entire batch before emitting even a modifier.
+    if not isinstance(groups, list):
+        raise ValueError
+    shift = '~!@#$%^&*()_+{}|:"<>?'
+    base = "`1234567890-=[]\\;',./"
+    for group in groups:
+        if isinstance(group, str):
+            for char in group:
+                if not char.isascii():
+                    raise ValueError
+                key = {'\n': 'Return', '\t': 'Tab', '\x1b': 'Escape'}.get(char, char)
+                if key in shift or char.isupper():
+                    key = base[shift.index(key)] if key in shift else char.lower()
+                    yield from chords(conn, [['Shift_L', key]])
+                else:
+                    yield from chords(conn, [[key]])
+        elif isinstance(group, list) and group and all(isinstance(k, str) for k in group):
+            codes = [conn.keysym_to_keycode(ord(k) if len(k) == 1 else XK.string_to_keysym(k)) for k in group]
+            if not all(codes):
+                raise ValueError
+            yield codes
+        else:
+            raise ValueError
+
+
+def main():
+    binary = Path(os.environ.get('usage_binary') or ROOT / 'target/debug/nina')
+    if not binary.is_absolute() or not binary.is_file():
+        raise SystemExit('Build Nina first or supply --binary with an absolute path')
+    with desktop(screenshots=True) as (work, env, start, cleanup):
+        if sys.stdin.isatty():
+            original = termios.tcgetattr(sys.stdin)
+            quiet = termios.tcgetattr(sys.stdin)
+            quiet[3] &= ~termios.ECHO
+            cleanup.callback(termios.tcsetattr, sys.stdin, termios.TCSANOW, original)
+            termios.tcsetattr(sys.stdin, termios.TCSANOW, quiet)
+        for name in list(env):
+            if name not in ('XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'WAYLAND_DISPLAY',
+                            'DBUS_SESSION_BUS_ADDRESS', 'AT_SPI_BUS_ADDRESS',
+                            'GSETTINGS_BACKEND', 'GIO_USE_VFS'):
+                del env[name]
+        env.update(HOME=str(work), PATH='/usr/bin:/bin', LANG='C.UTF-8')
+        conn, send = keyboard(work, env, start, cleanup)
+        project = work / 'project'
+        project.mkdir()
+        init = work / 'init.lua'
+        init.write_text("""vim.o.cmdheight = 0
+vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
+  require('vim._core.ui2').enable({})
+  vim.cmd.cd(vim.env.HOME .. '/project')
+end})
+""")
+        app = start(binary, '--nvim', '/usr/bin/nvim', '--nvim-arg=--clean',
+                    '--nvim-arg=-u', f'--nvim-arg={init}', stdin=sp.DEVNULL)
+        for name in ('DBUS_SESSION_BUS_ADDRESS', 'AT_SPI_BUS_ADDRESS'):
+            os.environ[name] = env[name]
+        ui = scenario.Scenario(session.adapter(app.pid))
+        ui.step('register').ready()
+        print(f'pid={app.pid} project={project} frame={work}/frame.png', flush=True)
+        while app.poll() is None:
+            time.sleep(.25)
+            if app.poll() is not None:
+                break
+            nodes = ui.tree()
+            sp.run(['weston-screenshooter'], cwd=work, env=env, check=True, timeout=5)
+            (png,) = work.glob('wayland-screenshot*.png')
+            png.replace(work / 'frame.png')
+            print('roles', dict(Counter(n['role'] for n in nodes)),
+                  'focus', [n['role'] for n in nodes if 'focused' in n['states']], flush=True)
+            signal.alarm(600)
+            line = sys.stdin.readline()
+            signal.alarm(0)
+            if app.poll() is not None:
+                break
+            if not line or line.strip() == 'stop':
+                return
+            try:
+                batch = list(chords(conn, json.loads(line)))
+            except (TypeError, ValueError, OverflowError):
+                print('Invalid key batch; nothing sent.', flush=True)
+                continue
+            for chord in batch:
+                if app.poll() is not None:
+                    break
+                send(chord)
+        raise SystemExit(app.returncode)
+
+
+if __name__ == '__main__':
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
+    signal.signal(signal.SIGALRM, terminate)
+    main()

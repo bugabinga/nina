@@ -19,7 +19,7 @@ import signal
 import subprocess as sp
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -179,8 +179,9 @@ def run_scenarios(pid, scenario, high_contrast, inspector):
     print(f"Scenarios: {len(requested)} passed.")
 
 
-def main():
-    os.chdir(ROOT)
+@contextmanager
+def desktop(inspector=False, screenshots=False):
+    """Own one private accessibility bus, headless Weston and its client processes."""
     registry = next(
         (
             p
@@ -191,14 +192,8 @@ def main():
     )
     if not registry or not shutil.which("weston"):
         raise SystemExit("Install Weston and AT-SPI2 before running this desktop test.")
-    inspector = os.environ.get("usage_inspector") == "true"
-    high_contrast = os.environ.get("usage_high_contrast") == "true"
-    screenshots = os.environ.get("usage_screenshots") == "true"
-    scenarios = os.environ.get("usage_scenarios") == "true"
-    scenario = os.environ.get("usage_scenario") or None
     if screenshots and not shutil.which("weston-screenshooter"):
         raise SystemExit("--screenshots requires weston-screenshooter")
-    sp.run(["mise", "run", "build", "nina"], check=True)
     # Every check has reported by the time cleanup runs; a sandbox that unmounts something
     # under the work directory early must not turn a passing run into a failure.
     with (
@@ -295,6 +290,21 @@ def main():
             raise RuntimeError(
                 "headless Weston did not start; check --fake-seat support"
             )
+        yield work, env, start, cleanup
+
+    if Path(temp).exists():
+        print(f"Work directory left behind: {temp}", flush=True)
+
+
+def main():
+    os.chdir(ROOT)
+    inspector = os.environ.get("usage_inspector") == "true"
+    high_contrast = os.environ.get("usage_high_contrast") == "true"
+    screenshots = os.environ.get("usage_screenshots") == "true"
+    scenarios = os.environ.get("usage_scenarios") == "true"
+    scenario = os.environ.get("usage_scenario") or None
+    sp.run(["mise", "run", "build", "nina"], check=True)
+    with desktop(inspector, screenshots) as (work, env, start, _):
         (work / "beta.txt").write_text("Beta\n", encoding="utf-8")
         (work / "alpha.txt").write_text("A界Z\nsecond\n", encoding="utf-8")
         init = work / "init.lua"
@@ -438,9 +448,6 @@ end})
                 raise RuntimeError("retained replay scenario failed")
             print("Replay: an override no flush published is shown from its step.")
             stop(retained)
-
-    if Path(temp).exists():
-        print(f"Work directory left behind: {temp}", flush=True)
 
 
 if __name__ == "__main__":
