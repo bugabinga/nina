@@ -12,7 +12,9 @@ Vary the tasks across campaigns instead of scripting the same tour.
 | qa-adjudicator | Explain why two users see different results for the same operation. | Independent reproduction and a control changing one relevant condition. |
 
 For a full campaign cover all four discovery perspectives, including navigation, interrupted work and recovery.
-Include a real language server when available, a refused operation and a deliberate restart with work to return to.
+Include a real language server when available, a refused operation and an intentional Neovim `:restart` with work to return to.
+Name the process in the brief, especially when another job runs inside the editor.
+Rerunning a build or reopening Nina does not test editor handoff.
 Try a cold and a late repetition in the same process, after unrelated output, changed focus or layout.
 Do not start a fresh editor to make a confusing result disappear.
 If another frontend is the control, match Nvim, fixture, options, size and font as closely as possible and name differences.

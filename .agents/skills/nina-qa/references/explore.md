@@ -8,7 +8,13 @@ Any relevant documentation is available at any time.
 Separate promised outcomes from your own experiments.
 Identify what must survive each transition and what evidence you need before losing the current state.
 Before an action that can end the session, check for unfinished obligations.
-For example, test a refused restart with unsaved work, save, then restart and verify the next edit before trying a normal quit.
+For Neovim restart, record Nina and Nvim PIDs before the attempt, plus the job PID if testing a live terminal.
+Compare after refusal and successful handoff: same Nina, replacement Nvim, independently checked job identity.
+An old PID disappearing does not rule out a new launch.
+Use only harmless, bounded jobs with a disposable launch counter and check for a replacement process.
+Verify the next edit before quitting; restored panes alone do not prove process continuity.
+For long lists, try to read the final choice before selecting it.
+A callback accepting an unseen number proves selection, not readability.
 If you accidentally end the session, rebuild the necessary context in a fresh isolated fixture within budget and retry on your own.
 Disclose the break; never splice two sessions into a continuity claim.
 Before quitting, name a different outcome you now want from this editor and actually pursue it.
