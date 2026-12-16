@@ -40,6 +40,8 @@ A green suite is not a campaign.
    Give the goal, preceding state and evidence without the proposed cause or verdict.
    Require independent reproduction on the same build and a control that could contradict the claim.
    Publish only confirmed, deduplicated defects under the issue rules.
+   Review the draft and public-safe screenshots with the [attachment guide](references/issues.md#attach-the-evidence) before assigning a writer.
+   Include the guide in the writer’s brief.
 7. Verify teardown and remove disposable artifacts after review.
    Keep no tester registry or journals.
 

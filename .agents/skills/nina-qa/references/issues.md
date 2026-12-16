@@ -28,12 +28,62 @@ Require a fresh all-state search immediately before writing.
 | Ambiguous, speculative, unchanged or private | No write; report uncertainty or request direction. |
 | Lookup or write failed | Stop tracker work; reconcile remote state before retrying. |
 
-Use a reader-facing title and concise impact, expected vs actual, version, environment, ordered reproduction including earlier actions, control and remaining uncertainty.
-Use synthetic examples.
-Never publish private screenshots, logs, captures, clipboard contents, buffer text, raw key streams or personal paths.
 No progress diaries, duplicate reports, automatic closure or authority outside this scope.
 
+## Write for someone deciding what to fix
+
+One observable failure per issue.
+Name the trigger and consequence in the title: “Opening completion details hides the choices in a narrow split”, not “Popup bug”.
+Lead with what the user was trying to do and what they can no longer see, trust or finish.
+A reviewer should understand the failure before scrolling and reproduce it without the QA harness.
+
+- **Evidence:** Put the decisive screenshot next to the claim, with a caption pointing out where to look.
+  For comparisons label both states and say what changed.
+  State observed vs expected behavior in text too.
+- **Reproduce:** Give short numbered steps from a known starting point, including earlier activity, effective settings and the exact surface involved.
+  Include a minimal synthetic setup if needed, not a transcript.
+- **Control:** Give the smallest change that prevents or exposes the problem, repeat count if measured, a verified workaround if any and what remains uncertain.
+  Write counts as “reproduced in 3 of 3 attempts”, not a bare fraction that could be mistaken for visible UI text.
+  Do not guess the cause.
+- **Environment:** Pin Nina build or commit, Nvim version, OS, profile and relevant dimensions, scale, font or plugins.
+- **Retest:** Describe how to tell the original path works again, including the operation immediately afterward.
+
+For a matching report, add only the new evidence and enough context to interpret it.
+Keep personal critiques in the campaign verdict, even when strongly felt.
+
+## Attach the evidence
+
+For visual findings attach a real screenshot from a purpose-built public-safe fixture.
+Prefer one legible frame or matched control and failure crops at native resolution, with enough context to identify the target.
+Do not substitute a mockup or attach decoration to a nonvisual issue.
+
+1. Reproduce with synthetic labels and an empty or neutral workspace where possible.
+   Never publish private screenshots, logs, captures, clipboard contents, buffer text, raw key streams or personal paths.
+   Crop away unrelated content, strip metadata and inspect the final exported pixels, filename and Markdown for leaks.
+   If unsafe, recapture or omit the attachment and flag the gap; never upload first and redact later.
+2. The coordinator reviews the draft and each final image before delegating the exact files and one write.
+   Use a private temporary directory with `issue.md` and the approved PNGs side by side.
+   Put `![Completion details obscure the second choice](./failure.png)` where the image belongs, replacing the description with the actual observation.
+3. Check installed `gh` help for `--attach` support.
+   From that directory choose **one** authorized operation below, substituting the reviewed title or issue number.
+   Repeat `--attach` for each additional reviewed file, matching its inline reference.
+   Without support, report the gap rather than using another host.
+
+```sh
+gh issue create --repo bugabinga/nina --title "$title" --body-file issue.md --attach ./failure.png
+gh issue comment "$number" --repo bugabinga/nina --body-file issue.md --attach ./failure.png
+```
+
+A nonzero exit can still mean GitHub created the issue with only some attachments.
+Preserve stdout, check any returned URL and search for the remote issue or comment before considering a retry.
+Never blindly repeat a write.
+
+## Verify and reconcile
+
 Read back every write and verify canonical URL and state.
+Inspect the returned body or exact comment and confirm all expected inline references became GitHub asset URLs, not local paths or duplicate appendices.
+Open the uploaded images and check legibility and placement before cleanup.
+Report any partial publication and stop for reconciliation.
 The coordinator alone reconciles one minimal System mirror per verified URL, checking existing mirrors and preserved local mirror branches before allocating an ID.
 Follow project document and issue rules; no local-only fallback, board edits or automatic stage chaining.
 Return links and any unresolved mirror work.
