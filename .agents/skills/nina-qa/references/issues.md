@@ -14,25 +14,41 @@ Dry runs and explicit read-only requests prohibit writes.
   Avoid repeating a known investigation unless the build, environment or hypothesis changed.
   Share these with testers for follow-up only after independent discovery.
 
-## After independent confirmation
+## Track observations, not just bugs
 
-The coordinator groups reports by observable failure and serializes writes.
+Verify what happened independently.
+A reviewer need not agree with the tester’s taste or identify the cause to confirm an observation.
+For each finding decide what the reader needs to do:
+
+- **Bug:** correct demonstrated breakage against a supported expectation.
+- **Enhancement:** weigh a concrete cost and proposed outcome, even when the current trade-off follows the spec.
+  Name the task, observed friction, workaround and what the alternative might cost.
+- **Question:** investigate an observed discrepancy with an unresolved cause.
+  Give the comparison and the next check that would distinguish explanations.
+
+Track ui-driver findings in this repository too, with a `ui-driver:` title prefix.
+Compare the same target in the driver and independent native observations.
+Separate a missing capability from a wrong result.
+If one flow exposes both a product problem and a tooling gap, file distinct issues and cross-link where helpful.
+A driver-only mirror can use empty `data-specs` when no Nina spec applies.
+
+The coordinator groups reports by actionable outcome and serializes writes.
 Only one designated tester at a time gets a scoped create or comment assignment.
 Require a fresh all-state search immediately before writing.
 
 | Result | Action |
 | --- | --- |
-| No match | Create one issue for the confirmed defect. |
+| No match | Create one issue for the evidenced finding. |
 | Open match | Add only material evidence: smaller reproduction, distinguishing control, affected build or verified workaround. |
 | Closed match | Record new regression evidence on the original issue and ask before reopening. |
-| Ambiguous, speculative, unchanged or private | No write; report uncertainty or request direction. |
+| No concrete example, duplicate without new evidence or unsafe to share | No write; report uncertainty or request direction. |
 | Lookup or write failed | Stop tracker work; reconcile remote state before retrying. |
 
 No progress diaries, duplicate reports, automatic closure or authority outside this scope.
 
 ## Write for someone deciding what to fix
 
-One observable failure per issue.
+One review decision per issue.
 Name the trigger and consequence in the title: “Opening completion details hides the choices in a narrow split”, not “Popup bug”.
 Lead with what the user was trying to do and what they can no longer see, trust or finish.
 A reviewer should understand the failure before scrolling and reproduce it without the QA harness.
@@ -49,11 +65,11 @@ A reviewer should understand the failure before scrolling and reproduce it witho
 - **Retest:** Describe how to tell the original path works again, including the operation immediately afterward.
 
 For a matching report, add only the new evidence and enough context to interpret it.
-Keep personal critiques in the campaign verdict, even when strongly felt.
+Record the tester’s perspective as such, not as consensus or a new requirement.
 
 ## Attach the evidence
 
-For visual findings attach a real screenshot from a purpose-built public-safe fixture.
+For visual findings attach a real screenshot from a purpose-built public-safe fixture, including design proposals and investigations.
 Prefer one legible frame or matched control and failure crops at native resolution, with enough context to identify the target.
 Do not substitute a mockup or attach decoration to a nonvisual issue.
 

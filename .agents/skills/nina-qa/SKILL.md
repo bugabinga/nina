@@ -42,7 +42,8 @@ A green suite is not a campaign.
 6. Have a fresh `qa-adjudicator` challenge credible defects and a consequential apparent success even if nobody reports a bug.
    Give the goal, preceding state and evidence without the proposed cause or verdict.
    Require independent reproduction on the same build and a control that could contradict the claim.
-   Publish only confirmed, deduplicated defects under the issue rules.
+   Reconcile each concrete criticism and driver limitation against GitHub, not just confirmed bugs.
+   Verify the observation independently; track usability proposals and open investigations without claiming a defect or changing the spec.
    Review the draft and public-safe screenshots with the [attachment guide](references/issues.md#attach-the-evidence) before assigning a writer.
    Include the guide in the writer’s brief.
 7. Verify teardown and remove disposable artifacts after review.
@@ -62,6 +63,7 @@ Do not change specs, expand permissions or keep tester dossiers.
 Report build, journeys actually completed, issue links, controls, unresolved observations and untested environments.
 Report Nina and ui-driver findings separately, distinguishing confirmed defects, unsupported observations, untested paths and inconclusive or blocked comparisons.
 Give outside perspectives their own space, including disagreements and friction in spec-compliant behavior.
+For each actionable finding link its issue or explain what prevented tracking.
 The spec remains authoritative; preferences alone never become bugs, release blockers or requirements.
 For release QA verify installed startup, a real edit/save/reopen, offline help and normal shutdown in addition to the journeys.
 Name missing platform evidence explicitly.

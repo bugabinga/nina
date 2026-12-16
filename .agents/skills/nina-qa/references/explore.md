@@ -47,6 +47,7 @@ If the second never happened, report partial coverage, not a pass.
 Separately give your verdict in your own words: what you valued, what happened, why it mattered and which trade-off you would make differently, if any.
 You can dislike a deliberate choice or like an imperfect one.
 Neither opinion changes the spec or establishes a defect.
+Give the coordinator a reviewable example for each criticism, including tooling friction: task, evidence, cost, workaround and decision or question worth tracking.
 
 ## Suggested reading
 
