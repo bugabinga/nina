@@ -10,3 +10,7 @@ pub mod cell_painter;
 mod feedback;
 pub mod inspector;
 pub mod workspace_view;
+
+#[cfg(test)]
+#[path = "../../../tests/support/nvim.rs"]
+mod test_nvim;

@@ -3541,7 +3541,7 @@ mod tests {
         view
     }
 
-    /// Starts a clean Nvim with the ui2 protocol enabled in an isolated HOME.
+    /// Starts a clean Nvim with ui2 and isolated config, state and swap files.
     fn ui2_session(dir: &std::path::Path) -> LiveSession {
         ui2_session_with_recorder(dir, None)
     }
@@ -3550,10 +3550,10 @@ mod tests {
         dir: &std::path::Path,
         recorder: Option<nina_core::replay::Recorder>,
     ) -> LiveSession {
-        use nina::session::SpawnEnv;
         use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
         use std::collections::BTreeMap;
 
+        let _ = nina::test_logging::init_test_logging();
         std::fs::create_dir_all(dir).unwrap();
         let init = dir.join("init-ui2.lua");
         std::fs::write(
@@ -3576,19 +3576,12 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let env_map: BTreeMap<String, String> = std::env::vars().collect();
-        let config = resolve_launch_config_from_parts(&overrides, &env_map, None).unwrap();
-        let spawn_env = SpawnEnv {
-            clear_inherited: false,
-            vars: BTreeMap::from([("HOME".into(), dir.display().to_string())]),
-            remove: vec![
-                "NVIM".into(),
-                "NVIM_LISTEN_ADDRESS".into(),
-                "VIMINIT".into(),
-                "EXINIT".into(),
-            ],
-        };
-        LiveSession::start(config, spawn_env, recorder)
+        let config = resolve_launch_config_from_parts(&overrides, &BTreeMap::new(), None).unwrap();
+        LiveSession::start(
+            config,
+            crate::test_nvim::isolated_spawn_env(dir, None),
+            recorder,
+        )
     }
 
     /// Pumps until the painted scene matches the flushed frame; returns the first window rect.
@@ -3619,6 +3612,35 @@ mod tests {
             }
         }
         panic!("painted scene matching the flushed frame");
+    }
+
+    #[test]
+    fn clean_ui2_session_keeps_recovery_files_inside_the_fixture() {
+        use nina::msgpack::Value;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nina-swap-{}", std::process::id()));
+        let mut session = ui2_session(&dir);
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        let edit = "vim.api.nvim_set_current_line('edit'); return vim.fn.swapname('%')";
+        let swap = session
+            .rpc_call_sync(
+                "nvim_exec_lua",
+                vec![Value::Str(edit.into()), Value::Array(vec![])],
+                timeout,
+            )
+            .unwrap();
+        let path = std::path::Path::new(swap.as_str().unwrap());
+        assert!(
+            path.is_file() && path.starts_with(dir.join("state")),
+            "swap: {path:?}"
+        );
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
@@ -3779,7 +3801,6 @@ mod tests {
     #[gpui::test]
     fn pointer_options_forward_hover_and_disable_typing_hide(cx: &mut TestAppContext) {
         use std::time::Duration;
-        let _ = nina::test_logging::init_test_logging();
         let dir = std::env::temp_dir().join(format!("nina-hover-{}", std::process::id()));
         let mut session = ui2_session(&dir);
         let timeout = Duration::from_secs(5);
@@ -4542,7 +4563,6 @@ mod tests {
         use nina_core::inspection::ObjectId;
         use std::time::Duration;
 
-        let _ = nina::test_logging::init_test_logging();
         let dir = std::env::temp_dir().join(format!("nina-gpui-pick-{}", std::process::id()));
         let mut session = ui2_session(&dir);
         let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
@@ -4899,45 +4919,10 @@ mod tests {
 
     #[gpui::test]
     fn ime_handler_routes_composition_to_the_core_and_nvim(cx: &mut TestAppContext) {
-        use nina::session::SpawnEnv;
-        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
-        use std::collections::BTreeMap;
         use std::time::Duration;
 
         let dir = std::env::temp_dir().join(format!("nina-gpui-ime-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let init = dir.join("init-ui2.lua");
-        std::fs::write(
-            &init,
-            "vim.api.nvim_create_autocmd('UIEnter', {\n\
-             \x20 once = true,\n\
-             \x20 callback = function()\n\
-             \x20   require('vim._core.ui2').enable({})\n\
-             \x20 end,\n\
-             })\n",
-        )
-        .unwrap();
-        let overrides = CliConfigOverrides {
-            nvim_args: Some(vec![
-                "--clean".into(),
-                "-u".into(),
-                init.display().to_string(),
-            ]),
-            ..Default::default()
-        };
-        let env_map: BTreeMap<String, String> = std::env::vars().collect();
-        let config = resolve_launch_config_from_parts(&overrides, &env_map, None).unwrap();
-        let spawn_env = SpawnEnv {
-            clear_inherited: false,
-            vars: BTreeMap::from([("HOME".into(), dir.display().to_string())]),
-            remove: vec![
-                "NVIM".into(),
-                "NVIM_LISTEN_ADDRESS".into(),
-                "VIMINIT".into(),
-                "EXINIT".into(),
-            ],
-        };
-        let mut session = LiveSession::start(config, spawn_env, None);
+        let mut session = ui2_session(&dir);
         let lifecycle = session.wait_for_eligibility(Duration::from_secs(10));
         assert!(
             matches!(lifecycle, SessionLifecycle::Active),

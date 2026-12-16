@@ -2,7 +2,6 @@
 
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     reason = "integration test helpers panic on setup failure"
 )]
 
@@ -11,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nina::msgpack::Value;
-use nina::session::{LiveSession, SpawnEnv};
+use nina::session::LiveSession;
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
 use nina_core::presentation::scene::{
     CellMetrics, PresentationMemory, PresentationScene, SceneHit, SceneParams,
@@ -45,55 +44,9 @@ fn fresh_temp_dir(label: &str) -> TempDir {
     TempDir(dir)
 }
 
-fn resolve_real_nvim_path() -> PathBuf {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("nvim");
-            if candidate.is_file() {
-                if let Ok(canon) = std::fs::canonicalize(&candidate)
-                    && canon.file_name().and_then(|n| n.to_str()) == Some("mise")
-                {
-                    continue;
-                }
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from("/usr/bin/nvim")
-}
-
-fn clean_spawn_env(root: &Path) -> SpawnEnv {
-    let nvim_dir = resolve_real_nvim_path()
-        .parent()
-        .expect("nvim parent dir")
-        .display()
-        .to_string();
-    let mut vars = BTreeMap::new();
-    vars.insert("HOME".into(), root.display().to_string());
-    vars.insert(
-        "XDG_CONFIG_HOME".into(),
-        root.join("config").display().to_string(),
-    );
-    vars.insert(
-        "XDG_DATA_HOME".into(),
-        root.join("data").display().to_string(),
-    );
-    vars.insert(
-        "XDG_STATE_HOME".into(),
-        root.join("state").display().to_string(),
-    );
-    vars.insert(
-        "XDG_CACHE_HOME".into(),
-        root.join("cache").display().to_string(),
-    );
-    vars.insert("LC_ALL".into(), "C.UTF-8".into());
-    vars.insert("PATH".into(), nvim_dir);
-    SpawnEnv {
-        clear_inherited: true,
-        vars,
-        remove: vec![],
-    }
-}
+#[path = "../../../tests/support/nvim.rs"]
+mod test_nvim;
+use test_nvim::isolated_spawn_env;
 
 #[cfg(unix)]
 #[test]
@@ -124,7 +77,7 @@ fn owned_disconnect_reports_only_observed_process_status() {
         None,
     )
     .unwrap();
-    let env = clean_spawn_env(dir);
+    let env = isolated_spawn_env(dir, None);
 
     for (after_nvim, observed) in [
         ("exec 0<&- 1>&-\nexec /bin/sleep 30", None),
@@ -1301,7 +1254,7 @@ fn desktop_appearance_reloads_the_owned_theme_until_background_is_pinned() {
     .unwrap();
     let config = presentation_config(&init);
     let recorder = Recorder::new(config.launch_mode(), 80, 24, "two variants", "test");
-    let mut session = LiveSession::start(config, clean_spawn_env(&dir.0), Some(recorder));
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir.0, None), Some(recorder));
     let timeout = Duration::from_secs(5);
     let editor_state = |session: &LiveSession, lua: &str| {
         session
@@ -1461,7 +1414,11 @@ fn desktop_appearance_leaves_a_multi_ui_owned_editor_unchanged() {
 }
 
 fn start_presentation_session(root: &Path, init: &Path) -> LiveSession {
-    let mut session = LiveSession::start(presentation_config(init), clean_spawn_env(root), None);
+    let mut session = LiveSession::start(
+        presentation_config(init),
+        isolated_spawn_env(root, None),
+        None,
+    );
     assert_eq!(
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active

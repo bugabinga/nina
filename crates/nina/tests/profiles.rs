@@ -2,12 +2,11 @@
 
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     reason = "integration test helpers panic on setup failure"
 )]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use nina::msgpack::Value;
@@ -28,55 +27,9 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn resolve_real_nvim_path() -> PathBuf {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("nvim");
-            if candidate.is_file() {
-                if let Ok(canon) = std::fs::canonicalize(&candidate)
-                    && canon.file_name().and_then(|n| n.to_str()) == Some("mise")
-                {
-                    continue;
-                }
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from("/usr/bin/nvim")
-}
-
-fn clean_spawn_env(root: &Path) -> SpawnEnv {
-    let nvim_dir = resolve_real_nvim_path()
-        .parent()
-        .expect("nvim parent dir")
-        .display()
-        .to_string();
-    let mut vars = BTreeMap::new();
-    vars.insert("HOME".into(), root.display().to_string());
-    vars.insert(
-        "XDG_CONFIG_HOME".into(),
-        root.join("config").display().to_string(),
-    );
-    vars.insert(
-        "XDG_DATA_HOME".into(),
-        root.join("data").display().to_string(),
-    );
-    vars.insert(
-        "XDG_STATE_HOME".into(),
-        root.join("state").display().to_string(),
-    );
-    vars.insert(
-        "XDG_CACHE_HOME".into(),
-        root.join("cache").display().to_string(),
-    );
-    vars.insert("LC_ALL".into(), "C.UTF-8".into());
-    vars.insert("PATH".into(), nvim_dir);
-    SpawnEnv {
-        clear_inherited: true,
-        vars,
-        remove: vec![],
-    }
-}
+#[path = "../../../tests/support/nvim.rs"]
+mod test_nvim;
+use test_nvim::{isolated_spawn_env, resolve_real_nvim_path};
 
 #[test]
 fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
@@ -106,7 +59,7 @@ fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
     )
     .unwrap();
 
-    let mut session = LiveSession::start(cfg, clean_spawn_env(&dir), None);
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
     assert_eq!(
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
@@ -211,7 +164,7 @@ fn bounded_config_fuzz_variations_do_not_crash() {
         )
         .unwrap();
 
-        let mut session = LiveSession::start(cfg, clean_spawn_env(&case_dir), None);
+        let mut session = LiveSession::start(cfg, isolated_spawn_env(&case_dir, None), None);
         assert_eq!(
             session.wait_for_eligibility(Duration::from_secs(5)),
             SessionLifecycle::Active,

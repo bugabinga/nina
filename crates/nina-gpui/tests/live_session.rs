@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nina::msgpack::Value;
-use nina::session::{LiveSession, SpawnEnv};
+use nina::session::LiveSession;
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
 use nina_core::protocol::RefusalReason;
 use nina_core::replay::{
@@ -36,67 +36,9 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn resolve_real_nvim_path() -> PathBuf {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("nvim");
-            if candidate.is_file() {
-                // Skip mise shims which break when HOME/XDG_DATA_HOME are isolated to temp dirs.
-                if let Ok(canon) = std::fs::canonicalize(&candidate)
-                    && canon.file_name().and_then(|n| n.to_str()) == Some("mise")
-                {
-                    continue;
-                }
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from("/usr/bin/nvim")
-}
-
-fn isolated_spawn_env(root: &Path, path_override: Option<&str>) -> SpawnEnv {
-    let mut vars = BTreeMap::new();
-    vars.insert("HOME".into(), root.display().to_string());
-    vars.insert(
-        "XDG_CONFIG_HOME".into(),
-        root.join("config").display().to_string(),
-    );
-    vars.insert(
-        "XDG_DATA_HOME".into(),
-        root.join("data").display().to_string(),
-    );
-    vars.insert(
-        "XDG_STATE_HOME".into(),
-        root.join("state").display().to_string(),
-    );
-    vars.insert(
-        "XDG_CACHE_HOME".into(),
-        root.join("cache").display().to_string(),
-    );
-    vars.insert("LC_ALL".into(), "C.UTF-8".into());
-    if let Some(p) = path_override {
-        vars.insert("PATH".into(), p.to_string());
-    } else {
-        let nvim_dir = resolve_real_nvim_path()
-            .parent()
-            .expect("nvim parent dir")
-            .display()
-            .to_string();
-        vars.insert("PATH".into(), nvim_dir);
-    }
-    SpawnEnv {
-        clear_inherited: true,
-        vars,
-        remove: vec![
-            "NVIM".into(),
-            "NVIM_LISTEN_ADDRESS".into(),
-            "VIMINIT".into(),
-            "EXINIT".into(),
-            "VIM".into(),
-            "VIMRUNTIME".into(),
-        ],
-    }
-}
+#[path = "../../../tests/support/nvim.rs"]
+mod test_nvim;
+use test_nvim::{isolated_spawn_env, resolve_real_nvim_path};
 
 fn write_ui2_init(dir: &Path, extra_lua: &str) -> PathBuf {
     let init = dir.join("init-ui2.lua");
