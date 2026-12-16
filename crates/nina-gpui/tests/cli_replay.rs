@@ -28,10 +28,7 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
 }
 
 fn canonical_fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.system/research")
-        .join("NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling")
-        .join("assets/split-wide-grid.json")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/split-wide-grid.json")
 }
 
 #[test]

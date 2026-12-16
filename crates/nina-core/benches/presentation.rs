@@ -243,9 +243,7 @@ fn scene_build_and_hit_test_14tabs_60bufs(bencher: divan::Bencher<'_, '_>) {
 #[divan::bench]
 fn replay_canonical_split_wide_fixture(bencher: divan::Bencher<'_, '_>) {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.system/research")
-        .join("NINA-RESEARCH-JAUAO_7S-deterministic-testing-and-agent-tooling")
-        .join("assets/split-wide-grid.json");
+        .join("../../tests/fixtures/split-wide-grid.json");
     let raw = std::fs::read_to_string(&fixture_path).unwrap();
     let capture = capture_from_research_redraw_json(&raw, "bench").unwrap();
 
