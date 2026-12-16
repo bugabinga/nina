@@ -37,6 +37,16 @@ nina notes.md
 '''
 
 [[section]]
+title = "Restart a local editor"
+text = [
+  "On Linux, :restart replaces Neovim and restores its session while Nina reconnects to the editor it started.",
+  "Restoring a terminal runs its command again; it does not resume the old process, and a displayed terminal name may still contain the old PID.",
+  "Check :set sessionoptions? before restarting, especially when terminal commands have side effects.",
+  "If the list includes terminal, you can remove it with :set sessionoptions-=terminal before restarting; terminal windows will not be restored.",
+  "This changes your current Neovim setting, not Nina's configuration, and also affects sessions saved with :mksession.",
+]
+
+[[section]]
 title = "Follow desktop appearance"
 text = [
   "Nina suggests a light or dark background to its own Neovim after startup, then follows desktop changes without restarting the editor.",
