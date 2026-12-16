@@ -1,5 +1,6 @@
 #!/usr/bin/env -S uv run --no-project --script
 # MISE description="Exercise the local UI driver against Nina on an isolated Linux accessibility bus"
+# USAGE flag "--binary <path>" help="Use an existing absolute Nina executable instead of building"
 # USAGE flag "--screenshots" help="Keep four Weston PNGs in a new private temporary directory"
 # USAGE flag "--inspector" help="Check the separate developer inspector window"
 # USAGE flag "--high-contrast" help="Verify the explicit palette override"
@@ -124,9 +125,12 @@ def run_one(pid, name, entry="run"):
         timeout=300,
     )
     try:
-        report = json.loads(run.stdout)
+        report = json.loads(
+            run.stdout,
+            object_hook=lambda row: {k: v for k, v in row.items() if k != "description"},
+        )
     except json.JSONDecodeError:
-        print(run.stdout, run.stderr)
+        print(f"  error invalid scenario report (exit {run.returncode})")
         return 1
     if "error" in report:
         print(f"  error {report['error']}")
@@ -303,7 +307,15 @@ def main():
     screenshots = os.environ.get("usage_screenshots") == "true"
     scenarios = os.environ.get("usage_scenarios") == "true"
     scenario = os.environ.get("usage_scenario") or None
-    sp.run(["mise", "run", "build", "nina"], check=True)
+    binary = ROOT / "target/debug/nina"
+    if existing := os.environ.get("usage_binary"):
+        binary = Path(existing)
+        if not (
+            binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
+        ):
+            raise SystemExit("--binary requires an absolute path to a Nina executable")
+    else:
+        sp.run(["mise", "run", "build", "nina"], check=True)
     with desktop(inspector, screenshots) as (work, env, start, _):
         (work / "beta.txt").write_text("Beta\n", encoding="utf-8")
         (work / "alpha.txt").write_text("A界Z\nsecond\n", encoding="utf-8")
@@ -335,7 +347,7 @@ end})
         if high_contrast:
             env["NINA_HIGH_CONTRAST"] = "1"
         app = start(
-            ROOT / "target/debug/nina",
+            binary,
             *(["--capture", str(work / "capture.json")] if inspector else []),
             "--nvim-arg=--clean",
             "--nvim-arg=-u",
@@ -371,9 +383,7 @@ end})
                 time.sleep(0.1)
             else:
                 raise RuntimeError("ending the session wrote no capture")
-            replay = start(
-                ROOT / "target/debug/nina", "--inspect", work / "capture.json"
-            )
+            replay = start(binary, "--inspect", work / "capture.json")
             for _ in range(100):
                 if drive_ok(
                     replay.pid,
@@ -398,7 +408,7 @@ end})
             # flush; the data stays Nvim's, only the batching changes, which is the variable.
             split_capture(work / "capture.json", work / "capture-split.json")
             split = start(
-                ROOT / "target/debug/nina",
+                binary,
                 "--inspect",
                 work / "capture-split.json",
             )
@@ -426,7 +436,7 @@ end})
             # changes, the data stays Nvim's.
             retained_capture(work / "capture.json", work / "capture-retained.json")
             retained = start(
-                ROOT / "target/debug/nina",
+                binary,
                 "--inspect",
                 work / "capture-retained.json",
             )

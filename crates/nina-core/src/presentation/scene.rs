@@ -584,6 +584,9 @@ pub struct FloatingSurface {
     /// Unpadded dialog or dialog-associated prompt extent in pixels; padding yields to these cells.
     #[serde(default)]
     pub dialog_extent: Option<(f32, f32)>,
+    /// Tighter row pitch when a widened dialog needs to share height with its prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog_line_height: Option<f32>,
     /// For wrapped floats, each visual row's original (row, column, cell count).
     /// Empty when the protocol rows fit intact.
     #[serde(default)]
@@ -612,6 +615,12 @@ pub struct FloatingSurface {
 }
 
 impl FloatingSurface {
+    /// Cell geometry shared by painting, accessibility and pointer mapping.
+    pub fn cell_metrics(&self, mut metrics: CellMetrics) -> CellMetrics {
+        metrics.line_height = self.dialog_line_height.unwrap_or(metrics.line_height);
+        metrics
+    }
+
     fn visual_cell(&self, cursor: CursorPosition) -> (u32, u32) {
         for (index, &(row, start, len)) in self.wrapped_rows.iter().enumerate() {
             if row == cursor.row && (start..start + len).contains(&cursor.col) {
@@ -1155,6 +1164,7 @@ impl PresentationScene {
         let mut active_cmd_rect: Option<Rect> = None;
         let mut active_cmd_grid: Option<u64> = None;
         let mut wrapped_prompt_rect: Option<Rect> = None;
+        let mut wide_dialog = false;
         let has_dialog;
 
         // Resolve panel colors from Neovim highlight groups.
@@ -1270,26 +1280,35 @@ impl PresentationScene {
                         (Rect::new(x, 16.0, w, h), false, panel_bg, None)
                     }
                     FloatRole::Dialog => {
-                        let text_w = col_px(content_cols, params.metrics.cell_width);
+                        let metrics = params.metrics;
+                        let mut text_w = col_px(content_cols, metrics.cell_width);
+                        let mut bounds = editor_rect;
                         if text_w > editor_width
                             && let Some(grid) = grid_data
                         {
-                            wrapped_rows = wrap_output(
-                                grid,
-                                px_to_index(editor_width, params.metrics.cell_width),
-                                cursor,
-                            );
+                            let editor_cols = px_to_index(editor_width, metrics.cell_width);
+                            wrapped_rows = wrap_output(grid, editor_cols, cursor);
+                            // Extra wraps must not make Nina's page shorter than Nvim's
+                            // paging step. Borrow width from the sidebar before clipping.
+                            let full_cols = px_to_index(viewport.width, metrics.cell_width);
+                            let fit_rows = px_to_index(viewport.height, metrics.line_height);
+                            if wrapped_rows.len() > fit_rows as usize && full_cols > editor_cols {
+                                wide_dialog = true;
+                                bounds = viewport;
+                                wrapped_rows = wrap_output(grid, full_cols, cursor);
+                                text_w = col_px(wrapped_cols(&wrapped_rows), metrics.cell_width);
+                            }
                         }
                         let height = if wrapped_rows.is_empty() {
                             grid_rows
                         } else {
                             u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX)
                         };
-                        let text_h = row_px(height, params.metrics.line_height);
+                        let text_h = row_px(height, metrics.line_height);
                         dialog_extent = Some((text_w, text_h));
-                        let w = (text_w + 4.0 * params.metrics.cell_width).min(editor_width);
-                        let h = (text_h + 28.0).min(params.viewport_height_px);
-                        let x = editor_x + ((editor_width - w) * 0.5).max(0.0);
+                        let w = (text_w + 4.0 * metrics.cell_width).min(bounds.width);
+                        let h = (text_h + 28.0).min(bounds.height);
+                        let x = bounds.x + (bounds.width - w) * 0.5;
                         let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
                         (Rect::new(x, y, w, h), true, panel_bg, None)
                     }
@@ -1315,12 +1334,15 @@ impl PresentationScene {
                         // grid. A fixed prompt prefix can't be reached by moving the caret.
                         // Use the companion dialog as a layout hint, not as a control parser.
                         // Standalone command input still scrolls horizontally.
-                        let prompt = editing && has_dialog && cursor.is_some();
-                        if (!editing || prompt)
-                            && content_cols > cols
+                        let prompt = wide_dialog || (editing && has_dialog && cursor.is_some());
+                        if (wide_dialog || ((!editing || prompt) && content_cols > cols))
                             && let Some(grid) = grid_data
                         {
-                            let width = if prompt && cmdheight == 0 {
+                            let width = if wide_dialog {
+                                viewport
+                                    .width
+                                    .min(col_px(MAX_FLOATING_CMD_COLS, params.metrics.cell_width))
+                            } else if prompt && cmdheight == 0 {
                                 editor_width
                                     .min(col_px(MAX_FLOATING_CMD_COLS, params.metrics.cell_width))
                             } else {
@@ -1333,18 +1355,14 @@ impl PresentationScene {
                             };
                             wrapped_rows = wrap_output(grid, columns, cursor);
                             let n = u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX);
-                            let inset = if cmdheight == 0 {
+                            let inset = if cmdheight == 0 && !wide_dialog {
                                 2.0 * COMMAND_CONTENT_INSET_Y_PX
                             } else {
                                 0.0
                             };
                             let visible_height = if prompt {
                                 let text_h = row_px(n, params.metrics.line_height);
-                                let max_cols = wrapped_rows
-                                    .iter()
-                                    .map(|&(_, _, len)| len)
-                                    .max()
-                                    .unwrap_or(1);
+                                let max_cols = wrapped_cols(&wrapped_rows);
                                 dialog_extent =
                                     Some((col_px(max_cols, params.metrics.cell_width), text_h));
                                 // Stack the surfaces rather than growing over the choices.
@@ -1353,9 +1371,10 @@ impl PresentationScene {
                                     .min(editor_rect.height);
                                 let height =
                                     (text_h.max(reserved_bottom_px) + inset).min(max_height);
+                                let bounds = if wide_dialog { viewport } else { editor_rect };
                                 r = Rect::new(
-                                    editor_x + (editor_width - width) * 0.5,
-                                    editor_rect.height - height,
+                                    bounds.x + (bounds.width - width) * 0.5,
+                                    bounds.height - height,
                                     width,
                                     height,
                                 );
@@ -1420,6 +1439,7 @@ impl PresentationScene {
                     scroll_row_start: 0,
                     entrance: 0.0,
                     dialog_extent,
+                    dialog_line_height: None,
                     wrapped_rows,
                     overflow_rows,
                     dim_workspace,
@@ -1454,7 +1474,8 @@ impl PresentationScene {
         // A dialog without a cursor cannot scroll to rows we crop locally.
         // If stacking would hide choices, borrow the sidebar for the prompt
         // instead. Keep the dialog's entire Nvim viewport and scrolling intact.
-        if let Some(prompt) = wrapped_prompt_rect
+        if !wide_dialog
+            && let Some(prompt) = wrapped_prompt_rect
             && out.floats.iter().any(|f| {
                 f.role == FloatRole::Dialog && f.dialog_extent.is_some_and(|(_, h)| h > prompt.y)
             })
@@ -1474,12 +1495,26 @@ impl PresentationScene {
         }
 
         for surface in &mut out.floats {
-            if surface.role == FloatRole::Dialog
-                && let Some(prompt) = wrapped_prompt_rect
-                && prompt.x >= editor_x
-            {
-                surface.rect.height = surface.rect.height.min(prompt.y);
-                surface.rect.y = surface.rect.y.min(prompt.y - surface.rect.height);
+            if surface.role == FloatRole::Dialog {
+                let height = wrapped_prompt_rect
+                    .filter(|prompt| wide_dialog || prompt.x >= editor_x)
+                    .map_or(viewport.height, |prompt| prompt.y);
+                if wide_dialog
+                    && let Some((w, nominal)) = surface.dialog_extent
+                    && nominal > height
+                    && height >= nominal * 0.9
+                {
+                    // Give back leading, not a row of text. Round down so the last
+                    // row fits both pixel clipping and integer hit-testing.
+                    let pitch = (params.metrics.line_height * height / nominal)
+                        .floor()
+                        .max(1.0);
+                    let rows = u32::try_from(surface.wrapped_rows.len()).unwrap_or(u32::MAX);
+                    surface.dialog_line_height = Some(pitch);
+                    surface.dialog_extent = Some((w, row_px(rows, pitch)));
+                }
+                surface.rect.height = surface.rect.height.min(height);
+                surface.rect.y = surface.rect.y.min(height - surface.rect.height);
             }
             if surface.role == FloatRole::Pager && cmdheight > 0 {
                 surface.rect.height = active_cmd_rect.map_or_else(
@@ -1573,9 +1608,10 @@ impl PresentationScene {
                 }
             }
             if let Some(cursor) = frame.cursor.filter(|c| c.grid == surface.grid) {
-                let content = surface.content_rect(cmdheight, params.metrics);
-                let cols = px_to_index(content.width, params.metrics.cell_width);
-                let rows = px_to_index(content.height, params.metrics.line_height);
+                let metrics = surface.cell_metrics(params.metrics);
+                let content = surface.content_rect(cmdheight, metrics);
+                let cols = px_to_index(content.width, metrics.cell_width);
+                let rows = px_to_index(content.height, metrics.line_height);
                 let (row, col) = surface.visual_cell(cursor);
                 surface.scroll_col_start = col.saturating_sub(cols.saturating_sub(1));
                 surface.scroll_row_start = row.saturating_sub(rows.saturating_sub(1));
@@ -1718,15 +1754,6 @@ impl PresentationScene {
         {
             return Some(hit);
         }
-        if !self.editor_rect.contains(x, y)
-            && !self
-                .command_area
-                .active_rect
-                .is_some_and(|r| r.contains(x, y))
-        {
-            return self.sidebar.hit_test(x, y).map(SceneHit::Sidebar);
-        }
-
         // Front-to-back check over visible floats first. The padding band belongs to the float
         // (a click there must never fall through to the window behind it) and resolves to the
         // nearest edge cell; cell geometry starts at the shared content rectangle.
@@ -1734,17 +1761,18 @@ impl PresentationScene {
             if float_surf.rect.contains(x, y)
                 && let Some(grid) = frame.grids.get(&float_surf.grid)
             {
-                let content = float_surf.content_rect(self.command_area.cmdheight, self.metrics);
-                let col = px_to_index(x - content.x, self.metrics.cell_width)
+                let metrics = float_surf.cell_metrics(self.metrics);
+                let content = float_surf.content_rect(self.command_area.cmdheight, metrics);
+                let col = px_to_index(x - content.x, metrics.cell_width)
                     .saturating_add(float_surf.scroll_col_start)
                     .min(grid.width.saturating_sub(1));
-                let row = px_to_index(y - content.y, self.metrics.line_height)
+                let row = px_to_index(y - content.y, metrics.line_height)
                     .saturating_add(float_surf.scroll_row_start)
                     .min(grid.height.saturating_sub(1));
                 let (row, col) = if float_surf.wrapped_rows.is_empty() {
                     (row, col)
                 } else {
-                    let visual = px_to_index(y - content.y, self.metrics.line_height)
+                    let visual = px_to_index(y - content.y, metrics.line_height)
                         .saturating_add(float_surf.scroll_row_start);
                     let &(original, start, len) = float_surf
                         .wrapped_rows
@@ -1769,6 +1797,10 @@ impl PresentationScene {
                     }));
                 }
             }
+        }
+
+        if !self.editor_rect.contains(x, y) {
+            return self.sidebar.hit_test(x, y).map(SceneHit::Sidebar);
         }
 
         // Next check tiled editor windows (accounting for active fractional scroll offset).
@@ -2183,6 +2215,7 @@ fn compute_cursor_rect(
     cmdheight: u32,
 ) -> Rect {
     if let Some(f) = floats.iter().find(|f| f.grid == cursor.grid) {
+        let metrics = f.cell_metrics(metrics);
         let (row, col) = f.visual_cell(cursor);
         let rel_col = col.saturating_sub(f.scroll_col_start);
         let content = f.content_rect(cmdheight, metrics);
@@ -2364,6 +2397,10 @@ fn row_content_cols(row: &[crate::state::GridCell]) -> u32 {
 
 fn grid_content_cols(grid: &crate::state::Grid) -> u32 {
     grid.rows_iter().map(row_content_cols).max().unwrap_or(1)
+}
+
+fn wrapped_cols(rows: &[(u32, u32, u32)]) -> u32 {
+    rows.iter().map(|&(_, _, len)| len).max().unwrap_or(1)
 }
 
 fn wrap_output(
