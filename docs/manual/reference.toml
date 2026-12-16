@@ -23,6 +23,16 @@ nina --version
 '''
 
 [[section]]
+title = "Navigate the sidebar with the keyboard"
+text = [
+  "Press Ctrl+Shift+Tab to move focus from the editor to the sidebar.",
+  "Use Up and Down or Tab and Shift+Tab to move between tabs and buffers; Home and End jump to the first and last item.",
+  "Press Enter to activate the focused tab or buffer.",
+  "Press Esc or Ctrl+Shift+Tab to return focus to the editor, then continue editing.",
+  "While the sidebar has focus, other keys do not reach Neovim.",
+]
+
+[[section]]
 title = "Launch and configuration"
 text = [
   "Run nina to open the desktop window, or nina notes.md to edit a local file.",
