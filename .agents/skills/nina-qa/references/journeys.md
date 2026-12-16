@@ -13,6 +13,9 @@ Vary the tasks across campaigns instead of scripting the same tour.
 
 For a full campaign cover all four discovery perspectives, including navigation, interrupted work and recovery.
 Include a real language server when available, a refused operation and an intentional Neovim `:restart` with work to return to.
+Assign an owned restart with a live bounded terminal job and a separate attached session with a dirty edit across frontend loss.
+Include a pointer target with a plausible wrong neighbor in at least one journey.
+Use the [desktop guide](desktop.md) for all three probes; record blocked paths explicitly.
 Name the process in the brief, especially when another job runs inside the editor.
 Rerunning a build or reopening Nina does not test editor handoff.
 Try a cold and a late repetition in the same process, after unrelated output, changed focus or layout.

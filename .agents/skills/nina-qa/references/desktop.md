@@ -36,13 +36,39 @@ For example:
   The same private frame path is replaced each turn.
   An empty batch refreshes the observation without input.
   Sample again when state is changing; a short delay does not prove completion.
-- The task uses a private XTEST keyboard targeting a nested Weston host, with Nina on Wayland.
+- The task sends XTEST input to a private nested Weston host, with Nina on Wayland.
   It reports PID-scoped AT-SPI role counts and focus, not the contents of the buffer.
-  This is not pointer, IME, timing or physical keyboard coverage.
+  This is not IME, timing or physical device coverage.
+- To left-click, send a standalone object such as `{"click":[750,52]}`.
+  Choose integer pixel coordinates from the latest original frame, relative to its top left, not a crop or scaled preview.
+  Verify the next operation reaches the intended target and leaves its neighbor unchanged.
   Use separate native scenarios for semantic assertions beyond the summary.
 - Verify writes against independent expected bytes in the disposable project before shutdown.
   Record visible consequences and recovery, not raw input, clipboard or private contents.
   Keep any necessary before/after screenshots in an assigned private temporary directory until review.
+
+## Attached session
+
+Start `mise run --raw qa:explore --attached` for a disposable headless Nvim on a private socket.
+Leave an edit unsaved and check the original bytes on disk.
+Send the standalone JSON string `"reconnect"` to terminate Nina and attach a fresh frontend to the same server.
+Check the printed `server_pid` survives, Nina's PID changes, the edit is still dirty and a subsequent edit saves both changes exactly once.
+Refresh any external accessibility client for the new PID.
+This tests abrupt frontend loss, not graceful detach or Neovim restart.
+Never substitute a personal server.
+
+## Bounded terminal job
+
+In an owned session, stage this `probe.sh` in the disposable project before running `:terminal sh ./probe.sh`:
+
+```sh
+printf '%s\n' "$$" >> "$HOME/project/launches"
+exec sleep 180
+```
+
+The PID survives `exec`; check it is live before invoking `:restart` and compare the launch file and live processes afterward.
+An expired timer makes continuity inconclusive.
+Check for surviving jobs at teardown, including replacements.
 
 ## Stop
 

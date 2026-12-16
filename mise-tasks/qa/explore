@@ -1,6 +1,7 @@
 #!/usr/bin/env -S uv run --no-project --script
 # MISE description="Explore one disposable Nina session on Linux with native keys, AT-SPI and screenshots"
 # USAGE flag "--binary <path>" help="Absolute path to a verified Nina executable instead of target/debug/nina"
+# USAGE flag "--attached" help="Attach to a disposable private Nvim server and allow reconnecting"
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["jeepney==0.9.0", "python-xlib==0.33"]
@@ -30,7 +31,7 @@ import scenario
 import session
 
 
-def keyboard(work, env, start, cleanup):
+def input_device(work, env, start, cleanup):
     # XTEST targets only the nested Weston host, never the user's X server.
     # Nina itself is a Wayland client. Keep the cookie outside the fixture.
     def field(data):
@@ -73,16 +74,37 @@ def keyboard(work, env, start, cleanup):
     del env['DISPLAY'], env['XAUTHORITY']
     env['WAYLAND_DISPLAY'] = 'inner'
 
-    def send(chord):
+    def check_focus():
         if server.poll() is not None or inner.poll() is not None or conn.get_input_focus().focus != host:
-            raise RuntimeError('private keyboard focus lost')
+            raise RuntimeError('private input focus lost')
+
+    def click(point):
+        if not isinstance(point, list) or len(point) != 2 or not all(type(v) is int for v in point):
+            raise ValueError
+        x, y = point
+        check_focus()
+        size = host.get_geometry()
+        if not (0 <= x < size.width and 0 <= y < size.height):
+            raise ValueError
+        root = conn.screen().root
+        pos = root.translate_coords(host, x, y)
+        xtest.fake_input(conn, X.MotionNotify, root=root, x=pos.x, y=pos.y)
+        conn.sync()
+        if root.query_pointer().child != host:
+            raise RuntimeError('pointer outside private Weston host')
+        xtest.fake_input(conn, X.ButtonPress, 1)
+        xtest.fake_input(conn, X.ButtonRelease, 1)
+        conn.sync()
+
+    def send(chord):
+        check_focus()
         for event, keys in [(X.KeyPress, chord), (X.KeyRelease, reversed(chord))]:
             for key in keys:
                 xtest.fake_input(conn, event, key)
         conn.sync()
         time.sleep(.015)
 
-    return conn, send
+    return conn, send, click
 
 
 def chords(conn, groups):
@@ -128,7 +150,7 @@ def main():
                             'GSETTINGS_BACKEND', 'GIO_USE_VFS'):
                 del env[name]
         env.update(HOME=str(work), PATH='/usr/bin:/bin', LANG='C.UTF-8')
-        conn, send = keyboard(work, env, start, cleanup)
+        conn, send, click = input_device(work, env, start, cleanup)
         project = work / 'project'
         project.mkdir()
         init = work / 'init.lua'
@@ -138,13 +160,35 @@ vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
   vim.cmd.cd(vim.env.HOME .. '/project')
 end})
 """)
-        app = start(binary, '--nvim', '/usr/bin/nvim', '--nvim-arg=--clean',
-                    '--nvim-arg=-u', f'--nvim-arg={init}', stdin=sp.DEVNULL)
+        server = None
+        if os.environ.get('usage_attached') == 'true':
+            address = work / 'nvim.sock'
+            server = start('/usr/bin/nvim', '--headless', '--clean', '-u', init,
+                           '--listen', address, stdin=sp.DEVNULL)
+            for _ in range(100):
+                if server.poll() is not None:
+                    raise RuntimeError('private Nvim exited')
+                if address.is_socket():
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError('private Nvim socket unavailable')
+            print(f'server_pid={server.pid}', flush=True)
+            args = ['--server', str(address)]
+        else:
+            args = ['--nvim', '/usr/bin/nvim', '--nvim-arg=--clean',
+                    '--nvim-arg=-u', f'--nvim-arg={init}']
         for name in ('DBUS_SESSION_BUS_ADDRESS', 'AT_SPI_BUS_ADDRESS'):
             os.environ[name] = env[name]
-        ui = scenario.Scenario(session.adapter(app.pid))
-        ui.step('register').ready()
-        print(f'pid={app.pid} project={project} frame={work}/frame.png', flush=True)
+
+        def launch():
+            app = start(binary, *args, stdin=sp.DEVNULL)
+            ui = scenario.Scenario(session.adapter(app.pid))
+            ui.step('register').ready()
+            print(f'pid={app.pid} project={project} frame={work}/frame.png', flush=True)
+            return app, ui
+
+        app, ui = launch()
         while app.poll() is None:
             time.sleep(.25)
             if app.poll() is not None:
@@ -162,10 +206,22 @@ end})
                 break
             if not line or line.strip() == 'stop':
                 return
+            if line.strip() == '"reconnect"' and server is not None:
+                # Simulate frontend loss, not an orderly window close.
+                app.terminate()
+                app.wait(timeout=5)
+                if server.poll() is not None:
+                    raise RuntimeError('private Nvim did not survive disconnect')
+                app, ui = launch()
+                continue
             try:
-                batch = list(chords(conn, json.loads(line)))
+                action = json.loads(line)
+                if isinstance(action, dict) and action.keys() == {'click'}:
+                    click(action['click'])
+                    continue
+                batch = list(chords(conn, action))
             except (TypeError, ValueError, OverflowError):
-                print('Invalid key batch; nothing sent.', flush=True)
+                print('Invalid input; nothing sent.', flush=True)
                 continue
             for chord in batch:
                 if app.poll() is not None:
