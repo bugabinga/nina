@@ -1,7 +1,8 @@
 //! Fixed-width sidebar layout, handle-keyed tab/buffer selection, path disambiguation,
 //! and WCAG contrast enforcement for Nina-owned chrome.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,7 @@ pub const MIN_CONTRAST_REMAINING: f64 = 1.8;
 
 const DEFAULT_FG: u32 = 0x00d4_d4d4;
 const DEFAULT_BG: u32 = 0x0016_181d;
+const BUFFER_LABEL_COLUMNS: usize = 24;
 
 /// 24-bit RGB color (`0xRRGGBB`) with WCAG 2.1 luminance and contrast helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +448,16 @@ pub fn disambiguate_label(
     max_basename_chars: usize,
     max_dir_chars: usize,
 ) -> DisambiguatedLabel {
+    format_path_label(name, all_names, max_basename_chars, max_dir_chars, false)
+}
+
+fn format_path_label(
+    name: &str,
+    all_names: &[String],
+    max_basename_chars: usize,
+    max_dir_chars: usize,
+    buffer_row: bool,
+) -> DisambiguatedLabel {
     if let Some((scheme, rest)) = parse_uri(name) {
         let (basename, base_truncated) = middle_ellipsize(rest, max_basename_chars, None);
         return DisambiguatedLabel {
@@ -461,10 +473,9 @@ pub fn disambiguate_label(
     }
 
     let trimmed = name.trim_end_matches('/');
-    let mut raw_segs: Vec<&str> = trimmed.split('/').collect();
-    let base_raw = raw_segs.pop().unwrap_or("");
-    let mut segs: Vec<String> = raw_segs.into_iter().map(str::to_string).collect();
-    let mut marked = BTreeSet::new();
+    let mut segs: Vec<&str> = trimmed.split('/').collect();
+    let base_raw = segs.pop().unwrap_or("");
+    let mut marked: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
 
     // Root-level file sharing a basename with a peer in another directory -> `./` emphasized.
     if segs.is_empty()
@@ -474,8 +485,8 @@ pub fn disambiguate_label(
                 && other.trim_end_matches('/').rsplit('/').next() == Some(base_raw)
         })
     {
-        segs.push(".".to_string());
-        marked.insert(0usize);
+        segs.push(".");
+        marked.entry(0).or_default();
     }
 
     for other in all_names {
@@ -489,35 +500,77 @@ pub fn disambiguate_label(
         }
         let max_depth = segs.len().max(other_segs.len());
         for depth in 1..=max_depth {
-            let a = segs.len().checked_sub(depth).and_then(|idx| segs.get(idx));
-            let b = other_segs
-                .len()
-                .checked_sub(depth)
-                .and_then(|idx| other_segs.get(idx));
-            if a.map(String::as_str) != b.copied() {
-                if let Some(idx) = segs.len().checked_sub(depth) {
-                    marked.insert(idx);
+            let idx = segs.len().checked_sub(depth);
+            let a = idx.map(|i| segs[i]);
+            let b = other_segs.len().checked_sub(depth).map(|i| other_segs[i]);
+            if a != b {
+                if let Some(idx) = idx {
+                    let peers = marked.entry(idx).or_default();
+                    if buffer_row && let Some(b) = b {
+                        peers.push(b);
+                    }
                 }
                 break;
             }
         }
     }
 
-    let (basename, base_truncated) =
-        middle_ellipsize(base_raw, max_basename_chars, base_raw.rfind('.'));
-
     let mut parts: Vec<PathSegment> = segs
         .into_iter()
         .enumerate()
         .map(|(i, s)| PathSegment {
             text: format!("{s}/"),
-            distinguishing: marked.contains(&i),
+            distinguishing: marked.contains_key(&i),
         })
         .collect();
 
     let mut width = dir_char_len(&parts);
     let dir_truncated = width > max_dir_chars;
-    if dir_truncated {
+    let mut base_budget = max_basename_chars;
+    if buffer_row
+        && dir_truncated
+        && let Some((&last, _)) = marked.last_key_value()
+    {
+        // Collapse common context leading to a distinguishing segment. Keep the
+        // trailing path lower priority and leave it to the existing sidebar clip.
+        for part in &mut parts[..last] {
+            if !part.distinguishing {
+                part.text = "…/".into();
+            }
+        }
+        let quiet_chars = 2 * parts[..=last]
+            .chunk_by(|a, b| !a.distinguishing && !b.distinguishing)
+            .filter(|run| !run[0].distinguishing)
+            .count();
+        let marked_chars = marked
+            .keys()
+            .map(|&i| parts[i].text.chars().count())
+            .sum::<usize>();
+        let min_base = base_raw.rfind('.').filter(|&dot| dot > 0).map_or(4, |dot| {
+            (base_raw[dot..].chars().count() + 3).clamp(4, max_basename_chars)
+        });
+        let marked_budget = (BUFFER_LABEL_COLUMNS - min_base).saturating_sub(quiet_chars);
+        if marked_chars > marked_budget {
+            for (idx, peers) in marked {
+                let part = &mut parts[idx].text;
+                let segment = part.strip_suffix('/').unwrap_or(part);
+                let span = distinguishing_excerpt(segment, &peers, marked_budget);
+                *part = format!(
+                    "{}{}{}/",
+                    if span.start > 0 { "…" } else { "" },
+                    &segment[span.clone()],
+                    if span.end < segment.len() && !span.is_empty() {
+                        "…"
+                    } else {
+                        ""
+                    },
+                );
+            }
+        }
+        parts.dedup_by(|a, b| !a.distinguishing && a == b && a.text == "…/");
+        let prefix_chars = fit_priority_path(&mut parts, BUFFER_LABEL_COLUMNS - min_base);
+        base_budget = (BUFFER_LABEL_COLUMNS - prefix_chars).min(max_basename_chars);
+    } else if dir_truncated {
         // Only a prefix may disappear. Never turn a suffix after a marked
         // directory into an ellipsis, even when the remaining path overflows.
         let mut leading = 0;
@@ -539,6 +592,7 @@ pub fn disambiguate_label(
         }
     }
 
+    let (basename, base_truncated) = middle_ellipsize(base_raw, base_budget, base_raw.rfind('.'));
     DisambiguatedLabel {
         full_name: name.to_string(),
         basename,
@@ -546,6 +600,94 @@ pub fn disambiguate_label(
         is_uri: false,
         truncated: base_truncated || dir_truncated,
     }
+}
+
+// If even compacted differences exceed the budget, abbreviate the first
+// overflowing segment and stop. The original path is still available on focus.
+fn fit_priority_path(parts: &mut Vec<PathSegment>, budget: usize) -> usize {
+    let Some(last) = parts.iter().rposition(|p| p.distinguishing) else {
+        return 0;
+    };
+    let mut used = 0;
+    for (idx, part) in parts[..=last].iter_mut().enumerate() {
+        let room = budget - used;
+        let width = part.text.chars().count();
+        if width <= room {
+            used += width;
+            continue;
+        }
+        if room < 2 {
+            parts.truncate(idx);
+            return used;
+        }
+        part.text = if room < 5 {
+            "…/".into()
+        } else {
+            let segment = part.text.trim_end_matches('/');
+            format!("{}/", middle_ellipsize(segment, room - 1, None).0)
+        };
+        used += part.text.chars().count();
+        parts.truncate(idx + 1);
+        break;
+    }
+    used
+}
+
+fn distinguishing_excerpt(segment: &str, peers: &[&str], budget: usize) -> Range<usize> {
+    let Some(seed) = peers
+        .iter()
+        .map(|peer| differing_span(segment, peer))
+        .min_by_key(|span| segment[span.clone()].chars().count())
+    else {
+        return 0..segment.len();
+    };
+    if !peers
+        .iter()
+        .any(|peer| peer.contains(&segment[seed.clone()]))
+    {
+        return seed;
+    }
+    // Start at the closest difference, but keep adding context until the excerpt
+    // cannot occur in any competing segment. Then two abbreviated peers cannot
+    // produce the same excerpt merely because they share a local difference.
+    let mut offsets: Vec<_> = segment.char_indices().map(|(i, _)| i).collect();
+    let chars = offsets.len();
+    offsets.push(segment.len());
+    let start = offsets.partition_point(|&i| i < seed.start);
+    let end = offsets.partition_point(|&i| i < seed.end);
+    for len in (end - start).max(1)..=chars.min(budget.saturating_sub(1)) {
+        for left in end.saturating_sub(len)..=start.min(chars - len) {
+            let right = left + len;
+            let suffix = usize::from(right < chars);
+            let prefix = usize::from(left > 0);
+            let span = offsets[left]..offsets[right];
+            if len + prefix + suffix < budget
+                && !peers
+                    .iter()
+                    .any(|peer| peer.contains(&segment[span.clone()]))
+            {
+                return span;
+            }
+        }
+    }
+    seed
+}
+
+fn differing_span(a: &str, b: &str) -> Range<usize> {
+    let prefix = a
+        .chars()
+        .zip(b.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let suffix = a[prefix..]
+        .chars()
+        .rev()
+        .zip(b[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    prefix..a.len() - suffix
 }
 
 fn dir_char_len(parts: &[PathSegment]) -> usize {
@@ -745,10 +887,10 @@ impl SidebarLayout {
                 .rsplit('/')
                 .next()
                 .unwrap_or_default();
-            let dir_budget = 24usize
+            let dir_budget = BUFFER_LABEL_COLUMNS
                 .saturating_sub(basename.chars().take(16).count())
                 .min(18);
-            let label = disambiguate_label(&entry.name, &all_names, 16, dir_budget);
+            let label = format_path_label(&entry.name, &all_names, 16, dir_budget, true);
             let modified = frame.buffer_metadata.get(&entry.buffer).map(|m| m.modified);
             buffers.push(BufferRowItem {
                 buffer: entry.buffer,
@@ -967,6 +1109,88 @@ mod tests {
         );
         assert!(uni.basename.contains('…'), "got {}", uni.basename);
         assert!(uni.basename.chars().count() <= 10, "got {}", uni.basename);
+    }
+
+    #[test]
+    fn duplicate_buffer_rows_budget_for_the_difference_before_common_text() {
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        let names = [
+            ("book/chapter-01", "chapter-01", "md"),
+            ("book/chapter-02", "chapter-02", "md"),
+            ("book/chapter-03", "chapter-03", "md"),
+            (
+                "editions/shared-long-prefix-甲-shared-long-suffix",
+                "甲",
+                "rs",
+            ),
+            (
+                "editions/shared-long-prefix-乙-shared-long-suffix",
+                "乙",
+                "rs",
+            ),
+            ("editions/other", "other", "rs"),
+            ("ref/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-A", "A", "txt"),
+            ("ref/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-B", "B", "txt"),
+            ("ref/long-common-directory-prefix-alpha-01", "1", "lua"),
+            ("ref/long-common-directory-prefix-alpha-02", "2", "lua"),
+            ("ref/long-common-directory-prefix-beta-01", "1", "lua"),
+            ("ref/long-common-directory-prefix-beta-02", "2", "lua"),
+            ("ref/other", "other", "lua"),
+        ];
+        Arc::make_mut(&mut frame.tabline).buffers = names
+            .iter()
+            .zip(1..)
+            .map(|((dir, _, ext), buffer)| BufferEntry {
+                buffer,
+                name: format!(
+                    "{dir}/shared-reference-material/extended-illustrated-edition/\
+                     an-extraordinarily-long-identical-document-title.{ext}"
+                ),
+            })
+            .collect();
+
+        let layout = SidebarLayout::build(&frame, 600.0, 0.0, DEFAULT_FONT_SIZE_PX);
+        assert_eq!(layout.buffers.len(), names.len());
+        let mut visible_labels = BTreeSet::new();
+        for ((row, entry), (_, expected, ext)) in
+            layout.buffers.iter().zip(&frame.tabline.buffers).zip(names)
+        {
+            let label = &row.label;
+            assert_eq!(label.full_name, entry.name);
+            assert!(label.basename.ends_with(&format!(".{ext}")));
+            assert!(label.truncated);
+            let marked = label
+                .segments
+                .iter()
+                .position(|part| part.distinguishing)
+                .unwrap();
+            let distinguishing = &label.segments[marked];
+            let visible = format!(
+                "{} {}",
+                label.basename,
+                label.segments[..=marked]
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<String>()
+            );
+            assert!(
+                visible_labels.insert(visible.clone()),
+                "duplicate label: {visible}"
+            );
+            assert!(distinguishing.text.contains(expected), "{label:?}");
+            assert!(
+                visible.chars().count() - 1 <= BUFFER_LABEL_COLUMNS,
+                "distinguishing characters must fit without clipping: {visible}"
+            );
+        }
     }
 
     #[test]

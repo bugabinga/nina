@@ -2667,6 +2667,18 @@ fn paint_sidebar(
                 label_px,
                 rgb_to_hsla(pal.remaining, 1.0),
             );
+            // Use the existing gap after the number, so saving never reflows the label.
+            if row.modified == Some(true) {
+                let dot = Rect::new(
+                    padding + idx_w + 2.0 * s,
+                    y + row.height / 2.0 - 2.0 * s,
+                    4.0 * s,
+                    4.0 * s,
+                );
+                window.paint_quad(
+                    fill(rect_to_bounds(dot), rgb_to_hsla(pal.base, 1.0)).corner_radii(px(2.0 * s)),
+                );
+            }
             paint_disambiguated_label(
                 window,
                 cx,
