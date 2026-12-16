@@ -4758,6 +4758,106 @@ mod tests {
     }
 
     #[test]
+    fn float_churn_preserves_split_names_and_queries_only_the_new_window() {
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 20,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let lookup = |epoch, win, name: &str| CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::SplitBuffers {
+                epoch,
+                result: Some(vec![(
+                    win,
+                    crate::state::SplitBuffer {
+                        buffer: win,
+                        name: name.into(),
+                        kind: None,
+                    },
+                )]),
+            },
+        };
+        core.step(lookup(1, 20, "main.rs"));
+        let moved = |row| CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::WinFloatPos {
+                    grid: 5,
+                    win: 50,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: f64::from(row),
+                    anchor_col: 8.0,
+                    focusable: true,
+                    zindex: 200,
+                    compindex: Some(1),
+                    screen_row: Some(row),
+                    screen_col: Some(8),
+                },
+                RedrawEvent::Flush,
+            ],
+        };
+        let effects = core.step(moved(1));
+        let epoch = core.presented_frame().flush_index;
+        assert_eq!(
+            effects,
+            [CoreEffect::QuerySplitBuffers {
+                epoch,
+                windows: vec![50]
+            }]
+        );
+        assert_eq!(core.step(moved(2)), vec![]);
+        assert_eq!(core.presented_frame().split_buffers[&20].name, "main.rs");
+        assert_eq!(core.step(lookup(epoch, 50, "preview")), vec![]);
+        assert_eq!(core.step(moved(3)), vec![]);
+        assert_eq!(core.presented_frame().split_buffers.len(), 2);
+
+        // A placement change, unlike a move, can change the label for the same handle.
+        let tiled = CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::WinPos {
+                    grid: 5,
+                    win: 50,
+                    start_row: 0,
+                    start_col: 40,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::Flush,
+            ],
+        };
+        for change in [tiled, moved(4)] {
+            let effects = core.step(change);
+            let frame = core.presented_frame();
+            let epoch = frame.flush_index;
+            assert_eq!(frame.split_buffers.len(), 1);
+            assert_eq!(frame.split_buffers[&20].name, "main.rs");
+            assert_eq!(
+                effects,
+                [CoreEffect::QuerySplitBuffers {
+                    epoch,
+                    windows: vec![50]
+                }]
+            );
+            core.step(lookup(epoch, 50, "preview"));
+        }
+        let close = CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::WinClose { grid: 5 }, RedrawEvent::Flush],
+        };
+        assert_eq!(core.step(close), vec![]);
+        assert_eq!(core.presented_frame().split_buffers.len(), 1);
+        assert_eq!(core.presented_frame().split_buffers[&20].name, "main.rs");
+    }
+
+    #[test]
     fn editor_relative_plugin_floats_keep_their_cells_without_anchor_decoration() {
         for (height, top_left) in [(3, "┌"), (1, "c")] {
             let mut core = active_core();

@@ -98,6 +98,13 @@ Until identified, it renders as an ordinary float.
 `UILeave` removes the channel's observer.
 Replay uses the recorded identities and option changes without calling Nvim.
 
+The same asynchronous window lookup supplies names for accessibility and the inspector.
+Nina reads `win_gettype()` for quickfix, location list, preview and command history windows, and `'buftype'` for help and terminals.
+The command history window opened with `q:` is not the ui2 command line.
+For builtin LSP previews, Nina checks the source buffer and floating window point to each other before using the hover or signature help focus ID.
+These https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/lsp/util.lua#L1679-L1685[LSP variables] are implementation details, not a contract with plugins.
+Labels do not change placement, focus, mappings or the contents of a window.
+
 == Evidence boundaries
 
 The live headless Nvim tests in `crates/nina/tests/presentation_live.rs` cover cursor modes and external grid ownership, and an 18-item completion menu with visible scene counts of three at startup and six after `:set`.

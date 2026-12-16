@@ -454,11 +454,55 @@ pub struct EnvironmentState {
     pub lines: u16,
 }
 
-/// Buffer identity and name observed by reading a tiled window directly.
+/// Semantic labels from Nvim metadata, independent of tiled or floating placement.
+/// LSP labels rely on the builtin preview's private, reciprocal window and buffer variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowKind {
+    /// Terminal emulator buffer.
+    Terminal,
+    /// Nvim help buffer.
+    Help,
+    /// Global quickfix list.
+    Quickfix,
+    /// Window-local location list.
+    LocationList,
+    /// Preview window.
+    Preview,
+    /// Command history window (`q:`), distinct from the ui2 command surface.
+    CommandHistory,
+    /// Builtin LSP floating preview without a recognized focus identifier.
+    LspPreview,
+    /// Builtin hover documentation.
+    LspHover,
+    /// Builtin signature help.
+    LspSignature,
+}
+
+impl WindowKind {
+    /// Human-readable name for inspection and assistive technology.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Terminal => "Terminal",
+            Self::Help => "Help",
+            Self::Quickfix => "Quickfix",
+            Self::LocationList => "Location list",
+            Self::Preview => "Preview",
+            Self::CommandHistory => "Command history",
+            Self::LspPreview => "LSP preview",
+            Self::LspHover => "LSP hover",
+            Self::LspSignature => "LSP signature help",
+        }
+    }
+}
+
+/// Buffer identity and name observed by reading a workspace window directly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitBuffer {
     /// Nvim buffer handle displayed by the window.
     pub buffer: i64,
+    /// Additional semantic label when supported by window metadata.
+    #[serde(default)]
+    pub kind: Option<WindowKind>,
     /// Accessible name, empty if the buffer is unnamed.
     pub name: String,
 }
@@ -617,7 +661,7 @@ pub struct PresentedFrame {
     /// Latest observed ui2 identities, including currently hidden windows.
     #[serde(default)]
     pub ui2_windows: Ui2Windows,
-    /// Verified buffer associations keyed by tiled window handle, independent of cursor focus.
+    /// Verified buffer associations keyed by non-ui2 window handle, independent of cursor focus.
     #[serde(default)]
     pub split_buffers: Arc<BTreeMap<i64, SplitBuffer>>,
     /// Historical layout/content snapshots for visited tabs, keyed by persistent tab handle.
@@ -687,6 +731,11 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    /// Optional label from the most recent valid window lookup, never from cell text.
+    pub fn window_label(&self, win: i64) -> Option<&'static str> {
+        self.split_buffers.get(&win)?.kind.map(WindowKind::label)
+    }
+
     fn grid_window(&self, grid: u64) -> Option<i64> {
         self.placements
             .get(&grid)
@@ -1021,7 +1070,7 @@ pub enum AsyncCompletion {
         /// Resolved metadata or error string (failed reads never corrupt unrelated rows).
         result: Result<BufferMetadata, String>,
     },
-    /// Read-only metadata for the tiled windows in a published layout.
+    /// Read-only metadata for the non-ui2 windows in a published layout.
     SplitBuffers {
         /// Flush that invalidated the previous snapshot and prompted the query.
         epoch: usize,
@@ -1252,11 +1301,11 @@ pub enum CoreEffect {
         /// Tabline epoch when the request was issued.
         epoch: u64,
     },
-    /// Read the buffers displayed in these tiled windows via a single asynchronous API request.
+    /// Read the buffers displayed in these non-ui2 windows via a single asynchronous API request.
     QuerySplitBuffers {
         /// Flush that invalidated the previous snapshot and prompted this query.
         epoch: usize,
-        /// Visible tiled window handles from that layout.
+        /// Visible non-ui2 window handles from that layout.
         windows: Vec<i64>,
     },
     /// Report displayed completion rows via `nvim_ui_pum_set_height` for page navigation.
@@ -2028,20 +2077,44 @@ impl SessionCore {
         });
     }
 
-    fn note_tiled_placement(&mut self, grid: u64, new_win: Option<i64>) {
+    fn note_window_placement(&mut self, grid: u64, new_placement: Option<(i64, bool)>) {
+        // win_gettype() can change when a window becomes tiled or floating in place.
         self.split_topology_dirty |= self
             .pending
             .placements
             .get(&grid)
-            .filter(|p| !p.floating)
-            .map(|p| p.win)
-            != new_win;
+            .filter(|p| !p.floating || self.presented.ui2_windows.role(p.win).is_none())
+            .map(|p| (p.win, p.floating))
+            != new_placement;
     }
 
     fn split_metadata_invalidated(&self) -> bool {
         // Tabline redraws can signal buffer changes even when the payload is
         // unchanged (e.g. replacing the buffer of an inactive window).
         self.split_topology_dirty || !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline)
+    }
+
+    fn retained_window_buffers(&self) -> Arc<BTreeMap<i64, SplitBuffer>> {
+        // A tabline update can replace the buffer of an existing window. A float opening
+        // or closing alone cannot. Keep verified names for unchanged placements.
+        if !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline) {
+            return Arc::default();
+        }
+        let mut buffers = Arc::clone(&self.presented.split_buffers);
+        if self.split_topology_dirty {
+            for (grid, old) in self.presented.placements.iter() {
+                if buffers.contains_key(&old.win)
+                    && self
+                        .pending
+                        .placements
+                        .get(grid)
+                        .is_none_or(|new| new.win != old.win || new.floating != old.floating)
+                {
+                    Arc::make_mut(&mut buffers).remove(&old.win);
+                }
+            }
+        }
+        buffers
     }
 
     fn query_split_buffers(&mut self, effects: &mut Vec<CoreEffect>) {
@@ -2055,7 +2128,11 @@ impl SessionCore {
             .presented
             .placements
             .values()
-            .filter(|p| !p.floating)
+            .filter(|p| {
+                p.win > 0
+                    && !self.presented.split_buffers.contains_key(&p.win)
+                    && (!p.floating || self.presented.ui2_windows.role(p.win).is_none())
+            })
             .map(|p| p.win)
             .collect();
         if !windows.is_empty() {
@@ -2103,7 +2180,7 @@ impl SessionCore {
                 }
             }
             RedrawEvent::GridDestroy { grid } => {
-                self.note_tiled_placement(grid, None);
+                self.note_window_placement(grid, None);
                 self.pending.snapshot_dirty = true;
                 if let Some(removed) = Arc::make_mut(&mut self.pending.grids).remove(&grid)
                     && self.grid_pool.len() < MAX_POOLED_GRIDS
@@ -2210,7 +2287,7 @@ impl SessionCore {
                 width,
                 height,
             } => {
-                self.note_tiled_placement(grid, Some(win));
+                self.note_window_placement(grid, Some((win, false)));
                 self.pending.snapshot_dirty = true;
                 if self.pending.external_windows.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
@@ -2248,7 +2325,8 @@ impl SessionCore {
                 screen_row,
                 screen_col,
             } => {
-                self.note_tiled_placement(grid, None);
+                let unknown = self.presented.ui2_windows.role(win).is_none();
+                self.note_window_placement(grid, unknown.then_some((win, true)));
                 let (width, height) = self
                     .pending
                     .grids
@@ -2257,15 +2335,10 @@ impl SessionCore {
                 if self.pending.external_windows.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
                 }
-                // FileType can be suppressed. Recover once when an unfamiliar float appears,
-                // never on each move, resize or cell update.
-                if self.lifecycle.accepts_input()
-                    && self.presented.ui2_windows.role(win).is_none()
-                    && !self
-                        .pending
-                        .placements
-                        .get(&grid)
-                        .is_some_and(|p| p.floating && p.win == win)
+                // Before eligibility the normal metadata query is not running yet.
+                if self.lifecycle == SessionLifecycle::StartupPrompting
+                    && unknown
+                    && !self.pending.placements.contains_key(&grid)
                     && !effects.contains(&CoreEffect::ObserveUi2 { subscribe: false })
                 {
                     effects.push(CoreEffect::ObserveUi2 { subscribe: false });
@@ -2307,12 +2380,12 @@ impl SessionCore {
                 );
             }
             RedrawEvent::WinExternalPos { grid, win } => {
-                self.note_tiled_placement(grid, None);
+                self.note_window_placement(grid, None);
                 Arc::make_mut(&mut self.pending.placements).remove(&grid);
                 Arc::make_mut(&mut self.pending.external_windows).insert(grid, win);
             }
             RedrawEvent::WinHide { grid } | RedrawEvent::WinClose { grid } => {
-                self.note_tiled_placement(grid, None);
+                self.note_window_placement(grid, None);
                 if self.pending.placements.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.placements).remove(&grid);
                 }
@@ -2524,6 +2597,7 @@ impl SessionCore {
             RedrawEvent::Flush => {
                 let next_flush = self.presented.flush_index + 1;
                 let splits_changed = self.split_metadata_invalidated();
+                let split_buffers = self.retained_window_buffers();
                 if splits_changed {
                     self.split_buffers_epoch = next_flush;
                     self.split_topology_dirty = false;
@@ -2644,11 +2718,7 @@ impl SessionCore {
                     buffer_metadata: Arc::clone(&self.buffer_metadata),
                     buffer_metadata_version: self.buffer_metadata_version,
                     ui2_windows: self.presented.ui2_windows,
-                    split_buffers: if splits_changed {
-                        Arc::default()
-                    } else {
-                        Arc::clone(&self.presented.split_buffers)
-                    },
+                    split_buffers,
                     tab_snapshots: Arc::clone(&self.pending.tab_snapshots),
                     popupmenu: self.pending.popupmenu.clone(),
                     options: Arc::clone(&self.pending.options),
@@ -3398,8 +3468,8 @@ impl SessionCore {
                             entry.name.clone_from(name);
                         }
                     }
-                    Arc::make_mut(&mut self.presented).split_buffers =
-                        Arc::new(buffers.into_iter().collect());
+                    Arc::make_mut(&mut Arc::make_mut(&mut self.presented).split_buffers)
+                        .extend(buffers);
                 }
             }
             AsyncCompletion::InheritedGuifont { value } => {

@@ -469,6 +469,11 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
                     .map(|b| b.label.full_name.as_str())
             })
             .unwrap_or_default();
+        let name = match frame.window_label(w.win) {
+            Some(label) if name.is_empty() => label.into(),
+            Some(label) => format!("{label} · {name}"),
+            None => name.to_owned(),
+        };
         let mut split = Node::new(Id::Window(w.win), Role::MultilineText, name);
         split.grid(
             frame,
@@ -491,7 +496,10 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             FloatRole::Dialog => (Role::Dialog, "Dialog"),
             FloatRole::Message => (Role::Alert, "Message"),
             FloatRole::Pager => (Role::Log, "Pager"),
-            FloatRole::PluginFloat | FloatRole::UnknownFloat => (Role::MultilineText, ""),
+            FloatRole::PluginFloat | FloatRole::UnknownFloat => (
+                Role::MultilineText,
+                frame.window_label(f.win).unwrap_or_default(),
+            ),
         };
         let mut node = Node::new(Id::Window(f.win), role, name);
         node.grid(

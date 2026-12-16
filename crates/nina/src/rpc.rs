@@ -362,6 +362,54 @@ fn notify_waker(waker: &Arc<Mutex<Option<RpcWaker>>>) {
     }
 }
 
+fn parse_ui2(params: &[Value]) -> Option<RpcEvent> {
+    let [cmd, dialog, msg, pager, height, Value::Str(options)] = params else {
+        return None;
+    };
+    let handles = [
+        cmd.as_i64()?,
+        dialog.as_i64()?,
+        msg.as_i64()?,
+        pager.as_i64()?,
+    ];
+    for (i, &id) in handles.iter().enumerate() {
+        if id < 0 || (id > 0 && handles[..i].contains(&id)) {
+            return None;
+        }
+    }
+    let [command, dialog, message, pager] = handles.map(|id| (id != 0).then_some(id));
+    Some(RpcEvent::Ui2 {
+        windows: nina_core::state::Ui2Windows {
+            command,
+            dialog,
+            message,
+            pager,
+        },
+        cmdheight: i64::from(height.as_u32()?),
+        messagesopt: options.clone(),
+    })
+}
+
+#[test]
+fn invalid_ui2_observations_cannot_steal_a_role_or_clear_the_registry() {
+    let mut fields = [
+        Value::Uint(1001),
+        Value::Uint(0),
+        Value::Uint(0),
+        Value::Uint(0),
+        Value::Uint(1),
+        Value::Str(String::new()),
+    ];
+    assert!(
+        matches!(parse_ui2(&fields), Some(RpcEvent::Ui2 { windows, .. })
+        if windows.command == Some(1001) && windows.dialog.is_none())
+    );
+    for invalid in [Value::Uint(1001), Value::Int(-1), Value::Nil] {
+        fields[1] = invalid;
+        assert!(parse_ui2(&fields).is_none());
+    }
+}
+
 fn dispatch_frame(
     frame: &Value,
     writer: &Arc<Mutex<BatchedWriter>>,
@@ -406,23 +454,12 @@ fn dispatch_frame(
         // Notification: [2, method, params]
         2 if arr.len() >= 3 => match (arr[1].as_str(), arr[2].as_array()) {
             (Some("redraw"), Some(params)) => dispatch_redraw(params, events_tx),
-            (Some("nina_ui2"), Some([cmd, dialog, msg, pager, height, Value::Str(options)])) => {
-                let Some(cmdheight) = height.as_i64() else {
+            (Some("nina_ui2"), params) => {
+                let Some(event) = params.and_then(parse_ui2) else {
+                    tracing::warn!("ignored malformed ui2 observation");
                     return false;
                 };
-                let handle = |v: &Value| v.as_i64().filter(|&id| id > 0);
-                let windows = nina_core::state::Ui2Windows {
-                    command: handle(cmd),
-                    dialog: handle(dialog),
-                    message: handle(msg),
-                    pager: handle(pager),
-                };
-                let _ = events_tx.send(RpcEvent::Ui2 {
-                    windows,
-                    cmdheight,
-                    messagesopt: options.clone(),
-                });
-                true
+                events_tx.send(event).is_ok()
             }
             (Some("nina_nvim_leaving"), Some([status, reason])) => {
                 let _ = events_tx.send(RpcEvent::NvimLeaving {

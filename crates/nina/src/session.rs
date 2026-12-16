@@ -25,7 +25,7 @@ use nina_core::replay::{Capture, Recorder};
 use nina_core::state::{
     AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, MetadataTarget,
     PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SplitBuffer, SystemBackground,
-    UserAction,
+    UserAction, WindowKind,
 };
 
 use crate::msgpack::Value;
@@ -103,18 +103,15 @@ if not config.hide and config.height == rows and api.nvim_buf_line_count(ui.bufs
 end
 ";
 
-// Read only the requested windows in one Nvim event, without changing editor focus.
-const READ_SPLIT_BUFFERS_LUA: &str = "
-local api = vim.api
-local result = {}
-for _, win in ipairs(...) do
-  if api.nvim_win_is_valid(win) then
-    local buf = api.nvim_win_get_buf(win)
-    result[#result + 1] = { win, buf, api.nvim_buf_get_name(buf) }
-  end
-end
-return result
-";
+const READ_SPLIT_BUFFERS_LUA: &str = concat!(
+    include_str!("ui2_snapshot.lua"),
+    include_str!("read_windows.lua")
+);
+const OBSERVE_UI2_LUA: &str = concat!(
+    include_str!("ui2_snapshot.lua"),
+    include_str!("observe_ui2.lua")
+);
+const SNAPSHOT_UI2_LUA: &str = concat!(include_str!("ui2_snapshot.lua"), "publish()");
 
 // Use VimL via nvim_call_function so the option setter retains our RPC script context.
 // Neovim's SID_API_CLIENT (-9) and last_set_chan distinguish our writes from local scripts,
@@ -810,8 +807,15 @@ impl LiveSession {
                         staged.push(encode_notification(
                             "nvim_exec_lua",
                             vec![
-                                Value::Str(include_str!("observe_ui2.lua").into()),
-                                Value::Array(vec![Value::Uint(channel), Value::Bool(subscribe)]),
+                                Value::Str(
+                                    if subscribe {
+                                        OBSERVE_UI2_LUA
+                                    } else {
+                                        SNAPSHOT_UI2_LUA
+                                    }
+                                    .into(),
+                                ),
+                                Value::Array(vec![Value::Uint(channel)]),
                             ],
                         ));
                     }
@@ -950,7 +954,7 @@ impl LiveSession {
                     }
                 }
                 CoreEffect::QuerySplitBuffers { epoch, windows } => {
-                    if let Some(rpc) = self.transport.rpc() {
+                    if let (Some(rpc), Some(channel)) = (self.transport.rpc(), self.channel) {
                         let msgid = rpc.alloc_msgid();
                         self.pending_rpcs
                             .insert(msgid, PendingRpc::SplitBuffers { epoch });
@@ -959,9 +963,10 @@ impl LiveSession {
                             "nvim_exec_lua",
                             vec![
                                 Value::Str(READ_SPLIT_BUFFERS_LUA.into()),
-                                Value::Array(vec![Value::Array(
-                                    windows.into_iter().map(Value::Int).collect(),
-                                )]),
+                                Value::Array(vec![
+                                    Value::Uint(channel),
+                                    Value::Array(windows.into_iter().map(Value::Int).collect()),
+                                ]),
                             ],
                         ));
                     }
@@ -1757,7 +1762,19 @@ fn parse_split_buffers(value: &Value) -> Option<Vec<(i64, SplitBuffer)>> {
             let win = fields.first()?.as_nvim_handle()?;
             let buffer = fields.get(1)?.as_nvim_handle()?;
             let name = fields.get(2)?.as_string_lossy()?;
-            Some((win, SplitBuffer { buffer, name }))
+            let kind = match fields.get(3)?.as_str()? {
+                "quickfix" => Some(WindowKind::Quickfix),
+                "loclist" => Some(WindowKind::LocationList),
+                "preview" => Some(WindowKind::Preview),
+                "command" => Some(WindowKind::CommandHistory),
+                "help" => Some(WindowKind::Help),
+                "terminal" => Some(WindowKind::Terminal),
+                "hover" => Some(WindowKind::LspHover),
+                "signature" => Some(WindowKind::LspSignature),
+                "lsp" => Some(WindowKind::LspPreview),
+                _ => None,
+            };
+            Some((win, SplitBuffer { buffer, name, kind }))
         })
         .collect()
 }

@@ -168,12 +168,13 @@ impl Inspection {
             let Some(placement) = frame.placements.get(&window.grid) else {
                 continue;
             };
+            let label = frame.window_label(window.win).unwrap_or("Editor window");
             objects.push(Object {
                 id: ObjectId::Window { grid: window.grid },
                 role: if window.focused {
-                    "Editor window · focused".into()
+                    format!("{label} · focused")
                 } else {
-                    "Editor window".into()
+                    label.into()
                 },
                 rect: Some(window.rect),
                 grid: Some(window.grid),
@@ -199,13 +200,18 @@ impl Inspection {
             let Some(placement) = frame.placements.get(&float.grid) else {
                 continue;
             };
-            let (role, role_source) = match float.role {
-                FloatRole::Command => ("Command surface", Provenance::Reported),
-                FloatRole::Dialog => ("Dialog", Provenance::Reported),
-                FloatRole::Message => ("Message", Provenance::Reported),
-                FloatRole::Pager => ("Pager", Provenance::Reported),
-                FloatRole::PluginFloat => ("Plugin float", Provenance::Inferred),
-                FloatRole::UnknownFloat => ("Unknown float", Provenance::Inferred),
+            let (role, source) = match float.role {
+                FloatRole::Command => ("Command surface", Some("ui2.wins")),
+                FloatRole::Dialog => ("Dialog", Some("ui2.wins")),
+                FloatRole::Message => ("Message", Some("ui2.wins")),
+                FloatRole::Pager => ("Pager", Some("ui2.wins")),
+                FloatRole::PluginFloat | FloatRole::UnknownFloat => {
+                    match frame.window_label(float.win) {
+                        Some(label) => (label, Some("window metadata")),
+                        None if float.role == FloatRole::PluginFloat => ("Plugin float", None),
+                        None => ("Unknown float", None),
+                    }
+                }
             };
             let anchor_cell = placement.anchor_grid.map(|_| {
                 (
@@ -224,9 +230,16 @@ impl Inspection {
                 panel_rect: None,
                 rect_source: Provenance::Layout,
                 cells_source: Some(Provenance::Reported),
-                role_source,
-                reason: if role_source == Provenance::Reported {
-                    format!("ui2.wins · grid {} · win {}", float.grid, float.win)
+                role_source: if source.is_some() {
+                    Provenance::Reported
+                } else {
+                    Provenance::Inferred
+                },
+                reason: if let Some(source) = source {
+                    format!(
+                        "{source} · grid {} · win {} · zindex {}",
+                        float.grid, float.win, placement.zindex
+                    )
                 } else if placement.anchor_grid.is_some() {
                     format!(
                         "win_float_pos · grid {} · win {} · anchor {} ({}, {}) · zindex {}",

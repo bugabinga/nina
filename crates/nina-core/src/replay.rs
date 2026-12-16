@@ -3220,6 +3220,7 @@ mod tests {
                     (
                         1000,
                         SplitBuffer {
+                            kind: None,
                             buffer: left_buffer,
                             name: left_name.into(),
                         },
@@ -3229,6 +3230,7 @@ mod tests {
                         SplitBuffer {
                             buffer: 1,
                             name: "right.txt".into(),
+                            kind: None,
                         },
                     ),
                 ]),

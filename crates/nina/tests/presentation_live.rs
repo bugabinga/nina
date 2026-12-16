@@ -568,6 +568,94 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
 }
 
 #[test]
+fn window_labels_follow_nvim_metadata_in_live_inspection_accessibility_and_replay() {
+    use nina_core::{accessibility, inspection::Inspection};
+    let dir = fresh_temp_dir("window-kinds");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+    ",
+    )
+    .unwrap();
+    let config = presentation_config(&init);
+    let recorder = Recorder::new(config.launch_mode(), 80, 24, "clean+ui2", "window roles");
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir.0, None), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    let setup = r"
+        local api = vim.api
+        local source = api.nvim_get_current_win()
+        vim.cmd('help help')
+        vim.cmd('new')
+        api.nvim_open_term(0, {})
+        vim.cmd('copen 2')
+        api.nvim_set_current_win(source)
+        vim.lsp.util.open_floating_preview({'example'}, 'text', {
+          focus_id = 'textDocument/hover',
+        })
+    ";
+    session
+        .rpc_call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(setup.into()), Value::Array(vec![])],
+            timeout,
+        )
+        .unwrap();
+    let labels = ["Help", "Terminal", "Quickfix", "LSP hover"];
+    assert!(
+        session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            labels.iter().all(|label| {
+                frame
+                    .placements
+                    .values()
+                    .any(|p| frame.window_label(p.win) == Some(*label))
+            })
+        }),
+        "missing window metadata: {:?}",
+        session
+            .presented_frame()
+            .split_buffers
+            .values()
+            .map(|b| b.kind)
+            .collect::<Vec<_>>()
+    );
+
+    let replay = replay_capture(&session.snapshot_capture().unwrap());
+    for frame in [session.presented_frame(), &replay.final_frame] {
+        let scene = PresentationScene::build(
+            frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(1000.0, 500.0, CellMetrics::default()),
+        );
+        let tree = accessibility::tree(frame, &scene, None);
+        let inspection = Inspection::build(frame, &scene);
+        for label in labels {
+            assert!(
+                tree.children
+                    .iter()
+                    .any(|node| node.name.starts_with(label)),
+                "{label}"
+            );
+            assert!(
+                inspection
+                    .objects
+                    .iter()
+                    .any(|obj| obj.role.starts_with(label)),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
 fn ui2_ownership_beats_colliding_filetype_and_zindex_and_follows_live_options() {
     use nina_core::presentation::scene::FloatRole;
     let dir = fresh_temp_dir("ui2-identity");
