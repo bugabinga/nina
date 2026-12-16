@@ -126,14 +126,13 @@ impl Node {
         self.count = frame.viewports.get(&grid).and_then(|v| v.line_count);
         let cols = visible_cells(clip.rect.width, scene.metrics.cell_width)
             .min(cells.width.saturating_sub(clip.start));
-        let wrapped = scene
-            .floats
-            .iter()
-            .find(|f| f.grid == grid && !f.wrapped_rows.is_empty());
+        let float = scene.floats.iter().find(|f| f.grid == grid);
+        let metrics = float.map_or(scene.metrics, |f| f.cell_metrics(scene.metrics));
+        let wrapped = float.filter(|f| !f.wrapped_rows.is_empty());
         let height = wrapped.map_or(cells.height, |f| {
             u32::try_from(f.wrapped_rows.len()).unwrap_or(u32::MAX)
         });
-        let rows = visible_cells(clip.rect.height, scene.metrics.line_height)
+        let rows = visible_cells(clip.rect.height, metrics.line_height)
             .min(height.saturating_sub(clip.row));
         // Backing grids include unused trailing spaces, especially on ui2 surfaces.
         // Count through each row's last content cell, including wide continuations.
@@ -502,7 +501,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             f.win,
             GridClip {
                 dimmed: false,
-                rect: f.content_rect(scene.command_area.cmdheight, scene.metrics),
+                rect: f.content_rect(scene.command_area.cmdheight, f.cell_metrics(scene.metrics)),
                 start: f.scroll_col_start,
                 row: f.scroll_row_start,
                 background: f.background,
@@ -598,6 +597,7 @@ mod tests {
             role: FloatRole::Pager,
             rect: clip.rect,
             dialog_extent: None,
+            dialog_line_height: None,
             wrapped_rows: vec![(0, 0, 3), (0, 3, 3), (1, 0, 2)],
             overflow_rows: 2,
             scroll_row_start: 0,

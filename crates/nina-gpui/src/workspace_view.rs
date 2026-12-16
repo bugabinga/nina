@@ -1044,12 +1044,7 @@ impl NinaWorkspaceView {
             };
             let x = f32::from(event.position.x);
             let y = f32::from(event.position.y);
-            if x < scene.sidebar.width_px
-                && !scene
-                    .command_area
-                    .active_rect
-                    .is_some_and(|r| r.contains(x, y))
-            {
+            if x < scene.sidebar.width_px && !scene.floats.iter().any(|f| f.rect.contains(x, y)) {
                 let dy = match event.delta {
                     ScrollDelta::Pixels(p) => -f32::from(p.y),
                     ScrollDelta::Lines(l) => -l.y * scene.metrics.line_height,
@@ -1816,12 +1811,9 @@ fn paint_scene(
         }
     }
 
-    // A tall modal dialog may need the sidebar for its companion prompt.
-    let prompt_over_sidebar = scene
-        .command_area
-        .active_rect
-        .is_some_and(|r| r.x < scene.editor_rect.x);
-    if prompt_over_sidebar {
+    // A tall modal dialog or its companion prompt can extend into the sidebar.
+    let float_over_sidebar = scene.floats.iter().any(|f| f.rect.x < scene.editor_rect.x);
+    if float_over_sidebar {
         paint_sidebar(
             window,
             cx,
@@ -1836,8 +1828,13 @@ fn paint_scene(
     // 4. Floating & ui2 surfaces.
     for fl in &scene.floats {
         if fl.dim_workspace {
+            let backdrop = if fl.rect.x < scene.editor_rect.x {
+                scene.viewport
+            } else {
+                scene.editor_rect
+            };
             window.paint_quad(fill(
-                rect_to_bounds(scene.editor_rect),
+                rect_to_bounds(backdrop),
                 gpui::hsla(0.0, 0.0, 0.0, 0.25),
             ));
         }
@@ -1873,7 +1870,8 @@ fn paint_scene(
         ));
         if let Some(grid) = frame.grids.get(&fl.grid) {
             // One shared content rectangle: painting, cursor placement and hit-testing agree.
-            let inset_rect = fl.content_rect(scene.command_area.cmdheight, scene.metrics);
+            let metrics = fl.cell_metrics(scene.metrics);
+            let inset_rect = fl.content_rect(scene.command_area.cmdheight, metrics);
             if fl.wrapped_rows.is_empty() {
                 paint_grid(
                     window,
@@ -1882,7 +1880,7 @@ fn paint_scene(
                     inset_rect,
                     (fl.scroll_row_start, fl.scroll_col_start),
                     None,
-                    scene.metrics,
+                    metrics,
                     grid_font,
                     scene.default_fg,
                     fl.background,
@@ -1912,14 +1910,14 @@ fn paint_scene(
                                 y,
                                 start,
                                 len,
-                                scene.metrics,
+                                metrics,
                                 grid_font,
                                 scene.default_fg,
                                 fl.background,
                                 GridPaint::Opacity(panel_alpha),
                                 &frame.hl_attrs,
                             );
-                            y += scene.metrics.line_height;
+                            y += metrics.line_height;
                         }
                     },
                 );
@@ -1992,7 +1990,10 @@ fn paint_scene(
             glyph_cache,
             frame,
             cur,
-            scene.metrics,
+            CellMetrics {
+                line_height: cur.height,
+                ..scene.metrics
+            },
             grid_font,
             (scene.default_fg, scene.default_bg),
         );
@@ -2000,7 +2001,7 @@ fn paint_scene(
 
     crate::feedback::busy(window, scene, frame);
 
-    if !prompt_over_sidebar {
+    if !float_over_sidebar {
         paint_sidebar(
             window,
             cx,
