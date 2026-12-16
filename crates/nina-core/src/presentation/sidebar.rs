@@ -473,10 +473,9 @@ fn format_path_label(
     }
 
     let trimmed = name.trim_end_matches('/');
-    let mut raw_segs: Vec<&str> = trimmed.split('/').collect();
-    let base_raw = raw_segs.pop().unwrap_or("");
-    let mut segs: Vec<String> = raw_segs.into_iter().map(str::to_string).collect();
-    let mut marked: BTreeMap<usize, (usize, Range<usize>)> = BTreeMap::new();
+    let mut segs: Vec<&str> = trimmed.split('/').collect();
+    let base_raw = segs.pop().unwrap_or("");
+    let mut marked: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
 
     // Root-level file sharing a basename with a peer in another directory -> `./` emphasized.
     if segs.is_empty()
@@ -486,8 +485,8 @@ fn format_path_label(
                 && other.trim_end_matches('/').rsplit('/').next() == Some(base_raw)
         })
     {
-        segs.push(".".to_string());
-        marked.insert(0, (1, 0..1));
+        segs.push(".");
+        marked.entry(0).or_default();
     }
 
     for other in all_names {
@@ -502,24 +501,13 @@ fn format_path_label(
         let max_depth = segs.len().max(other_segs.len());
         for depth in 1..=max_depth {
             let idx = segs.len().checked_sub(depth);
-            let a = idx.map(|i| segs[i].as_str());
+            let a = idx.map(|i| segs[i]);
             let b = other_segs.len().checked_sub(depth).map(|i| other_segs[i]);
             if a != b {
-                if let (Some(idx), Some(a)) = (idx, a) {
-                    let diff = if buffer_row {
-                        b.map_or(0..a.len(), |b| differing_span(a, b))
-                    } else {
-                        0..a.len()
-                    };
-                    // Preserve what separates the most similar peers first.
-                    // An unrelated peer differs everywhere but doesn't need that space.
-                    let count = a[diff.clone()].chars().count();
-                    let (best, span) = marked.entry(idx).or_insert_with(|| (count, diff.clone()));
-                    if count < *best {
-                        (*best, *span) = (count, diff);
-                    } else if count == *best {
-                        span.start = span.start.min(diff.start);
-                        span.end = span.end.max(diff.end);
+                if let Some(idx) = idx {
+                    let peers = marked.entry(idx).or_default();
+                    if buffer_row && let Some(b) = b {
+                        peers.push(b);
                     }
                 }
                 break;
@@ -550,22 +538,28 @@ fn format_path_label(
                 part.text = "…/".into();
             }
         }
-        let prefix_width = parts[..=last]
+        let quiet_chars = 2 * parts[..=last]
             .chunk_by(|a, b| !a.distinguishing && !b.distinguishing)
-            .map(|run| run[0].text.chars().count())
+            .filter(|run| !run[0].distinguishing)
+            .count();
+        let marked_chars = marked
+            .keys()
+            .map(|&i| parts[i].text.chars().count())
             .sum::<usize>();
         let min_base = base_raw.rfind('.').filter(|&dot| dot > 0).map_or(4, |dot| {
             (base_raw[dot..].chars().count() + 3).clamp(4, max_basename_chars)
         });
-        if prefix_width > BUFFER_LABEL_COLUMNS - min_base {
-            for (idx, (_, span)) in marked {
+        let marked_budget = (BUFFER_LABEL_COLUMNS - min_base).saturating_sub(quiet_chars);
+        if marked_chars > marked_budget {
+            for (idx, peers) in marked {
                 let part = &mut parts[idx].text;
-                let end = part.len() - 1; // trailing slash is not part of the diff
+                let segment = part.strip_suffix('/').unwrap_or(part);
+                let span = distinguishing_excerpt(segment, &peers, marked_budget);
                 *part = format!(
                     "{}{}{}/",
                     if span.start > 0 { "…" } else { "" },
-                    &part[span.clone()],
-                    if span.end < end && !span.is_empty() {
+                    &segment[span.clone()],
+                    if span.end < segment.len() && !span.is_empty() {
                         "…"
                     } else {
                         ""
@@ -637,6 +631,46 @@ fn fit_priority_path(parts: &mut Vec<PathSegment>, budget: usize) -> usize {
         break;
     }
     used
+}
+
+fn distinguishing_excerpt(segment: &str, peers: &[&str], budget: usize) -> Range<usize> {
+    let Some(seed) = peers
+        .iter()
+        .map(|peer| differing_span(segment, peer))
+        .min_by_key(|span| segment[span.clone()].chars().count())
+    else {
+        return 0..segment.len();
+    };
+    if !peers
+        .iter()
+        .any(|peer| peer.contains(&segment[seed.clone()]))
+    {
+        return seed;
+    }
+    // Start at the closest difference, but keep adding context until the excerpt
+    // cannot occur in any competing segment. Then two abbreviated peers cannot
+    // produce the same excerpt merely because they share a local difference.
+    let mut offsets: Vec<_> = segment.char_indices().map(|(i, _)| i).collect();
+    let chars = offsets.len();
+    offsets.push(segment.len());
+    let start = offsets.partition_point(|&i| i < seed.start);
+    let end = offsets.partition_point(|&i| i < seed.end);
+    for len in (end - start).max(1)..=chars.min(budget.saturating_sub(1)) {
+        for left in end.saturating_sub(len)..=start.min(chars - len) {
+            let right = left + len;
+            let suffix = usize::from(right < chars);
+            let prefix = usize::from(left > 0);
+            let span = offsets[left]..offsets[right];
+            if len + prefix + suffix < budget
+                && !peers
+                    .iter()
+                    .any(|peer| peer.contains(&segment[span.clone()]))
+            {
+                return span;
+            }
+        }
+    }
+    seed
 }
 
 fn differing_span(a: &str, b: &str) -> Range<usize> {
@@ -1105,6 +1139,11 @@ mod tests {
             ("editions/other", "other", "rs"),
             ("ref/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-A", "A", "txt"),
             ("ref/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-B", "B", "txt"),
+            ("ref/long-common-directory-prefix-alpha-01", "1", "lua"),
+            ("ref/long-common-directory-prefix-alpha-02", "2", "lua"),
+            ("ref/long-common-directory-prefix-beta-01", "1", "lua"),
+            ("ref/long-common-directory-prefix-beta-02", "2", "lua"),
+            ("ref/other", "other", "lua"),
         ];
         Arc::make_mut(&mut frame.tabline).buffers = names
             .iter()
@@ -1120,6 +1159,7 @@ mod tests {
 
         let layout = SidebarLayout::build(&frame, 600.0, 0.0, DEFAULT_FONT_SIZE_PX);
         assert_eq!(layout.buffers.len(), names.len());
+        let mut visible_labels = BTreeSet::new();
         for ((row, entry), (_, expected, ext)) in
             layout.buffers.iter().zip(&frame.tabline.buffers).zip(names)
         {
@@ -1127,22 +1167,28 @@ mod tests {
             assert_eq!(label.full_name, entry.name);
             assert!(label.basename.ends_with(&format!(".{ext}")));
             assert!(label.truncated);
-            let priority_path: Vec<_> = label
+            let marked = label
                 .segments
                 .iter()
-                .take_while(|s| !s.distinguishing)
-                .collect();
-            let distinguishing = &label.segments[priority_path.len()];
+                .position(|part| part.distinguishing)
+                .unwrap();
+            let distinguishing = &label.segments[marked];
+            let visible = format!(
+                "{} {}",
+                label.basename,
+                label.segments[..=marked]
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<String>()
+            );
+            assert!(
+                visible_labels.insert(visible.clone()),
+                "duplicate label: {visible}"
+            );
             assert!(distinguishing.text.contains(expected), "{label:?}");
             assert!(
-                label.basename.chars().count()
-                    + priority_path
-                        .iter()
-                        .map(|s| s.text.chars().count())
-                        .sum::<usize>()
-                    + distinguishing.text.chars().count()
-                    <= BUFFER_LABEL_COLUMNS,
-                "distinguishing characters must fit without clipping: {label:?}"
+                visible.chars().count() - 1 <= BUFFER_LABEL_COLUMNS,
+                "distinguishing characters must fit without clipping: {visible}"
             );
         }
     }
