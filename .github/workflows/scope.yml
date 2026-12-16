@@ -1,0 +1,40 @@
+name: CI scope
+
+on:
+  workflow_call:
+    outputs:
+      metadata:
+        description: Only non-build inputs changed
+        value: ${{ jobs.scope.outputs.metadata }}
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      metadata: ${{ steps.diff.outputs.metadata }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        name: Check the entire change against the metadata allowlist
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # PR checkout is the test merge; on main compare against the pre-push tip.
+          # Treat moves as deletion + addition. Missing history or errors mean full CI.
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git diff --quiet --no-renames --ignore-submodules=none "$BASE" HEAD -- . \
+               ':!.system/' ':!.github/ISSUE_TEMPLATE/' ':!.github/pull_request_template.md' \
+               ':!AGENTS.md' ':!CONTRIBUTING.md' ':!README.adoc' ':!SECURITY.md' \
+               ':(exclude,glob)docs/*.adoc' ':(exclude,glob).agents/**/*.md'; then
+            echo 'metadata=true' >> "$GITHUB_OUTPUT"
+            echo 'Only project metadata or prose changed.'
+          else
+            echo 'Running full checks.'
+          fi
