@@ -64,6 +64,15 @@ pub enum RpcError {
 pub enum RpcEvent {
     /// Decoded batch of ordered Neovim UI redraw events.
     Redraw(Vec<RedrawEvent>),
+    /// Ordered notification from the session's ui2 observer.
+    Ui2 {
+        /// Window handles verified against ui2's current buffers.
+        windows: nina_core::state::Ui2Windows,
+        /// Effective bottom reservation.
+        cmdheight: i64,
+        /// Effective message presentation policy.
+        messagesopt: String,
+    },
     /// Nvim announced a restart in the UI stream, before attempting to quit.
     Restart {
         /// Wire arguments `[listen_addr, chan_config]`, validated by the owned session host.
@@ -397,6 +406,24 @@ fn dispatch_frame(
         // Notification: [2, method, params]
         2 if arr.len() >= 3 => match (arr[1].as_str(), arr[2].as_array()) {
             (Some("redraw"), Some(params)) => dispatch_redraw(params, events_tx),
+            (Some("nina_ui2"), Some([cmd, dialog, msg, pager, height, Value::Str(options)])) => {
+                let Some(cmdheight) = height.as_i64() else {
+                    return false;
+                };
+                let handle = |v: &Value| v.as_i64().filter(|&id| id > 0);
+                let windows = nina_core::state::Ui2Windows {
+                    command: handle(cmd),
+                    dialog: handle(dialog),
+                    message: handle(msg),
+                    pager: handle(pager),
+                };
+                let _ = events_tx.send(RpcEvent::Ui2 {
+                    windows,
+                    cmdheight,
+                    messagesopt: options.clone(),
+                });
+                true
+            }
             (Some("nina_nvim_leaving"), Some([status, reason])) => {
                 let _ = events_tx.send(RpcEvent::NvimLeaving {
                     success: status.as_i64() == Some(0),

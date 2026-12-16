@@ -32,7 +32,9 @@ N &gt; 0         N rows at bottom      same bottom area:    :command</pre><figca
 <p>Reserve the configured bottom height independently of a transient command float’s dimensions.
 Command dismissal alone does not clear or move still-visible output; follow the reported message, focused pager or peek state.
 Constrain narrow prompts to the viewport while keeping text and choices reachable without interpreting their contents.
-When a role window is replaced, do not transfer its identity by z-index alone; unfamiliar floats remain readable cells.</p>
+Match ui2 roles by window identity, including after recreation or reattach.
+Preserve configured message targets, visibility, content and input behavior.
+Render unrecognized floats at their reported positions even when they share a ui2 z-index.</p>
 <h2>Completion and floats</h2>
 <p>Join command completion to the active command area with a shared background; keep it on-screen, including at the bottom edge.
 Use the reported anchor grid, row and column; do not assume every command completion uses grid −1.

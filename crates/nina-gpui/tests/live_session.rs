@@ -458,6 +458,25 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         }),
         "detaching left Nina's old RPC channel open"
     );
+    assert!(s2.wait_until(timeout, |s| {
+        s.presented_frame().ui2_windows.command.is_some()
+    }));
+    assert_eq!(
+        s2.rpc_call_sync(
+            "nvim_exec_lua",
+            vec![
+                Value::Str(
+                    "local group = 'nina.ui2.' .. ...; return vim.fn.exists('#' .. group) == 0"
+                        .into()
+                ),
+                Value::Array(vec![old_channel]),
+            ],
+            timeout
+        )
+        .unwrap(),
+        Value::Bool(true),
+        "detaching left Nina's ui2 observer on the server"
+    );
     let lines = s2
         .rpc_call_sync(
             "nvim_buf_get_lines",

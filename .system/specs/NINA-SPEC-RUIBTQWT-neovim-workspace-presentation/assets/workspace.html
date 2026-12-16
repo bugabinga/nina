@@ -85,7 +85,7 @@ const H={
   mouse_on(){UI.mouse=true},mouse_off(){UI.mouse=false},
   option_set(name,val){UI.opts[name]=val;if(name==='guifont'){const m=String(val).match(/:h(\d+(?:\.\d+)?)/);if(m){GUI_PX=+m[1];queueResize()}}else if(name==='linespace'){LS=+val||0;queueResize()}},
   win_hide(g){if(UI.wins[g])UI.wins[g].hidden=true;if(UI.floats[g])UI.floats[g].hidden=true;UI.batch.hidden.add(+g)},
-  win_close(g){const f=UI.floats[g];if(f&&!UI2ROLE[f.zindex]&&UI.grids[g]){UI.ghosts[g]={rows:UI.grids[g].rows.map(r=>r.slice()),f:{...f},m:UI.margins[g]};animTo('f'+g,0)}delete UI.ext[g];delete UI.floats[g];delete UI.wins[g];for(const s of Object.values(UI.tabGrids))s.delete(+g)},
+  win_close(g){const f=UI.floats[g];if(f&&!ui2Roles.get(f.win)&&UI.grids[g]){UI.ghosts[g]={rows:UI.grids[g].rows.map(r=>r.slice()),f:{...f},m:UI.margins[g]};animTo('f'+g,0)}delete UI.ext[g];delete UI.floats[g];delete UI.wins[g];for(const s of Object.values(UI.tabGrids))s.delete(+g)},
   popupmenu_show(items,selected,row,col,grid){UI.pum={items,selected,row,col,grid}},
   popupmenu_select(s){if(UI.pum)UI.pum.selected=s},
   popupmenu_hide(){UI.pum=null},
@@ -200,8 +200,8 @@ function drawSidebar(){hits.length=0;if(!UI.tab)return;
   if(sbContent>Hpx){const th=Math.max(24,Hpx*Hpx/sbContent),ty=sbScroll/(sbContent-Hpx)*(Hpx-th);ctx.fillStyle=rgba(UI.defFg,.15);rr(ctx,SBW-6,ty+2,3,th-4,2);ctx.fill()}}
 tgt.addEventListener('wheel',e=>{const r=tgt.getBoundingClientRect();if(e.clientX-r.left>SBW)return;e.preventDefault();
   sbScroll=Math.max(0,Math.min(sbContent-Hpx,sbScroll+e.deltaY));if(sbContent<=Hpx)sbScroll=0;drawTarget();drawOverlay()},{passive:false});
-// ---- ui2 windows: identified by zindex (ui2.lua: zindex = 201 - i for cmd, dialog, msg, pager) — implementation detail, not a contract ----
-const UI2ROLE={200:'cmd',199:'dialog',198:'msg',197:'pager'};
+// Simulated ui2.wins observation. Stacking order is independent of window ownership.
+const ui2Roles=new Map();
 // motion policy (future GUI config): INTERACTIVE motion = directly user-driven (scroll glide, rubber band, cursor);
 // DECORATIVE motion = popups growing, trail, ripple, shimmer, glow. 'auto' follows the OS only for decorative motion.
 const OS_REDUCED=matchMedia('(prefers-reduced-motion: reduce)').matches;let MOTION='auto';
@@ -210,7 +210,7 @@ const A={},lastGrid={},lastRects={};let cmdOrigin=null,raf=0;
 function animTo(k,v){const now=performance.now(),a=A[k]??={from:0,to:0,t0:0};if(a.to===v)return;a.from=animVal(k,now);a.to=v;a.t0=now;kick()}
 function animVal(k,now=performance.now()){const a=A[k];if(!a)return 0;const t=ANIM_MS?Math.min(1,(now-a.t0)/ANIM_MS):1;return a.from+(a.to-a.from)*(1-Math.pow(1-t,3))}
 let lastFrame=0,fpsEma=0;function kick(){if(!raf)raf=requestAnimationFrame(()=>{raf=0;{const n=performance.now(),d=n-lastFrame;lastFrame=n;if(d<500){fpsEma=fpsEma?fpsEma*.85+(1000/d)*.15:1000/d;const el=document.getElementById('fpsdiag');if(el)el.textContent=Math.round(fpsEma)+' fps'}}drawTarget();drawOverlay();const now=performance.now();if(Object.values(A).some(a=>now-a.t0<ANIM_MS))kick()})}
-const roleGrid=r=>{for(const [g,f] of Object.entries(UI.floats))if(UI2ROLE[f.zindex]===r)return +g;return null};
+const roleGrid=r=>{for(const [g,f] of Object.entries(UI.floats))if(ui2Roles.get(f.win)===r)return +g;return null};
 function syncUI2(){
   for(const r of ['cmd','dialog','msg','pager']){const g=roleGrid(r);let vis=g!=null&&!UI.floats[g].hidden;
     if(r==='cmd'&&vis&&!UI.modeName?.startsWith('cmdline')&&UI.grids[g].rows.every(row=>row.every(c=>c[0]===' '||c[0]==='')))vis=false; /* renderer choice: idle blank cmd window (cmdheight>=1) stays hidden */
@@ -344,7 +344,7 @@ function drawCursor(shape){const c=UI.cursor;if(!c||UI.busy)return;const o=winOr
   else{ctx.fillRect(CUR.x,CUR.y,CW,LH);if(t>=1){const cell=UI.grids[c.g]?.rows[c.row]?.[c.col];if(cell&&cell[0]&&cell[0]!==' '){ctx.font=FONT;ctx.textBaseline='middle';ctx.fillStyle=hex(UI.defBg);ctx.fillText(cell[0],CUR.x,CUR.y+LH/2+1)}}}}
 // non-ui2 floats (LSP hover, diagnostics, signature help…): own panel instead of border cells, grows out of the anchor cell and stays attached to it
 function floatBorderHeuristic(m){return m&&(m.l>0||m.r>0)} // winbar only ever adds a top margin; left/right margins mean a border
-function syncFloats(){for(const [g,f] of Object.entries(UI.floats))if(!UI2ROLE[f.zindex])animTo('f'+g,f.hidden?0:1)}
+function syncFloats(){for(const [g,f] of Object.entries(UI.floats))if(!ui2Roles.get(f.win))animTo('f'+g,f.hidden?0:1)}
 function drawFloat(g,f,rows,m,a){if(a<.01)return;const grid={w:rows[0]?.length||0,h:rows.length},bd=floatBorderHeuristic(m)?m:{t:0,b:0,l:0,r:0};
   const fg=grp('NormalFloat'),bgc=fg.background??(grp('Pmenu').background??mix(UI.defFg,UI.defBg,.08)),bc=grp('FloatBorder').foreground??mix(UI.defFg,bgc,.25);
   const ix=GX+(f.scol+bd.l)*CW,iy=(f.srow+bd.t)*LH,iw=(grid.w-bd.l-bd.r)*CW,ih=(grid.h-bd.t-bd.b)*LH,px=ix-8,py=iy-6,pw=iw+16,ph=ih+12;
@@ -359,7 +359,7 @@ function drawFloat(g,f,rows,m,a){if(a<.01)return;const grid={w:rows[0]?.length||
   for(let r=bd.t;r<grid.h-bd.b;r++)drawCells(ix,iy+(r-bd.t)*LH,rows[r].slice(bd.l,grid.w-bd.r),-1);
   ctx.restore();lastRects['float '+g]={x:px,y:py,w:pw,h:ph,g:+g}}
 function drawFloats(){for(const k of Object.keys(lastRects))if(k.startsWith('float '))delete lastRects[k];
-  for(const [g,f] of Object.entries(UI.floats).sort((a,b)=>a[1].compindex-b[1].compindex)){if(UI2ROLE[f.zindex]||!UI.grids[g])continue;drawFloat(g,f,UI.grids[g].rows,UI.margins[g],animVal('f'+g))}
+  for(const [g,f] of Object.entries(UI.floats).sort((a,b)=>a[1].compindex-b[1].compindex)){if(ui2Roles.get(f.win)||!UI.grids[g])continue;drawFloat(g,f,UI.grids[g].rows,UI.margins[g],animVal('f'+g))}
   for(const [g,gh] of Object.entries(UI.ghosts)){const a=animVal('f'+g);if(a<.01){delete UI.ghosts[g];continue}drawFloat(g,gh.f,gh.rows,gh.m,a)}}
 // external windows (win_external_pos): renderer-owned frame, draggable; closing asks Nvim (nvim_win_close)
 function drawExternal(){for(const [g,e] of Object.entries(UI.ext)){const grid=UI.grids[g];if(!grid)continue;
@@ -525,11 +525,11 @@ function drawOverlay(){octx.clearRect(0,0,W,Hpx);if(!Helper.inspect)return;
   box(0,0,SBW,Hpx,'widget · tabline_update','#e0b050');
   for(const [g,p] of Object.entries(UI.wins))if(!p.hidden)box(GX+p.col*CW,p.row*LH,p.w*CW,p.h*LH,`grid ${g} · win ${p.win} · win_pos`,'#7c7');
   if(UI.grids[1])box(GX,0,UI.grids[1].w*CW,UI.grids[1].h*LH,'grid 1 · default grid: statuslines + separators (cells)','#999');
-  for(const [r,b] of Object.entries(lastRects)){const lab=r==='pum'?`widget · popupmenu_show (anchor grid ${b.g})`:r==='info'?'popupmenu item info (renderer panel)':r.startsWith('float')?`grid ${b.g} · float · border cells replaced (margins l/r heuristic) · grows from anchor`:r.startsWith('external')?`grid ${b.g} · win_external_pos · frame by renderer (drag)`:`grid ${b.g} · ui2 ${r} (zindex ${UI.floats[b.g]?.zindex}) · placed by renderer`;
+  for(const [r,b] of Object.entries(lastRects)){const lab=r==='pum'?`widget · popupmenu_show (anchor grid ${b.g})`:r==='info'?'popupmenu item info (renderer panel)':r.startsWith('float')?`grid ${b.g} · float · border cells replaced (margins l/r heuristic) · grows from anchor`:r.startsWith('external')?`grid ${b.g} · win_external_pos · frame by renderer (drag)`:`grid ${b.g} · ui2 ${r} (win ${UI.floats[b.g]?.win}) · placed by renderer`;
     box(b.x,b.y,b.w,b.h,lab,r==='pum'||r==='info'?'#d070d0':r.startsWith('float')?'#e08050':r.startsWith('external')?'#50c0c0':'#6aa0ff')}
   for(const [g,f] of Object.entries(UI.floats)){if(f.hidden||!UI.grids[g])continue;const x=UI.grids[g];octx.globalAlpha=.5;box(GX+f.scol*CW,f.srow*LH,x.w*CW,x.h*LH,`nvim pos · grid ${g}`,'#888');octx.globalAlpha=1}
   octx.fillStyle='#e0b050';octx.textBaseline='bottom';
-  const lines=['ui2 role = zindex (200 cmd · 199 dialog · 198 msg · 197 pager) — ui2.lua detail','cmd origin = last cursor in a window grid before cmdline','tab→grids (inferred from win_hide/win_pos batches):',...Object.entries(UI.tabGrids).map(([t,s])=>`  tab ${t}: grids ${[...s].join(',')||'–'}`)];
+  const lines=['ui2 role = window handle matched against simulated ui2.wins','cmd origin = last cursor in a window grid before cmdline','tab→grids (inferred from win_hide/win_pos batches):',...Object.entries(UI.tabGrids).map(([t,s])=>`  tab ${t}: grids ${[...s].join(',')||'–'}`)];
   lines.forEach((l,i)=>octx.fillText(l,8,Hpx-8-(lines.length-1-i)*14))}
 document.getElementById('insp').onclick=e=>{Helper.inspect=!Helper.inspect;e.currentTarget.setAttribute('aria-pressed',Helper.inspect);drawOverlay();tgt.focus()};
 document.getElementById('worst').onclick=e=>{const on=e.currentTarget.getAttribute('aria-pressed')!=='true';e.currentTarget.setAttribute('aria-pressed',on);sbScroll=0;Helper.api('(helper) load dataset',[on?'worst':'normal']);send(loadDataset(on));tgt.focus()};
@@ -907,6 +907,7 @@ const opts={laststatus:2,winbar:false,title:false,mouse:true,belloff:'all',visua
 let EXT=null,focusExt=false; // one external window at most (fake)
 // ui2 windows (ui2.lua: cmd, dialog, msg, pager; zindex 201-i)
 const U2={cmd:{grid:3,win:2000,z:200},dialog:{grid:7,win:2001,z:199},msg:{grid:8,win:2002,z:198,lines:[],timer:0},pager:{grid:5,win:2003,z:197}};
+for(const [role,{win}] of Object.entries(U2))ui2Roles.set(win,role);
 const targets={default:'cmd'};
 const MO={timeout:4000,maxheight:50};let cmdheight=0;
 const CMDS=['set','colorscheme','confirm','messages','make','Detach','write','ls','hi','echo','Progress','tabnew','tabclose','tabnext','tabprev','buffer','bnext','quit'];

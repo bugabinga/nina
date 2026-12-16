@@ -4,6 +4,8 @@
 - Verify Nvim behavior against the targeted version’s documentation and source; distinguish verified facts, heuristics and experimental APIs.
 - Treat Nvim as the authority on editor state and input semantics; never infer semantic controls by parsing rendered cells.
 - Prefer protocol metadata and identify extra API calls explicitly.
+- Identify window roles from Nvim metadata, never from stacking order, geometry or rendered cells.
+- Compose specialized presentation with effective Nvim options; preserve user choices and fall back to ordinary grid rendering when identity is unknown.
 - Keep diagnostic controls separate from the rendered workspace.
 - Use the same state and presentation logic for live events and replay; pass external observations explicitly.
 - Preserve observable event order, input targets and effects when batching or coalescing.

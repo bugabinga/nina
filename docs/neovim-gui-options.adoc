@@ -68,7 +68,10 @@ External `popupmenu_show` does not carry border data.
 The https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L608-L643[internal painter] parses the border and resolves `PmenuBorder` or the two shadow groups; reading the option alone would not render it.
 * `'winborder'`, `'winhighlight'`, `'fillchars'`, `'laststatus'`, `'statusline'`, `'winbar'`, `'number'`, `'signcolumn'` and `'foldcolumn'`: Nvim applies these to its grid layout, cells and highlights.
 Nina receives float placement and cells, not a separate styling command to fabricate a buffer border; Nina-owned overlays and shadows are separate.
-* `'cmdheight'` and `'messagesopt'`: ui2 emits grids for commands and messages; Nina also queries these options to place those grids.
+* `'cmdheight'` and `'messagesopt'`: Nina observes both at attach and on `OptionSet`.
+Zero reserves no rows and puts the command box near the editor cursor; a positive height reserves that many rows at the bottom.
+`maxheight` limits expanded output.
+Nvim owns message routing, timeout, pager keys and dismissal.
 * `'title'`, `'titlestring'`, `'titlelen'`, `'titleold'`: Nvim computes title text; Nina applies `set_title` to the workspace title and main native window.
 External native windows keep their distinct labels.
 Nina does not apply `set_icon`: it is the minimized-window label, not a request to change the app icon, and `ui-global` permits ignoring it on platforms without a separate label.
@@ -79,6 +82,21 @@ External tab visibility and the internal `'tabline'` format are not applied to N
 * `ext_*` updates describe negotiated UI capabilities, not style preferences.
 Nina uses line-based events, not legacy `highlight_set`, `put` and `cursor_goto`; ui2 draws command and message surfaces as grids instead of Nina recreating them from raw message events.
 The terminal capabilities and stdin/stdout flags in `ui-ext-options` describe transport and terminal setup, not desktop appearance.
+
+== Which float is the dialog?
+
+A plugin can open a float at z-index 199 and call its filetype `dialog`.
+Neither makes it a modal prompt.
+Nina joins `win_float_pos` to the window handles in https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/_core/ui2.lua#L77-L145[ui2] and verifies each window still shows its corresponding buffer when observed.
+Only the four verified roles get command, dialog, message card or pager layout.
+For example, output routed to `cmd` stays in the command area instead of becoming a notification.
+
+After eligibility succeeds, `nvim_exec_lua` installs a per-channel observer and takes an initial snapshot, including hidden windows.
+The documented https://github.com/neovim/neovim/blob/v0.13.0/runtime/doc/lua.txt#L6488-L6497[FileType event] prompts a fresh snapshot; the `wins` and `bufs` tables are private, version-sensitive implementation details.
+An unfamiliar float triggers a nonblocking recheck in case the event was suppressed.
+Until identified, it renders as an ordinary float.
+`UILeave` removes the channel's observer.
+Replay uses the recorded identities and option changes without calling Nvim.
 
 == Evidence boundaries
 

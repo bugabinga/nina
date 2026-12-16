@@ -46,7 +46,7 @@ pub enum ObjectId {
 /// Where a piece of evidence came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provenance {
-    /// Nvim reported it in a flushed batch (`grid_resize`, `win_pos`, `win_float_pos`,
+    /// Nvim reported it through ui2 metadata or a flushed batch (`grid_resize`, `win_pos`, `win_float_pos`,
     /// `popupmenu_show`, `cursor_goto`, `tabline_update`).
     ///
     /// Nvim reports cells and handles, never pixels. A pixel rectangle is therefore never
@@ -200,10 +200,10 @@ impl Inspection {
                 continue;
             };
             let (role, role_source) = match float.role {
-                FloatRole::Command => ("Command surface", Provenance::Inferred),
-                FloatRole::Dialog => ("Dialog", Provenance::Inferred),
-                FloatRole::Message => ("Message", Provenance::Inferred),
-                FloatRole::Pager => ("Pager", Provenance::Inferred),
+                FloatRole::Command => ("Command surface", Provenance::Reported),
+                FloatRole::Dialog => ("Dialog", Provenance::Reported),
+                FloatRole::Message => ("Message", Provenance::Reported),
+                FloatRole::Pager => ("Pager", Provenance::Reported),
                 FloatRole::PluginFloat => ("Plugin float", Provenance::Inferred),
                 FloatRole::UnknownFloat => ("Unknown float", Provenance::Inferred),
             };
@@ -225,7 +225,9 @@ impl Inspection {
                 rect_source: Provenance::Layout,
                 cells_source: Some(Provenance::Reported),
                 role_source,
-                reason: if placement.anchor_grid.is_some() {
+                reason: if role_source == Provenance::Reported {
+                    format!("ui2.wins · grid {} · win {}", float.grid, float.win)
+                } else if placement.anchor_grid.is_some() {
                     format!(
                         "win_float_pos · grid {} · win {} · anchor {} ({}, {}) · zindex {}",
                         // keep the reason on one logical line
@@ -238,7 +240,7 @@ impl Inspection {
                     )
                 } else {
                     format!(
-                        "win_float_pos · grid {} · win {} · role by handle history · zindex {}",
+                        "win_float_pos · grid {} · win {} · zindex {}",
                         float.grid, float.win, placement.zindex
                     )
                 },

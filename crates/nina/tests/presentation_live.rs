@@ -615,6 +615,83 @@ fn live_nvim_tabs_buffers_theme_contrast_cmdheight_and_wide_split_hit_test() {
 }
 
 #[test]
+fn ui2_ownership_beats_colliding_filetype_and_zindex_and_follows_live_options() {
+    use nina_core::presentation::scene::FloatRole;
+    let dir = fresh_temp_dir("ui2-identity");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({ msg = { targets = 'msg' } })
+        end })
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    assert!(session.wait_until(timeout, |s| {
+        s.presented_frame().options.contains_key("messagesopt")
+    }));
+    let plugin = session
+        .rpc_call_sync(
+            "nvim_exec_lua",
+            vec![
+                Value::Str(
+                    r"
+        local api = vim.api
+        local buf = api.nvim_create_buf(false, true)
+        local win = api.nvim_open_win(buf, false, {
+          relative = 'editor', row = 3, col = 4, width = 12, height = 2, zindex = 199
+        })
+        vim.bo[buf].filetype = 'dialog'
+        vim.o.cmdheight = 2
+        vim.cmd('set messagesopt+=maxheight:35,pager:<CR>,timeout:4000')
+        vim.cmd('echom 12345')
+        api.nvim_win_set_config(require('vim._core.ui2').wins.cmd, { zindex = 42 })
+        return win
+    "
+                    .into(),
+                ),
+                Value::Array(vec![]),
+            ],
+            timeout,
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    assert!(
+        session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            let scene = PresentationScene::build(
+                frame,
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(1000.0, 500.0, CellMetrics::default()),
+            );
+            scene.command_area.cmdheight == 2
+                && frame
+                    .options
+                    .get("messagesopt")
+                    .and_then(OptionValue::as_str)
+                    .is_some_and(|s| s.contains("maxheight:35"))
+                && scene
+                    .floats
+                    .iter()
+                    .any(|f| f.win == plugin && f.role == FloatRole::PluginFloat)
+                && scene
+                    .floats
+                    .iter()
+                    .any(|f| f.zindex == 42 && f.role == FloatRole::Command)
+                && scene.floats.iter().any(|f| f.role == FloatRole::Message)
+                && !scene.floats.iter().any(|f| f.role == FloatRole::Dialog)
+        }),
+        "registry: {:?}, placements: {:?}",
+        session.presented_frame().ui2_windows,
+        session.presented_frame().placements
+    );
+}
+
+#[test]
 fn command_reopens_after_dismissing_expanded_output() {
     let dir = fresh_temp_dir("command-reopen");
     let init = dir.0.join("init.lua");

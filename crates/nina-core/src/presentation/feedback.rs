@@ -164,7 +164,7 @@ impl FeedbackClock {
         if let Some(painted) = painted.filter(|p| !p.high_contrast) {
             for p in painted.placements.values().filter(|p| p.floating) {
                 if p.anchor_grid.is_some()
-                    && !super::scene::ui2_candidate(painted, p)
+                    && painted.ui2_windows.role(p.win).is_none()
                     && absent(&p.grid)
                     && previous
                         .placements

@@ -222,7 +222,7 @@ struct SidebarCacheKey {
 }
 
 /// Persistent cross-frame UI presentation state (bump scratch arena, cached sidebar,
-/// widest PUM width, role window bindings, and pixel scroll offsets).
+/// widest PUM width and pixel scroll offsets).
 #[derive(Debug)]
 pub struct PresentationMemory {
     arena: Bump,
@@ -230,7 +230,6 @@ pub struct PresentationMemory {
     pum_widest_px: f32,
     /// Popup scale the remembered width was measured at; a change starts a new measurement.
     pum_scale: f32,
-    role_handles: BTreeMap<u32, i64>,
     scroll_offsets_px: BTreeMap<u64, f32>,
 }
 
@@ -241,7 +240,6 @@ impl Default for PresentationMemory {
             cached_sidebar: None,
             pum_widest_px: 0.0,
             pum_scale: 1.0,
-            role_handles: BTreeMap::new(),
             scroll_offsets_px: BTreeMap::new(),
         }
     }
@@ -254,7 +252,6 @@ impl Clone for PresentationMemory {
             cached_sidebar: self.cached_sidebar.clone(),
             pum_widest_px: self.pum_widest_px,
             pum_scale: self.pum_scale,
-            role_handles: self.role_handles.clone(),
             scroll_offsets_px: self.scroll_offsets_px.clone(),
         }
     }
@@ -342,55 +339,20 @@ fn scroll_offset_frac_px(
     pos - top_px
 }
 
-pub(super) fn ui2_candidate(frame: &PresentedFrame, placement: &GridPlacement) -> bool {
-    matches!(placement.zindex, 197..=200)
-        && frame
-            .options
-            .get("ext_messages")
-            .and_then(OptionValue::as_bool)
-            == Some(true)
-}
-
-fn classify_float_with_handles(
-    role_handles: &mut BTreeMap<u32, i64>,
-    frame: &PresentedFrame,
-    placement: &GridPlacement,
-) -> FloatRole {
-    if ui2_candidate(frame, placement) {
-        if role_handles
-            .get(&placement.zindex)
-            .is_some_and(|&win| win != placement.win)
-        {
-            // Nvim 0.13 ui2 closes and recreates its command window on dismissal.
-            // check_targets() uses a 10,000-column NW laststatus float; set_pos()
-            // moves its anchor from column 0 to 10,000 for expanded output.
-            // This is a ui2 heuristic, not a reserved protocol z-index.
-            let replacement = placement.zindex == 200
-                && placement.anchor.as_deref() == Some("NW")
-                && placement.anchor_grid == Some(1)
-                && matches!(placement.anchor_col, Some(0 | 10_000))
-                && frame
-                    .grids
-                    .get(&placement.grid)
-                    .is_some_and(|grid| grid.width == 10_000);
-            if !replacement {
-                return FloatRole::UnknownFloat;
-            }
+impl crate::state::Ui2Windows {
+    /// Resolve a floating window against Nvim's observed registry, not its stacking order.
+    pub fn role(self, win: i64) -> Option<FloatRole> {
+        if self.command == Some(win) {
+            Some(FloatRole::Command)
+        } else if self.dialog == Some(win) {
+            Some(FloatRole::Dialog)
+        } else if self.message == Some(win) {
+            Some(FloatRole::Message)
+        } else if self.pager == Some(win) {
+            Some(FloatRole::Pager)
+        } else {
+            None
         }
-        role_handles.insert(placement.zindex, placement.win);
-        return match placement.zindex {
-            200 => FloatRole::Command,
-            199 => FloatRole::Dialog,
-            198 => FloatRole::Message,
-            197 => FloatRole::Pager,
-            _ => FloatRole::UnknownFloat,
-        };
-    }
-
-    if placement.anchor_grid.is_some() {
-        FloatRole::PluginFloat
-    } else {
-        FloatRole::UnknownFloat
     }
 }
 
@@ -1226,7 +1188,14 @@ impl PresentationScene {
                 BumpVec::with_capacity_in(float_placements.len(), &memory.arena);
             let mut pager_rect: Option<Rect> = None;
             for &p in &float_placements {
-                let role = classify_float_with_handles(&mut memory.role_handles, frame, p);
+                let role = frame
+                    .ui2_windows
+                    .role(p.win)
+                    .unwrap_or(if p.anchor_grid.is_some() {
+                        FloatRole::PluginFloat
+                    } else {
+                        FloatRole::UnknownFloat
+                    });
                 if role == FloatRole::Pager {
                     let pw = (editor_width * 0.55).clamp(0.0, 620.0).min(editor_width);
                     pager_rect = Some(Rect::new(
@@ -2250,7 +2219,7 @@ pub(crate) fn command_overflow(frame: &PresentedFrame) -> Option<crate::state::C
     frame
         .placements
         .values()
-        .filter(|p| p.floating && p.zindex == 200 && ui2_candidate(frame, p))
+        .filter(|p| p.floating && frame.ui2_windows.command == Some(p.win))
         .find_map(|p| {
             let viewport = frame.viewports.get(&p.grid).filter(|v| v.win == p.win)?;
             let lines = u32::try_from(viewport.line_count?).ok()?;
@@ -2501,6 +2470,14 @@ mod tests {
                 version: NvimVersion::new(0, 13, 0, false),
                 ui2: Ui2ProbeStatus::Active,
             },
+        });
+        core
+    }
+
+    fn ui2_core(windows: crate::state::Ui2Windows) -> SessionCore {
+        let mut core = active_core();
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::Ui2Windows { windows },
         });
         core
     }
@@ -2866,7 +2843,11 @@ mod tests {
     #[test]
     fn spoken_changes_are_coalesced_across_surfaces_and_silent_while_busy() {
         use crate::accessibility::{Announcements, Id, tree};
-        let mut core = active_core();
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            dialog: Some(112),
+            message: Some(113),
+            ..Default::default()
+        });
         let mut events = vec![RedrawEvent::OptionSet {
             name: "ext_messages".into(),
             value: OptionValue::Bool(true),
@@ -2930,7 +2911,10 @@ mod tests {
     #[test]
     fn floating_command_grows_from_the_editor_cursor_without_shifting_its_baseline() {
         let entry = |col| {
-            let mut core = active_core();
+            let mut core = ui2_core(crate::state::Ui2Windows {
+                command: Some(2000),
+                ..Default::default()
+            });
             core.step(CoreInput::RedrawBatch {
                 events: vec![
                     RedrawEvent::OptionSet {
@@ -3106,7 +3090,10 @@ mod tests {
 
     #[test]
     fn cmdheight_zero_vs_two_and_command_completion_stay_on_screen() {
-        let mut core = active_core();
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            command: Some(2000),
+            ..Default::default()
+        });
         core.step(CoreInput::RedrawBatch {
             events: vec![
                 RedrawEvent::OptionSet {
@@ -3286,7 +3273,10 @@ mod tests {
     }
 
     fn command_output_resize_session() -> SessionCore {
-        let mut core = active_core();
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            command: Some(2000),
+            ..Default::default()
+        });
         core.step(CoreInput::RedrawBatch {
             events: vec![
                 RedrawEvent::OptionSet {
@@ -3449,7 +3439,11 @@ mod tests {
     fn narrow_prompt_preserves_instructions_choices_and_cursor_target() {
         use crate::accessibility::{Id, tree};
 
-        let mut core = active_core();
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            command: Some(120),
+            dialog: Some(112),
+            ..Default::default()
+        });
         let prompt = "Type number and <Enter> (q or empty cancels):";
         let choices = ["", "Choose color", "1: red", "2: green", "3: blue", ""];
         let placement = |grid, win, zindex| RedrawEvent::WinFloatPos {
@@ -3625,7 +3619,10 @@ mod tests {
 
     #[test]
     fn constrained_dialog_keeps_the_last_column_visible_and_clickable() {
-        let mut core = active_core();
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            dialog: Some(112),
+            ..Default::default()
+        });
         core.step(CoreInput::RedrawBatch {
             events: vec![
                 RedrawEvent::OptionSet {
@@ -3718,7 +3715,10 @@ mod tests {
 
     #[test]
     fn padded_float_content_rect_drives_painting_geometry_cursor_and_hit_test() {
-        let mut core = active_core();
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            command: Some(2000),
+            ..Default::default()
+        });
         core.step(CoreInput::RedrawBatch {
             events: vec![
                 RedrawEvent::OptionSet {
@@ -4614,7 +4614,11 @@ mod tests {
 
     #[test]
     fn replaced_ui2_window_does_not_inherit_role_by_zindex_and_message_clears_pager() {
-        let mut core = active_core();
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            pager: Some(3001),
+            message: Some(3002),
+            ..Default::default()
+        });
         core.step(CoreInput::RedrawBatch {
             events: vec![
                 RedrawEvent::OptionSet {
@@ -4715,7 +4719,7 @@ mod tests {
                 .any(|n| n.name == "Pager" && n.value.ends_with('Z'))
         );
 
-        // Replace window at zindex 198 with an unfamiliar handle -> classified as UnknownFloat!
+        // Same z-index, unrelated window: ordinary anchored float at its reported cell.
         core.step(CoreInput::RedrawBatch {
             events: vec![
                 RedrawEvent::WinClose { grid: 22 },
@@ -4742,7 +4746,15 @@ mod tests {
         });
         let s2 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
         let replaced = s2.floats.iter().find(|f| f.grid == 29).unwrap();
-        assert_eq!(replaced.role, FloatRole::UnknownFloat);
+        assert_eq!(replaced.role, FloatRole::PluginFloat);
+        assert_eq!(
+            replaced.rect,
+            plugin_bounds(
+                &core.presented_frame().placements[&29],
+                s2.editor_rect,
+                s2.metrics
+            )
+        );
     }
 
     #[test]
@@ -4921,7 +4933,10 @@ mod tests {
 
     #[test]
     fn narrow_pager_wraps_manual_cells_without_changing_their_target() {
-        let mut core = active_core();
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            pager: Some(3001),
+            ..Default::default()
+        });
         core.step(CoreInput::RedrawBatch {
             events: vec![
                 RedrawEvent::OptionSet {
@@ -5002,7 +5017,10 @@ mod tests {
 
     #[test]
     fn opening_pager_tracks_ticks_across_flushes_without_moving_the_hit_target_off_its_cells() {
-        let mut core = active_core();
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            pager: Some(3001),
+            ..Default::default()
+        });
         let redraw = |events| CoreInput::RedrawBatch { events };
         core.step(redraw(vec![
             RedrawEvent::OptionSet {

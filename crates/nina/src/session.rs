@@ -805,6 +805,17 @@ impl LiveSession {
                         ));
                     }
                 }
+                CoreEffect::ObserveUi2 { subscribe } => {
+                    if let Some(channel) = self.channel {
+                        staged.push(encode_notification(
+                            "nvim_exec_lua",
+                            vec![
+                                Value::Str(include_str!("observe_ui2.lua").into()),
+                                Value::Array(vec![Value::Uint(channel), Value::Bool(subscribe)]),
+                            ],
+                        ));
+                    }
+                }
                 CoreEffect::CheckEligibility => {
                     if let Some(rpc) = self.transport.rpc() {
                         let msgid = rpc.alloc_msgid();
@@ -1044,6 +1055,31 @@ impl LiveSession {
         match event {
             RpcEvent::Redraw(events) => {
                 self.feed_core_input(CoreInput::RedrawBatch { events });
+            }
+            RpcEvent::Ui2 {
+                windows,
+                cmdheight,
+                messagesopt,
+            } => {
+                use nina_core::protocol::OptionValue;
+                for (name, value) in [
+                    ("cmdheight", OptionValue::Int(cmdheight)),
+                    ("messagesopt", OptionValue::String(messagesopt)),
+                ] {
+                    if self.presented_frame().options.get(name) != Some(&value) {
+                        self.feed_core_input(CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::OptionValue {
+                                name: name.into(),
+                                value,
+                            },
+                        });
+                    }
+                }
+                if self.presented_frame().ui2_windows != windows {
+                    self.feed_core_input(CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::Ui2Windows { windows },
+                    });
+                }
             }
             RpcEvent::Restart { args } => {
                 if cfg!(target_os = "linux") && self.is_owned() {

@@ -614,6 +614,9 @@ pub struct PresentedFrame {
     /// Monotonic revision bumped whenever `buffer_metadata` changes.
     #[serde(default)]
     pub buffer_metadata_version: u64,
+    /// Latest observed ui2 identities, including currently hidden windows.
+    #[serde(default)]
+    pub ui2_windows: Ui2Windows,
     /// Verified buffer associations keyed by tiled window handle, independent of cursor focus.
     #[serde(default)]
     pub split_buffers: Arc<BTreeMap<i64, SplitBuffer>>,
@@ -969,6 +972,20 @@ pub enum UserAction {
     RequestRetry,
 }
 
+/// Window handles verified against the corresponding ui2 buffers in one Nvim callback.
+/// Missing or unverified handles never confer a role. Visibility comes from grid placements.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ui2Windows {
+    /// Command line and output routed there by Nvim.
+    pub command: Option<i64>,
+    /// Modal prompt.
+    pub dialog: Option<i64>,
+    /// Transient message.
+    pub message: Option<i64>,
+    /// Message history or peek.
+    pub pager: Option<i64>,
+}
+
 /// Asynchronous external observation entering [`SessionCore::step`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "completion")]
@@ -991,6 +1008,11 @@ pub enum AsyncCompletion {
         version: NvimVersion,
         /// Result of verifying `ui2` activation without enabling it.
         ui2: Ui2ProbeStatus,
+    },
+    /// Replace the complete ui2 registry, independently of grid redraws.
+    Ui2Windows {
+        /// Verified window handles for this session.
+        windows: Ui2Windows,
     },
     /// Non-blocking metadata query finished (succeeded or failed).
     Metadata {
@@ -1157,6 +1179,11 @@ pub enum CoreEffect {
         height: u16,
         /// Negotiated UI capabilities (never requests `ext_messages`).
         options: UiAttachOptions,
+    },
+    /// Read ui2 identities and effective command options without delaying presentation.
+    ObserveUi2 {
+        /// Install session-scoped change notifications on the initial read only.
+        subscribe: bool,
     },
     /// Verify Nvim version (`>= 0.13`) and read-only `ui2` activation without enabling `ui2`.
     CheckEligibility,
@@ -1540,6 +1567,7 @@ impl SessionCore {
             tabline: Arc::clone(&pending.tabline),
             buffer_metadata: Arc::clone(&buffer_metadata),
             buffer_metadata_version: 0,
+            ui2_windows: Ui2Windows::default(),
             split_buffers: Arc::default(),
             tab_snapshots: Arc::clone(&pending.tab_snapshots),
             popupmenu: None,
@@ -2229,6 +2257,19 @@ impl SessionCore {
                 if self.pending.external_windows.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
                 }
+                // FileType can be suppressed. Recover once when an unfamiliar float appears,
+                // never on each move, resize or cell update.
+                if self.lifecycle.accepts_input()
+                    && self.presented.ui2_windows.role(win).is_none()
+                    && !self
+                        .pending
+                        .placements
+                        .get(&grid)
+                        .is_some_and(|p| p.floating && p.win == win)
+                    && !effects.contains(&CoreEffect::ObserveUi2 { subscribe: false })
+                {
+                    effects.push(CoreEffect::ObserveUi2 { subscribe: false });
+                }
                 let a_row = float_coord_to_u32(anchor_row);
                 let a_col = float_coord_to_u32(anchor_col);
                 let (resolved_row, resolved_col) =
@@ -2264,12 +2305,6 @@ impl SessionCore {
                         anchor_col: Some(a_col),
                     },
                 );
-                if zindex == 200 && self.lifecycle.accepts_input() {
-                    // ui2 command output can wrap onto more visual rows than Nvim reports.
-                    for name in ["cmdheight", "messagesopt"] {
-                        effects.push(CoreEffect::QueryOption { name: name.into() });
-                    }
-                }
             }
             RedrawEvent::WinExternalPos { grid, win } => {
                 self.note_tiled_placement(grid, None);
@@ -2608,6 +2643,7 @@ impl SessionCore {
                     tabline: Arc::clone(&self.pending.tabline),
                     buffer_metadata: Arc::clone(&self.buffer_metadata),
                     buffer_metadata_version: self.buffer_metadata_version,
+                    ui2_windows: self.presented.ui2_windows,
                     split_buffers: if splits_changed {
                         Arc::default()
                     } else {
@@ -3252,9 +3288,7 @@ impl SessionCore {
                         tracing::info!(version = %version, "session eligible with ui2 active");
                         self.lifecycle = SessionLifecycle::Active;
                         Arc::make_mut(&mut self.presented).editable = true;
-                        effects.push(CoreEffect::QueryOption {
-                            name: "cmdheight".to_string(),
-                        });
+                        effects.push(CoreEffect::ObserveUi2 { subscribe: true });
                         self.query_split_buffers(effects);
                         if self.editor_focused {
                             effects.push(CoreEffect::SetUiFocus { focused: true });
@@ -3327,6 +3361,18 @@ impl SessionCore {
                 let presented = Arc::make_mut(&mut self.presented);
                 presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
                 presented.buffer_metadata_version = self.buffer_metadata_version;
+            }
+            AsyncCompletion::Ui2Windows { windows } => {
+                if self.lifecycle.accepts_input() && self.presented.ui2_windows != windows {
+                    let previous_command = self.presented.ui2_windows.command;
+                    Arc::make_mut(&mut self.presented).ui2_windows = windows;
+                    if windows.command != previous_command
+                        && let Some(request) =
+                            crate::presentation::scene::command_overflow(&self.presented)
+                    {
+                        effects.push(request);
+                    }
+                }
             }
             AsyncCompletion::SplitBuffers { epoch, result } => {
                 if self.in_flight_split_buffers != Some(epoch) {

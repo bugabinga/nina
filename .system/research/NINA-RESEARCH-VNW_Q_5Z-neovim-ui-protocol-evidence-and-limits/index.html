@@ -45,6 +45,9 @@ Legacy ui-grid-old events are not the linegrid contract.</p>
 <h2>Command line, messages and completion</h2>
 <p>⚗ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/lua/vim/_core/ui2.lua">ui2.enable</a> subscribes with ext_messages and set_cmdheight=false.
 Its command, dialog, message and pager windows use z-indices 200/199/198/197 in this revision; these are neither unique role IDs nor a public identification API.
+The <a href="https://github.com/neovim/neovim/blob/v0.13.0/runtime/doc/lua.txt#L6488-L6497">documented FileType hook</a> signals configuration, not exclusive ownership.
+An extra Lua observation can match the window handle in win_float_pos against <a href="https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/_core/ui2.lua#L77-L145">ui2.wins and the corresponding ui2.bufs entry</a> at that instant.
+Both tables are private; recheck after window recreation.
 The implementation takes remote extension negotiation and internal Lua subscribers into account (<a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ui.c">ui_refresh</a>).
 Routing can vary with msg.targets; default target is cmd.</p>
 <p>✓ <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/lua/vim/_core/ui2/messages.lua">ui2 message handling</a> and <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/lua/vim/_core/ui2/cmdline.lua">command handling</a> distinguish focused history from a transient pager: history enters the pager, q closes it, a peek can be dismissed on the next key.
@@ -65,7 +68,7 @@ Other changes include msg_show.progress replacing completion, vim.ui.img, and fl
 In the isolated Linux 0.13 probe, ordinary quit refused dirty data, closing owned stdio ended the process, and a separate listening server retained dirty data after both UIs disconnected.
 <a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/remote.txt">Remote clients</a> distinguishes a terminal UI from a one-shot command client; 0.13 restricts server-to-client API calls by default for the shipped clients.</p>
 <h2>Unresolved</h2>
-<ul><li>How reliably can role, command completion anchor and borders be identified when plugin floats share the same z-index or margins?
+<ul><li>How reliably can command completion anchors and borders be identified when plugin floats share the same margins?
 Actual ui2 geometry, message timing, expanded command sizing and pager focus sequences need live input traces.</li>
 <li>Does every rename, :file and cwd change refresh external tab names?
 What happens to cached colors across hidden-tab revisits and statuslines across every laststatus mode?</li>

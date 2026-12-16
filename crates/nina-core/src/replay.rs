@@ -3329,6 +3329,14 @@ mod tests {
                     RedrawEvent::Flush,
                 ],
             },
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Ui2Windows {
+                    windows: crate::state::Ui2Windows {
+                        dialog: Some(1010),
+                        ..Default::default()
+                    },
+                },
+            },
             // While both metadata replies are still pending, a modal prompt float renders and user answers 'y'.
             CoreInput::RedrawBatch {
                 events: vec![
@@ -3345,7 +3353,7 @@ mod tests {
                         anchor_row: 10.0,
                         anchor_col: 5.0,
                         focusable: true,
-                        zindex: 199,
+                        zindex: 61,
                         compindex: Some(1),
                         screen_row: Some(10),
                         screen_col: Some(5),
@@ -3481,7 +3489,11 @@ mod tests {
         let err = verify_expectations(&run, &[wrong]).unwrap_err();
         assert!(err.subject.contains("[1, 1]"));
         assert_eq!(err.actual, "Buffer(2)");
-        // Prompt rendered at flush 2 and accepted 'y' at step 4 BEFORE any metadata completion arrived!
+        // The dialog is identified before either buffer lookup completes.
+        assert_eq!(
+            run.published_frames[1].ui2_windows.role(1010),
+            Some(crate::presentation::scene::FloatRole::Dialog)
+        );
         verify_expectations(
             &run,
             &[
@@ -3493,7 +3505,7 @@ mod tests {
                     expected: "?".into(),
                 },
                 Expectation::EffectEmittedAtStep {
-                    step: 4,
+                    step: 5,
                     expected: CoreEffect::SendInput { keys: "y".into() },
                 },
                 Expectation::FinalBufferMetadata {
