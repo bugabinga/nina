@@ -63,9 +63,17 @@ ELEMENT_REQUESTS = (
     (ATSPI + "Accessible", "GetRole", None, ()),
     (ATSPI + "Accessible", "GetInterfaces", None, ()),
     (ATSPI + "Accessible", "GetState", None, ()),
+)
+DISPATCH_REQUESTS = (
+    *ELEMENT_REQUESTS,
     (DBUS + ".Properties", "Get", "ss", (ATSPI + "Accessible", "Name")),
 )
-TREE_REQUESTS = (*ELEMENT_REQUESTS, (ATSPI + "Accessible", "GetChildren", None, ()))
+# Get Name and Description together without adding a round trip per node.
+TREE_REQUESTS = (
+    *ELEMENT_REQUESTS,
+    (DBUS + ".Properties", "GetAll", "s", (ATSPI + "Accessible",)),
+    (ATSPI + "Accessible", "GetChildren", None, ()),
+)
 ACTION_REQUEST = (ATSPI + "Action", "GetActions", None, ())
 BUS_REF = (DBUS, "/org/freedesktop/DBus")
 PID_METHOD = "GetConnectionUnixProcessID"
@@ -136,7 +144,7 @@ class Driver:
     def _refresh(self, obj):
         """Revalidate the dispatch target without traversing its children."""
         result = {}
-        self._query([(obj, result)], ELEMENT_REQUESTS)
+        self._query([(obj, result)], DISPATCH_REQUESTS)
         return self._element(obj, result)
 
     def _query(self, rows, requests):
@@ -181,7 +189,12 @@ class Driver:
         states = [name for bit, name in STATES.items() if bits & (1 << bit)]
         if "defunct" in states:
             raise RuntimeError("defunct accessible; inspect again")
-        name = result["Get"][1]
+        props = result.get("GetAll")
+        if props is None:  # dispatch refresh reads Name alone
+            name, description = result["Get"][1], None
+        else:
+            name = props["Name"][1]
+            description = props.get("Description", ("s", None))[1]
         actions = {}
         advertised = result.get("GetActions", ())
         for i, (action, _, _) in enumerate(advertised):
@@ -208,6 +221,8 @@ class Driver:
             read,
             partial(self.styles, obj) if read else None,
             partial(self._refresh, obj),
+            description=description,
+            selection_container=ATSPI + "Selection" in interfaces,
         )
 
     def styles(self, obj, offset):

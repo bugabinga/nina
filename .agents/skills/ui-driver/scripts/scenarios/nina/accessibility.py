@@ -5,6 +5,8 @@ Assumes the headless fixture: two tabs (`alpha.txt`, `beta.txt`), `alpha.txt` ho
 High contrast substitutes both runs; pass `high_contrast=True` to expect that palette.
 """
 
+import sys
+
 WIDE = {
     "fg-color": "18,171,52",
     "bg-color": "18,35,52",
@@ -59,7 +61,10 @@ def run(s, high_contrast=False):
     s.step("tab activation reaches Nvim and is observed")
     s.act("activate", role="tab", name="alpha.txt")
     selected("tab", "alpha.txt")
-    selected("item", "alpha.txt")
+    buffer = selected("item", "alpha.txt")
+    if sys.platform == "linux":
+        s.step("buffer item reports its native description")
+        s.check(buffer["description"] == "Unmodified", "clean buffer description missing")
 
     s.step("editor text exposes no activate action")
     s.expect_error(
@@ -118,6 +123,17 @@ def run(s, high_contrast=False):
     selected("item", "beta.txt")
     first = s.text(role="entry", name="beta.txt").splitlines()[0].rstrip()
     s.check(first == "Beta", "buffer switch left stale accessible text", first=first)
+
+    if sys.platform == "linux":
+        s.step("Selection belongs to the buffer list, not its actionable items")
+        tree = s.tree()
+        parent = s.select(tree, role="listbox", name="Buffers")
+        item = s.select(tree, path=parent["path"], role="item", name="beta.txt")
+        s.check(parent["selection_container"] is True, "buffer list lacks Selection")
+        s.check(
+            item["selection_container"] is False and "activate" in item["actions"],
+            "buffer item should advertise activation, not Selection",
+        )
 
     s.step("focusing another buffer leaves the active buffer selected")
     s.act(
