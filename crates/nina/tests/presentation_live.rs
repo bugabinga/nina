@@ -682,6 +682,121 @@ fn command_reopens_after_dismissing_expanded_output() {
 }
 
 #[test]
+fn paged_dialog_keeps_all_published_choices_readable() {
+    let dir = fresh_temp_dir("paged-dialog");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.o.cmdheight = 0
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+        function select_variant()
+            local choices = {}
+            for i = 1, 30 do
+                choices[i] = ('Editorial correction: extraordinarily similar long alternative '
+                    .. 'for the closing sentence, variant %02d'):format(i)
+            end
+            vim.ui.select(choices, { prompt = 'Choose an alternative:' }, function(item, index)
+                local result = { tostring(index), tostring(item) }
+                vim.fn.writefile(result, vim.fn.expand('~/selected.txt'))
+            end)
+        end
+        ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    // Cell measurements and the editor grid from the h22, 1140×704 reproduction.
+    let metrics = CellMetrics {
+        cell_width: 17.66,
+        line_height: 43.0,
+    };
+    let params = SceneParams::baseline(1140.0, 704.0, metrics).with_font_size(22.0 * 4.0 / 3.0);
+    session.send_user_action(UserAction::Resize {
+        columns: 35,
+        lines: 16,
+    });
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":lua select_variant()<CR>".into(),
+    });
+    let mut memory = PresentationMemory::new();
+    let mut previous_top = None;
+    let mut seen = [false; 30];
+    for _ in 0..30 {
+        let mut page = None;
+        assert!(
+            session.wait_until(Duration::from_secs(5), |s| {
+                let frame = s.presented_frame();
+                let scene = PresentationScene::build(frame, &mut memory, params);
+                let Some(dialog) = scene
+                    .floats
+                    .iter()
+                    .find(|f| f.role == nina_core::presentation::scene::FloatRole::Dialog)
+                else {
+                    return false;
+                };
+                let Some(viewport) = frame.viewports.get(&dialog.grid) else {
+                    return false;
+                };
+                if viewport.line_count != Some(31)
+                    || previous_top.is_some_and(|top| viewport.topline <= top)
+                {
+                    return false;
+                }
+                let Some(prompt) = scene.command_area.active_rect else {
+                    return false;
+                };
+                let tree = nina_core::accessibility::tree(frame, &scene, None);
+                let body = tree
+                    .children
+                    .iter()
+                    .find(|node| node.name == "Dialog")
+                    .unwrap();
+                assert_eq!(
+                    body.omitted_cells, 0,
+                    "page at {} clips cells",
+                    viewport.topline
+                );
+                assert!(dialog.rect.y + dialog.rect.height <= prompt.y);
+                assert!(tree.children.iter().any(|node| {
+                    node.name == "Command" && node.value.contains("or empty cancels):")
+                }));
+                page = Some((viewport.topline, body.value.clone()));
+                true
+            }),
+            "no new dialog page after {previous_top:?}"
+        );
+        let (top, body) = page.unwrap();
+        for (index, found) in seen.iter_mut().enumerate() {
+            *found |= body.contains(&format!("variant {:02}", index + 1));
+        }
+        if seen[29] {
+            break;
+        }
+        previous_top = Some(top);
+        session.send_user_action(UserAction::KeyInput {
+            keys: "<PageDown>".into(),
+        });
+    }
+    let missing: Vec<_> = (1..=30)
+        .zip(seen)
+        .filter_map(|(i, found)| (!found).then_some(i))
+        .collect();
+    assert!(missing.is_empty(), "unreadable variants: {missing:?}");
+
+    session.send_user_action(UserAction::KeyInput {
+        keys: "30<CR>".into(),
+    });
+    let result = dir.0.join("selected.txt");
+    let expected = "30\nEditorial correction: extraordinarily similar long alternative \
+                    for the closing sentence, variant 30\n";
+    assert!(session.wait_until(Duration::from_secs(5), |_| {
+        std::fs::read_to_string(&result).is_ok_and(|text| text == expected)
+    }));
+}
+
+#[test]
 fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
     let _ = nina::test_logging::init_test_logging();
     for (setup, cmdheight) in [("", 1), ("vim.o.cmdheight = 0", 0)] {
