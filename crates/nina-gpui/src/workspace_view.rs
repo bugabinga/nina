@@ -71,6 +71,7 @@ pub struct NinaWorkspaceView {
     pointer_gesture: Option<PointerGesture>,
     completion_press: Option<(Option<u64>, usize, u64)>,
     hovered_split: Option<i64>,
+    hovered_tab: Option<i64>,
     #[cfg(target_os = "linux")]
     warp: pointer_warp::PointerWarp,
     pointer_hover: Option<(u64, Option<i64>, u32, u32)>,
@@ -291,6 +292,7 @@ impl NinaWorkspaceView {
             pointer_gesture: None,
             completion_press: None,
             hovered_split: None,
+            hovered_tab: None,
             #[cfg(target_os = "linux")]
             warp: pointer_warp::PointerWarp::default(),
             pointer_hover: None,
@@ -362,6 +364,7 @@ impl NinaWorkspaceView {
             // Drop native gestures without sending their release to the new editor.
             self.pointer_gesture = None;
             self.completion_press = None;
+            self.hovered_tab = None;
             self.pointer_hover = None;
             self.wheel = WheelAccumulator::default();
         }
@@ -481,6 +484,7 @@ impl NinaWorkspaceView {
 
     fn clear_surface_input(&mut self, cx: &mut Context<'_, Self>) {
         self.end_pointer_gesture(cx);
+        self.hovered_tab = None;
         self.wheel = WheelAccumulator::default();
         self.pointer_hover = None;
         self.session
@@ -934,14 +938,13 @@ impl NinaWorkspaceView {
         cx.notify();
     }
 
-    /// Resolves the editor cell under a window position in the frame the user saw.
-    fn editor_cell_at(&self, x: f32, y: f32) -> Option<HitTarget> {
+    /// Resolves a pointer target in the frame the user saw.
+    fn painted_hit(&self, position: Point<Pixels>) -> Option<SceneHit> {
         let frame = self.session.core().painted_frame()?;
-        let guard = self.scene.borrow();
-        match guard.as_ref()?.hit_test_px(frame, x, y) {
-            Some(SceneHit::EditorCell(target)) => Some(target),
-            _ => None,
-        }
+        self.scene
+            .borrow()
+            .as_ref()?
+            .hit_test_px(frame, position.x.into(), position.y.into())
     }
 
     /// Ends a press gesture: the release goes to the cell under the pointer, or to the cell
@@ -952,7 +955,10 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let hit = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
+        let hit = match self.painted_hit(event.position) {
+            Some(SceneHit::EditorCell(target)) => Some(target),
+            _ => None,
+        };
         self.release_cell(event, hit, cx);
     }
 
@@ -981,7 +987,15 @@ impl NinaWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let target = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
+        let (target, tab) = match self.painted_hit(event.position) {
+            Some(SceneHit::EditorCell(target)) => (Some(target), None),
+            Some(SceneHit::Sidebar(SidebarTarget::Tab(tab))) => (None, Some(tab)),
+            _ => (None, None),
+        };
+        if self.hovered_tab != tab {
+            self.hovered_tab = tab;
+            cx.notify();
+        }
         let split = target.as_ref().and_then(|hit| {
             (event.pressed_button.is_none()
                 && self.pointer_gesture.is_none()
@@ -1582,6 +1596,17 @@ impl Render for NinaWorkspaceView {
                 self.pointer_gesture.is_some() || self.pick_armed,
                 self.hovered_split.is_some(),
             );
+            // Re-evaluate the stationary pointer after a sidebar scroll or resize.
+            let pointer = window.mouse_position();
+            self.hovered_tab =
+                if window.is_window_active() && f32::from(pointer.x) < scene.sidebar.width_px {
+                    match scene.hit_test_px(&frame, pointer.x.into(), pointer.y.into()) {
+                        Some(SceneHit::Sidebar(SidebarTarget::Tab(tab))) => Some(tab),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
             self.session.mark_frame_painted(&scene.floats);
             if let Some(menu) = &scene.popupmenu {
                 self.session.report_popupmenu_height(menu.visible_rows);
@@ -1669,6 +1694,7 @@ impl Render for NinaWorkspaceView {
         };
         let input_focus = self.focus_handle.clone();
         let input_view = cx.entity().downgrade();
+        let hovered_tab = self.hovered_tab;
 
         // A focused path can exceed both the character budget and the actual
         // shaped width (notably for wide glyphs). Give it the viewport to wrap.
@@ -1883,6 +1909,7 @@ impl Render for NinaWorkspaceView {
                                 refusal_banner.as_deref(),
                                 font,
                                 &role_fallbacks,
+                                hovered_tab,
                                 overlay,
                             );
                             tracing::trace!(
@@ -1926,6 +1953,7 @@ fn paint_scene(
     refusal_banner: Option<&str>,
     grid_font: GridFont<'_>,
     role_fallbacks: &std::collections::BTreeMap<Role, gpui::FontFallbacks>,
+    hovered_tab: Option<i64>,
     overlay: Option<Rect>,
 ) {
     #[cfg(feature = "profiling-tracy")]
@@ -2093,9 +2121,9 @@ fn paint_scene(
             glyph_cache.chrome_sample.as_mut(),
             cx,
             scene,
+            hovered_tab,
             frame.sidebar_focus.focused.as_ref(),
             for_role(Role::Sidebar),
-            type_scale,
         );
     }
 
@@ -2297,9 +2325,9 @@ fn paint_scene(
             glyph_cache.chrome_sample.as_mut(),
             cx,
             scene,
+            hovered_tab,
             frame.sidebar_focus.focused.as_ref(),
             for_role(Role::Sidebar),
-            type_scale,
         );
     }
 
@@ -2876,10 +2904,11 @@ fn paint_sidebar(
     mut sample: Option<&mut ChromeSample>,
     cx: &mut App,
     scene: &PresentationScene,
+    hovered_tab: Option<i64>,
     focus: Option<&SidebarTarget>,
     font: GridFont<'_>,
-    type_scale: &TypeScale,
 ) {
+    let type_scale = &scene.type_scale;
     let sb = &scene.sidebar;
     // Text and hit targets must use the same scale, including the presentation cap.
     let s = sb.font_scale;
@@ -2951,7 +2980,9 @@ fn paint_sidebar(
             let label_px = role_px(ChromeRole::Label);
             if let Some(snap) = &card.snapshot {
                 paint_tab_snapshot(window, snap, mini_rect);
-            } else if let Some(status) = card.preview_status() {
+            } else if let Some(status) = card.preview_status()
+                && (focus == Some(&SidebarTarget::Tab(card.tab)) || hovered_tab == Some(card.tab))
+            {
                 let bg = scene.default_bg;
                 let fg = if scene.default_fg.contrast_ratio(bg) >= 4.5 {
                     scene.default_fg
