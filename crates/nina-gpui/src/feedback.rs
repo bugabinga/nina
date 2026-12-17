@@ -126,11 +126,7 @@ pub(crate) fn tile(
     }
     let r = tile.rect;
     let m = scene.metrics;
-    let cell = |c: CursorPosition| {
-        let x = r.x + f32::from(u16::try_from(c.col).unwrap_or(u16::MAX)) * m.cell_width;
-        let y = r.y + f32::from(u16::try_from(c.row).unwrap_or(u16::MAX)) * m.line_height;
-        Rect::new(x, y - tile.scroll_frac_px, m.cell_width, m.line_height)
-    };
+    let cell = |c: CursorPosition| tile.painted_cell_rect(c.row, c.col, m);
     let fx = &scene.feedback;
     let clock = &frame.feedback;
     window.with_content_mask(
@@ -180,8 +176,8 @@ pub(crate) fn tile(
             }
             if fx.bell_ripple
                 && let Some(p) = clock.bell.filter(|p| p.origin.grid == tile.grid)
+                && let Some(c) = cell(p.origin)
             {
-                let c = cell(p.origin);
                 let remaining = p.remaining(Pulse::ACCENT_MS);
                 let radius = m.line_height * (0.5 + 6.0 * (1.0 - remaining));
                 let ring = Rect::new(
@@ -201,8 +197,8 @@ pub(crate) fn tile(
             if fx.cursor_trail
                 && tile.focused
                 && let (Some(p), Some(end)) = (clock.jump, scene.cursor_rect)
+                && let Some(start) = cell(p.origin)
             {
-                let start = cell(p.origin);
                 let (dx, dy) = (end.x - start.x, end.y - start.y);
                 if dx.hypot(dy) > m.cell_width * 3.0 {
                     for i in 1..=32_u8 {
@@ -231,10 +227,9 @@ pub(crate) fn tile(
                 } else {
                     continue;
                 };
-                window.paint_quad(fill(
-                    rect_to_bounds(cell(p.origin)),
-                    rgb_to_hsla(color, opacity),
-                ));
+                if let Some(bounds) = cell(p.origin) {
+                    window.paint_quad(fill(rect_to_bounds(bounds), rgb_to_hsla(color, opacity)));
+                }
             }
         },
     );

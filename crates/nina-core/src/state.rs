@@ -476,6 +476,8 @@ pub enum WindowKind {
     LspHover,
     /// Builtin signature help.
     LspSignature,
+    /// A builtin diagnostic float linked to an explicit cursor inspection.
+    DiagnosticInspection,
 }
 
 impl WindowKind {
@@ -491,6 +493,7 @@ impl WindowKind {
             Self::LspPreview => "LSP preview",
             Self::LspHover => "LSP hover",
             Self::LspSignature => "LSP signature help",
+            Self::DiagnosticInspection => "Diagnostic details",
         }
     }
 }
@@ -512,6 +515,12 @@ pub struct InspectionAnchor {
     pub text_rows: u32,
     /// Source window height at the time of the observation.
     pub height: u32,
+    /// Displayed filler before the first buffer row; lending it also requires blank cells.
+    #[serde(default)]
+    pub leading_fill: u32,
+    /// Original configured anchor column when a signature keeps it across argument changes.
+    #[serde(default)]
+    pub fixed_col: Option<u32>,
 }
 
 /// Buffer identity and name observed by reading a workspace window directly.
@@ -1881,7 +1890,10 @@ impl SessionCore {
         let frame = Arc::make_mut(&mut self.presented);
         frame.menu_alpha = alpha;
         if !frame.feedback.decorative(frame.tuning.motion_mode) {
+            let inspection = frame.feedback.inspection;
             frame.feedback.settle_geometry();
+            frame.feedback.inspection =
+                inspection.and_then(crate::presentation::interline::Inspection::settled);
             frame.feedback.bell = None;
             frame.feedback.cells.clear();
         }
@@ -2063,11 +2075,18 @@ impl SessionCore {
                 // Presentation overrides change nothing Nvim owns, so they take effect on the
                 // retained frame at once instead of waiting for a redraw that may never come.
                 let frame = Arc::make_mut(&mut self.presented);
-                if frame.tuning.sidebar_scale.to_bits() != value.sidebar_scale.to_bits() {
+                let sidebar_resized =
+                    frame.tuning.sidebar_scale.to_bits() != value.sidebar_scale.to_bits();
+                let interline_toggled = frame.tuning.effects.interline != value.effects.interline;
+                let inspection = frame.feedback.inspection;
+                if sidebar_resized {
                     frame.feedback.settle_geometry();
                     self.settle_next_geometry = true;
                 }
                 frame.tuning = value;
+                if sidebar_resized || interline_toggled {
+                    FeedbackClock::update_inspection(inspection, frame, false);
+                }
                 frame.scroll.retain(|_, motion| motion.active(value));
                 if frame.feedback.cells.len() > usize::from(value.glow_cell_limit) {
                     frame.feedback.cells.clear();
@@ -2080,9 +2099,10 @@ impl SessionCore {
                 reduce_motion,
             } => {
                 if self.environment.scale_factor_milli != scale_factor_milli {
-                    Arc::make_mut(&mut self.presented)
-                        .feedback
-                        .settle_geometry();
+                    let frame = Arc::make_mut(&mut self.presented);
+                    let inspection = frame.feedback.inspection;
+                    frame.feedback.settle_geometry();
+                    FeedbackClock::update_inspection(inspection, frame, false);
                     self.settle_next_geometry = true;
                 }
                 self.environment.scale_factor_milli = scale_factor_milli;
@@ -2234,7 +2254,23 @@ impl SessionCore {
             .values()
             .filter(|p| {
                 p.win > 0
-                    && !self.presented.split_buffers.contains_key(&p.win)
+                    && self
+                        .presented
+                        .split_buffers
+                        .get(&p.win)
+                        .is_none_or(|entry| {
+                            entry.kind == Some(WindowKind::LspSignature)
+                                && entry.inspection.is_some_and(|anchor| {
+                                    self.presented.last_editor_cursor.is_some_and(|cursor| {
+                                        self.presented
+                                            .placements
+                                            .get(&cursor.grid)
+                                            .is_some_and(|source| source.win == anchor.window)
+                                            && cursor.row == anchor.row
+                                            && cursor.col != anchor.col
+                                    })
+                                })
+                        })
                     && (!p.floating || self.presented.ui2_windows.role(p.win).is_none())
             })
             .map(|p| p.win)
@@ -2758,12 +2794,12 @@ impl SessionCore {
                     )
                 };
                 // A transition belongs to the frame that publishes it, so it starts here.
-                if self.menu_opened_pending || self.pending.popupmenu.is_none() {
+                let menu_opened = std::mem::take(&mut self.menu_opened_pending);
+                if menu_opened || self.pending.popupmenu.is_none() {
                     self.reported_popupmenu_rows = None;
                 }
-                if self.menu_opened_pending {
+                if menu_opened {
                     self.menu_shown_at_ms = Some(self.virtual_time_ms);
-                    self.menu_opened_pending = false;
                     if self.pending.popupmenu.is_some() && self.lifecycle.accepts_input() {
                         // ext_popupmenu exposes items/anchor, not configured size limits.
                         for name in ["pumheight", "pumwidth", "pummaxwidth"] {
@@ -2903,6 +2939,13 @@ impl SessionCore {
                     settle_geometry,
                     self.left_button_held,
                 );
+                if !settle_geometry {
+                    FeedbackClock::publish_completion(
+                        &self.presented,
+                        &mut next_frame,
+                        menu_opened,
+                    );
+                }
                 self.interrupted_geometry.clear();
                 if let Some(request) = crate::presentation::scene::command_overflow(&next_frame)
                     && crate::presentation::scene::command_overflow(&self.presented).as_ref()
@@ -2919,7 +2962,10 @@ impl SessionCore {
                     "published frame"
                 );
                 let old_frame = std::mem::replace(&mut self.presented, next_frame);
-                if splits_changed {
+                if splits_changed
+                    || (self.presented.feedback.inspection.is_some()
+                        && self.presented.last_editor_cursor != old_frame.last_editor_cursor)
+                {
                     self.query_split_buffers(effects);
                 }
                 // Reclaim uniquely owned Grid buffers from the previous frame into `grid_pool`
@@ -3698,20 +3744,10 @@ impl SessionCore {
                             entry.name.clone_from(name);
                         }
                     }
-                    let starts_inspection = buffers.iter().any(|(win, entry)| {
-                        entry.inspection.is_some()
-                            && self
-                                .presented
-                                .split_buffers
-                                .get(win)
-                                .and_then(|old| old.inspection)
-                                != entry.inspection
-                    });
                     let frame = Arc::make_mut(&mut self.presented);
+                    let inspection = frame.feedback.inspection;
                     Arc::make_mut(&mut frame.split_buffers).extend(buffers);
-                    if starts_inspection {
-                        FeedbackClock::refresh_inspection(None, frame);
-                    }
+                    FeedbackClock::update_inspection(inspection, frame, true);
                 }
             }
             AsyncCompletion::InheritedGuifont { value } => {

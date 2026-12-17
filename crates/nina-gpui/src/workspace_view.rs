@@ -1854,6 +1854,12 @@ fn paint_scene(
             rgb_to_hsla(scene.default_bg, 1.0),
         ));
     }
+    if let Some(gap) = scene.inspection_gap {
+        window.paint_quad(fill(
+            rect_to_bounds(gap),
+            rgb_to_hsla(scene.default_fg.mix(scene.default_bg, 0.045), 1.0),
+        ));
+    }
     for win in &scene.windows {
         let (style, canvas) = if win.dimmed {
             (
@@ -1878,6 +1884,9 @@ fn paint_scene(
                         style,
                         &frame.hl_attrs,
                     );
+                }
+                if scene.inspection_gap.is_some() && scene.tile_motion_rect == Some(win.rect) {
+                    crate::feedback::tile(window, scene, frame, win);
                 }
             }
             continue;
@@ -1935,131 +1944,149 @@ fn paint_scene(
 
     // 4. Floating & ui2 surfaces.
     for fl in &scene.floats {
-        if fl.dim_workspace {
-            let backdrop = if fl.rect.x < scene.editor_rect.x {
-                scene.viewport
+        let mut paint = |window: &mut Window| {
+            if fl.dim_workspace {
+                let backdrop = if fl.rect.x < scene.editor_rect.x {
+                    scene.viewport
+                } else {
+                    scene.editor_rect
+                };
+                window.paint_quad(fill(
+                    rect_to_bounds(backdrop),
+                    gpui::hsla(0.0, 0.0, 0.0, 0.25 + 0.1 * fl.edge_emphasis),
+                ));
+            }
+            if scene.feedback.elevation
+                && fl.inspection_clip.is_none()
+                && !(fl.role == FloatRole::Command && scene.command_area.cmdheight > 0)
+            {
+                paint_shadow(window, fl.rect, 1.0);
+            }
+            let panel_alpha = if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused
+            {
+                0.85
             } else {
-                scene.editor_rect
+                1.0
             };
             window.paint_quad(fill(
-                rect_to_bounds(backdrop),
-                gpui::hsla(0.0, 0.0, 0.0, 0.25),
+                rect_to_bounds(fl.rect),
+                rgb_to_hsla(fl.background, panel_alpha),
             ));
-        }
-        if scene.feedback.elevation
-            && !(fl.role == FloatRole::Command && scene.command_area.cmdheight > 0)
-        {
-            paint_shadow(window, fl.rect, 1.0);
-        }
-        let panel_alpha = if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
-            0.85
-        } else {
-            1.0
+            if let Some(grid) = frame.grids.get(&fl.grid) {
+                // One shared content rectangle: painting, cursor placement and hit-testing agree.
+                let metrics = fl.cell_metrics(scene.metrics);
+                let inset_rect = fl.content_rect(scene.command_area.cmdheight, metrics);
+                if fl.wrapped_rows.is_empty() {
+                    paint_grid(
+                        window,
+                        glyph_cache,
+                        grid,
+                        inset_rect,
+                        (fl.scroll_row_start, fl.scroll_col_start),
+                        None,
+                        metrics,
+                        grid_font,
+                        scene.default_fg,
+                        fl.background,
+                        scene
+                            .completion_word(fl.grid)
+                            .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing),
+                        &frame.hl_attrs,
+                    );
+                } else {
+                    let mut y = inset_rect.y;
+                    window.with_content_mask(
+                        Some(gpui::ContentMask {
+                            bounds: rect_to_bounds(inset_rect),
+                        }),
+                        |window| {
+                            for &(row, start, len) in
+                                fl.wrapped_rows.iter().skip(fl.scroll_row_start as usize)
+                            {
+                                if y >= inset_rect.y + inset_rect.height {
+                                    break;
+                                }
+                                crate::cell_painter::paint_grid_row(
+                                    window,
+                                    glyph_cache,
+                                    grid.row_slice(row).unwrap_or_default(),
+                                    inset_rect.x,
+                                    y,
+                                    start,
+                                    len,
+                                    metrics,
+                                    grid_font,
+                                    scene.default_fg,
+                                    fl.background,
+                                    GridPaint::Opacity(panel_alpha),
+                                    &frame.hl_attrs,
+                                );
+                                y += metrics.line_height;
+                            }
+                        },
+                    );
+                }
+            }
+            if fl.overflow_rows != 0 {
+                // A thin continuation track, not a synthetic command or an extra text cell.
+                let r = fl.rect;
+                let x = r.x + r.width - 3.0;
+                let shown = fl
+                    .content_rect(scene.command_area.cmdheight, scene.metrics)
+                    .height;
+                let remaining = f32::from(u16::try_from(fl.overflow_rows).unwrap_or(u16::MAX))
+                    * scene.metrics.line_height;
+                let thumb = (r.height * shown / (shown + remaining))
+                    .max(2.0)
+                    .min(r.height);
+                for (height, alpha) in [(r.height, 0.2), (thumb, 0.9)] {
+                    window.paint_quad(fill(
+                        rect_to_bounds(Rect::new(x, r.y, 2.0, height)),
+                        rgb_to_hsla(scene.default_fg, alpha),
+                    ));
+                }
+            }
+            if fl.edge_emphasis > 0.0 {
+                crate::feedback::float_edge(window, scene, frame, fl);
+            }
+            if fl.role == FloatRole::Pager {
+                let r = fl.rect;
+                let accent = scene.default_fg;
+                let (width, weight) = if fl.focused { (2.0, 0.85) } else { (1.0, 0.3) };
+                window.paint_quad(fill(
+                    rect_to_bounds(Rect::new(r.x, r.y, width, r.height)),
+                    rgb_to_hsla(accent, weight),
+                ));
+                if fl.focused
+                    && !frame.high_contrast
+                    && let Some(cursor) = scene.cursor_rect
+                {
+                    window.paint_quad(fill(
+                        rect_to_bounds(Rect::new(r.x, cursor.y, r.width, cursor.height)),
+                        rgb_to_hsla(accent, 0.08),
+                    ));
+                }
+            }
+            paint_preedit(
+                window,
+                cx,
+                fl.grid,
+                fl.content_rect(scene.command_area.cmdheight, scene.metrics),
+                fl.background,
+            );
         };
-        window.paint_quad(fill(
-            rect_to_bounds(fl.rect),
-            rgb_to_hsla(fl.background, panel_alpha),
-        ));
-        if let Some(grid) = frame.grids.get(&fl.grid) {
-            // One shared content rectangle: painting, cursor placement and hit-testing agree.
-            let metrics = fl.cell_metrics(scene.metrics);
-            let inset_rect = fl.content_rect(scene.command_area.cmdheight, metrics);
-            if fl.wrapped_rows.is_empty() {
-                paint_grid(
-                    window,
-                    glyph_cache,
-                    grid,
-                    inset_rect,
-                    (fl.scroll_row_start, fl.scroll_col_start),
-                    None,
-                    metrics,
-                    grid_font,
-                    scene.default_fg,
-                    fl.background,
-                    scene
-                        .completion_word(fl.grid)
-                        .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing),
-                    &frame.hl_attrs,
-                );
-            } else {
-                let mut y = inset_rect.y;
+        if let Some(clip) = fl.inspection_clip {
+            if clip.height > 0.0 {
                 window.with_content_mask(
                     Some(gpui::ContentMask {
-                        bounds: rect_to_bounds(inset_rect),
+                        bounds: rect_to_bounds(clip),
                     }),
-                    |window| {
-                        for &(row, start, len) in
-                            fl.wrapped_rows.iter().skip(fl.scroll_row_start as usize)
-                        {
-                            if y >= inset_rect.y + inset_rect.height {
-                                break;
-                            }
-                            crate::cell_painter::paint_grid_row(
-                                window,
-                                glyph_cache,
-                                grid.row_slice(row).unwrap_or_default(),
-                                inset_rect.x,
-                                y,
-                                start,
-                                len,
-                                metrics,
-                                grid_font,
-                                scene.default_fg,
-                                fl.background,
-                                GridPaint::Opacity(panel_alpha),
-                                &frame.hl_attrs,
-                            );
-                            y += metrics.line_height;
-                        }
-                    },
+                    paint,
                 );
             }
+        } else {
+            paint(window);
         }
-        if fl.overflow_rows != 0 {
-            // A thin continuation track, not a synthetic command or an extra text cell.
-            let r = fl.rect;
-            let x = r.x + r.width - 3.0;
-            let shown = fl
-                .content_rect(scene.command_area.cmdheight, scene.metrics)
-                .height;
-            let remaining = f32::from(u16::try_from(fl.overflow_rows).unwrap_or(u16::MAX))
-                * scene.metrics.line_height;
-            let thumb = (r.height * shown / (shown + remaining))
-                .max(2.0)
-                .min(r.height);
-            for (height, alpha) in [(r.height, 0.2), (thumb, 0.9)] {
-                window.paint_quad(fill(
-                    rect_to_bounds(Rect::new(x, r.y, 2.0, height)),
-                    rgb_to_hsla(scene.default_fg, alpha),
-                ));
-            }
-        }
-        if fl.edge_emphasis > 0.0 {
-            crate::feedback::float_edge(window, scene, frame, fl);
-        }
-        if fl.role == FloatRole::Pager && fl.focused {
-            let r = fl.rect;
-            let accent = scene.default_fg;
-            window.paint_quad(fill(
-                rect_to_bounds(Rect::new(r.x, r.y, 2.0, r.height)),
-                rgb_to_hsla(accent, 0.85),
-            ));
-            if !frame.high_contrast
-                && let Some(cursor) = scene.cursor_rect
-            {
-                window.paint_quad(fill(
-                    rect_to_bounds(Rect::new(r.x, cursor.y, r.width, cursor.height)),
-                    rgb_to_hsla(accent, 0.08),
-                ));
-            }
-        }
-        paint_preedit(
-            window,
-            cx,
-            fl.grid,
-            fl.content_rect(scene.command_area.cmdheight, scene.metrics),
-            fl.background,
-        );
     }
 
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
@@ -2391,6 +2418,19 @@ fn paint_completion(
             font_family,
             pum_text_px,
         );
+        let strength = frame.feedback.completion_emphasis();
+        if let Some(menu) = layout.filter(|_| strength > 0.0) {
+            let r = menu.rect;
+            let y = if menu.flipped_above {
+                r.y + r.height - 2.0
+            } else {
+                r.y
+            };
+            window.paint_quad(fill(
+                rect_to_bounds(Rect::new(r.x, y, r.width, 2.0)),
+                rgb_to_hsla(menu.foreground, 0.75 * strength),
+            ));
+        }
     });
 }
 

@@ -168,7 +168,8 @@ impl TileMotion {
             || frame.ime.preedit.is_some()
             || frame.mode.starts_with("insert")
             || frame.mode.starts_with("visual")
-            || (inspection(previous).is_some() && inspection(previous) != inspection(frame))
+            || frame.feedback.inspection.is_some()
+            || previous.feedback.inspection.is_some()
             || dragging
         {
             return None;
@@ -534,67 +535,6 @@ impl TileMotion {
         tile.set_motion(pieces, seam, rest);
         tile.set_incision(incision);
     }
-}
-
-/// Verified preview and the one source that can lend unused tail space to it.
-pub(crate) fn inspection(frame: &PresentedFrame) -> Option<(u64, u64, u32)> {
-    use crate::state::WindowKind;
-    if !frame.tuning.effects.interline
-        || frame.high_contrast
-        || frame.popupmenu.is_some()
-        || frame.busy
-        || frame.ime.preedit.is_some()
-        || frame.mode.starts_with("visual")
-    {
-        return None;
-    }
-    let mut candidates = frame.placements.values().filter_map(|float| {
-        if !float.floating || frame.ui2_windows.role(float.win).is_some() {
-            return None;
-        }
-        let meta = frame.split_buffers.get(&float.win)?;
-        if !matches!(
-            meta.kind,
-            Some(WindowKind::LspHover | WindowKind::LspSignature)
-        ) {
-            return None;
-        }
-        let anchor = meta.inspection?;
-        let source_grid = float.anchor_grid?;
-        let source = frame.placements.get(&source_grid)?;
-        let cursor = frame.last_editor_cursor.or(frame.cursor)?;
-        let viewport = frame.viewports.get(&source_grid)?;
-        let corner = float.anchor.as_deref()?;
-        if source.floating
-            || source.win != anchor.window
-            || frame
-                .split_buffers
-                .get(&source.win)
-                .is_some_and(|b| b.buffer != anchor.buffer)
-            || cursor.grid != source_grid
-            || cursor.row != anchor.row
-            || cursor.col != anchor.col
-            || viewport.win != source.win
-            || viewport.topline != anchor.topline
-            || source.height != anchor.height
-            || anchor.row >= anchor.text_rows
-            || anchor.col >= source.width
-            || float.height == 0
-            || source.height.saturating_sub(anchor.text_rows) < float.height
-            || float.anchor_row != Some(anchor.row + u32::from(corner.starts_with('N')))
-            || float.anchor_col != Some(anchor.col + u32::from(corner.ends_with('E')))
-            || frame.scroll.contains_key(&source_grid)
-            || frame
-                .viewport_margins
-                .get(&source_grid)
-                .is_some_and(|m| m.top != 0 || m.bottom != 0)
-        {
-            return None;
-        }
-        Some((source_grid, float.grid, anchor.row))
-    });
-    let first = candidates.next()?;
-    candidates.next().is_none().then_some(first)
 }
 
 /// One non-overlapping piece of a live grid, with cell origin offset and a paint/input clip.

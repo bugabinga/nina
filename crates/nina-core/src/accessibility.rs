@@ -506,6 +506,8 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
         root.children.push(split);
     }
     for f in &scene.floats {
+        // A live preview has an identity from its first publication, even while
+        // the reveal exposes no cells. Closing removes the whole node at once.
         let (role, name) = match f.role {
             FloatRole::Command => (Role::Dialog, "Command"),
             FloatRole::Dialog => (Role::Dialog, "Dialog"),
@@ -517,6 +519,17 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             ),
         };
         let mut node = Node::new(Id::Window(f.win), role, name);
+        let metrics = f.cell_metrics(scene.metrics);
+        let mut content = f.content_rect(scene.command_area.cmdheight, metrics);
+        let mut row = f.scroll_row_start;
+        if let Some(clip) = f.inspection_clip {
+            let skipped =
+                crate::presentation::scene::px_to_index(clip.y - content.y, metrics.line_height);
+            row += skipped;
+            content.height = clip.y + clip.height
+                - content.y
+                - crate::presentation::scene::row_px(skipped, metrics.line_height);
+        }
         node.grid(
             frame,
             scene,
@@ -524,9 +537,9 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             f.win,
             GridClip {
                 dimmed: false,
-                rect: f.content_rect(scene.command_area.cmdheight, f.cell_metrics(scene.metrics)),
+                rect: content,
                 start: f.scroll_col_start,
-                row: f.scroll_row_start,
+                row,
                 background: f.background,
             },
         );
@@ -626,6 +639,7 @@ mod tests {
             scroll_row_start: 0,
             scroll_col_start: 0,
             edge_emphasis: 0.0,
+            inspection_clip: None,
             dim_workspace: false,
             focused: false,
             background: scene.default_bg,

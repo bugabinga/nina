@@ -4,7 +4,7 @@ use nina_core::config::LaunchMode;
 use nina_core::presentation::scene::{
     CellMetrics, MotionMode, PresentationMemory, PresentationScene, SceneHit, SceneParams, Tuning,
 };
-use nina_core::protocol::{GridLineCell, NvimVersion, RedrawEvent, Ui2ProbeStatus};
+use nina_core::protocol::{GridLineCell, NvimVersion, PopupmenuItem, RedrawEvent, Ui2ProbeStatus};
 use nina_core::state::{AsyncCompletion, CoreEffect, CoreInput, SessionCore, UserAction};
 
 #[derive(Clone, Copy)]
@@ -365,4 +365,146 @@ fn focus_reversal_keeps_both_windows_still_and_respects_host_preferences() {
     switch(&mut core, 3);
     assert!(scene(&core).windows[1].focused);
     assert!(!core.motion_active());
+}
+
+#[test]
+fn completion_edge_acknowledges_entry_without_revealing_or_resetting_the_items() {
+    let mut core = workspace(Axis::Across, true);
+    let list = |words: &[&str]| RedrawEvent::PopupmenuShow {
+        items: words
+            .iter()
+            .map(|word| PopupmenuItem {
+                word: (*word).into(),
+                kind: String::new(),
+                menu: String::new(),
+                info: String::new(),
+            })
+            .collect(),
+        selected: 0,
+        row: 1,
+        col: 1,
+        grid: 2,
+    };
+    publish(&mut core, vec![list(&["alpha", "alpine"])]);
+    let first = scene(&core);
+    let menu = first.popupmenu.unwrap();
+    let x = menu.rect.x + 2.0;
+    let y = menu.first_row_y() + menu.row_height_px * 0.5;
+    assert_eq!(core.presented_frame().menu_alpha, 1.0);
+    assert_eq!(
+        menu.hit_test_px(core.presented_frame(), x, y),
+        Some(SceneHit::Completion { item: Some(0) })
+    );
+    assert_eq!(core.presented_frame().feedback.completion_emphasis(), 1.0);
+    core.step(CoreInput::FrameTick { delta_ms: 60 });
+    let midway = core.presented_frame().feedback.completion_emphasis();
+    assert!(midway > 0.0 && midway < 1.0);
+    let generation = core
+        .presented_frame()
+        .popupmenu
+        .as_ref()
+        .unwrap()
+        .generation;
+    publish(&mut core, vec![list(&["alpha"])]);
+    assert_ne!(
+        core.presented_frame()
+            .popupmenu
+            .as_ref()
+            .unwrap()
+            .generation,
+        generation
+    );
+    assert_eq!(
+        core.presented_frame().feedback.completion_emphasis(),
+        midway
+    );
+    assert_eq!(core.presented_frame().menu_alpha, 1.0);
+    core.step(CoreInput::Tuning {
+        value: Tuning {
+            motion_mode: MotionMode::Reduced,
+            ..Tuning::default()
+        },
+    });
+    assert_eq!(core.presented_frame().feedback.completion_emphasis(), 0.0);
+    assert!(scene(&core).popupmenu.is_some());
+}
+
+#[test]
+fn replacing_the_buffer_in_the_same_window_never_glides_from_its_old_caret() {
+    let mut core = workspace(Axis::Across, true);
+    let select = |current_buffer, col| {
+        vec![
+            RedrawEvent::TablineUpdate {
+                current_tab: 1,
+                tabs: vec![],
+                current_buffer,
+                buffers: vec![],
+            },
+            RedrawEvent::GridCursorGoto {
+                grid: 2,
+                row: 1,
+                col,
+            },
+        ]
+    };
+    publish(&mut core, select(1, 7));
+    core.step(CoreInput::FrameTick { delta_ms: 200 });
+    publish(&mut core, select(2, 1));
+    let result = scene(&core);
+    assert!(result.tile_motion_rect.is_none());
+    assert_eq!(
+        result.cursor_rect,
+        Some(result.windows[0].cell_rect(1, 1, result.metrics))
+    );
+    assert!(!core.motion_active());
+}
+
+#[test]
+fn buffer_replacement_drops_pending_cell_glow_without_treating_new_text_as_an_edit() {
+    let mut core = workspace(Axis::Across, true);
+    let buffer = |current_buffer| RedrawEvent::TablineUpdate {
+        current_tab: 1,
+        tabs: vec![],
+        current_buffer,
+        buffers: vec![],
+    };
+    let edit = |col_start, text: &str| RedrawEvent::GridLine {
+        grid: 2,
+        row: 1,
+        col_start,
+        cells: vec![GridLineCell {
+            text: text.into(),
+            hl_id: Some(0),
+            repeat: 1,
+        }],
+        wrap: false,
+    };
+    let accented_columns = |core: &SessionCore| {
+        core.presented_frame()
+            .feedback
+            .cells
+            .iter()
+            .filter(|pulse| pulse.origin.grid == 2 && pulse.origin.row == 1)
+            .map(|pulse| pulse.origin.col)
+            .collect::<Vec<_>>()
+    };
+    publish(&mut core, vec![buffer(1)]);
+    publish(&mut core, vec![edit(2, "X")]);
+    core.step(CoreInput::FrameTick { delta_ms: 24 });
+    assert_eq!(accented_columns(&core), [2]);
+
+    let mut edited = core.clone();
+    publish(&mut edited, vec![edit(4, "Y")]);
+    assert_eq!(
+        accented_columns(&edited),
+        [2, 4],
+        "both accents coexist in the same buffer"
+    );
+
+    publish(&mut core, vec![buffer(2), edit(4, "Y")]);
+    assert_eq!(core.presented_frame().cell_text(2, 1, 4), Some("Y"));
+    assert!(
+        accented_columns(&core).is_empty(),
+        "neither buffer should leave a cell accent"
+    );
 }

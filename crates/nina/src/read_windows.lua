@@ -14,6 +14,14 @@ local function kind(win, buf)
         and vim.b[src].lsp_floating_preview == win then
       if vars['textDocument/hover'] == src then return 'hover', src end
       if vars['textDocument/signatureHelp'] == src then return 'signature', src end
+      -- Builtin diagnostics use a generic scope focus_id. Their namespace proves
+      -- the producer, not that opening was explicit: require the opt-in request too.
+      local request = vars.nina_diagnostic_inspection
+      local ns = api.nvim_get_namespaces()['nvim.diagnostic.float']
+      if type(request) == 'table' and request[6] == buf and vars.cursor == src and ns
+          and #api.nvim_buf_get_extmarks(buf, ns, 0, -1, {limit=1}) == 1 then
+        return 'diagnostic', src, request
+      end
       return 'lsp'
     end
   end
@@ -22,7 +30,7 @@ end
 
 -- A reciprocal buffer marker identifies the role, not the originating split.
 -- Use the configured relative window and an exact cursor anchor, not buffer search.
-local function inspection(win, src)
+local function inspection(win, src, role, request)
   if not src then return false end
   local cfg = api.nvim_win_get_config(win)
   local parent = cfg.relative == 'win' and cfg.win
@@ -30,17 +38,28 @@ local function inspection(win, src)
       or api.nvim_win_get_buf(parent) ~= src
       or api.nvim_win_get_config(parent).relative ~= '' then return false end
   local cursor = api.nvim_win_get_cursor(parent)
+  if role == 'diagnostic' and (request[1] ~= parent or request[2] ~= src
+      or request[3] ~= cursor[1] or request[4] ~= cursor[2]
+      or request[5] ~= api.nvim_buf_get_changedtick(src)) then return false end
+  local line = cursor[1] - 1
+  if api.nvim_win_text_height(parent, {start_row=line, start_vcol=0, end_row=line}).all ~= 1 then
+    return false -- A gap must not split the wrapped source line.
+  end
   local pos = vim.fn.screenpos(parent, cursor[1], cursor[2] + 1)
   local origin = api.nvim_win_get_position(parent)
   if pos.row == 0 or pos.col == 0 then return false end
   local row, col = pos.row - origin[1] - 1, pos.col - origin[2] - 1
+  local anchor_col = cfg.col - (cfg.anchor:sub(2, 2) == 'E' and 1 or 0)
   if cfg.row ~= row + (cfg.anchor:sub(1, 1) == 'N' and 1 or 0)
-      or cfg.col ~= col + (cfg.anchor:sub(2, 2) == 'E' and 1 or 0) then return false end
-  local info = vim.fn.getwininfo(parent)[1]
-  if not info or info.topline < 1 then return false end
+      or (anchor_col ~= col and role ~= 'signature') then return false end
+  -- winsaveview samples the visible filler prefix, not blank buffer lines.
+  -- nvim_win_call temporarily selects the context without a focus event.
+  local view = api.nvim_win_call(parent, vim.fn.winsaveview)
+  if view.topline < 1 or view.skipcol ~= 0 then return false end
+  local top = view.topline - 1
   local height = api.nvim_win_get_height(parent)
-  local text = api.nvim_win_text_height(parent, {start_row=info.topline - 1, max_height=height})
-  return {parent, src, row, col, info.topline - 1, text.all, height}
+  local text = api.nvim_win_text_height(parent, {start_row=top, start_vcol=0, max_height=height})
+  return {parent, src, row, col, top, text.all + view.topfill, height, view.topfill, anchor_col}
 end
 
 local ui = package.loaded['vim._core.ui2']
@@ -60,8 +79,10 @@ end
 for _, win in ipairs(windows) do
   if api.nvim_win_is_valid(win) and not owned(win) then
     local buf = api.nvim_win_get_buf(win)
-    local role, source = kind(win, buf)
-    result[#result + 1] = { win, buf, api.nvim_buf_get_name(buf), role, inspection(win, source) }
+    local role, source, request = kind(win, buf)
+    local anchor = inspection(win, source, role, request)
+    if role == 'diagnostic' and not anchor then role = 'lsp' end
+    result[#result + 1] = { win, buf, api.nvim_buf_get_name(buf), role, anchor }
   end
 end
 if refresh then publish() end

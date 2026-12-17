@@ -70,6 +70,29 @@ nina --print-config --columns 100
 '''
 
 [[section]]
+title = "Opt in to interline diagnostic details"
+text = [
+  "Nina never opens a gap for diagnostic signs, virtual text or an unmarked float, including automatic CursorHold floats.",
+  "For an explicit cursor inspection, this optional Neovim mapping opens the builtin diagnostic float and marks the exact request for Nina.",
+  "Change the key to suit your setup; Nina does not install a mapping on your behalf.",
+  "If there is no verified room for the preview, it stays an ordinary Neovim float.",
+]
+example = '''
+vim.keymap.set('n', '<leader>d', function()
+  local api = vim.api
+  local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  local cursor = api.nvim_win_get_cursor(win)
+  local tick = api.nvim_buf_get_changedtick(buf)
+  local float_buf, float_win = vim.diagnostic.open_float({
+    bufnr = buf, scope = 'cursor', pos = { cursor[1] - 1, cursor[2] }, focus = false,
+  })
+  if float_win then
+    vim.w[float_win].nina_diagnostic_inspection = { win, buf, cursor[1], cursor[2], tick, float_buf }
+  end
+end, { desc = 'Inspect the diagnostic at the cursor' })
+'''
+
+[[section]]
 title = "Nina settings in init.lua"
 text = [
   "When Nina starts Neovim, vim.g.nina is a table before your init runs, so if vim.g.nina identifies an owned Nina session.",

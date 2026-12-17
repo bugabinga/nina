@@ -892,10 +892,10 @@ fn builtin_hover_and_signature_displace_only_the_proven_source() {
         r"
         local api = vim.api
         api.nvim_buf_set_lines(0, 0, -1, false, vim.tbl_map(function(n)
-            return 'symbol' .. n
+            return n == 4 and 'invoke(apple, banana)' or 'symbol' .. n
         end, vim.fn.range(1, 10)))
         vim.cmd.vsplit()
-        api.nvim_win_set_cursor(0, {4, 1})
+        api.nvim_win_set_cursor(0, {4, 7})
         _G.source = api.nvim_get_current_win()
         _G.client = vim.lsp.start({name='nina-inspection-fixture', cmd=function(dispatchers)
           local id = 0
@@ -1006,7 +1006,7 @@ fn builtin_hover_and_signature_displace_only_the_proven_source() {
     assert!(closed.windows.iter().all(|w| w.motion_pieces().is_none()));
     eval(
         &session,
-        "vim.cmd.vsplit(); vim.api.nvim_win_set_cursor(0, {4, 1}); \
+        "vim.cmd.vsplit(); vim.api.nvim_win_set_cursor(0, {4, 7}); \
          vim.lsp.buf.signature_help({border='none', title='args', close_events={}})",
     );
     let (signature, anchor) = preview(&mut session, WindowKind::LspSignature);
@@ -1025,16 +1025,6 @@ fn builtin_hover_and_signature_displace_only_the_proven_source() {
     };
     let first_param = signature_mark(&session);
     assert!(first_param >= 0);
-    eval(
-        &session,
-        &format!("vim.api.nvim_set_current_win({signature})"),
-    );
-    assert!(session.wait_until(Duration::from_secs(5), |s| {
-        s.presented_frame()
-            .cursor
-            .and_then(|c| s.presented_frame().placements.get(&c.grid))
-            .is_some_and(|p| p.win == signature)
-    }));
     session.frame_tick(144);
     let before = build(&session);
     let tile = before
@@ -1069,48 +1059,232 @@ fn builtin_hover_and_signature_displace_only_the_proven_source() {
         target_at(&session, &before),
         (Some(anchor.window), anchor.row + 1, 0)
     );
-    session.send_user_action(UserAction::KeyInput {
-        keys: "<C-s>".into(),
-    });
+    // The pinned public API either focuses or replaces an existing preview.
+    // Invoke its builtin in-place callback instead, without transferring focus.
     let prior_flush = before.flush_index;
+    eval(
+        &session,
+        &format!(
+            "local api=vim.api; local buf=api.nvim_win_get_buf({signature}); \
+             local update=api.nvim_buf_call(buf, function() \
+               return vim.fn.maparg('<Plug>(nvim.lsp.ctrl-s)', 'n', false, true).callback \
+             end); \
+             assert(api.nvim_get_current_win() == {}); \
+             api.nvim_win_set_cursor(0, {{4, 14}}); update(); \
+             assert(api.nvim_get_current_win() == {})",
+            anchor.window, anchor.window
+        ),
+    );
     assert!(session.wait_until(Duration::from_secs(5), |s| {
-        s.presented_frame().flush_index > prior_flush && signature_mark(s) > first_param
+        s.presented_frame().flush_index > prior_flush
+            && signature_mark(s) > first_param
+            && s.presented_frame().split_buffers[&signature]
+                .inspection
+                .is_some_and(|updated| updated.col != anchor.col)
     }));
-    assert_eq!(
-        session.presented_frame().split_buffers[&signature].inspection,
-        Some(anchor)
-    );
     let after = build(&session);
-    assert_eq!(after.tile_motion_rect, before.tile_motion_rect);
-    assert_eq!(
-        target_at(&session, &after),
-        (Some(anchor.window), anchor.row + 1, 0)
+    let source_grid = tile.grid;
+    let check_pose = |frame: &nina_core::state::PresentedFrame, scene: &PresentationScene| {
+        assert_eq!(frame.cursor.unwrap().grid, source_grid);
+        assert_eq!(scene.inspection_gap, before.inspection_gap);
+        assert_eq!(
+            scene
+                .windows
+                .iter()
+                .find(|tile| tile.grid == source_grid)
+                .unwrap()
+                .cell_rect(anchor.row + 1, 0, scene.metrics),
+            cell,
+        );
+        let hit = scene.hit_test_px(frame, cell.x + 0.5, cell.y + 0.5);
+        assert!(matches!(hit, Some(SceneHit::EditorCell(t))
+            if t.win == Some(anchor.window) && t.row == anchor.row + 1 && t.col == 0));
+        assert_eq!(
+            scene
+                .floats
+                .iter()
+                .find(|p| p.win == signature)
+                .unwrap()
+                .rect,
+            before
+                .floats
+                .iter()
+                .find(|p| p.win == signature)
+                .unwrap()
+                .rect,
+        );
+    };
+    check_pose(session.presented_frame(), &after);
+
+    session.set_window_environment(1250, false);
+    assert_eq!(session.presented_frame().flush_index, after.flush_index);
+    check_pose(session.presented_frame(), &build(&session));
+    eval(&session, "vim.cmd.redraw({bang=true})");
+    assert!(
+        session.wait_until(Duration::from_secs(5), |s| s.presented_frame().flush_index
+            > after.flush_index)
     );
-    assert_eq!(
-        after
-            .floats
-            .iter()
-            .find(|p| p.win == signature)
-            .unwrap()
-            .rect,
-        before
-            .floats
-            .iter()
-            .find(|p| p.win == signature)
-            .unwrap()
-            .rect
+    check_pose(session.presented_frame(), &build(&session));
+
+    eval(
+        &session,
+        &format!("vim.api.nvim_win_close({signature}, true)"),
     );
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        !s.presented_frame()
+            .placements
+            .values()
+            .any(|p| p.win == signature)
+    }));
+    let closing = build(&session);
+    assert_eq!(closing.inspection_gap, before.inspection_gap);
+    assert!(closing.floats.iter().all(|p| p.win != signature));
+    session.frame_tick(72);
+    assert!(
+        build(&session).inspection_gap.unwrap().height < closing.inspection_gap.unwrap().height
+    );
+    session.frame_tick(72);
+    assert!(build(&session).inspection_gap.is_none());
+    eval(
+        &session,
+        "vim.lsp.buf.signature_help({border='none', title='args', close_events={}})",
+    );
+    let (replacement, _) = preview(&mut session, WindowKind::LspSignature);
+    assert_ne!(replacement, signature);
+    assert!(
+        build(&session).inspection_gap.is_none(),
+        "new window starts with a closed cut"
+    );
+    session.frame_tick(144);
+    assert!(build(&session).inspection_gap.is_some());
+
+    // A real builtin diagnostic float has the right namespace and reciprocal
+    // source backlink even when opened automatically. Those alone aren't intent.
+    eval(
+        &session,
+        &format!("vim.api.nvim_win_close({replacement}, true)"),
+    );
+    eval(
+        &session,
+        r"
+        local api = vim.api
+        api.nvim_win_set_cursor(0, {4, 7})
+        local ns = api.nvim_create_namespace('nina-inspection-diagnostic-fixture')
+        vim.diagnostic.set(ns, 0, {{lnum=3,col=7,end_lnum=3,end_col=12,message='Unknown argument'}})
+        _G.open_diagnostic = function(mark)
+          local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+          local at = api.nvim_win_get_cursor(win)
+          local tick = api.nvim_buf_get_changedtick(buf)
+          local fbuf, float = vim.diagnostic.open_float({bufnr=buf, scope='cursor',
+            pos={at[1]-1,at[2]}, focus=false, border='none', close_events={}})
+          assert(float)
+          if mark then
+            vim.w[float].nina_diagnostic_inspection = {win,buf,at[1],at[2] + mark,tick,fbuf}
+          end
+          return float
+        end
+    ",
+    );
+    for mark in ["nil", "1"] {
+        let ordinary = eval(&session, &format!("return open_diagnostic({mark})"))
+            .as_i64()
+            .unwrap();
+        assert!(session.wait_until(Duration::from_secs(5), |s| {
+            s.presented_frame()
+                .split_buffers
+                .get(&ordinary)
+                .is_some_and(|b| b.kind == Some(WindowKind::LspPreview) && b.inspection.is_none())
+        }));
+        assert!(build(&session).inspection_gap.is_none());
+        eval(
+            &session,
+            &format!("vim.api.nvim_win_close({ordinary}, true)"),
+        );
+    }
+    let diagnostic = eval(&session, "return open_diagnostic(0)")
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        preview(&mut session, WindowKind::DiagnosticInspection).0,
+        diagnostic
+    );
+    session.frame_tick(144);
+    assert!(build(&session).inspection_gap.is_some());
+    eval(
+        &session,
+        &format!("vim.api.nvim_win_close({diagnostic}, true)"),
+    );
+    eval(
+        &session,
+        r"
+        local api = vim.api
+        local ns = api.nvim_create_namespace('nina-inspection-blank-filler')
+        vim.wo.signcolumn = 'no'
+        api.nvim_buf_set_extmark(0, ns, 0, 0, {
+          virt_lines={{{' '}},{{' '}},{{' '}}}, virt_lines_above=true,
+        })
+        vim.fn.winrestview({topline=1,topfill=3})
+    ",
+    );
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.presented_frame().cursor.is_some_and(|c| c.row >= 6)
+    }));
+    // The setup changed the viewport. Let Nvim's acknowledged scroll settle
+    // before opening a new inspection, as a user would after reading the view.
+    session.mark_frame_painted(&[]);
+    session.frame_tick(500);
+    let above = eval(&session, "return open_diagnostic(0)")
+        .as_i64()
+        .unwrap();
+    let (_, upper_anchor) = preview(&mut session, WindowKind::DiagnosticInspection);
+    assert_eq!(upper_anchor.leading_fill, 3);
+    assert_eq!(
+        upper_anchor.text_rows, 13,
+        "ten buffer rows plus three blank filler rows"
+    );
+    session.frame_tick(144);
+    let upper = build(&session);
+    let tile = upper
+        .windows
+        .iter()
+        .find(|t| t.win == upper_anchor.window)
+        .unwrap();
+    let preview = upper.floats.iter().find(|p| p.win == above).unwrap();
+    assert_eq!(
+        preview.rect.y + preview.rect.height,
+        tile.cell_rect(upper_anchor.row, 0, upper.metrics).y
+    );
+    assert!(
+        tile.cell_rect(upper_anchor.row - 1, 0, upper.metrics).y
+            < tile.cell_rect(upper_anchor.row, 0, upper.metrics).y - upper.metrics.line_height
+    );
+
     let run =
         verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
-    assert!(after.flush_index > prior_flush);
-    let updates = &run.published_frames[prior_flush..after.flush_index];
-    assert!(updates.iter().all(|frame| {
-        frame
-            .split_buffers
-            .get(&signature)
-            .and_then(|b| b.inspection)
-            == Some(anchor)
-    }));
+    let mut verified_refresh = false;
+    for frame in run.published_frames[prior_flush..after.flush_index]
+        .iter()
+        .chain(
+            run.steps
+                .iter()
+                .filter(|step| (prior_flush + 1..=after.flush_index).contains(&step.flush_index))
+                .filter_map(|step| step.retained_frame.as_deref()),
+        )
+    {
+        let scene = PresentationScene::build(
+            frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(1280.0, 720.0, before.metrics),
+        );
+        check_pose(frame, &scene);
+        verified_refresh |= frame.split_buffers[&signature]
+            .inspection
+            .is_some_and(|updated| updated.col != anchor.col);
+    }
+    assert!(
+        verified_refresh,
+        "the trace must include a fresh metadata observation"
+    );
 }
 
 #[test]

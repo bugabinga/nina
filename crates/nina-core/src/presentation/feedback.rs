@@ -106,10 +106,12 @@ pub struct FeedbackClock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     glide: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) inspection: Option<(u64, u16)>,
+    pub(crate) inspection: Option<super::interline::Inspection>,
     /// Per-grid handoff accent. Focus itself is always the published cursor grid.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     focus: BTreeMap<u64, FocusPulse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completion_age: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,6 +122,7 @@ struct FocusPulse {
 }
 
 const FOCUS_MS: u16 = 84;
+const COMPLETION_EDGE_MS: u16 = 120;
 const TRAIL_MS: u16 = 144;
 
 impl FocusPulse {
@@ -140,9 +143,43 @@ impl FeedbackClock {
         Some(self.glide?.map(|distance| distance * progress))
     }
 
+    /// Opening-edge intensity, independent of the completion list's paint and hit bounds.
+    pub fn completion_emphasis(&self) -> f32 {
+        self.completion_age
+            .map_or(0.0, |age| remaining(age, COMPLETION_EDGE_MS))
+    }
+
+    pub(crate) fn publish_completion(
+        previous: &PresentedFrame,
+        frame: &mut PresentedFrame,
+        opened: bool,
+    ) {
+        // Refreshes can invalidate indices without reopening the visual surface.
+        let usable = frame.popupmenu.as_ref().is_some_and(|menu| {
+            !menu.items.is_empty()
+                && (menu.grid == -1
+                    || u64::try_from(menu.grid).is_ok_and(|grid| frame.grids.contains_key(&grid)))
+        });
+        if usable
+            && frame.tuning.motion_duration_ms == 0
+            && !frame.high_contrast
+            && frame.feedback.decorative(frame.tuning.motion_mode)
+            && frame.feedback.backlog < super::scene::LOAD_SHED_BACKLOG_THRESHOLD
+        {
+            frame.feedback.completion_age = if opened {
+                Some(0)
+            } else {
+                previous.feedback.completion_age
+            };
+        }
+    }
+
     pub(crate) fn geometry_active(&self) -> bool {
-        self.tiles.is_some()
-            || self.inspection.is_some()
+        self.completion_age.is_some()
+            || self.tiles.is_some()
+            || self
+                .inspection
+                .is_some_and(super::interline::Inspection::active)
             || !self.focus.is_empty()
             || !self.float_edges.is_empty()
             || !self.float_moves.is_empty()
@@ -193,7 +230,11 @@ impl FeedbackClock {
                 self.focus.insert(
                     prior.grid,
                     FocusPulse {
-                        start: start(prior.grid).max(0.16),
+                        start: previous
+                            .feedback
+                            .focus
+                            .get(&prior.grid)
+                            .map_or(0.16, |pulse| pulse.opacity()),
                         peak: 0.0,
                         age: 0,
                     },
@@ -221,6 +262,7 @@ impl FeedbackClock {
     pub(crate) fn settle_geometry(&mut self) {
         self.float_edges.clear();
         self.float_moves.clear();
+        self.completion_age = None;
         self.tiles = None;
         self.inspection = None;
         self.focus.clear();
@@ -275,7 +317,10 @@ impl FeedbackClock {
             let pager_focus = role == Some(super::scene::FloatRole::Pager)
                 && previous.cursor.is_some_and(|c| c.grid == p.grid)
                     != frame.cursor.is_some_and(|c| c.grid == p.grid);
-            if changes_depth || changes_role_geometry || pager_focus {
+            let command_input_began = role == Some(super::scene::FloatRole::Command)
+                && !previous.mode.starts_with("cmdline")
+                && frame.mode.starts_with("cmdline");
+            if changes_depth || changes_role_geometry || pager_focus || command_input_began {
                 clock.float_edges.insert(p.grid, 0);
             } else if let Some(&age) = previous.feedback.float_edges.get(&p.grid) {
                 clock.float_edges.insert(p.grid, age);
@@ -312,9 +357,11 @@ impl FeedbackClock {
         dragging: bool,
     ) {
         Self::publish_floats(previous, frame, seen_floats, interrupted, settle_geometry);
-        if !settle_geometry {
-            Self::refresh_inspection(Some(previous), frame);
-        }
+        let inspection = previous
+            .feedback
+            .inspection
+            .filter(|p| !p.interrupted(frame, interrupted));
+        Self::update_inspection(inspection, frame, !settle_geometry && !dragging);
         let clock = &mut frame.feedback;
         if let Some(painted) = painted {
             clock
@@ -338,7 +385,11 @@ impl FeedbackClock {
                     && !frame.scroll.contains_key(&c.grid)
             })
         };
-        let before = previous.cursor.filter(|&c| same_window(c));
+        // A buffer replacement may retain the exact tiled window and grid. Its
+        // previous caret still belongs to different text and must not lead a glide.
+        let same_buffer = previous.tabline.current_tab == frame.tabline.current_tab
+            && previous.tabline.current_buffer == frame.tabline.current_buffer;
+        let before = previous.cursor.filter(|&c| same_buffer && same_window(c));
         let moved = before
             .zip(frame.cursor)
             .filter(|(a, b)| a.grid == b.grid && a != b);
@@ -395,7 +446,8 @@ impl FeedbackClock {
         }
         let insert = frame.mode.starts_with("insert");
         let cell_limit = usize::from(frame.tuning.glow_cell_limit);
-        if frame.changed_cells.len() > cell_limit
+        if !same_buffer
+            || frame.changed_cells.len() > cell_limit
             || (insert && !effects.typing_ghost)
             || (!insert && !effects.change_glow)
         {
@@ -447,27 +499,26 @@ impl FeedbackClock {
         }
     }
 
-    pub(crate) fn refresh_inspection(
-        previous: Option<&PresentedFrame>,
+    pub(crate) fn update_inspection(
+        previous: Option<super::interline::Inspection>,
         frame: &mut PresentedFrame,
+        animate: bool,
     ) {
-        let next = super::motion::inspection(frame);
-        let old = previous.and_then(super::motion::inspection);
-        frame.feedback.inspection = next.and_then(|(_, float, _)| {
-            if !frame.feedback.decorative(frame.tuning.motion_mode)
-                || frame.feedback.backlog >= super::scene::LOAD_SHED_BACKLOG_THRESHOLD
-            {
-                None
-            } else if next == old {
-                previous.and_then(|f| f.feedback.inspection)
-            } else {
-                Some((float, 0))
-            }
-        });
+        let animate = animate
+            && frame.feedback.decorative(frame.tuning.motion_mode)
+            && frame.feedback.backlog < super::scene::LOAD_SHED_BACKLOG_THRESHOLD;
+        frame.feedback.inspection = super::interline::Inspection::update(previous, frame, animate);
+        if frame.feedback.inspection.is_some() {
+            frame.feedback.tiles = None;
+        }
     }
 
     pub(crate) fn tick(&mut self, delta_ms: u64, busy: bool, insert: bool, cursor_glide_ms: u16) {
         let delta = u16::try_from(delta_ms).unwrap_or(u16::MAX);
+        self.completion_age = self
+            .completion_age
+            .map(|age| age.saturating_add(delta))
+            .filter(|&age| age < COMPLETION_EDGE_MS);
         let advance_age = |age: &mut u16| {
             *age = age.saturating_add(delta);
             *age < STRUCTURAL_MS
@@ -475,7 +526,7 @@ impl FeedbackClock {
         if self
             .inspection
             .as_mut()
-            .is_some_and(|(_, age)| !advance_age(age))
+            .is_some_and(|motion| !motion.tick(delta))
         {
             self.inspection = None;
         }

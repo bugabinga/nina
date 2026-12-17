@@ -645,6 +645,23 @@ impl TiledWindowSurface {
 
     /// The painted cell rectangle, including viewport displacement but not cursor shape.
     pub fn cell_rect(&self, row: u32, col: u32, metrics: CellMetrics) -> Rect {
+        let r = self.untranslated_cell(row, col, metrics);
+        self.translated_cell(r).unwrap_or(r)
+    }
+
+    /// Cell bounds when the entire cell is painted, excluding clipped viewport filler.
+    pub fn painted_cell_rect(&self, row: u32, col: u32, metrics: CellMetrics) -> Option<Rect> {
+        self.translated_cell(self.untranslated_cell(row, col, metrics))
+    }
+
+    fn translated_cell(&self, mut r: Rect) -> Option<Rect> {
+        let [dx, dy] = self.visible_cell_offset(r)?;
+        r.x += dx;
+        r.y += dy;
+        Some(r)
+    }
+
+    fn untranslated_cell(&self, row: u32, col: u32, metrics: CellMetrics) -> Rect {
         let y = self.rect.y + row_px(row, metrics.line_height);
         let shift = if self
             .scroll_rect
@@ -654,17 +671,12 @@ impl TiledWindowSurface {
         } else {
             0.0
         };
-        let mut r = Rect::new(
+        Rect::new(
             self.rect.x + col_px(col, metrics.cell_width),
             y - shift,
             metrics.cell_width,
             metrics.line_height,
-        );
-        if let Some([dx, dy]) = self.visible_cell_offset(r) {
-            r.x += dx;
-            r.y += dy;
-        }
-        r
+        )
     }
     fn visible_cell_offset(&self, cell: Rect) -> Option<[f32; 2]> {
         let Some(pieces) = &self.pieces else {
@@ -714,6 +726,9 @@ pub struct FloatingSurface {
     /// Remaining edge emphasis (zero once settled); does not affect content opacity.
     #[serde(default)]
     pub edge_emphasis: f32,
+    /// Paint and input reveal for an interline preview; the backing grid stays intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection_clip: Option<Rect>,
     /// Whether the workspace behind this surface should dim (true for Dialog).
     pub dim_workspace: bool,
     /// Whether this surface currently holds focus (relevant for Pager accent vs peek dim).
@@ -725,6 +740,11 @@ pub struct FloatingSurface {
 }
 
 impl FloatingSurface {
+    /// Visible pixels; the text origin remains relative to the full rectangle.
+    pub fn visible_rect(&self) -> Rect {
+        self.inspection_clip.unwrap_or(self.rect)
+    }
+
     /// Cell geometry shared by painting, accessibility and pointer mapping.
     pub fn cell_metrics(&self, mut metrics: CellMetrics) -> CellMetrics {
         metrics.line_height = self.dialog_line_height.unwrap_or(metrics.line_height);
@@ -1157,6 +1177,9 @@ pub struct PresentationScene {
     /// Region in which moving tiles replace default-grid decoration and input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_motion_rect: Option<Rect>,
+    /// Open inspection space, with no editor input target outside its preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection_gap: Option<Rect>,
     /// Command area reservation (`cmdheight == 0` vs `N > 0`) and active box.
     pub command_area: CommandAreaSummary,
     /// Ordered floating and `ui2` surfaces (sorted back-to-front by z-index).
@@ -1209,6 +1232,7 @@ impl PresentationScene {
             sidebar,
             windows: Vec::with_capacity(frame.placements.len().max(4)),
             tile_motion_rect: None,
+            inspection_gap: None,
             command_area: CommandAreaSummary {
                 cmdheight: 0,
                 reserved_bottom_px: 0.0,
@@ -1278,6 +1302,7 @@ impl PresentationScene {
         let active_grid = frame.cursor.map(|c| c.grid);
         out.windows.clear();
         out.tile_motion_rect = None;
+        out.inspection_gap = None;
         out.floats.clear();
         let mut active_cmd_rect: Option<Rect> = None;
         let mut active_cmd_grid: Option<u64> = None;
@@ -1602,6 +1627,7 @@ impl PresentationScene {
                     scroll_col_start: 0,
                     scroll_row_start: 0,
                     edge_emphasis: 0.0,
+                    inspection_clip: None,
                     dialog_extent,
                     dialog_line_height: None,
                     wrapped_rows,
@@ -1741,54 +1767,11 @@ impl PresentationScene {
         if out.tile_motion_rect.is_none()
             && !params.font_resizing
             && !out.feedback.effects_shed
-            && let Some((source, preview, row)) = super::motion::inspection(frame)
-            && let (Some(tile), Some(float)) = (
-                out.windows.iter_mut().find(|tile| tile.grid == source),
-                out.floats.iter_mut().find(|float| float.grid == preview),
-            )
+            && params.tuning.unwrap_or_default().effects.interline
+            && super::interline::allowed(frame)
+            && let Some(inspection) = frame.feedback.inspection
         {
-            let placement = &frame.placements[&preview];
-            let h = row_px(placement.height, params.metrics.line_height);
-            let r = tile.rect;
-            let cut = r.y + row_px(row.saturating_add(1), params.metrics.line_height);
-            let bottom = r.y + r.height;
-            if (float.rect.height - h).abs() < 0.01
-                && (float.rect.width - col_px(placement.width, params.metrics.cell_width)).abs()
-                    < 0.01
-                && float.rect.x >= r.x
-                && float.rect.x + float.rect.width <= r.x + r.width
-                && cut + h <= bottom
-            {
-                // Shift only live rows after the anchor. The clipped tail consists of
-                // viewport filler, proven by the source's measured text height.
-                let fraction = frame
-                    .feedback
-                    .inspection
-                    .filter(|(grid, _)| *grid == preview)
-                    .filter(|_| out.feedback.decorative_motion)
-                    .map_or(0.0, |(_, age)| {
-                        super::feedback::remaining(age, super::feedback::STRUCTURAL_MS)
-                    });
-                let shift = h * (1.0 - fraction);
-                float.rect.y = cut;
-                float.edge_emphasis = float.edge_emphasis.max(fraction);
-                tile.set_motion(
-                    [
-                        Some(TilePiece {
-                            clip: Rect::new(r.x, r.y, r.width, cut - r.y),
-                            offset: [0.0; 2],
-                        }),
-                        (cut + shift < bottom).then(|| TilePiece {
-                            clip: Rect::new(r.x, cut + shift, r.width, bottom - cut - shift),
-                            offset: [0.0, shift],
-                        }),
-                        None,
-                    ],
-                    [None; 3],
-                    0.0,
-                );
-                out.tile_motion_rect = Some(r);
-            }
+            inspection.apply(out, editor_rect, params.metrics);
         }
 
         let command_area = CommandAreaSummary {
@@ -1918,7 +1901,7 @@ impl PresentationScene {
         // (a click there must never fall through to the window behind it) and resolves to the
         // nearest edge cell; cell geometry starts at the shared content rectangle.
         for float_surf in self.floats.iter().rev() {
-            if float_surf.rect.contains(x, y)
+            if float_surf.visible_rect().contains(x, y)
                 && let Some(grid) = frame.grids.get(&float_surf.grid)
             {
                 if matches!(
@@ -2588,7 +2571,7 @@ fn wrap_output(
     lines
 }
 
-fn col_px(cols: u32, cell_width: f32) -> f32 {
+pub(super) fn col_px(cols: u32, cell_width: f32) -> f32 {
     #[expect(
         clippy::cast_precision_loss,
         reason = "grid dimensions fit well inside exact f32 integer range"
@@ -2597,7 +2580,7 @@ fn col_px(cols: u32, cell_width: f32) -> f32 {
     px
 }
 
-fn row_px(rows: u32, line_height: f32) -> f32 {
+pub(crate) fn row_px(rows: u32, line_height: f32) -> f32 {
     #[expect(
         clippy::cast_precision_loss,
         reason = "grid dimensions fit well inside exact f32 integer range"
@@ -2606,7 +2589,7 @@ fn row_px(rows: u32, line_height: f32) -> f32 {
     px
 }
 
-fn px_to_index(px: f32, step: f32) -> u32 {
+pub(crate) fn px_to_index(px: f32, step: f32) -> u32 {
     if px <= 0.0 || step <= 0.0 {
         return 0;
     }

@@ -1805,11 +1805,22 @@ fn parse_split_buffers(value: &Value) -> Option<Vec<(i64, SplitBuffer)>> {
                 "terminal" => Some(WindowKind::Terminal),
                 "hover" => Some(WindowKind::LspHover),
                 "signature" => Some(WindowKind::LspSignature),
+                "diagnostic" => Some(WindowKind::DiagnosticInspection),
                 "lsp" => Some(WindowKind::LspPreview),
                 _ => None,
             };
             let inspection = fields.get(4).and_then(|value| {
-                let [window, buffer, row, col, topline, text_rows, height] = value.as_array()?
+                let [
+                    window,
+                    buffer,
+                    row,
+                    col,
+                    topline,
+                    text_rows,
+                    height,
+                    leading_fill,
+                    fixed_col,
+                ] = value.as_array()?
                 else {
                     return None;
                 };
@@ -1822,6 +1833,8 @@ fn parse_split_buffers(value: &Value) -> Option<Vec<(i64, SplitBuffer)>> {
                     topline: topline.as_u64()?,
                     text_rows: cell(text_rows)?,
                     height: cell(height)?,
+                    leading_fill: cell(leading_fill)?,
+                    fixed_col: Some(cell(fixed_col)?).filter(|c| Some(*c) != cell(col)),
                 })
             });
             Some((
