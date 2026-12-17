@@ -14,7 +14,7 @@ use nina::msgpack::Value;
 use nina::session::LiveSession;
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
 use nina_core::presentation::sidebar::SidebarLayout;
-use nina_core::replay::{Recorder, replay_capture};
+use nina_core::replay::{Recorder, replay_capture, verify_determinism_and_rebatch_invariance};
 use nina_core::state::{SessionLifecycle, UserAction};
 use nina_core::terminal::{Command as ShellCommand, Job, Progress};
 
@@ -49,6 +49,49 @@ fn shell(session: &LiveSession, job: i64, text: &str) {
         session,
         "local job, text = ...; vim.api.nvim_chan_send(job, text .. '\\n')",
         vec![Value::Int(job), Value::Str(text.into())],
+    );
+}
+
+// Delete from the observed progress event, not an unrelated later RPC that
+// might arrive after the progress timer. An independent terminal then supplies
+// a positive control for delivery of the next batch.
+fn check_pending_progress_removal(session: &mut LiveSession, buffer: i64) {
+    use nina_core::state::{AsyncCompletion, CoreInput};
+    use nina_core::terminal::TerminalUpdate;
+
+    lua(
+        session,
+        r"
+local a, old = vim.api, ...
+a.nvim_create_autocmd('TermRequest', {buffer=old, callback=function(ev)
+  if not ev.data.sequence:find('9;4;1;66', 1, true) then return end
+  vim.schedule(function()
+    a.nvim_buf_delete(old, {force=true})
+    local next_buf = a.nvim_create_buf(true, false)
+    a.nvim_buf_set_name(next_buf, 'review')
+    local chan = a.nvim_open_term(next_buf, {})
+    a.nvim_chan_send(chan, '\027]9;4;1;42\007')
+  end)
+end})
+a.nvim_chan_send(vim.g.review_channel, '\027]9;4;1;66\007')
+",
+        vec![Value::Int(buffer)],
+    );
+    assert!(session.wait_until(WAIT, |s| {
+        let terminals = &s.presented_frame().terminals;
+        !terminals.contains_key(&buffer)
+            && terminals
+                .values()
+                .any(|t| t.progress == Some(Progress::Percent(42)))
+    }));
+    let capture = session.snapshot_capture().unwrap();
+    assert!(
+        !capture.inputs.iter().any(|input| matches!(input,
+            CoreInput::AsyncCompletion { completion: AsyncCompletion::Terminal {
+                buffer: handle, update: TerminalUpdate::Progress(_)
+            }} if *handle == buffer
+        )),
+        "deleted terminal emitted queued progress"
     );
 }
 
@@ -258,7 +301,8 @@ return {buf, job}"#,
     assert_eq!(observed[&buffer].command, ShellCommand::Finished(Some(1)));
     assert_eq!(observed[&buffer].job, Job::Live);
     assert_eq!(observed[&existing].command, ShellCommand::Unknown);
-    let replay = replay_capture(&joined.snapshot_capture().unwrap());
+    let replay =
+        verify_determinism_and_rebatch_invariance(&joined.snapshot_capture().unwrap()).unwrap();
     assert_eq!(&replay.final_frame.terminals, observed);
     joined.send_user_action(UserAction::RequestClose);
     assert_eq!(*joined.lifecycle(), SessionLifecycle::Detached);
@@ -354,7 +398,7 @@ return {buf, job}"#,
         r"
 local b = vim.api.nvim_create_buf(true, false)
 vim.api.nvim_buf_set_name(b, 'review')
-vim.api.nvim_open_term(b, {})
+vim.g.review_channel = vim.api.nvim_open_term(b, {})
 return b
 ",
         vec![],
@@ -368,6 +412,8 @@ return b
         session.presented_frame().terminals[&replacement],
         nina_core::terminal::TerminalState::default()
     );
+
+    check_pending_progress_removal(&mut session, replacement);
 
     let short_job = lua(
         &session,
@@ -388,7 +434,7 @@ return vim.api.nvim_get_current_buf()
     }));
 
     let capture = session.snapshot_capture().unwrap();
-    let replay = replay_capture(&capture);
+    let replay = verify_determinism_and_rebatch_invariance(&capture).unwrap();
     assert_eq!(
         replay.final_frame.terminals,
         session.presented_frame().terminals
@@ -404,6 +450,13 @@ return vim.api.nvim_get_current_buf()
                 .is_some_and(|t| t.command == ShellCommand::Finished(Some(1)) && t.unread))
     );
     assert_eq!(replay, replay_capture(&capture));
+    assert!(replay.steps.iter().any(|step| {
+        step.retained_frame.as_ref().is_some_and(|frame| {
+            frame.terminals.get(&buffer).is_some_and(|t| {
+                t.command == ShellCommand::Running && t.progress == Some(Progress::Percent(100))
+            })
+        })
+    }));
     assert_eq!(
         lua(
             &session,
