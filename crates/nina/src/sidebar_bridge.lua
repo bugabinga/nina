@@ -41,6 +41,9 @@ if type(bridge) ~= 'table' or bridge.version ~= 1 then
     -- finish the command, but never redirect a pending request to a replacement UI.
     vim.schedule(function()
       if package.loaded[KEY] == bridge and target() == channel then
+        -- ui2 schedules hiding the dialog that held a previous message (e.g. :write).
+        -- Publish that dismissal before Nina checks for a still-active prompt.
+        vim.cmd.redraw()
         vim.rpcnotify(channel, 'nina_sidebar_focus')
       end
     end)

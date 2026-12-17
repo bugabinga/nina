@@ -187,6 +187,47 @@ end
 }
 
 #[test]
+fn sidebar_opens_on_first_command_after_write() {
+    let dir = temp_dir("write");
+    let mut session = start_owned(&dir.0, "vim.o.cmdheight = 0");
+    let file = dir.0.join("note.txt");
+    let visible = |s: &LiveSession, win: Option<i64>| {
+        win.is_some_and(|win| {
+            s.presented_frame()
+                .placements
+                .values()
+                .any(|p| p.win == win)
+        })
+    };
+    session
+        .rpc_call_sync(
+            "nvim_buf_set_name",
+            vec![Value::Uint(0), Value::Str(file.display().to_string())],
+            WAIT,
+        )
+        .unwrap();
+    session.send_user_action(UserAction::KeyInput {
+        keys: "ix<Esc>:write<CR>".into(),
+    });
+    assert!(session.wait_until(WAIT, |s| {
+        let frame = s.presented_frame();
+        frame.mode == "normal"
+            && visible(s, frame.ui2_windows.command)
+            && std::fs::read(&file).is_ok_and(|bytes| bytes == b"x\n")
+    }));
+
+    // Enter separately so ui2 moves the write message into its dialog window.
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":NinaSidebar".into(),
+    });
+    assert!(session.wait_until(WAIT, |s| visible(s, s.presented_frame().ui2_windows.dialog)));
+    session.send_user_action(UserAction::KeyInput {
+        keys: "<CR>".into(),
+    });
+    assert!(session.wait_until(WAIT, focused));
+}
+
+#[test]
 fn active_prompt_keeps_the_keyboard() {
     let dir = temp_dir("prompt");
     let mut session = start_owned(&dir.0, "");
