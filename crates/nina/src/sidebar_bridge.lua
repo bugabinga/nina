@@ -93,6 +93,23 @@ end
 
 bridge.channels[channel] = true
 local group = api.nvim_create_augroup('nina.sidebar.bridge.' .. channel, {})
+-- A remote edit to the listed buffers can leave ext_tabline stale until the
+-- next editor key. Picker keys stay local, so request the authoritative list
+-- after the operation (including both halves of a rename). One redraw serves
+-- every attached UI, even for a batch of buffer changes.
+api.nvim_create_autocmd({ 'BufAdd', 'BufDelete' }, {
+  group = group,
+  callback = function()
+    if bridge.refresh_pending then return end
+    bridge.refresh_pending = true
+    vim.schedule(function()
+      bridge.refresh_pending = false
+      if package.loaded[KEY] == bridge and next(bridge.channels) then
+        api.nvim__redraw({ tabline = true })
+      end
+    end)
+  end,
+})
 api.nvim_create_autocmd('UILeave', {
   group = group,
   callback = function()

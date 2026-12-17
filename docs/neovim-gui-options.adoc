@@ -104,6 +104,8 @@ A pending redraw can cancel an activation, never supply a replacement target.
 For both tab and buffer activation, Nina uses `nvim_exec_lua` to recheck the handle and effective `showtabline` or `buflisted` in the same RPC turn as the switch.
 Nina reports stale targets and refused switches through `nvim_echo`.
 Hiding the focused card ends sidebar navigation without selecting anything.
+Remote buffer changes can leave `ext_tabline` stale while Nvim waits for input.
+After `BufAdd` or `BufDelete`, the shared bridge schedules one experimental `nvim__redraw({ tabline = true })` per batch so a rename keeps its handle and a deleted target loses focus before the next editor key.
 The global buffer list moves up beneath the title and keeps Nvim's current buffer selected.
 `statusline.c:595` emits `tabline_update` before the internal visibility and format checks; `window.c:7373` reserves no grid rows under `ext_tabline`.
 Nina does not interpret the internal `'tabline'` format.

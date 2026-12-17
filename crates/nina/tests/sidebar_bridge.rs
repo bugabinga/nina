@@ -228,6 +228,48 @@ fn sidebar_opens_on_first_command_after_write() {
 }
 
 #[test]
+fn deleting_a_hidden_picker_target_cancels_without_another_editor_key() {
+    use nina_core::presentation::sidebar::SidebarTarget;
+    use nina_core::state::SidebarKey;
+
+    let dir = temp_dir("delete");
+    let mut session = start_owned(&dir.0, "");
+    lua(
+        &session,
+        "vim.cmd('badd target.rs'); vim.cmd('badd neighbor.rs')",
+    );
+    let target = lua(&session, "return vim.fn.bufnr('target.rs')")
+        .as_i64()
+        .unwrap();
+    assert!(session.wait_until(WAIT, |s| s.presented_frame().tabline.buffers.len() == 3));
+    lua(&session, "require('nina').sidebar.focus()");
+    assert!(session.wait_until(WAIT, focused));
+    session.send_user_action(UserAction::SidebarKey {
+        key: SidebarKey::Down,
+    });
+    assert_eq!(
+        session.presented_frame().sidebar_focus.focused,
+        Some(SidebarTarget::Buffer(target))
+    );
+    lua(
+        &session,
+        "vim.api.nvim_buf_delete(vim.fn.bufnr('target.rs'), {force=true})",
+    );
+    assert!(
+        session.wait_until(WAIT, |s| !focused(s)
+            && s.presented_frame().tabline.buffers.len() == 2),
+        "deleting an inactive buffer must invalidate the picker while Nvim is idle"
+    );
+    assert!(
+        session
+            .send_user_action(UserAction::SidebarKey {
+                key: SidebarKey::Enter
+            })
+            .is_empty()
+    );
+}
+
+#[test]
 fn active_prompt_keeps_the_keyboard() {
     let dir = temp_dir("prompt");
     let mut session = start_owned(&dir.0, "");
