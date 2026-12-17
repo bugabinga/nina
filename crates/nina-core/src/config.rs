@@ -20,7 +20,7 @@ use miette::Diagnostic;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::presentation::scene::MotionMode;
+use crate::presentation::scene::{EffectsConfig, MotionMode, Tuning};
 use crate::typography::Typography;
 
 /// Default initial UI width in columns.
@@ -157,6 +157,20 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// Effective presentation settings before any session-local inspector overrides.
+    #[must_use]
+    pub fn launch_tuning(&self) -> Tuning {
+        Tuning {
+            compact_sidebar: self.compact_sidebar.value,
+            motion_mode: self.motion.value,
+            effects: EffectsConfig {
+                interline: self.interline.value,
+                ..EffectsConfig::default()
+            },
+            ..Tuning::default()
+        }
+    }
+
     /// Returns the effective [`LaunchMode`] implied by this resolved configuration.
     pub fn launch_mode(&self) -> LaunchMode {
         if let Some(endpoint) = &self.server.value {

@@ -113,6 +113,7 @@ impl NinaWorkspaceView {
         self.inspector = Some(crate::inspector::open(
             cx.entity().downgrade(),
             self.session.presented_frame().tuning,
+            self.session.config().launch_tuning(),
             cx,
         ));
     }
@@ -1236,10 +1237,10 @@ impl NinaWorkspaceView {
         }
     }
 
-    /// The live viewport laid out again with built-in values, in a copy of the live
+    /// The live viewport laid out again with launch values, in a copy of the live
     /// presentation memory.
     ///
-    /// Built-in values, not the frame's recorded overrides: `None` would resolve to those. The
+    /// Launch values, not the frame's recorded overrides: `None` would resolve to those. The
     /// memory is copied from the tuned scene so that tuning is the only difference between
     /// them; a fresh one could classify a float or size the completion menu differently and
     /// draw an overlay for a change the override never made. A copy, not the live one: laying
@@ -1253,7 +1254,7 @@ impl NinaWorkspaceView {
     ) -> PresentationScene {
         let params = self
             .scene_params(frame, width_px, height_px, metrics)
-            .with_tuning(Tuning::default());
+            .with_tuning(self.session.config().launch_tuning());
         let painted = self.scene.borrow().clone();
         let mut memory = self.memory.clone();
         match painted {
@@ -4073,7 +4074,14 @@ mod tests {
     fn ui2_session(
         recorder: Option<nina_core::replay::Recorder>,
     ) -> (tempfile::TempDir, LiveSession) {
-        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+        ui2_session_with_config(recorder, nina_core::config::CliConfigOverrides::default())
+    }
+
+    fn ui2_session_with_config(
+        recorder: Option<nina_core::replay::Recorder>,
+        mut overrides: nina_core::config::CliConfigOverrides,
+    ) -> (tempfile::TempDir, LiveSession) {
+        use nina_core::config::resolve_launch_config_from_parts;
         use std::collections::BTreeMap;
 
         let _ = nina::test_logging::init_test_logging();
@@ -4091,14 +4099,11 @@ mod tests {
             ),
         )
         .unwrap();
-        let overrides = CliConfigOverrides {
-            nvim_args: Some(vec![
-                "--clean".into(),
-                "-u".into(),
-                init.display().to_string(),
-            ]),
-            ..Default::default()
-        };
+        overrides.nvim_args = Some(vec![
+            "--clean".into(),
+            "-u".into(),
+            init.display().to_string(),
+        ]);
         let config = resolve_launch_config_from_parts(&overrides, &BTreeMap::new(), None).unwrap();
         let env = crate::test_nvim::isolated_spawn_env(dir.path(), None);
         (dir, LiveSession::start(config, env, recorder))
@@ -5318,7 +5323,15 @@ mod tests {
         use nina_core::inspection::ObjectId;
         use std::time::Duration;
 
-        let (_dir, mut session) = ui2_session(None);
+        let (_dir, mut session) = ui2_session_with_config(
+            None,
+            nina_core::config::CliConfigOverrides {
+                motion: Some("reduced".into()),
+                compact_sidebar: Some("true".into()),
+                interline: Some("false".into()),
+                ..Default::default()
+            },
+        );
         assert!(
             matches!(
                 session.wait_for_eligibility(Duration::from_secs(10)),
@@ -5360,6 +5373,7 @@ mod tests {
             let inspector = crate::inspector::attach(
                 cx.entity().downgrade(),
                 view.session.presented_frame().tuning,
+                view.session.config().launch_tuning(),
                 cx,
             );
             view.inspector = Some(inspector.downgrade());
@@ -5451,7 +5465,7 @@ mod tests {
             );
         });
 
-        // The overlay needs a baseline laid out with built-in values. With the frame's own
+        // The overlay needs a baseline laid out with launch values. With the frame's own
         // overrides it would coincide with the displayed rectangle and never be drawn.
         let (frame, scene) = cx.update(|_, cx| {
             let view = view.read(cx);
@@ -5460,6 +5474,9 @@ mod tests {
                 view.scene.borrow().clone().expect("painted scene"),
             )
         });
+        assert!(frame.tuning.compact_sidebar);
+        assert!(!frame.tuning.effects.interline);
+        assert!(!scene.feedback.decorative_motion);
         let mut overridden = (*frame).clone();
         overridden.tuning = Tuning::default().with_sidebar_scale(1.6);
         let mut memory = PresentationMemory::new();
@@ -5485,6 +5502,8 @@ mod tests {
                 )
             })
         });
+        assert!(tuned.feedback.decorative_motion);
+        assert!(!baseline.feedback.decorative_motion);
         assert_eq!(
             baseline_overlay(&overridden, &tuned, &baseline, selected),
             nina_core::inspection::Inspection::build(&overridden, &baseline)

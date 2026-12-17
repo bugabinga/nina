@@ -179,6 +179,10 @@ pub struct PopupmenuReceipt {
 /// Complete deterministic output of replaying a [`Capture`] through [`SessionCore`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayRun {
+    /// Launch settings recorded before any other input, absent for default launches.
+    /// Later tuning inputs are experiments, even before the first flush.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_tuning: Option<crate::presentation::scene::Tuning>,
     /// Initial effects from [`SessionCore::begin_launch`] when `emit_initial_attach` is `true`.
     pub initial_effects: Vec<CoreEffect>,
     /// Per-input step observations in exact order.
@@ -529,6 +533,10 @@ fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
     }
 
     ReplayRun {
+        launch_tuning: match capture.inputs.first() {
+            Some(CoreInput::Tuning { value }) => Some(*value),
+            _ => None,
+        },
         initial_effects,
         steps,
         published_frames,
@@ -800,7 +808,7 @@ fn compare_node(
     Ok(())
 }
 
-/// Rebuilds the displayed and built-in scenes at a one-based input step.
+/// Rebuilds the displayed and launch-baseline scenes at a one-based input step.
 ///
 /// Applies measured layouts and retained frame changes in observation order, without
 /// using the final layout of a flush or exposing redraw data that has not been published.
@@ -814,7 +822,7 @@ pub fn scenes_at_step(
     crate::presentation::scene::PresentationScene,
     crate::presentation::scene::PresentationScene,
 )> {
-    use crate::presentation::scene::{LayoutParams, PresentationMemory, PresentationScene, Tuning};
+    use crate::presentation::scene::{LayoutParams, PresentationMemory, PresentationScene};
 
     let mut memory = PresentationMemory::new();
     let mut layout = LayoutParams::default();
@@ -863,7 +871,7 @@ pub fn scenes_at_step(
     PresentationScene::build_into(
         frame,
         &mut memory,
-        params(frame, layout).with_tuning(Tuning::default()),
+        params(frame, layout).with_tuning(run.launch_tuning.unwrap_or_default()),
         &mut baseline,
     );
     Some((frame, scene, baseline))

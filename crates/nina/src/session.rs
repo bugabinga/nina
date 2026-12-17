@@ -237,17 +237,9 @@ impl LiveSession {
             hold_metadata_replies: false,
             held_metadata_replies: Vec::new(),
         };
-        let defaults = session.core.environment().tuning;
-        let tuning = nina_core::presentation::scene::Tuning {
-            compact_sidebar: session.config.compact_sidebar.value,
-            motion_mode: session.config.motion.value,
-            effects: nina_core::presentation::scene::EffectsConfig {
-                interline: session.config.interline.value,
-                ..defaults.effects
-            },
-            ..defaults
-        };
-        if tuning != defaults {
+        // Replay recognizes a leading tuning input as launch configuration.
+        let tuning = session.config.launch_tuning();
+        if tuning != session.core.environment().tuning {
             session.set_tuning(tuning);
         }
         if session.config.high_contrast.value {

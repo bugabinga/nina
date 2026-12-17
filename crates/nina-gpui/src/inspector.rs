@@ -169,9 +169,8 @@ impl Response {
 }
 
 impl Value {
-    /// `true` when the value differs from its built-in baseline.
-    fn overridden(self, tuning: &Tuning) -> bool {
-        let base = Tuning::default();
+    /// `true` when the value differs from its launch baseline.
+    fn overridden(self, tuning: &Tuning, base: Tuning) -> bool {
         match self {
             Self::Scale(role) => differs(
                 f64::from(tuning.type_scale().factor(role)),
@@ -192,8 +191,7 @@ impl Value {
     }
 
     /// Current and baseline values rendered as text.
-    fn describe(self, tuning: &Tuning) -> String {
-        let base = Tuning::default();
+    fn describe(self, tuning: &Tuning, base: Tuning) -> String {
         match self {
             Self::Scale(role) => format!(
                 "{:.2} · baseline {:.2}",
@@ -235,8 +233,7 @@ impl Value {
     }
 
     /// Restores only this value.
-    fn reset(self, tuning: &mut Tuning) {
-        let base = Tuning::default();
+    fn reset(self, tuning: &mut Tuning, base: Tuning) {
         match self {
             Self::SidebarScale => tuning.sidebar_scale = base.sidebar_scale,
             Self::Scale(role) => {
@@ -535,6 +532,7 @@ pub(crate) struct Inspector {
     sample: Option<Sample>,
     index: usize,
     tuning: Tuning,
+    baseline: Tuning,
     objects: Option<Inspection>,
     baseline_objects: Option<Inspection>,
     selected: Option<ObjectId>,
@@ -563,6 +561,7 @@ struct Replay {
 pub(crate) fn attach(
     owner: WeakEntity<NinaWorkspaceView>,
     tuning: Tuning,
+    baseline: Tuning,
     cx: &mut App,
 ) -> gpui::Entity<Inspector> {
     cx.new(|cx| {
@@ -579,6 +578,7 @@ pub(crate) fn attach(
             sample: None,
             index: 0,
             tuning,
+            baseline,
             objects: None,
             baseline_objects: None,
             selected: None,
@@ -594,10 +594,11 @@ pub(crate) fn attach(
 pub(crate) fn open(
     owner: WeakEntity<NinaWorkspaceView>,
     tuning: Tuning,
+    baseline: Tuning,
     cx: &mut Context<'_, NinaWorkspaceView>,
 ) -> WeakEntity<Inspector> {
     let workspace = cx.entity();
-    let inspector = attach(owner, tuning, cx);
+    let inspector = attach(owner, tuning, baseline, cx);
     let weak = inspector.downgrade();
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
     let opening = cx.open_window(
@@ -633,6 +634,7 @@ fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
     let tuning_inputs: Vec<usize> = run
         .steps
         .iter()
+        .skip(usize::from(run.launch_tuning.is_some()))
         .filter(|step| {
             matches!(
                 capture.inputs.get(step.step_index),
@@ -645,7 +647,8 @@ fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
         focus: cx.focus_handle(),
         sample: None,
         index: 0,
-        tuning: Tuning::default(),
+        tuning: run.launch_tuning.unwrap_or_default(),
+        baseline: run.launch_tuning.unwrap_or_default(),
         objects: None,
         baseline_objects: None,
         selected: None,
@@ -820,8 +823,8 @@ impl Inspector {
 
     fn reset_value(&mut self, value: Option<Value>, cx: &mut Context<'_, Self>) {
         match value {
-            None => self.tuning = Tuning::default(),
-            Some(value) => value.reset(&mut self.tuning),
+            None => self.tuning = self.baseline,
+            Some(value) => value.reset(&mut self.tuning, self.baseline),
         }
         self.push(cx);
     }
@@ -975,7 +978,7 @@ impl Inspector {
 fn completion_comparison(
     replay: &Replay,
     step: usize,
-    tuning: &Tuning,
+    inspector: &Inspector,
     cx: &mut Context<'_, Inspector>,
 ) -> impl IntoElement {
     let at = step.checked_sub(1);
@@ -1026,16 +1029,17 @@ fn completion_comparison(
                         .child(label("compared-reveal", comparison)),
                 ),
         )
-        .child(experiment_row(COMPLETION_FADE, tuning, cx))
+        .child(experiment_row(COMPLETION_FADE, inspector, cx))
 }
 
 /// Builds one experiment row: title, current vs baseline, step controls and per-value reset.
 fn experiment_row(
     Control(id, name, value): Control,
-    tuning: &Tuning,
+    inspector: &Inspector,
     cx: &mut Context<'_, Inspector>,
 ) -> AnyElement {
-    let changed = value.overridden(tuning);
+    let tuning = &inspector.tuning;
+    let changed = value.overridden(tuning, inspector.baseline);
     let step = |delta: i16| {
         move |this: &mut Inspector, cx: &mut Context<'_, Inspector>| {
             this.step_value(value, delta, cx);
@@ -1087,7 +1091,7 @@ fn experiment_row(
                 .items_center()
                 .gap_3()
                 .child(div().w(px(140.)).child(name))
-                .child(label("value", value.describe(tuning)))
+                .child(label("value", value.describe(tuning, inspector.baseline)))
                 .child(label(
                     "status",
                     if changed { "overridden" } else { "baseline" },
@@ -1100,7 +1104,8 @@ fn experiment_row(
 #[cfg(test)]
 #[test]
 fn response_controls_reset_only_the_selected_value() {
-    let mut tuning = Tuning::default();
+    let base = Tuning::default();
+    let mut tuning = base;
     for &Control(_, _, value) in CONTROLS {
         if let Value::Response(_) = value {
             value.step(&mut tuning, 1);
@@ -1116,7 +1121,7 @@ fn response_controls_reset_only_the_selected_value() {
         ),
         (100, 140, 105, 80),
     );
-    Value::Response(Response::CursorGlide).reset(&mut tuning);
+    Value::Response(Response::CursorGlide).reset(&mut tuning, base);
     assert_eq!(
         tuning,
         Tuning {
@@ -1124,8 +1129,8 @@ fn response_controls_reset_only_the_selected_value() {
             ..stepped
         }
     );
-    assert!(!Value::Response(Response::CursorGlide).overridden(&tuning));
-    assert!(Value::Response(Response::ScrollSettle).overridden(&tuning));
+    assert!(!Value::Response(Response::CursorGlide).overridden(&tuning, base));
+    assert!(Value::Response(Response::ScrollSettle).overridden(&tuning, base));
 }
 
 /// Compact evidence: how many events, which kinds once each, newest last.
@@ -1376,7 +1381,7 @@ impl Render for Inspector {
 }
 
 impl Inspector {
-    /// Recorded capture: scrub flushes, inspect objects, compare with the built-in baseline.
+    /// Recorded capture: scrub flushes, inspect objects, compare with the launch baseline.
     fn render_replay(&mut self, cx: &mut Context<'_, Self>) -> AnyElement {
         let Some(replay) = self.replay.as_ref() else {
             return div().child("Not in replay mode").into_any_element();
@@ -1491,7 +1496,7 @@ impl Inspector {
                     }
                 },
             ));
-        let root = root.child(completion_comparison(replay, step, &self.tuning, cx));
+        let root = root.child(completion_comparison(replay, step, self, cx));
         let Some(objects) = self.objects.as_ref() else {
             return root
                 .child(label("state", "Before the first flush"))
@@ -1523,7 +1528,7 @@ impl Inspector {
         let mut rows = Vec::new();
         let any_override = CONTROLS
             .iter()
-            .any(|Control(_, _, value)| value.overridden(&tuning));
+            .any(|Control(_, _, value)| value.overridden(&tuning, self.baseline));
         let root = div()
             .id("frame-lab")
             .role(Role::Group)
@@ -1644,7 +1649,7 @@ impl Inspector {
             });
         }
         for &control in CONTROLS {
-            rows.push(experiment_row(control, &tuning, cx));
+            rows.push(experiment_row(control, self, cx));
         }
         let experiment = div()
             .flex()
@@ -1985,6 +1990,82 @@ mod replay_tests {
                     _ => panic!("wrong evidence for selected menu at step {step}"),
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn launch_settings_survive_overrides_resets_and_scrubbing(cx: &mut TestAppContext) {
+        let launch = Tuning {
+            motion_mode: MotionMode::None,
+            compact_sidebar: true,
+            effects: EffectsConfig {
+                interline: false,
+                ..EffectsConfig::default()
+            },
+            ..Tuning::default()
+        };
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "configured",
+            "compact sidebar at double font size",
+        );
+        for input in [
+            CoreInput::Tuning { value: launch },
+            CoreInput::Presentation {
+                layout: LayoutParams {
+                    font_size_px: 30.0,
+                    ..LayoutParams::default()
+                },
+            },
+            CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::Flush],
+            },
+            CoreInput::FrameTick { delta_ms: 17 },
+            CoreInput::Tuning {
+                value: Tuning::default(),
+            },
+            CoreInput::FrameTick { delta_ms: 23 },
+            CoreInput::Tuning { value: launch },
+        ] {
+            recorder.record(input);
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        lab.update(cx, |lab, cx| {
+            let replay = lab.replay.as_ref().unwrap();
+            assert_eq!(replay.tuning_inputs, [5, 7]);
+            for step in [4, 5, 6, 7, 4] {
+                let (_, shown, baseline) =
+                    nina_core::replay::scenes_at_step(&replay.run, step).unwrap();
+                assert_eq!(baseline.editor_rect.x, 260.0);
+                assert!(!baseline.feedback.interactive_motion);
+                if matches!(step, 5 | 6) {
+                    assert_eq!(shown.editor_rect.x, 520.0);
+                    assert!(shown.feedback.interactive_motion);
+                } else {
+                    assert_eq!(shown, baseline);
+                }
+            }
+
+            let motion = Value::Motion;
+            let interline = Value::Effect(Effect::Interline);
+            assert!(!motion.overridden(&lab.tuning, lab.baseline));
+            assert_eq!(
+                interline.describe(&lab.tuning, lab.baseline),
+                "off · baseline off"
+            );
+            lab.step_value(motion, 1, cx);
+            lab.step_value(interline, 0, cx);
+            assert!(motion.overridden(&lab.tuning, lab.baseline));
+            lab.reset_value(Some(motion), cx);
+            assert_eq!(lab.tuning.motion_mode, MotionMode::None);
+            assert!(lab.tuning.effects.interline);
+            lab.reset_value(None, cx);
+            assert_eq!(lab.tuning, launch);
         });
     }
 
