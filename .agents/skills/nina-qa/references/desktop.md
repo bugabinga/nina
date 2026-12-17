@@ -3,7 +3,8 @@
 Use the ui-driver guidance for accessibility and the terminal harness for a private detached PTY.
 This is isolated desktop plumbing, not a filesystem sandbox.
 Only use trusted, disposable fixtures and authorized builds.
-Never point at the user's editor, home, projects, plugins, shell history or display.
+Never point at the user's editor, home, projects, shell history or display.
+Only the sandboxed profile below may read the installed Nvim configuration and plugins.
 
 ## Start
 
@@ -46,6 +47,21 @@ For example:
 - Verify writes against independent expected bytes in the disposable project before shutdown.
   Record visible consequences and recovery, not raw input, clipboard or private contents.
   Keep any necessary before/after screenshots in an assigned private temporary directory until review.
+
+## Personal profile
+
+Use `mise run --raw qa:explore --profile bugabinga` for an owned editor with the installed profile.
+Pass the same verified `--binary` as for `--profile clean` (default).
+The harness runs Nvim under Bubblewrap with private namespaces, no external network, an empty home at the usual path and read-only mounts for `~/.config/nvim` and `~/.local/share/nvim/site`.
+Only the temporary project and startup probe share writable files with the host.
+Absolute plugin links keep working; saved sessions, credentials, personal projects, user tool shims and the desktop are not mounted.
+Use trusted synthetic files only; Nina itself runs outside Bubblewrap.
+
+Require the `profile=bugabinga` report and a usable workspace before counting coverage.
+The probe checks read-only mounts, no prior sessions, the Bash query path, Nugu, mini.icons and ui2 handlers, then reports effective `cmdheight` and `showtabline`.
+Verify task-specific mappings and options separately.
+A missing dependency, changed profile signature or denied namespace is a blocker, not permission to load the profile directly or silently substitute clean.
+Use clean for attached sessions and restart probes; their sockets must be reachable outside Nvim's namespace.
 
 ## Attached session
 

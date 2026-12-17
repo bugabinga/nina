@@ -22,7 +22,9 @@ Try a cold and a late repetition in the same process, after unrelated output, ch
 Do not start a fresh editor to make a confusing result disappear.
 If another frontend is the control, match Nvim, fixture, options, size and font as closely as possible and name differences.
 A test of one code action does not clear an unidentified action.
-Use the normal release profile and a representative customized fixture where available, never the user's live project or unrestricted init.
+For full Linux campaigns repeat one edit, completion, split, tab switch and save journey with the same fixture and binary under `clean` and [sandboxed bugabinga](desktop.md#personal-profile).
+Compare effective settings, rendered frames, accessibility and final bytes; report unavailable profile coverage separately.
+Never use the user's live project or unrestricted init.
 Compare an older revision only in its own isolated environment.
 
 ## Keep discovery independent

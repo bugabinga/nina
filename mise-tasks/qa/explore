@@ -1,6 +1,7 @@
 #!/usr/bin/env -S uv run --no-project --script
 # MISE description="Explore one disposable Nina session on Linux with native keys, AT-SPI and screenshots"
 # USAGE flag "--binary <path>" help="Absolute path to a verified Nina executable instead of target/debug/nina"
+# USAGE flag "--profile <name>" help="Owned editor profile: clean (default) or bugabinga (requires Bubblewrap)"
 # USAGE flag "--attached" help="Attach to a disposable private Nvim server and allow reconnecting"
 # /// script
 # requires-python = ">=3.11"
@@ -12,6 +13,7 @@ import json
 import os
 import runpy
 import select
+import shlex
 import signal
 import socket
 import subprocess as sp
@@ -133,7 +135,62 @@ def chords(conn, groups):
             raise ValueError
 
 
+def personal_nvim(work, project):
+    # Recreate the path, not the contents of HOME: installed queries use absolute symlinks.
+    home = Path.home()
+    config = home / '.config/nvim'
+    site = home / '.local/share/nvim/site'
+    if not (config / 'init.lua').is_file() or not (site / 'pack').is_dir():
+        raise SystemExit('Missing bugabinga init.lua or installed Nvim packages')
+    if not os.access('/usr/bin/bwrap', os.X_OK):
+        raise SystemExit('The bugabinga profile requires /usr/bin/bwrap')
+    probe = work / 'probe-data'
+    probe.mkdir()
+    command = [
+        '/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns',
+        '--die-with-parent', '--new-session', '--clearenv', '--setenv', 'HOME', str(home),
+        '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
+        '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
+        '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64',
+        '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+        '--ro-bind', str(config.resolve()), str(config), '--ro-bind', str(site.resolve()), str(site),
+        '--bind', str(project), str(project), '--chdir', str(project),
+        '--bind', str(probe), '/run/qa', '/usr/bin/nvim',
+    ]
+    # Nina inserts --embed immediately after the executable. Forward it to Nvim, not bwrap.
+    wrapper = work / 'nvim-qa'
+    wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
+    wrapper.chmod(0o700)
+    probe.joinpath('observe.lua').write_text("""-- Run before init.lua. Never accept a writable config or pre-existing sessions.
+local config, data = vim.fn.stdpath('config'), vim.fn.stdpath('data')
+local function readonly(path)
+  return vim.uv.fs_access(path, 'R') and not vim.uv.fs_access(path, 'W')
+end
+if not readonly(config) or not readonly(data .. '/site') or vim.uv.fs_stat(data .. '/sessions')
+    or not vim.uv.fs_stat(data .. '/site/queries/bash') then
+  vim.cmd('cquit 1')
+end
+vim.api.nvim_create_autocmd('VimEnter', {
+  once = true, callback = vim.schedule_wrap(function()
+    local ui = package.loaded['vim._core.ui2']
+    local settings = {
+      nugu = vim.g.colors_name == 'nugu', icons = package.loaded['mini.icons'] ~= nil,
+      ui2 = type(ui) == 'table' and ui.cmd ~= nil and ui.msg ~= nil and ui.cfg.enable ~= false,
+      cmdheight = vim.o.cmdheight, showtabline = vim.o.showtabline,
+    }
+    vim.fn.writefile({vim.json.encode(settings)}, '/run/qa/settings.tmp')
+    vim.fn.rename('/run/qa/settings.tmp', '/run/qa/settings.json')
+  end),
+})
+""")
+    return ['--nvim', str(wrapper), '--nvim-arg=--cmd', '--nvim-arg=luafile /run/qa/observe.lua']
+
+
 def main():
+    profile = os.environ.get('usage_profile') or 'clean'
+    attached = os.environ.get('usage_attached') == 'true'
+    if profile not in ('clean', 'bugabinga') or (attached and profile != 'clean'):
+        raise SystemExit('Use clean or bugabinga; --attached supports only clean')
     binary = Path(os.environ.get('usage_binary') or ROOT / 'target/debug/nina')
     if not binary.is_absolute() or not binary.is_file():
         raise SystemExit('Build Nina first or supply --binary with an absolute path')
@@ -161,7 +218,9 @@ vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
 end})
 """)
         server = None
-        if os.environ.get('usage_attached') == 'true':
+        if profile == 'bugabinga':
+            args = personal_nvim(work, project)
+        elif attached:
             address = work / 'nvim.sock'
             server = start('/usr/bin/nvim', '--headless', '--clean', '-u', init,
                            '--listen', address, stdin=sp.DEVNULL)
@@ -185,6 +244,18 @@ end})
             app = start(binary, *args, stdin=sp.DEVNULL)
             ui = scenario.Scenario(session.adapter(app.pid))
             ui.step('register').ready()
+            if profile == 'bugabinga':
+                report = work / 'probe-data/settings.json'
+                for _ in range(150):
+                    if report.is_file() or app.poll() is not None:
+                        break
+                    time.sleep(.05)
+                if not report.is_file():
+                    raise RuntimeError('No bugabinga startup evidence; check sandbox and Nvim init')
+                settings = json.loads(report.read_text())
+                if not all(settings.get(key) is True for key in ('nugu', 'icons', 'ui2')):
+                    raise RuntimeError(f'Incomplete bugabinga profile: {settings}')
+                print('profile=bugabinga', settings, flush=True)
             print(f'pid={app.pid} project={project} frame={work}/frame.png', flush=True)
             return app, ui
 
