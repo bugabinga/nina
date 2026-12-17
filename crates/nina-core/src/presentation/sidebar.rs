@@ -773,6 +773,37 @@ fn terminal_ellipsize(text: &str) -> (String, bool) {
     )
 }
 
+// Retain the familiar ends for unrelated paths. When both ends coincide,
+// spend the space on the differing component instead of the common root.
+fn terminal_directory(
+    directory: &str,
+    directories: &BTreeMap<String, Vec<&str>>,
+) -> (String, bool) {
+    let (short, truncated) = terminal_ellipsize(directory);
+    let Some(group) = directories.get(&short).filter(|group| group.len() > 1) else {
+        return (short, truncated);
+    };
+    let peers: Vec<_> = group
+        .iter()
+        .copied()
+        .filter(|&other| other != directory)
+        .collect();
+    if peers.is_empty() {
+        return (short, true);
+    }
+    let span = distinguishing_excerpt(directory, &peers, 16);
+    let start = directory[..span.start].rfind('/').map_or(0, |i| i + 1);
+    let end = directory[span.end..]
+        .find('/')
+        .map_or(directory.len(), |i| span.end + i);
+    let context = if directory[start..end].width() <= 14 {
+        &directory[start..end]
+    } else {
+        &directory[span]
+    };
+    (terminal_ellipsize(&format!("…{context}…")).0, true)
+}
+
 /// Interactive target hit inside the sidebar (always handle-keyed, never label-keyed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SidebarTarget {
@@ -848,7 +879,11 @@ pub struct TerminalRow {
 }
 
 impl TerminalRow {
-    fn build(state: &crate::terminal::TerminalState, label: &mut DisambiguatedLabel) -> Self {
+    fn build(
+        state: &crate::terminal::TerminalState,
+        label: &mut DisambiguatedLabel,
+        directories: &BTreeMap<String, Vec<&str>>,
+    ) -> Self {
         use crate::terminal::{Command, Job, Progress};
         let job = match state.job {
             Job::Unknown => String::new(),
@@ -889,7 +924,7 @@ impl TerminalRow {
         let context = state.directory.as_ref().map(|directory| {
             label.full_name.push_str(" · ");
             label.full_name.push_str(directory);
-            let (context, truncated) = terminal_ellipsize(directory);
+            let (context, truncated) = terminal_directory(directory, directories);
             label.truncated |= truncated;
             context
         });
@@ -1013,6 +1048,20 @@ impl SidebarLayout {
             y += card_height + card_gap;
         }
 
+        let mut directories = BTreeMap::<String, Vec<&str>>::new();
+        if frame.terminals.len() > 1 {
+            for path in frame
+                .tabline
+                .buffers
+                .iter()
+                .filter_map(|entry| frame.terminals.get(&entry.buffer)?.directory.as_deref())
+            {
+                directories
+                    .entry(terminal_ellipsize(path).0)
+                    .or_default()
+                    .push(path);
+            }
+        }
         let mut buffers = Vec::with_capacity(frame.tabline.buffers.len());
         let mut section = None;
         for entry in frame.listed_buffers_in_sidebar_order() {
@@ -1045,7 +1094,8 @@ impl SidebarLayout {
             } else {
                 format_path_label(&entry.name, &all_names, 16, dir_budget, true)
             };
-            let terminal = terminal.map(|state| TerminalRow::build(state, &mut label));
+            let terminal =
+                terminal.map(|state| TerminalRow::build(state, &mut label, &directories));
             let modified = frame.buffer_metadata.get(&entry.buffer).map(|m| m.modified);
             buffers.push(BufferRowItem {
                 buffer: entry.buffer,
@@ -1217,6 +1267,47 @@ mod tests {
         BufferEntry, GridLineCell, OptionValue, RedrawEvent, TabEntry, Ui2ProbeStatus,
     };
     use crate::state::{AsyncCompletion, CoreEffect, CoreInput, SessionCore, UserAction};
+
+    #[test]
+    fn narrow_terminal_rows_keep_the_distinguishing_directory() {
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        let twins = [(7, "alpha"), (9, "bravo"), (10, "日本語")];
+        for (buffer, project) in twins {
+            Arc::make_mut(&mut frame.tabline).buffers.push(BufferEntry {
+                buffer,
+                name: "shell".into(),
+            });
+            Arc::make_mut(&mut frame.terminals).insert(
+                buffer,
+                crate::terminal::TerminalState {
+                    title: Some("shared title".into()),
+                    directory: Some(format!("/var/tmp/same/{project}/same-tail")),
+                    ..Default::default()
+                },
+            );
+        }
+        let layout = SidebarLayout::build(&frame, 760.0, 0.0, DEFAULT_FONT_SIZE_PX);
+        assert_eq!(layout.buffers.len(), twins.len());
+        for (row, (buffer, project)) in layout.buffers.iter().zip(twins) {
+            let context = row.terminal.as_ref().unwrap().context.as_deref().unwrap();
+            assert_eq!(row.buffer, buffer);
+            assert!(context.contains(project), "{context} lost {project}");
+            assert!(context.width() <= 16);
+            assert!(
+                row.label
+                    .full_name
+                    .ends_with(&format!("/var/tmp/same/{project}/same-tail"))
+            );
+        }
+    }
 
     #[test]
     fn terminal_only_sidebar_uses_the_same_height_as_an_ordinary_only_sidebar() {
