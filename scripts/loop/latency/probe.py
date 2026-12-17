@@ -82,7 +82,7 @@ def stop(p):
         p.wait()
 
 
-def exercise(channel, stream, applied, nina, hz, controls):
+def exercise(channel, stream, applied, nina, hz, controls, navigation):
     def receive():
         row = stream.readline().split()
         if not row or row[0] == "error":
@@ -195,11 +195,14 @@ def exercise(channel, stream, applied, nina, hz, controls):
             event, row = receive()
             if event != "presented" or time.monotonic() > deadline:
                 raise RuntimeError("missing mask presentation")
-            if row[0] == seq:
+            expected = (1 << (seq - 8)) if seq < 17 else 0
+            if row[0] == seq and (not navigation or row[1] == expected):
                 break
         check_edit(seq)
-        if seq != 17 and control(b"M", "mask") != [seq]:
+        if not navigation and seq != 17 and control(b"M", "mask") != [seq]:
             raise RuntimeError("mask calibration order")
+    # Keep startup, menu reveal and calibration presentations out of the run.
+    time.sleep(0.35)
     samples = editing(channel, receive, hz)
     check_edit(317)
     return {"refresh_ns": period, "samples": samples}
@@ -229,6 +232,8 @@ def editing(channel, receive, hz):
         if event != "presented":
             raise RuntimeError("unexpected event during editing")
         outcome, visible, commit, presented, refresh, msc, _ = row
+        if not inputs or commit < inputs[0][0]:
+            continue
         if (
             not len(rows) <= visible <= outcome - 17 <= len(inputs)
             or presented <= commit
@@ -243,7 +248,9 @@ def editing(channel, receive, hz):
                 )
             )
         ):
-            raise RuntimeError("unverified cumulative image or feedback")
+            raise RuntimeError(
+                f"unverified presentation: inputs={len(inputs)}, outcomes={outcome - 17}, visible={visible}, confirmed={len(rows)}, msc={msc}"
+            )
         for index in range(len(rows), visible):
             start, target = inputs[index]
             if commit < start or msc < target:
@@ -268,7 +275,8 @@ def probe(
     profile="clean",
     motion="off",
 ):
-    if work not in ("editing", "split"):
+    navigation = work in ("scrolling", "completion")
+    if not navigation and work not in ("editing", "split"):
         raise RuntimeError(f"unverified workload: {work}")
     policy = {"off": "none", "on": "full"}[motion]
     # No inherited display, bus, activation services, user config or editor endpoint.
@@ -330,6 +338,7 @@ def probe(
                     PROBE_FD=str(child.fileno()),
                     APPLIED_FD=str(markers.fileno()),
                     WESTON_MODULE_MAP=module_map(weston_build),
+                    **({"PROBE_NAVIGATION": work} if navigation else {}),
                 ),
             )
         child.close()
@@ -354,7 +363,9 @@ def probe(
                 stdout=sp.DEVNULL,
                 stderr=sp.DEVNULL,
             )
-            result = exercise(parent, stream, applied, nina_proc, hz, controls)
+            result = exercise(
+                parent, stream, applied, nina_proc, hz, controls, navigation
+            )
             if any(p.poll() is not None for p in (nina_proc, weston, bus)):
                 raise RuntimeError("private session exited during capture")
             settings = json.loads(applied.with_suffix(".settings").read_text())

@@ -30,6 +30,81 @@ local function warmup()
   end
 end
 
+-- A word and its bitwise complement identify a cumulative position.
+-- Each viewport advance brings another encoded line into view.
+local function word(position)
+  local chars = {'zz'}
+  for bit = 0, 17 do
+    local one = math.floor(position / 2 ^ (bit % 9)) % 2 == 1
+    if bit >= 9 then one = not one end
+    chars[#chars + 1] = one and 'iz' or 'Wz'
+  end
+  return table.concat(chars)
+end
+
+local function prepare_word()
+  local text = seq < 8 and 'zz' .. string.rep(seq % 2 == 1 and 'iz' or 'Wz', 18)
+    or word(2 ^ (seq - 8))
+  api.nvim_buf_set_lines(0, 0, -1, true, {text})
+  assert(api.nvim_get_current_line() == text)
+  mark()
+end
+
+local height
+local function scroll()
+  local steps = seq - 17
+  if steps == 0 then
+    -- The configured winbar can consume a grid row. Observe the actual
+    -- complete viewport rather than assuming every grid row is text.
+    api.nvim_buf_set_lines(0, 0, -1, true, vim.fn['repeat']({' '}, 600))
+    vim.fn.winrestview({lnum=1, col=0, topline=1})
+    height = vim.fn.line('w$')
+    assert(height > 1 and height < 300)
+    local lines = {}
+    for i = 1, height + 300 do lines[i] = word(math.max(0, i - height)) end
+    api.nvim_buf_set_lines(0, 0, -1, true, lines)
+  end
+  vim.fn.winrestview({lnum=steps + math.floor(height / 2), col=0, topline=steps + 1})
+  assert(vim.fn.line('w0') == steps + 1 and vim.fn.line('w$') == steps + height)
+  assert(vim.fn.getline(steps + height) == word(steps))
+  mark()
+end
+
+local function complete()
+  -- Advance past a real initial item before timing. Under 'noinsert' the
+  -- first selection alone does not insert a completion word.
+  -- Inspect the selected menu row itself, not just the inserted text. Its
+  -- visible label has two guards and nine pairs of one bar and one space.
+  api.nvim_set_hl(0, 'PmenuSel', {fg='#00ffff', bg='#210000'})
+  local choices = {{word='initial'}}
+  for i = 0, 300 do
+    local label = 'I'
+    for bit = 0, 8 do
+      label = label .. (math.floor(i / 2 ^ bit) % 2 == 1 and ' I' or 'I ')
+    end
+    choices[i+2] = {word=string.format('item%03d', i), abbr=label .. 'I'}
+  end
+  api.nvim_buf_set_lines(0, 0, -1, true, {''})
+  local function selected()
+    local info = vim.fn.complete_info({'mode', 'pum_visible', 'selected'})
+    assert(info.mode == 'eval' and info.pum_visible == 1 and info.selected == seq - 16)
+    assert(api.nvim_get_current_line() == choices[info.selected + 1].word)
+    mark()
+  end
+  vim.keymap.set('i', 'x', '<C-n>', {buffer=true})
+  vim.cmd('startinsert!')
+  vim.schedule(function()
+    vim.fn.complete(1, choices)
+    assert(vim.fn.complete_info({'selected'}).selected == 0)
+    seq = seq - 1
+    api.nvim_create_autocmd('CompleteChanged', {buffer=0, callback=function()
+      seq = seq + 1
+      selected()
+    end})
+    api.nvim_feedkeys(api.nvim_replace_termcodes('<C-n>', true, false, true), 'n', false)
+  end)
+end
+
 local function edit()
   if seq <= 17 then
     warmup()
@@ -68,8 +143,8 @@ local function setup()
   vim.opt.guicursor = 'a:block-blinkon0'
   vim.opt.swapfile = false
   -- Color belongs to the actual fixture glyphs, not an overlay on unrelated content.
-  api.nvim_set_hl(0, 'ProbeFirst', {bg='#00ff00', fg='#001100'})
-  api.nvim_set_hl(0, 'ProbeSecond', {bg='#ff00ff', fg='#110011'})
+  api.nvim_set_hl(0, 'ProbeFirst', {fg='#00ff00', bg='#66ff66', reverse=true})
+  api.nvim_set_hl(0, 'ProbeSecond', {fg='#ff00ff', bg='#ff66ff', reverse=true})
   windows[1] = api.nvim_get_current_win()
   if work == 'split' then
     vim.cmd('new')
@@ -83,11 +158,24 @@ local function setup()
       vim.fn.matchadd('ProbeSecond', 'i', 100)
     end)
   end
-  edit()
+  local function action()
+    if work == 'editing' or work == 'split' then edit()
+    elseif seq < 17 then prepare_word()
+    elseif work == 'scrolling' then scroll()
+    elseif work == 'completion' then complete()
+    else error('unexpected workload') end
+  end
+  action()
   vim.keymap.set('n', 'x', function()
     seq = seq + 1
-    edit()
-  end)
+    action()
+  end, {buffer=true})
+  if work == 'split' then
+    vim.keymap.set('n', 'x', function()
+      seq = seq + 1
+      edit()
+    end, {buffer=api.nvim_win_get_buf(windows[1])})
+  end
 end
 
 if profile == 'clean' then

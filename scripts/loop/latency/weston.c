@@ -23,6 +23,8 @@ static bool sample_presented;
 enum { RESET = 17, EDITS = 300 };
 static int phase, remaining;
 static uint16_t *cell;
+static bool navigation, completion;
+static int columns[18];
 static int width, height;
 static size_t size;
 static uint32_t *pixels, *templates[2];
@@ -106,6 +108,101 @@ static int whole_image(void)
     return first ? 0 : second ? 1 : -1;
 }
 
+// Locate the word's 18 color bands from the same two real control frames.
+// Do not assume a particular font, gutter width, or vertical scroll pose.
+static void locate_columns(void)
+{
+    int count = 0, start = -1;
+    for (int x = 0; x <= width; x++) {
+        int hits = 0;
+        if (x < width)
+            for (int y = 0; y < height; y++)
+                hits += witness((size_t)y * width + x);
+        if (hits >= 3) {
+            if (start < 0)
+                start = x;
+        } else if (start >= 0) {
+            if (count == 18 || x - start < 3)
+                fail("ambiguous-column");
+            columns[count++] = (start + x) / 2;
+            start = -1;
+        }
+    }
+    if (count != 18)
+        fail("missing-columns");
+}
+
+// A scroll advances when a complete code enters view, even between settled
+// poses. Complementary bands reject incomplete rows.
+static int visible_position(void)
+{
+    int furthest = -1;
+    for (int y = 0; y < height; y++) {
+        unsigned code = 0;
+        int bit = 0;
+        for (; bit < 18; bit++) {
+            const uint32_t *p = &pixels[(size_t)y * width + columns[bit]];
+            if (chroma(p[-1]) < -40 && chroma(p[0]) < -40 && chroma(p[1]) < -40)
+                code |= 1u << bit;
+            else if (chroma(p[-1]) <= 40 || chroma(p[0]) <= 40 || chroma(p[1]) <= 40)
+                break;
+        }
+        if (bit != 18 || ((code & 511) ^ (code >> 9)) != 511)
+            continue;
+        int position = code & 511;
+        if (position > EDITS)
+            fail("unknown-position");
+        if (position > furthest)
+            furthest = position;
+    }
+    return furthest;
+}
+
+// Only the selected completion row uses cyan ink. Two guard glyphs give
+// the actual scale and origin. Each intervening pair contains exactly one
+// glyph, on the left for zero and the right for one.
+static int selected_item(void)
+{
+    int selected = -1;
+    for (int y = 0; y < height; y++) {
+        int bars[11], n = 0;
+        bool ink = false;
+        for (int x = 0; x < width; x++) {
+            uint32_t p = pixels[(size_t)y * width + x];
+            int red = p & 255;
+            bool cyan = (int)((p >> 16) & 255) - red > 70 && (int)((p >> 8) & 255) - red > 70;
+            if (cyan && !ink) {
+                if (n == 11) {
+                    n++;
+                    break;
+                }
+                bars[n++] = x;
+            }
+            ink = cyan;
+        }
+        if (n != 11)
+            continue;
+        int span = bars[10] - bars[0];
+        if (span < 19 * 3)
+            continue;
+        int index = 0, bit = 0;
+        for (; bit < 9; bit++) {
+            int pos = 19 * (bars[bit + 1] - bars[0]);
+            int slot = (pos + span / 2) / span;
+            if (abs(pos - slot * span) * 3 > span || slot < 2 * bit + 1 || slot > 2 * bit + 2)
+                break;
+            if (slot == 2 * bit + 2)
+                index |= 1 << bit;
+        }
+        if (bit != 9)
+            continue;
+        if (index > EDITS || (selected != -1 && selected != index))
+            fail("ambiguous-menu");
+        selected = index;
+    }
+    return selected;
+}
+
 // Each mask turns a different subset of the 300 edits magenta. Assign all
 // witness pixels to their edit, without knowing any grid coordinates.
 static void label_pixels(void)
@@ -166,6 +263,10 @@ static void painted(struct wl_listener *listener, void *data)
     snapshot(pixels);
     sampled_id = f->id;
     sample_presented = false;
+    if (navigation && phase >= 8) {
+        f->pattern = completion && phase >= RESET ? selected_item() : visible_position();
+        return;
+    }
     if (phase > RESET) {
         f->pattern = visible_prefix();
         return;
@@ -312,6 +413,8 @@ static int drive(int fd, uint32_t mask, void *data)
             }
             if (count < 1000)
                 fail("missing-band");
+            if (navigation)
+                locate_columns();
         }
         dprintf(channel, "calibrated %d\n", i);
         return 0;
@@ -321,7 +424,11 @@ static int drive(int fd, uint32_t mask, void *data)
         dprintf(channel, "mask %d\n", phase);
         return 0;
     }
-    if (command == 'R' && phase == RESET && cell) {
+    if (command == 'R' && phase == RESET && navigation) {
+        if ((completion ? selected_item() : visible_position()) != 0)
+            fail("reset-position");
+        remaining = EDITS;
+    } else if (command == 'R' && phase == RESET && cell) {
         int counts[EDITS + 1] = {0};
         for (size_t j = 0; j < size / 4; j++) {
             if (cell[j] > EDITS || (cell[j] != 0) != witness(j))
@@ -352,6 +459,9 @@ int wet_module_init(struct weston_compositor *ec, int *argc, char *argv[])
     compositor = ec;
     if (!getenv("PROBE_FD") || !getenv("APPLIED_FD"))
         return -1;
+    const char *nav = getenv("PROBE_NAVIGATION");
+    navigation = nav != NULL;
+    completion = nav && !strcmp(nav, "completion");
     channel = atoi(getenv("PROBE_FD"));
     applied = atoi(getenv("APPLIED_FD"));
     wl_list_init(&pending);
