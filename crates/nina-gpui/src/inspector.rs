@@ -1383,7 +1383,11 @@ impl Inspector {
         };
         let total = replay.run.steps.len();
         let step = self.flush;
-        let tuned_here = replay.tuning_inputs.contains(&step);
+        let marks = &replay.tuning_inputs;
+        let earlier = marks.partition_point(|&mark| mark < step);
+        let tuned_here = marks.get(earlier) == Some(&step);
+        let previous = earlier.checked_sub(1).map(|i| marks[i]);
+        let next = marks.get(earlier + usize::from(tuned_here)).copied();
         let (received, flushed, frame_index) = if step == 0 {
             (Vec::new(), false, 0)
         } else {
@@ -1423,6 +1427,8 @@ impl Inspector {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .flex_none()
                     .items_center()
                     .gap_3()
                     .p_4()
@@ -1444,10 +1450,20 @@ impl Inspector {
                         let target = this.flush + 1;
                         this.scrub(target, cx);
                     }))
-                    .child(label(
+                    .children(previous.map(|target| {
+                        button("Previous change", "tuning-previous", cx, move |this, cx| {
+                            this.scrub(target, cx);
+                        })
+                    }))
+                    .children(next.map(|target| {
+                        button("Next change", "tuning-next", cx, move |this, cx| {
+                            this.scrub(target, cx);
+                        })
+                    }))
+                    .child(div().w_full().child(label(
                         "tuning-marks",
-                        format!("Tuning changes at steps {:?}", replay.tuning_inputs),
-                    )),
+                        format!("Tuning changes at steps {marks:?}"),
+                    ))),
             )
             .child(label(
                 "evidence",
