@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nina · Terminal sidebar study</title>
+<style>
+:root{color-scheme:dark;--ink:#e0e3e7;--quiet:#acb2be;--mint:#9bd8c2;--gold:#ffce85;--red:#ffa39b;--blue:#b6cdfb}
+*{box-sizing:border-box}
+body{margin:0;background:#14161a;color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:6vh auto;padding:24px;display:grid;grid-template-columns:260px 1fr;gap:clamp(28px,6vw,72px);align-items:start}
+section{background:#292c32;font:14px/1.4 ui-monospace,monospace;padding:12px 9px 22px;min-height:478px}
+h2{font:inherit;color:var(--quiet);margin:14px 6px 5px}
+button{font:inherit;color:inherit;background:transparent;border:none;cursor:pointer}
+button:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.row{display:grid;width:100%;text-align:left;grid-template-columns:28px 1fr auto;align-items:baseline;gap:0 10px;padding:2px 6px 2px 0}
+.row:hover{background:#353942}.row[aria-pressed=true]{background:#171a1f;color:white}
+.row[aria-pressed=true] b{font-weight:700}
+.num{text-align:right;color:var(--quiet)}b{font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.term{padding-block:7px}.sub{grid-column:2/-1;color:var(--quiet);font-size:12px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.status{font-size:12px;color:var(--quiet)}.progress{color:var(--blue)}.good{color:var(--mint)}.bad{color:var(--red)}.notice{color:var(--gold)}
+.track{height:3px;background:#515661;display:block;margin-top:5px}.track i{display:block;height:100%;background:var(--blue)}
+small{color:var(--mint);letter-spacing:.11em;text-transform:uppercase;font-size:11px;font-weight:650}
+h1{font-size:26px;line-height:1.2;letter-spacing:-.03em;margin:10px 0}
+p{color:var(--quiet);margin:10px 0 22px}aside{padding-top:18px}aside button{border:1px solid #525864;padding:6px 11px;border-radius:5px;font-size:14px}aside button:hover{background:#272c34}aside button:disabled{opacity:.45;cursor:default}
+label{display:block;margin:20px 0 12px}input{accent-color:var(--mint)}.bar{display:flex;flex-wrap:wrap;gap:8px}output{display:block;margin:24px 0 8px;color:var(--ink);border-top:1px solid #343943;padding-top:16px}
+@media(max-width:620px){main{grid-template-columns:1fr;margin:0 auto;gap:4px}section{width:260px;justify-self:center;min-height:0}}
+</style>
+<main>
+<section aria-label="Sidebar below tab cards">
+<h2>buffers</h2>
+<button class="row" data-id="1"><span class="num">1</span><b>main.rs</b></button>
+<button class="row" data-id="2"><span class="num">2</span><b>Cargo.toml</b></button>
+<button class="row" data-id="3"><span class="num">3</span><b>README.md</b></button>
+<h2>terminals</h2>
+<button class="row term" data-id="4"><span class="num">4</span><b></b><span class="status"></span><span class="sub"></span></button>
+<button class="row term" data-id="5"><span class="num">5</span><b></b><span class="status"></span><span class="sub"></span></button>
+<button class="row term" data-id="6"><span class="num">6</span><b></b><span class="status"></span><span class="sub"></span></button>
+<button class="row term" data-id="7"><span class="num">7</span><b></b><span class="status"></span><span class="sub"></span></button>
+<button class="row term" data-id="8"><span class="num">8</span><b></b><span class="status"></span><span class="sub"></span></button>
+<button class="row term" data-id="9"><span class="num">9</span><b></b><span class="status"></span><span class="sub"></span></button>
+</section>
+<aside>
+<small>Mockup controls · not part of Nina</small>
+<h1>Back to the right terminal</h1>
+<p>Choose a buffer to simulate a successful visit.
+The two review sessions have the same title but different directories.</p>
+<label><input type="checkbox" checked id="signals"> Terminal signals available</label>
+<div class="bar"><button id="advance"></button><button id="notify">Notify #7</button><button id="reset">Reset</button></div>
+<output aria-live="polite" id="visit"></output>
+<p id="detail"></p>
+</aside>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+let active=1, phase=0, unread=true;
+const cycle=[['67%','progress','Finish command'],['✓ done','good','Start next command'],['running','progress','Fail command'],['× failed','bad','Restart build']];
+function draw(){
+  const signals=el('signals').checked;
+  const [status,tone,next]=cycle[phase];
+  const rows=[
+    ['cargo build',status,tone,'~/src/nina · shell live','nu'],
+    ['tests','exit 1','bad','','tests'],
+    ['review','running','','~/src/docs','nu'],
+    ['review',unread?'◆ attention':'','notice','~/src/nina · command done','nu'],
+    ['server','live','','~/src/api','server'],
+    ['shell','exit 0','good','','sh']
+  ];
+  for(const button of document.querySelectorAll('.row')){
+    const id=Number(button.dataset.id);
+    button.setAttribute('aria-pressed',String(id===active));
+    if(id<4)continue;
+    const [title,state,color,context,name]=rows[id-4];
+    button.querySelector('b').textContent=signals?title:name;
+    const badge=button.querySelector('.status');
+    const exit=id===5||id===9;
+    badge.textContent=signals||exit?state:'live';
+    badge.className='status '+(signals||exit?color:'');
+    const sub=button.querySelector('.sub');
+    sub.hidden=!signals||!context;
+    sub.textContent=signals?context:'';
+    if(signals&&id===4&&phase===0)sub.insertAdjacentHTML('beforeend','<span aria-hidden="true" class="track"><i style="width:67%"></i></span>');
+  }
+  el('advance').textContent=next;
+  el('advance').disabled=!signals;
+  el('notify').disabled=!signals||active===7||unread;
+  el('visit').textContent='Selected: '+active+' · '+document.querySelector(`[data-id="${active}"] b`).textContent;
+  el('detail').textContent=!signals?'Only Nvim buffer and job facts remain. No guessed command outcomes.':active===7?'Visiting #7 clears its attention marker, not its command result.':phase===1||phase===3?'The command in #4 finished. Its shell is still alive. Compare #5, where the job itself exited.':'A notification on #7 can coexist with a completed command. Progress never changes selection.';
+}
+for(const button of document.querySelectorAll('.row'))button.onclick=()=>{active=Number(button.dataset.id);if(active===7)unread=false;draw()};
+el('signals').onchange=()=>{phase=0;unread=false;draw()};
+el('advance').onclick=()=>{phase=(phase+1)%cycle.length;draw()};
+el('notify').onclick=()=>{unread=true;draw()};
+el('reset').onclick=()=>{active=1;phase=0;unread=true;el('signals').checked=true;draw()};
+draw();
+</script>
+</html>

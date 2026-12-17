@@ -1,0 +1,61 @@
+<article id="NINA-SPEC-XDZTGSKY" data-research="NINA-RESEARCH-VNW_Q_5Z">
+<h1>Session-wide terminal sidebar</h1>
+<p>Keep working in a file while a build runs, a shell finishes a command or an agent asks for attention elsewhere.
+Tell which terminal needs a visit without opening it.
+Nvim owns the terminal, its contents, jobs and input.</p>
+<figure><a href="assets/terminals.html">Try the terminal rows: finish a command, visit a notification, remove shell integration</a>
+<figcaption>Sidebar detail below the tab cards.
+The controls beside it simulate observations, not product controls or evidence of protocol support.</figcaption></figure>
+<h2>One buffer, one row</h2>
+<p>Group listed terminal buffers under <strong>terminals</strong> after ordinary buffers in the same scrollable sidebar.
+Keep Nvim’s order within each section, including terminals hidden from every window or shown in several tabs.
+Omit an empty terminal section.
+Only confirmed terminal metadata moves a row out of <strong>buffers</strong>; never classify by name, command, process or rendered output.
+Preserve identity, focus and selection through reclassification, renames and status changes.
+Activity never reorders rows, scrolls the list or steals focus.</p>
+<p>Keep the buffer number and a recognizable title or buffer name visible; use reported directory context to distinguish similar rows.
+Reserve room for a concise status without widening the sidebar.
+Use text or symbols as well as color.
+Keep one option per handle in the <a href="../NINA-SPEC-XA8JNXMP-grid-accessibility-tree-and-high-contrast-presen/index.html">accessible buffer list</a>, in visual order, with terminal identity and known status available without reading terminal contents.</p>
+<p>Click, keyboard and accessibility activation follow <a href="../NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html">workspace buffer activation</a>, including recent-view resolution and refusal handling.
+No automatic slide-in, new split, terminal-mode entry or job launch.</p>
+<h2>What the row can say</h2>
+<p>Keep terminal lifetime, command lifetime and unread attention independent.
+Use documented signals only where Nvim actually exposes them.
+The examples below identify protocol families, not guaranteed delivery or a minimum backend version.</p>
+<table><thead><tr><th>Observation</th><th>Display</th><th>Without evidence</th></tr></thead><tbody>
+<tr><td>Reported title or directory, e.g. OSC 0/2 or 7</td><td>Update that row’s label or context, never the editor’s working directory.</td><td>Use the buffer label and number.</td></tr>
+<tr><td>Terminal job starts or ends, e.g. TermOpen / TermClose</td><td>Distinguish a live job from an exited job; show a known exit code, including zero.</td><td>A terminal buffer alone proves neither a live process nor success.</td></tr>
+<tr><td>Shell command boundaries, e.g. OSC 133</td><td>Show running, finished and any reported result until the next command starts.
+A prompt alone is not a successful result.</td><td>Never infer a command from a live shell or silence.</td></tr>
+<tr><td>Progress, e.g. OSC 9;4</td><td>Show a reported percentage or indeterminate, paused or error state.
+Clear on reset, command boundary or job exit.</td><td>No invented percentage or completion at 100%.</td></tr>
+<tr><td>Explicit notification, e.g. OSC 9, 777 or Kitty OSC 99</td><td>Mark background attention until a confirmed visit.
+Keep the result visible alongside it.</td><td>Never infer that an agent is waiting for input.</td></tr>
+</tbody></table>
+<p>A command can finish while its shell remains alive.
+Job exit supersedes command status; buffer deletion is not job failure.
+Remove vanished rows and discard stale observations after replacement, restart or reconnect.
+On late attachment show only recoverable facts, not guessed history.</p>
+<h2>Limits</h2>
+<p>Support ordinary tools and AI agents alike, without agent-specific integrations.
+Treat terminal-supplied data as untrusted display hints, not authority to execute actions, change focus, access the clipboard or open links.
+Bound long labels and frequent updates without losing input or final outcomes.
+Follow <a href="../NINA-SPEC-NCVDP_IC-session-lifecycle-and-deterministic-replay/index.html">session and replay</a> for observation ordering and deterministic playback.</p>
+<p>Separate decisions: active-tab decoration, launch into a shell, graphics, notification history, desktop alerts and slide-in windows.
+No dependency on a future libghostty release.</p>
+<h2>Acceptance</h2>
+<ul>
+<li>Show one terminal in two tabs, hide another, and give both the same title.
+Switch tabs and visit each by pointer, keyboard and accessibility; verify the intended buffer and unchanged neighbors.</li>
+<li>Run two successive commands in one shell, one failing and one succeeding.
+Show progress, a notification and completion independently; distinguish both results from the eventual shell exit.
+A refused visit leaves attention pending.</li>
+<li>Repeat with partial or absent signals, a terminal without a job, and misleading text printed by a program.
+Keep navigation useful without fabricated state or special treatment for an agent.</li>
+<li>During rapid progress updates, keep editing another buffer and verify the saved bytes.
+Check narrow labels, high contrast, accessible status and replay of the same observations.</li>
+<li>Attach late, remove a terminal with an update pending, then restart with a similar title.
+No prior progress, attention or exit status transfers to a replacement job.</li>
+</ul>
+</article>
