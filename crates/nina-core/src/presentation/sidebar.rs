@@ -751,12 +751,21 @@ pub struct TabCardItem {
     pub label: DisambiguatedLabel,
     /// Whether this card is the active tab.
     pub active: bool,
-    /// Historical layout/content snapshot (`None` when tab has never been visited).
+    /// Historical layout/content snapshot (`None` if no tiled layout was captured).
     pub snapshot: Option<Arc<TabSnapshot>>,
     /// Unscrolled vertical origin in pixels.
     pub y: f32,
     /// Fixed card height in pixels (`TAB_CARD_HEIGHT_PX`).
     pub height: f32,
+}
+
+impl TabCardItem {
+    /// Explains why an inactive card has no preview from this editor instance.
+    /// Active cards can briefly lack a snapshot while their first redraw arrives.
+    #[must_use]
+    pub fn preview_status(&self) -> Option<&'static str> {
+        (!self.active && self.snapshot.is_none()).then_some("No preview yet")
+    }
 }
 
 /// Rendered buffer row inside [`SidebarLayout`].
@@ -1363,7 +1372,6 @@ mod tests {
         assert_eq!(layout.buffers[0].index_label, "   1");
         assert_eq!(layout.buffers[59].index_label, "  60");
 
-        // Visited tab 10 has a frozen snapshot; never-visited tab 20 stays empty (`None`).
         assert!(layout.tabs[0].snapshot.is_some());
         assert!(layout.tabs[1].snapshot.is_none());
 

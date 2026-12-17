@@ -155,6 +155,12 @@ pub struct StepObservation {
     pub hit_target: Option<HitTarget>,
     /// Virtual clock after this step.
     pub virtual_time_ms: u64,
+    /// Effective display scale in thousandths and window focus after this input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_environment: Option<(u32, bool)>,
+    /// Resource name and resolved identifier after a resource observation, including absence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_resource: Option<(String, Option<String>)>,
 }
 
 /// Protocol evidence for a menu opening that is not yet a presented object.
@@ -465,6 +471,10 @@ fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
             CoreInput::RedrawBatch { events } => Some(Vec::with_capacity(events.len())),
             _ => None,
         };
+        let resource_name = match &input {
+            CoreInput::ResourceResolution { name, .. } => Some(name.clone()),
+            _ => None,
+        };
         let (effects, published) = core.step_with_boundaries(input, |flush, count| {
             if let Some(boundaries) = &mut redraw_boundaries {
                 boundaries.push((flush, count));
@@ -505,6 +515,16 @@ fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
             layout: non_redraw.then(|| core.layout()),
             hit_target: core.last_hit_target().cloned(),
             virtual_time_ms: core.virtual_time_ms(),
+            window_environment: Some((
+                core.environment().scale_factor_milli,
+                core.environment().focused,
+            )),
+            observed_resource: resource_name.and_then(|name| {
+                core.resources()
+                    .get(&name)
+                    .cloned()
+                    .map(|value| (name, value))
+            }),
         });
     }
 
@@ -745,6 +765,7 @@ fn compare_node(
         id,
         role,
         name,
+        description,
         selected,
         modified,
         count,
@@ -1177,6 +1198,20 @@ pub fn compare_observable_runs(
                 format!("{:?}", after.retained_frame),
             ));
         }
+        if before.window_environment != after.window_environment {
+            return Err(mismatch(
+                "window environment",
+                format!("{:?}", before.window_environment),
+                format!("{:?}", after.window_environment),
+            ));
+        }
+        if before.observed_resource != after.observed_resource {
+            return Err(mismatch(
+                "resource resolution",
+                format!("{:?}", before.observed_resource),
+                format!("{:?}", after.observed_resource),
+            ));
+        }
         let state = |s: &StepObservation| (s.lifecycle, s.virtual_time_ms);
         if state(before) != state(after) {
             return Err(mismatch(
@@ -1523,6 +1558,20 @@ mod tests {
         assert_eq!(divergence.step_index, Some(1));
         assert!(divergence.subject.starts_with("retained frame"));
 
+        let mut altered = capture.clone();
+        let CoreInput::EnvironmentChange {
+            scale_factor_milli, ..
+        } = &mut altered.inputs[1]
+        else {
+            panic!("expected a host environment observation");
+        };
+        *scale_factor_milli = 1500;
+        let actual = replay_capture(&altered);
+        assert_eq!(actual.steps[1].window_environment, Some((1500, true)));
+        let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
+        assert_eq!(divergence.step_index, Some(1));
+        assert!(divergence.subject.starts_with("window environment"));
+
         let mut altered = capture;
         let CoreInput::Presentation { layout } = &mut altered.inputs[2] else {
             panic!("expected a host layout observation");
@@ -1533,6 +1582,44 @@ mod tests {
         let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
         assert_eq!(divergence.step_index, Some(2));
         assert!(divergence.subject.starts_with("layout"));
+    }
+
+    #[test]
+    fn reports_transient_resource_divergence_without_resolving_local_fonts() {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "font observations",
+        );
+        for resolved in [Some("Synthetic Font".into()), None] {
+            recorder.record(CoreInput::ResourceResolution {
+                name: "guifontwide".into(),
+                resolved,
+            });
+        }
+        let mut capture = recorder.finish();
+        let expected = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        assert_eq!(
+            expected.steps[0].observed_resource,
+            Some(("guifontwide".into(), Some("Synthetic Font".into())))
+        );
+        assert_eq!(
+            expected.steps[1].observed_resource,
+            Some(("guifontwide".into(), None))
+        );
+        let CoreInput::ResourceResolution { resolved, .. } = &mut capture.inputs[0] else {
+            unreachable!()
+        };
+        *resolved = None;
+        let actual = replay_capture(&capture);
+        let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
+        assert_eq!(divergence.step_index, Some(0));
+        assert!(divergence.subject.starts_with("resource resolution"));
     }
 
     #[test]
@@ -1584,6 +1671,7 @@ mod tests {
                 id: Id::Completion,
                 role: Role::ListBox,
                 name: "Completion, 10 items".into(),
+                description: None,
                 value: String::new(),
                 styles: vec![],
                 omitted_cells: 0,
@@ -1596,6 +1684,7 @@ mod tests {
                         id: Id::Item(index),
                         role: Role::Option,
                         name: format!("choice {index}"),
+                        description: None,
                         value: String::new(),
                         styles: vec![],
                         omitted_cells: 0,
@@ -3467,6 +3556,7 @@ mod tests {
                 id: Id::Buffer(1),
                 role: Role::Option,
                 name: name.into(),
+                description: None,
                 selected: Some(true),
                 modified: None,
                 active: None,

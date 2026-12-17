@@ -669,14 +669,26 @@ impl LiveSession {
         });
     }
 
-    /// Record host motion preference changes for both the live and replay clocks.
-    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+    /// Record changes to the host's display scale (in thousandths) and motion preference.
+    /// Focus is independently supplied through the window's focus events.
+    pub fn set_window_environment(&mut self, scale_factor_milli: u32, reduce_motion: bool) {
         let env = self.core.environment();
-        if env.reduce_motion != reduce_motion {
+        if env.reduce_motion != reduce_motion || env.scale_factor_milli != scale_factor_milli {
             self.feed_core_input(CoreInput::EnvironmentChange {
-                scale_factor_milli: env.scale_factor_milli,
+                scale_factor_milli,
                 focused: env.focused,
                 reduce_motion,
+            });
+        }
+    }
+
+    /// Record the host's current resolution for a named resource without repeating it on paint.
+    /// `None` records an explicit absence, distinct from a resource not observed yet.
+    pub fn record_resource_resolution(&mut self, name: &str, resolved: Option<&str>) {
+        if self.core.resources().get(name).map(Option::as_deref) != Some(resolved) {
+            self.feed_core_input(CoreInput::ResourceResolution {
+                name: name.into(),
+                resolved: resolved.map(str::to_owned),
             });
         }
     }
@@ -784,7 +796,6 @@ impl LiveSession {
                                 ],
                             ));
                         }
-                        #[cfg(target_os = "linux")]
                         if matches!(self.transport, TransportHandle::Owned { .. }) {
                             // Nvim reserves channel 1 for stdio (see :help channel-stdio).
                             let msgid = rpc.alloc_msgid();
@@ -1099,7 +1110,7 @@ impl LiveSession {
                 success,
                 restarting,
             } => {
-                if cfg!(target_os = "linux") && self.is_owned() {
+                if self.is_owned() {
                     self.nvim_leaving = Some((success, restarting));
                 }
             }
@@ -1310,7 +1321,7 @@ impl LiveSession {
                     }
                     PendingRpc::Quit => {
                         // A returned :qall can mean the user canceled confirmation without
-                        // an Ex error. Only a successful child exit proves the session ended.
+                        // an Ex error. Finalize a successful quit only when transport closes.
                         self.feed_core_input(CoreInput::AsyncCompletion {
                             completion: AsyncCompletion::QuitResult {
                                 ok: false,
@@ -1326,13 +1337,13 @@ impl LiveSession {
 
     fn transport_closed(&mut self, eof: bool, detail: String) {
         let leaving = self.nvim_leaving.take();
-        let mut clean = false;
+        let mut child_succeeded = false;
         let cause = match &mut self.transport {
             TransportHandle::Owned {
                 executable, child, ..
             } => match wait_child_bounded(child, Duration::from_millis(500)) {
                 Some(status) => {
-                    clean = status.success();
+                    child_succeeded = status.success();
                     DisconnectCause::ChildExited {
                         executable: executable.clone(),
                         exit_code: status.code(),
@@ -1358,20 +1369,18 @@ impl LiveSession {
             // VimLeave distinguishes a canceled restart followed by a normal quit.
             // The original child additionally has an independently observable exit status.
             // An announcement alone may be left over from an earlier E37.
-            let restarting = leaving == Some((true, true));
             #[cfg(target_os = "linux")]
-            if restarting && (!is_child || clean) {
+            if leaving == Some((true, true)) && (!is_child || child_succeeded) {
                 let args = self.restart_args.take().unwrap_or_default();
                 self.reconnect_after_restart(&args);
                 return;
             }
-            clean = !restarting
-                && if is_child {
-                    clean
-                } else {
-                    leaving == Some((true, false))
-                };
-            if clean && self.lifecycle().accepts_input() {
+            // A launcher can exit zero even when its Neovim died. Require Neovim's own
+            // non-restart exit observation, as for an owned editor reached through a socket.
+            if leaving == Some((true, false))
+                && (!is_child || child_succeeded)
+                && self.lifecycle().accepts_input()
+            {
                 self.feed_core_input(CoreInput::AsyncCompletion {
                     completion: AsyncCompletion::QuitResult {
                         ok: true,
@@ -1545,7 +1554,6 @@ fn encode_notification(method: &str, params: Vec<Value>) -> Value {
 
 type AttachedConnection = (RpcClient, Box<dyn FnOnce() + Send>);
 
-#[cfg(target_os = "linux")]
 fn observe_exit_args(channel: u64) -> Vec<Value> {
     vec![
         // Either event may be suppressed by 'eventignore'. Both run after

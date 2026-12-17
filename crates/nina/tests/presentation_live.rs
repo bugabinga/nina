@@ -83,6 +83,8 @@ fn owned_disconnect_reports_only_observed_process_status() {
         ("exec 0<&- 1>&-\nexec /bin/sleep 30", None),
         ("exit 42", Some((Some(42), None))),
         ("kill -TERM $$", Some((None, Some(15)))),
+        // A launcher can return success even when the editor was killed.
+        ("exit 0", Some((Some(0), None))),
     ] {
         std::fs::write(&wrapper, format!("#!/bin/sh\nnvim \"$@\"\n{after_nvim}\n")).unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -91,7 +93,34 @@ fn owned_disconnect_reports_only_observed_process_status() {
             session.wait_for_eligibility(Duration::from_secs(5)),
             SessionLifecycle::Active
         );
-        session.send_user_action(UserAction::RequestClose);
+        if after_nvim == "exit 0" {
+            session.send_user_action(UserAction::KeyInput {
+                keys: "iunsaved<Esc>".into(),
+            });
+            assert!(session.wait_until(Duration::from_secs(5), |s| {
+                s.presented_frame().cursor.is_some_and(|cursor| {
+                    s.presented_frame().cell_text(cursor.grid, 0, 0) == Some("u")
+                })
+            }));
+            let pid = session
+                .rpc_call_sync(
+                    "nvim_eval",
+                    vec![Value::Str("getpid()".into())],
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+                .as_u64()
+                .unwrap();
+            assert!(
+                std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            session.send_user_action(UserAction::RequestClose);
+        }
         assert!(
             session.wait_until(Duration::from_secs(5), |s| {
                 matches!(s.lifecycle(), SessionLifecycle::Disconnected { .. })
@@ -1366,6 +1395,98 @@ end
         }),
         "revisiting the remembered tab did not restore its selected URI buffer"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restarted_sidebar_explains_missing_preview_until_tab_is_drawn() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("restart-tab-preview");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        "vim.api.nvim_create_autocmd('UIEnter', {
+           once = true,
+           callback = function() require('vim._core.ui2').enable({}) end,
+         })\n",
+    )
+    .unwrap();
+    for (name, text) in [("alpha.txt", "alpha\n"), ("beta.txt", "beta\n")] {
+        std::fs::write(dir.0.join(name), text).unwrap();
+    }
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    let mut memory = PresentationMemory::default();
+    let mut params = SceneParams::baseline(1140.0, 720.0, CellMetrics::default());
+    session.send_user_action(UserAction::KeyInput {
+        keys: format!(":edit {}<CR>:vsplit<CR>", dir.0.join("alpha.txt").display()),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        let frame = s.presented_frame();
+        frame
+            .tab_snapshots
+            .get(&frame.tabline.current_tab)
+            .is_some_and(|p| p.windows.len() == 2)
+    }));
+    session.send_user_action(UserAction::KeyInput {
+        keys: format!(":tabedit {}<CR>", dir.0.join("beta.txt").display()),
+    });
+    let ready = |s: &LiveSession, alpha: Option<usize>, beta: usize, active: usize| {
+        let frame = s.presented_frame();
+        let [first, second] = frame.tabline.tabs.as_slice() else {
+            return false;
+        };
+        first.name.ends_with("alpha.txt")
+            && second.name.ends_with("beta.txt")
+            && frame.tabline.current_tab == [first.tab, second.tab][active]
+            && frame.tab_snapshots.get(&first.tab).map(|p| p.windows.len()) == alpha
+            && frame
+                .tab_snapshots
+                .get(&second.tab)
+                .map(|p| p.windows.len())
+                == Some(beta)
+    };
+    assert!(session.wait_until(timeout, |s| ready(s, Some(2), 1, 1)));
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":restart<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        s.restart_count() == 1 && s.lifecycle() == &SessionLifecycle::Active && ready(s, None, 1, 1)
+    }));
+    let frame = session.presented_frame();
+    let restored = PresentationScene::build(frame, &mut memory, params);
+    let alpha = restored.sidebar.tabs[0].tab;
+    let beta = restored.sidebar.tabs[1].tab;
+    let tree = nina_core::accessibility::tree(frame, &restored, None);
+    let tabs = &tree.children[0].children;
+    assert_eq!(tabs[0].description.as_deref(), Some("No preview yet"));
+    assert_eq!(tabs[0].selected, Some(false));
+    assert_eq!(tabs[1].description, None);
+    assert_eq!(tabs[1].selected, Some(true));
+
+    for (tab, active) in [(alpha, 0), (beta, 1)] {
+        click_sidebar(
+            &mut session,
+            &mut memory,
+            &mut params,
+            SidebarTarget::Tab(tab),
+        );
+        assert!(session.wait_until(timeout, |s| ready(s, Some(2), 1, active)));
+        let frame = session.presented_frame();
+        let scene = PresentationScene::build(frame, &mut memory, params);
+        let tree = nina_core::accessibility::tree(frame, &scene, None);
+        assert!(
+            tree.children[0]
+                .children
+                .iter()
+                .all(|tab| tab.description.is_none())
+        );
+    }
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":qa<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| s.lifecycle()
+        == &SessionLifecycle::ExitedCleanly));
 }
 
 fn click_sidebar(

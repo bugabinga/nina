@@ -76,6 +76,9 @@ pub struct Node {
     pub role: Role,
     /// Accessible name.
     pub name: String,
+    /// Supplemental status that does not change the object's accessible name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Visible rows separated by newlines.
     pub value: String,
     /// Highlight ranges in value order.
@@ -101,6 +104,7 @@ impl Node {
             id,
             role,
             name: name.into(),
+            description: None,
             value: String::new(),
             styles: Vec::new(),
             omitted_cells: 0,
@@ -441,6 +445,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
     for t in &scene.sidebar.tabs {
         let mut tab = Node::new(Id::Tab(t.tab), Role::Tab, &t.label.full_name);
         tab.selected = Some(t.active);
+        tab.description = t.preview_status().map(str::to_owned);
         if frame.sidebar_focus.focused == Some(SidebarTarget::Tab(t.tab)) {
             tabs.active = Some(tab.id);
         }

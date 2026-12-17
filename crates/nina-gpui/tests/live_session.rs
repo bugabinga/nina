@@ -1398,7 +1398,19 @@ fn owned_restart_refused_for_unsaved_edits_does_not_intercept_a_later_quit() {
         s.lifecycle(),
         SessionLifecycle::ExitedCleanly | SessionLifecycle::Disconnected { .. }
     )));
-    assert_eq!(session.lifecycle(), &SessionLifecycle::ExitedCleanly);
+    // Both exit hooks were intentionally silenced. The zero status is known, but cannot
+    // confirm a quit or turn the earlier refused restart into a handoff.
+    let SessionLifecycle::Disconnected { info } = session.lifecycle() else {
+        panic!("expected unconfirmed exit, got {:?}", session.lifecycle());
+    };
+    assert!(matches!(
+        info.cause,
+        DisconnectCause::ChildExited {
+            exit_code: Some(0),
+            signal: None,
+            ..
+        }
+    ));
     assert_eq!(session.restart_count(), 0);
     assert_eq!(std::fs::read_to_string(file).unwrap(), "draft\n");
     let _ = std::fs::remove_dir_all(&dir);

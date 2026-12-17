@@ -138,7 +138,9 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
                     item = item.on_a11y_action(action, move |_, _, cx| handler(target, action, cx));
                 }
             }
-            if let Some(modified) = child.modified {
+            if let Some(description) = child.description {
+                item = item.aria_description(description);
+            } else if let Some(modified) = child.modified {
                 item = item.aria_description(if modified { "Modified" } else { "Unmodified" });
             }
             if node.active == Some(child.id) {

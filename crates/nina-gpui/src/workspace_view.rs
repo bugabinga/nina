@@ -1332,6 +1332,12 @@ impl NinaWorkspaceView {
         // cache above must never pin a stale value or reset it on the fallback path.
         self.resolved_font.linespace_px = effective.linespace_px;
         let effective = &self.resolved_font;
+        self.session
+            .record_resource_resolution("guifont", Some(&effective.family));
+        self.session.record_resource_resolution(
+            "guifontwide",
+            self.wide_font.as_ref().map(|font| font.family.as_str()),
+        );
         let face = nina_core::font::GridFace {
             bold: effective.bold,
             italic: effective.italic,
@@ -1365,7 +1371,14 @@ impl Focusable for NinaWorkspaceView {
 
 impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        self.session.set_reduce_motion(cx.reduce_motion());
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "positive platform display scale rounded to thousandths"
+        )]
+        let display_scale = (window.scale_factor() * 1000.0).round() as u32;
+        self.session
+            .set_window_environment(display_scale, cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
         let title = if frame.title.is_empty() {
             "Nina"
@@ -2583,11 +2596,31 @@ fn paint_sidebar(
                 rect_to_bounds(mini_rect),
                 rgb_to_hsla(scene.default_bg, 1.0),
             ));
+            let label_px = role_px(ChromeRole::Label);
             if let Some(snap) = &card.snapshot {
                 paint_tab_snapshot(window, snap, mini_rect);
+            } else if let Some(status) = card.preview_status() {
+                let bg = scene.default_bg;
+                let fg = if scene.default_fg.contrast_ratio(bg) >= 4.5 {
+                    scene.default_fg
+                } else if Rgb(0).contrast_ratio(bg) >= 4.5 {
+                    Rgb(0)
+                } else {
+                    Rgb(0x00ff_ffff)
+                };
+                let _ = paint_text_line(
+                    window,
+                    cx,
+                    status,
+                    mini_rect.x + 8.0 * s,
+                    mini_rect.y + (mini_rect.height - line_h(label_px)) / 2.0,
+                    line_h(label_px),
+                    make_font(font_family, false, false),
+                    label_px,
+                    rgb_to_hsla(fg, 1.0),
+                );
             }
             let label_y = y + sb.tab_card_mini_height_px() + 6.0 * s;
-            let label_px = role_px(ChromeRole::Label);
             let idx_w = paint_text_line(
                 window,
                 cx,
