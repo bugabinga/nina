@@ -37,7 +37,6 @@ Classification checks and merges are not atomic on GitHub; do not edit classific
 A retry can recover a pushed draft only if its recorded inputs reproduce the same tree.
 
 Never merge a preview-only draft.
-An allowlisted maintainer's squash of a checked candidate starts publication in GitHub Actions, not on a workstation.
 See [release setup and recovery](docs/releasing.adoc) before enabling managed candidates.
 The offline replay check runs the Nina CLI on a recorded split with a wide glyph.
 Native checks build and unpack each platform ZIP and run both version commands separately.

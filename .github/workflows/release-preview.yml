@@ -2,7 +2,7 @@ name: Release preview
 
 on:
   workflow_run:
-    workflows: [Release record, Release publication]
+    workflows: [Release record]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -15,50 +15,18 @@ on:
         required: false
         type: string
 
-permissions: {}
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: nina-release-preview
+  cancel-in-progress: false
 
 jobs:
-  publication:
-    if: github.event.workflow_run.name == 'Release publication' && github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-    outputs:
-      completed: ${{ steps.publication.outputs.completed }}
-    steps:
-      # An ordinary push can complete Release publication with its publish job skipped.
-      - name: Require actual publication before refreshing the next range
-        id: publication
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          SOURCE_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          SOURCE_EVENT: ${{ github.event.workflow_run.event }}
-          SOURCE_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
-        run: |
-          if [[ "$SOURCE_BRANCH" != main || "$SOURCE_EVENT" != push || "$SOURCE_REPO" != "$GITHUB_REPOSITORY" ]]; then
-            exit 0
-          fi
-          job=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | select(.name == "Publish verified release" and .conclusion == "success") | .id')
-          if [[ -n "$job" ]]; then
-            echo 'completed=true' >> "$GITHUB_OUTPUT"
-          fi
-
   preview:
-    needs: publication
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.name == 'Release record' && github.event.workflow_run.conclusion == 'success') ||
-       needs.publication.outputs.completed == 'true')
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    concurrency:
-      group: nina-release-preview
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

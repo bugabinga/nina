@@ -1,11 +1,15 @@
 <article id="NINA-SPEC-W_9__STT">
 <h1>GitHub contributions and releases</h1>
-<p>Contributors describe a change once, in its PR. Maintainers review the resulting changelog and release by merging one automated release PR. No manual changelog, tag push or local release task is required.</p>
+<p>Contributors describe a change once, in its PR.
+Maintainers review the generated changelog in one release PR.
+Merging authorizes a build, not publication.</p>
 <figure><pre>Ordinary PR merged → one open release PR accumulates reviewed changes
                       ├─ incomplete evidence → not ready to merge
                       └─ maintainer merges ready release PR
-                          ├─ tagged commit or assets unverified → unpublished
-                          └─ all target artifacts verified → publish one release</pre><figcaption>Feature merges update the candidate; only the authorized release merge starts publication.</figcaption></figure>
+                          └─ read-only CI builds the squash on all three platforms
+                              ├─ missing or failed checks → unpublished
+                              └─ maintainer verifies and publishes locally</pre><figcaption>CI supplies the artifacts.
+The maintainer supplies publication authority.</figcaption></figure>
 <h2>Report and review</h2>
 <p>GitHub Issues hold the discussion and resolution; System issue mirrors link to the canonical issue.
 Offer bug, regression and feature forms. For regressions, request affected versions, OS, expected and actual behavior, and an optional minimized replay. Direct security reports to a private channel.</p>
@@ -21,7 +25,14 @@ Account for every change in the release range; identify unclassified changes rat
 <h2>Release authority and artifacts</h2>
 <p>Recognize the bot-managed release PR by <code>automation:release</code> and a title such as <code>Release v0.4.0</code>; it is not itself a changelog entry.
 Its label, title and green checks do not confer publication authority. Ordinary PRs, including dependency PRs, have no publication credentials.</p>
-<p>Require current release-candidate checks for Linux, macOS and Windows before merge. After authorized merge, tag the release commit and verify every required artifact belongs to that revision before publishing.
+<p>Require current release-candidate checks for Linux, macOS and Windows before merge.
+After an authorized squash, CI builds that exact revision with read-only access.
+An allowlisted administrator runs <code>mise run release:publish</code> locally with their existing <code>gh</code> login.
+The publisher verifies the candidate, account, build and downloaded bytes before tagging the squash and publishing.
+Only administrators may create <code>v*</code> tags.
+Forbid tag changes and deletion.
+Do not require a dedicated GitHub App or store a publication key in CI.</p>
+<p>
 The GitHub Release contains platform downloads, checksums, build provenance and the reviewed notes. The landing page points to the published release, never a partial candidate.
 Retrying an interrupted release must neither duplicate it nor replace already published binaries.</p>
 <h2>Dependency updates</h2>
@@ -31,6 +42,9 @@ Use <code>release:internal</code> for routine maintenance, not for updates that 
 <h2>Acceptance</h2>
 <ul><li>Merge a fix, an internal update and a breaking change with a migration note: the same open release PR updates, lists the two public changes once and links their PRs. Relabeling the merged fix does not alter its reviewed entry.</li>
 <li>Give an ordinary PR the release-bot label or push a normal commit: neither publishes. A change lacking release classification is identified before release.</li>
-<li>Fail one required platform check: the candidate cannot be released. Interrupt artifact verification after merge: nothing partial becomes public; retry yields one release for the same tag and commit.</li>
+<li>Fail one required platform check: the candidate cannot be released.
+A successful build alone creates no tag or release.
+Interrupt local verification: nothing partial becomes public.
+Retry with the same account and run: one release for the same tag and commit.</li>
 <li>For several compatible Cargo updates and several action updates in one cycle, review one routine batch per ecosystem, not one PR per dependency. A failure identifies the affected batch without hiding an urgent security update.</li></ul>
 </article>

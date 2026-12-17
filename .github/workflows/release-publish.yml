@@ -1,4 +1,4 @@
-name: Release publication
+name: Release build
 
 on:
   push:
@@ -15,7 +15,7 @@ env:
 
 jobs:
   authorize:
-    if: github.repository == 'bugabinga/nina' && github.ref == 'refs/heads/main' && github.ref_protected && vars.NINA_RELEASE_ENABLED == 'true'
+    if: github.ref == 'refs/heads/main' && github.ref_protected && vars.NINA_RELEASE_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -38,7 +38,7 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-        run: mise run --skip-tools release:publish authorize
+        run: mise run --skip-tools release:publish --authorize-build
 
   build:
     needs: authorize
@@ -48,44 +48,3 @@ jobs:
     uses: ./.github/workflows/targets.yml
     with:
       revision: ${{ needs.authorize.outputs.revision }}
-
-  publish:
-    name: Publish verified release
-    needs: [authorize, build]
-    if: needs.authorize.outputs.revision == github.sha && needs.build.result == 'success'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: nina-release
-    concurrency:
-      group: nina-release-publication
-      cancel-in-progress: false
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
-        with:
-          version: '2026.12.6'
-          cache: false
-          install_args: nushell
-      - name: Recheck authorization and verify this run's raw ZIPs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: mise run --skip-tools release:publish prepare "$RUNNER_TEMP/nina-release"
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
-        id: release-app
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-administration: read
-      - name: Tag, complete the draft, and publish once
-        env:
-          GH_TOKEN: ${{ steps.release-app.outputs.token }}
-          RELEASE_APP_SLUG: ${{ steps.release-app.outputs.app-slug }}
-        run: mise run --skip-tools release:publish publish "$RUNNER_TEMP/nina-release"
