@@ -1455,6 +1455,53 @@ mod tests {
     }
 
     #[test]
+    fn startup_observes_new_floats_once_per_flush_across_redraw_chunks() {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "startup",
+            "floats",
+        );
+        recorder.record(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        let float = |grid, win| RedrawEvent::WinFloatPos {
+            grid,
+            win,
+            anchor: "NW".into(),
+            anchor_grid: 1,
+            anchor_row: 2.0,
+            anchor_col: 4.0,
+            focusable: true,
+            zindex: 50,
+            compindex: None,
+            screen_row: None,
+            screen_col: None,
+        };
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                float(3, 1001),
+                float(4, 1002),
+                RedrawEvent::Flush,
+                float(5, 1003),
+                RedrawEvent::Flush,
+            ],
+        });
+        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        assert_eq!(
+            run.all_effects
+                .iter()
+                .filter(|e| matches!(e, CoreEffect::ObserveUi2 { subscribe: false }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn desktop_appearance_respects_session_ownership_and_high_contrast() {
         let modes = [
             (

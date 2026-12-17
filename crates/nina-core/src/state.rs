@@ -1590,6 +1590,7 @@ struct PendingWorkspace {
     tabline: Arc<TablineState>,
     tab_snapshots: Arc<BTreeMap<i64, Arc<TabSnapshot>>>,
     snapshot_dirty: bool,
+    startup_ui2_requested: bool,
     popupmenu: Option<Arc<PopupmenuState>>,
     options: Arc<BTreeMap<String, OptionValue>>,
     inherited_guifont: bool,
@@ -1626,6 +1627,7 @@ impl PendingWorkspace {
             tabline: Arc::new(TablineState::default()),
             tab_snapshots: Arc::new(BTreeMap::new()),
             snapshot_dirty: false,
+            startup_ui2_requested: false,
             popupmenu: None,
             options: Arc::new(BTreeMap::new()),
             inherited_guifont: false,
@@ -2626,8 +2628,10 @@ impl SessionCore {
                 if self.lifecycle == SessionLifecycle::StartupPrompting
                     && unknown
                     && !self.pending.placements.contains_key(&grid)
-                    && !effects.contains(&CoreEffect::ObserveUi2 { subscribe: false })
+                    && !self.pending.startup_ui2_requested
                 {
+                    // All new floats share one observation per flush, independent of RPC chunks.
+                    self.pending.startup_ui2_requested = true;
                     effects.push(CoreEffect::ObserveUi2 { subscribe: false });
                 }
                 let a_row = float_coord_to_u32(anchor_row);
@@ -2886,6 +2890,7 @@ impl SessionCore {
                 self.pending.busy = false;
             }
             RedrawEvent::Flush => {
+                self.pending.startup_ui2_requested = false;
                 let next_flush = self.presented.flush_index + 1;
                 let mut splits_changed = self.split_metadata_invalidated();
                 let split_buffers = self.retained_window_buffers();
