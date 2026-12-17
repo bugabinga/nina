@@ -46,8 +46,7 @@ def bundle(archive, binary, manual, windows):
             output.write(path, name)
 
 
-def verify(archive, scratch, version, windows):
-    install = scratch / "fresh install"
+def extract(archive, install, windows):
     install.mkdir()
     if windows:
         with ZipFile(archive) as source:
@@ -56,6 +55,10 @@ def verify(archive, scratch, version, windows):
         # Exercise a normal Unix extractor so missing execute bits cannot be masked.
         subprocess.run(["unzip", "-q", archive, "-d", install], check=True)
 
+
+def verify(archive, scratch, version, windows):
+    install = scratch / "fresh install"
+    extract(archive, install, windows)
     home = scratch / "fresh home"
     home.mkdir()
     config = scratch / "fresh config"
@@ -84,6 +87,33 @@ def verify(archive, scratch, version, windows):
     if config.exists() or any(home.iterdir()):
         raise ValueError(f"{binary} --version wrote into an isolated config path or home")
     print(result.stdout, end="", flush=True)
+
+    # Exercise the documented side-by-side update with existing user files.
+    previous = scratch / "previous install"
+    install.rename(previous)
+    files = {
+        config / "nina/config.kdl": b"columns 117\n",
+        config / "nvim/init.lua": b"vim.o.number = true\n",
+    }
+    for path, contents in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    previous_help = previous / HELP / "index.html"
+    previous_help.write_bytes(b"previous manual")
+    extract(archive, install, windows)
+    report = subprocess.run(
+        [binary, "--print-config"], cwd=home, env=env, capture_output=True, text=True,
+        timeout=15, check=True,
+    )
+    if "columns = 117 [source: config-file:" not in report.stdout:
+        raise ValueError("Updated installation did not load the existing Nina configuration")
+    if any(path.read_bytes() != contents for path, contents in files.items()):
+        raise ValueError("Update changed user configuration")
+    if previous_help.read_bytes() != b"previous manual" or any(
+        f"Version {version}" not in (install / HELP / topic).read_text(encoding="utf-8")
+        for topic in ("index.html", "reference.html")
+    ):
+        raise ValueError("Side-by-side installations did not retain separate versioned manuals")
 
 
 def main():

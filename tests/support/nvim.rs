@@ -7,7 +7,10 @@ use nina::session::SpawnEnv;
 pub(crate) fn resolve_real_nvim_path() -> PathBuf {
     // Mise shims need the developer's HOME and XDG_DATA_HOME to locate their tools.
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("nvim"))
+        .map(|dir| {
+            dir.join("nvim")
+                .with_extension(std::env::consts::EXE_EXTENSION)
+        })
         .find(|path| {
             path.is_file()
                 && !path
@@ -27,7 +30,7 @@ pub(crate) fn isolated_spawn_env(root: &Path, path_override: Option<&str>) -> Sp
         str::to_owned,
     );
     // HOME alone doesn't redirect Nvim's swap directory when XDG_STATE_HOME is set.
-    SpawnEnv {
+    let mut env = SpawnEnv {
         clear_inherited: true,
         vars: [
             ("HOME".into(), root.display().to_string()),
@@ -52,5 +55,16 @@ pub(crate) fn isolated_spawn_env(root: &Path, path_override: Option<&str>) -> Sp
         ]
         .into(),
         remove: vec![],
+    };
+    if cfg!(windows) {
+        for name in ["SystemRoot", "ComSpec"] {
+            if let Ok(value) = std::env::var(name) {
+                env.vars.insert(name.into(), value);
+            }
+        }
+        for name in ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"] {
+            env.vars.insert(name.into(), root.display().to_string());
+        }
     }
+    env
 }

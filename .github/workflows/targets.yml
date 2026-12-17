@@ -107,16 +107,38 @@ jobs:
         with:
           version: '2026.12.6'
           cache: false
-          install_args: nushell
+          install_args: nushell cargo-nextest
       - name: Select pinned Rust
         if: *build
         shell: bash
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Install Linux build dependencies for GPUI
-        if: &linux needs.scope.outputs.metadata != 'true' && matrix.os == 'Linux'
+        if: needs.scope.outputs.metadata != 'true' && matrix.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libssl-dev
+      - name: Install pinned Neovim for native session acceptance
+        if: &native_session needs.scope.outputs.metadata != 'true' && matrix.os != 'Linux'
+        shell: python
+        run: |
+          import hashlib, os, pathlib, shutil, urllib.request
+          archive, digest = {
+              'macOS': ('nvim-macos-arm64.tar.gz', 'e7370c530d093f0e3091fb49a0251f541bfa2dcadc09f39acc78521e0f011c47'),
+              'Windows': ('nvim-win64.zip', '9d740f043722c2c400d36d8ca3fd2e56b8b4438c2dc52e4070111a91194537b8'),
+          }[os.environ['RUNNER_OS']]
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'neovim'
+          root.mkdir()
+          path = root / archive
+          urllib.request.urlretrieve(f'https://github.com/neovim/neovim/releases/download/v0.13.0/{archive}', path)
+          if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+              raise SystemExit('Neovim archive checksum mismatch')
+          shutil.unpack_archive(path, root)
+          (bin_dir,) = root.glob('*/bin')
+          with open(os.environ['GITHUB_PATH'], 'a', encoding='utf-8') as output:
+              print(bin_dir, file=output)
+      - name: Exercise native startup, editing and clean quit
+        if: *native_session
+        run: mise run --skip-tools test:rust -p nina --test-file profiles clean_profile_verifies_config_dependent_features_under_effective_settings
       - name: Check offline resources and manual examples
-        if: *linux
+        if: *build
         run: mise run --skip-tools test:manual
       - name: Check packaging with a fixture manual
         if: *build
