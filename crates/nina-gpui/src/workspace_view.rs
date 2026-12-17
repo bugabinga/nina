@@ -78,7 +78,7 @@ pub struct NinaWorkspaceView {
     active_editor_window: Option<gpui::WindowId>,
     pending_editor_blur: Option<gpui::Task<()>>,
     last_tile: Option<i64>,
-    font_candidates: Vec<GuifontCandidate>,
+    font_option: SharedString,
     role_fallbacks: Rc<std::collections::BTreeMap<Role, gpui::FontFallbacks>>,
     font_fallbacks: Option<gpui::FontFallbacks>,
     resolved_font: EffectiveFont,
@@ -294,7 +294,7 @@ impl NinaWorkspaceView {
             active_editor_window,
             pending_editor_blur: None,
             last_tile: None,
-            font_candidates: Vec::new(),
+            font_option: SharedString::default(),
             role_fallbacks: Rc::default(),
             font_fallbacks: None,
             resolved_font: EffectiveFont::default_with_scale(1.0),
@@ -1366,14 +1366,17 @@ impl NinaWorkspaceView {
             .get("linespace")
             .and_then(OptionValue::as_int)
             .filter(|v| *v >= 0);
-        let effective =
-            nina_core::font::resolve_effective_font(Some(guifont), linespace, LOGICAL_SCALE_MILLI);
         // `'guifont'` is a fallback list. GPUI's own fallback for a missing family is arbitrary
         // (a proportional face is possible), so the first installed candidate wins; the list is
         // only re-resolved when Neovim reports a different one.
-        let candidates_changed = effective.candidates != self.font_candidates;
+        let candidates_changed = guifont != self.font_option.as_ref();
         if candidates_changed {
-            self.font_candidates.clone_from(&effective.candidates);
+            self.font_option = SharedString::from(guifont.to_owned());
+            let effective = nina_core::font::resolve_effective_font(
+                Some(guifont),
+                linespace,
+                LOGICAL_SCALE_MILLI,
+            );
             let installed = window.text_system().all_font_names();
             let installed_family =
                 |name: &str| installed.iter().find(|n| n.eq_ignore_ascii_case(name));
@@ -1418,9 +1421,9 @@ impl NinaWorkspaceView {
         }
         // `'linespace'` applies on every frame: it changes on its own, and the installed-family
         // cache above must never pin a stale value or reset it on the fallback path.
-        let spacing_changed =
-            self.resolved_font.linespace_px.to_bits() != effective.linespace_px.to_bits();
-        self.resolved_font.linespace_px = effective.linespace_px;
+        let previous = self.resolved_font.linespace_px;
+        self.resolved_font.set_linespace(linespace);
+        let spacing_changed = previous.to_bits() != self.resolved_font.linespace_px.to_bits();
         let typography = &self.session.config().typography.value;
         if !typography.is_empty()
             && (candidates_changed || spacing_changed || frame.role_fonts.is_empty())
@@ -3846,6 +3849,24 @@ mod tests {
                     assert_eq!(metrics(view), before);
                 }
                 assert!(view.grid_font().wide.is_none());
+
+                Arc::make_mut(&mut frame.options).insert(
+                    "guifont".into(),
+                    OptionValue::String("Missing:h40,Nugu_Mono:h18:i".into()),
+                );
+                for padding in [0, 7, 0] {
+                    Arc::make_mut(&mut frame.options)
+                        .insert("linespace".into(), OptionValue::Int(padding));
+                    view.apply_nvim_font(&frame, window);
+                    assert_eq!(view.font_family.as_ref(), "Nugu Mono");
+                    assert_eq!(view.font_size_px, 24.0);
+                    assert!(view.grid_face.italic);
+                    assert_eq!(view.linespace_px, if padding == 0 { 0.0 } else { 7.0 });
+                }
+                frame.inherited_guifont = true;
+                view.apply_nvim_font(&frame, window);
+                assert_eq!(view.font_family.as_ref(), DEFAULT_FONT_FAMILY);
+                assert_eq!(metrics(view), before);
             });
         });
     }
