@@ -694,15 +694,6 @@ impl NinaWorkspaceView {
             return false;
         }
         let key = match ks.key.as_str() {
-            "w" if mods.control && !mods.alt && !mods.shift && !mods.platform => {
-                if !event.is_held
-                    && let Some(win) = self.session.presented_frame().active_external_window()
-                {
-                    self.session
-                        .send_user_action(UserAction::CloseExternalWindow { win });
-                }
-                SidebarKey::Unbound
-            }
             _ if mods.control || mods.alt || mods.platform => SidebarKey::Unbound,
             "G" => SidebarKey::Last,
             "g" if mods.shift => SidebarKey::Last,
@@ -4982,6 +4973,63 @@ mod tests {
                     .and_then(|c| frame.placements.get(&c.grid))
                     .is_some_and(|p| !p.floating)
             }));
+        });
+    }
+
+    #[gpui::test]
+    fn picker_consumes_ctrl_w_without_closing_the_external_editor(cx: &mut TestAppContext) {
+        use nina::msgpack::Value;
+        let timeout = std::time::Duration::from_secs(10);
+        let (_dir, mut session) = ui2_session(None);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        let lua = |s: &LiveSession, code: &str| {
+            s.rpc_call_sync(
+                "nvim_exec_lua",
+                vec![Value::Str(code.into()), Value::Array(vec![])],
+                timeout,
+            )
+            .unwrap()
+        };
+        lua(
+            &session,
+            "local api = vim.api
+            draft = api.nvim_create_buf(true, false)
+            editor = api.nvim_open_win(draft, true, {external=true,width=42,height=7})
+            api.nvim_set_current_line('unsaved')
+            vim.cmd('redrawtabline')",
+        );
+        assert!(session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame.active_external_window().is_some() && frame.tabline.buffers.len() == 2
+        }));
+        session.send_user_action(UserAction::SidebarFocusRequest);
+        assert!(session.presented_frame().sidebar_focus.focused.is_some());
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        let mut child = cx
+            .windows()
+            .into_iter()
+            .map(|w| gpui::VisualTestContext::from_window(w, cx))
+            .find_map(|mut c| {
+                (c.window_title().as_deref() == Some("Nina · External window")).then_some(c)
+            })
+            .unwrap();
+        child.simulate_keystrokes("ctrl-w escape");
+        view.update(cx, |view, _| {
+            assert_eq!(
+                lua(
+                    &view.session,
+                    "local api = vim.api
+                return api.nvim_win_is_valid(editor) and api.nvim_get_current_win() == editor
+                    and api.nvim_get_current_buf() == draft and vim.bo.modified
+                    and api.nvim_get_current_line() == 'unsaved'"
+                ),
+                Value::Bool(true)
+            );
+            assert_eq!(view.session.presented_frame().sidebar_focus.focused, None);
         });
     }
 
