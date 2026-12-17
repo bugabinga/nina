@@ -782,7 +782,7 @@ impl NinaWorkspaceView {
                 let hit = match scene.hit_test_px(frame, x, y) {
                     Some(SceneHit::EditorCell(hit))
                         if match picked {
-                            Some(ObjectId::Window { grid } | ObjectId::Float { grid }) => {
+                            Some(ObjectId::Window { grid, .. } | ObjectId::Float { grid, .. }) => {
                                 hit.grid == grid
                             }
                             Some(ObjectId::Cursor) => {
@@ -5239,7 +5239,7 @@ mod tests {
             view.set_pick_armed(true, cx);
         });
         let _ = painted_window_rect(&view, cx);
-        let (grid, flush, inside) = cx.update(|_, cx| {
+        let (grid, win, flush, inside) = cx.update(|_, cx| {
             let view = view.read(cx);
             let painted = view.session.core().painted_frame().unwrap();
             let grid = painted.cursor.unwrap().grid;
@@ -5254,6 +5254,7 @@ mod tests {
                 .rect;
             (
                 grid,
+                painted.placements[&grid].win,
                 scene.flush_index,
                 point(
                     px(rect.x + scene.metrics.cell_width * 1.5),
@@ -5304,7 +5305,7 @@ mod tests {
             assert!(!view.pick_armed(), "picking disarms after one click");
             assert_eq!(
                 view.selected(),
-                Some(ObjectId::Window { grid }),
+                Some(ObjectId::Window { grid, win }),
                 "the click selects the painted editor window, not the new split"
             );
             assert!(view.pointer_gesture.is_none());
@@ -5394,20 +5395,17 @@ mod tests {
         cx.simulate_mouse_up(inside, MouseButton::Left, gpui::Modifiers::default());
         cx.run_until_parked();
 
-        let grid = cx.update(|_, cx| {
-            view.read(cx)
-                .session
-                .presented_frame_arc()
-                .cursor
-                .expect("cursor")
-                .grid
+        let (grid, win) = cx.update(|_, cx| {
+            let frame = view.read(cx).session.presented_frame_arc();
+            let grid = frame.cursor.expect("cursor").grid;
+            (grid, frame.placements[&grid].win)
         });
         let (selected, armed) = inspector.update(cx, |inspector, _| {
             (inspector.selected(), inspector.pick_armed())
         });
         assert_eq!(
             selected,
-            Some(ObjectId::Window { grid }),
+            Some(ObjectId::Window { grid, win }),
             "the lab shows what the click picked"
         );
         assert!(!armed, "the lab disarms when the click is consumed");

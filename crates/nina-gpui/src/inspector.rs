@@ -1159,7 +1159,7 @@ fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) 
         "{} · {}",
         object.role,
         match object.id {
-            ObjectId::Window { grid } | ObjectId::Float { grid } => format!("grid {grid}"),
+            ObjectId::Window { grid, .. } | ObjectId::Float { grid, .. } => format!("grid {grid}"),
             ObjectId::Tab { tab } => format!("tab {tab}"),
             ObjectId::Buffer { buffer } => format!("buffer {buffer}"),
             ObjectId::Popupmenu { occurrence } => format!("popupmenu {occurrence}"),
@@ -1310,6 +1310,9 @@ fn objects_panel(lab: &Inspector, cx: &mut Context<'_, Inspector>) -> AnyElement
                     "detail-cells",
                     match object.cells_source {
                         Some(source) => format!("Cells · {}", provenance_text(source)),
+                        None if matches!(object.id, ObjectId::Popupmenu { .. }) => {
+                            "Cells · unknown".into()
+                        }
                         None => "Cells · none reported".to_string(),
                     },
                 ))
@@ -1325,6 +1328,9 @@ fn objects_panel(lab: &Inspector, cx: &mut Context<'_, Inspector>) -> AnyElement
                     "detail-anchor",
                     match object.anchor_cell {
                         Some((row, col)) => format!("Anchor cell row {row} · column {col}"),
+                        None if matches!(object.id, ObjectId::Popupmenu { .. }) => {
+                            "Anchor unknown".into()
+                        }
                         None => "No anchor reported".into(),
                     },
                 ))
@@ -1925,6 +1931,120 @@ mod replay_tests {
     use nina_core::protocol::RedrawEvent;
     use nina_core::replay::Recorder;
     use nina_core::state::CoreInput;
+
+    #[gpui::test]
+    fn scrub_resolves_only_placed_anchors_and_keeps_window_owners(cx: &mut TestAppContext) {
+        use nina_core::protocol::PopupmenuItem;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "late placement and reused grids",
+        );
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 8,
+                    height: 2,
+                },
+                RedrawEvent::PopupmenuShow {
+                    items: vec![PopupmenuItem {
+                        word: "read".into(),
+                        kind: String::new(),
+                        menu: String::new(),
+                        info: String::new(),
+                    }],
+                    selected: 0,
+                    row: 2,
+                    col: 4,
+                    grid: 2,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        for win in [1000, 2000] {
+            recorder.record(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::WinPos {
+                        grid: 2,
+                        win,
+                        start_row: 3,
+                        start_col: 7,
+                        width: 40,
+                        height: 10,
+                    },
+                    RedrawEvent::WinFloatPos {
+                        grid: 3,
+                        win: win + 1,
+                        anchor: "NW".into(),
+                        anchor_grid: 1,
+                        anchor_row: 1.0,
+                        anchor_col: 1.0,
+                        focusable: true,
+                        zindex: 50,
+                        compindex: Some(1),
+                        screen_row: Some(1),
+                        screen_col: Some(1),
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        lab.update(cx, |lab, cx| {
+            lab.scrub(1, cx);
+            let menu = ObjectId::Popupmenu { occurrence: 1 };
+            lab.select_object(Some(menu), cx);
+            let SelectionDetail::Presented(unplaced) = lab.selection_detail() else {
+                panic!("missing menu")
+            };
+            assert!(unplaced.rect.is_some());
+            assert_eq!(unplaced.anchor_cell, None);
+            assert_eq!(unplaced.anchor_point, None);
+            assert_eq!(unplaced.cells_source, None);
+            lab.scrub(2, cx);
+            let SelectionDetail::Presented(placed) = lab.selection_detail() else {
+                panic!("missing menu")
+            };
+            assert_eq!(placed.anchor_cell, Some((5, 11)));
+            assert!(placed.anchor_point.is_some());
+
+            for (id, replacement) in [
+                (
+                    ObjectId::Window { grid: 2, win: 1000 },
+                    ObjectId::Window { grid: 2, win: 2000 },
+                ),
+                (
+                    ObjectId::Float { grid: 3, win: 1001 },
+                    ObjectId::Float { grid: 3, win: 2001 },
+                ),
+            ] {
+                lab.select_object(Some(id), cx);
+                lab.scrub(3, cx);
+                assert!(lab.objects.as_ref().unwrap().get(replacement).is_some());
+                assert!(matches!(
+                    lab.selection_detail(),
+                    SelectionDetail::Absent(old) if old == id
+                ));
+                lab.scrub(2, cx);
+                assert!(matches!(
+                    lab.selection_detail(),
+                    SelectionDetail::Presented(object) if object.id == id
+                ));
+            }
+        });
+    }
 
     #[gpui::test]
     fn scrub_keeps_completion_selection_on_its_opening(cx: &mut TestAppContext) {
