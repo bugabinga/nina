@@ -143,6 +143,8 @@ pub struct ResolvedConfig {
     pub log_file: SourcedValue<Option<PathBuf>>,
     /// Use Nina's high-contrast palette without changing Neovim options.
     pub high_contrast: SourcedValue<bool>,
+    /// Cap sidebar text and layout at their default size when enlarging the editor.
+    pub compact_sidebar: SourcedValue<bool>,
 }
 
 impl ResolvedConfig {
@@ -202,6 +204,11 @@ impl ResolvedConfig {
             out,
             "high-contrast = {} [source: {}]",
             self.high_contrast.value, self.high_contrast.source
+        );
+        let _ = writeln!(
+            out,
+            "compact-sidebar = {} [source: {}]",
+            self.compact_sidebar.value, self.compact_sidebar.source
         );
         let _ = writeln!(
             out,
@@ -271,6 +278,8 @@ pub struct CliConfigOverrides {
     pub log_file: Option<String>,
     /// High-contrast override (`true` or `false`, also `1` or `0`).
     pub high_contrast: Option<String>,
+    /// Cap sidebar text and layout at their default size when enlarging the editor.
+    pub compact_sidebar: Option<String>,
 }
 
 /// Raw string values extracted from one input layer before validation.
@@ -285,6 +294,7 @@ struct Layer {
     log_format: Option<LogFormat>,
     log_file: Option<PathBuf>,
     high_contrast: Option<bool>,
+    compact_sidebar: Option<bool>,
 }
 
 /// Resolves Nina's launch configuration once from CLI overrides, environment variables,
@@ -402,6 +412,13 @@ pub fn resolve_launch_config_from_parts(
             cli_layer.high_contrast,
             env_layer.high_contrast,
             file_layer.high_contrast,
+            file_source.as_ref(),
+            false,
+        ),
+        compact_sidebar: pick_value(
+            cli_layer.compact_sidebar,
+            env_layer.compact_sidebar,
+            file_layer.compact_sidebar,
             file_source.as_ref(),
             false,
         ),
@@ -579,12 +596,12 @@ fn parse_positive_u16(key: &str, raw: &str, source: &ConfigSource) -> Result<u16
     Ok(parsed)
 }
 
-fn parse_contrast(raw: &str, source: &ConfigSource) -> Result<bool, ConfigError> {
+fn parse_bool(key: &str, raw: &str, source: &ConfigSource) -> Result<bool, ConfigError> {
     match raw.trim() {
         "1" | "true" => Ok(true),
         "0" | "false" => Ok(false),
         _ => Err(ConfigError {
-            key: "high-contrast".into(),
+            key: key.into(),
             origin: source.clone(),
             value: raw.into(),
             reason: "expected true or false (1 or 0)".into(),
@@ -641,7 +658,12 @@ fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
         high_contrast: cli
             .high_contrast
             .as_deref()
-            .map(|v| parse_contrast(v, &source))
+            .map(|v| parse_bool("high-contrast", v, &source))
+            .transpose()?,
+        compact_sidebar: cli
+            .compact_sidebar
+            .as_deref()
+            .map(|v| parse_bool("compact-sidebar", v, &source))
             .transpose()?,
         nvim,
         nvim_args: cli.nvim_args.clone(),
@@ -710,7 +732,11 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
     Ok(Layer {
         high_contrast: env
             .get("NINA_HIGH_CONTRAST")
-            .map(|v| parse_contrast(v, &source))
+            .map(|v| parse_bool("high-contrast", v, &source))
+            .transpose()?,
+        compact_sidebar: env
+            .get("NINA_COMPACT_SIDEBAR")
+            .map(|v| parse_bool("compact-sidebar", v, &source))
             .transpose()?,
         nvim,
         nvim_args,
@@ -775,20 +801,25 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
                 let val = expect_single_string_arg(name, node, source)?;
                 layer.log = Some(parse_non_empty_string(name, val, source)?);
             }
-            "high-contrast" => {
-                if layer.high_contrast.is_some() {
+            "high-contrast" | "compact-sidebar" => {
+                let setting = if name == "compact-sidebar" {
+                    &mut layer.compact_sidebar
+                } else {
+                    &mut layer.high_contrast
+                };
+                if setting.is_some() {
                     return Err(duplicate_key_error(name, source, &node.to_string()));
                 }
                 let [entry] = node.entries() else {
-                    return Err(invalid_contrast(node, source));
+                    return Err(invalid_bool(node, source));
                 };
                 if entry.name().is_some() || node.children().is_some() {
-                    return Err(invalid_contrast(node, source));
+                    return Err(invalid_bool(node, source));
                 }
                 let KdlValue::Bool(enabled) = entry.value() else {
-                    return Err(invalid_contrast(node, source));
+                    return Err(invalid_bool(node, source));
                 };
-                layer.high_contrast = Some(*enabled);
+                *setting = Some(*enabled);
             }
             "log-format" => {
                 if layer.log_format.is_some() {
@@ -818,9 +849,9 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
     Ok(layer)
 }
 
-fn invalid_contrast(node: &kdl::KdlNode, source: &ConfigSource) -> ConfigError {
+fn invalid_bool(node: &kdl::KdlNode, source: &ConfigSource) -> ConfigError {
     ConfigError {
-        key: "high-contrast".into(),
+        key: node.name().value().into(),
         origin: source.clone(),
         value: node.to_string().trim().into(),
         reason: "expected exactly one KDL boolean (#true or #false)".into(),

@@ -232,6 +232,12 @@ impl LiveSession {
             hold_metadata_replies: false,
             held_metadata_replies: Vec::new(),
         };
+        if session.config.compact_sidebar.value {
+            session.set_tuning(nina_core::presentation::scene::Tuning {
+                compact_sidebar: true,
+                ..session.core.environment().tuning
+            });
+        }
         if session.config.high_contrast.value {
             session.set_high_contrast(true);
         }

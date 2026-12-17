@@ -182,6 +182,36 @@ fn four_value_override_cascade_across_successive_launches() {
 }
 
 #[test]
+fn compact_sidebar_reports_the_winning_source() {
+    let dir = fresh_temp_dir("compact-sidebar");
+    let path = dir.join("config.kdl");
+    std::fs::write(&path, "compact-sidebar #true\n").unwrap();
+    let mut launch = Command::new(nina_bin());
+    launch
+        .env_clear()
+        .args(["--print-config", "--config"])
+        .arg(&path);
+    let check = |cmd: &mut Command, expected: &str| {
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains(&format!("compact-sidebar = {expected}"))
+        );
+    };
+    check(&mut launch, "true [source: config-file:");
+    check(
+        launch.env("NINA_COMPACT_SIDEBAR", "0"),
+        "false [source: env]",
+    );
+    check(
+        launch.args(["--compact-sidebar", "true"]),
+        "true [source: cli]",
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn contrast_reports_each_winning_source_and_rejects_bad_values() {
     let dir = fresh_temp_dir("contrast");
     let path = dir.join("config.kdl");

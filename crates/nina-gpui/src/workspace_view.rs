@@ -1821,7 +1821,6 @@ fn paint_scene(
             frame.sidebar_focus.focused.as_ref(),
             font_family,
             type_scale,
-            font_size_px,
         );
     }
 
@@ -2009,7 +2008,6 @@ fn paint_scene(
             frame.sidebar_focus.focused.as_ref(),
             font_family,
             type_scale,
-            font_size_px,
         );
     }
 
@@ -2521,12 +2519,11 @@ fn paint_sidebar(
     focus: Option<&SidebarTarget>,
     font_family: &str,
     type_scale: &TypeScale,
-    font_size_px: f32,
 ) {
     let sb = &scene.sidebar;
-    // Neovim owns the font: chrome text takes its size from the editor font, scaled per role,
-    // and its geometry from the layout, which scales the reference constants the same way.
+    // Text and hit targets must use the same scale, including the presentation cap.
     let s = sb.font_scale;
+    let font_size_px = DEFAULT_FONT_SIZE_PX * s;
     let role_px = |role| type_scale.size_px(font_size_px, role);
     let line_h = |px: f32| px * 4.0 / 3.0;
     let sb_rect = Rect::new(0.0, 0.0, sb.width_px, sb.viewport_height_px);

@@ -840,6 +840,11 @@ impl SidebarLayout {
         tuning: &Tuning,
     ) -> Self {
         let theme = SidebarTheme::resolve_with(frame, tuning);
+        let font_size_px = if tuning.compact_sidebar {
+            font_size_px.min(DEFAULT_FONT_SIZE_PX)
+        } else {
+            font_size_px
+        };
         let font_scale = (font_size_px.max(1.0) / DEFAULT_FONT_SIZE_PX).max(f32::MIN_POSITIVE)
             * tuning.sidebar_scale;
         let padding = SIDEBAR_PADDING_PX * font_scale;

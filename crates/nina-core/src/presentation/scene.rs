@@ -774,6 +774,8 @@ pub struct Tuning {
     pub popupmenu_scale: f32,
     /// Sidebar geometry scale applied on top of the editor font scale.
     pub sidebar_scale: f32,
+    /// Keep the sidebar at its reference size when the editor font grows.
+    pub compact_sidebar: bool,
     /// Minimum contrast ratio for the primary basename text.
     pub contrast_base: f64,
     /// Minimum contrast ratio for distinguishing directory segments.
@@ -807,6 +809,7 @@ impl Default for Tuning {
             status_scale: scale.status,
             popupmenu_scale: scale.popupmenu,
             sidebar_scale: 1.0,
+            compact_sidebar: false,
             contrast_base: MIN_CONTRAST_BASE,
             contrast_distinguishing: MIN_CONTRAST_DISTINGUISHING,
             contrast_remaining: MIN_CONTRAST_REMAINING,
@@ -4259,6 +4262,24 @@ mod tests {
             core.step(click("press")).as_slice(),
             [CoreEffect::SendMouse { .. }]
         ));
+    }
+
+    #[test]
+    fn compact_sidebar_reclaims_columns_without_changing_editor_metrics() {
+        let core = active_core();
+        let mut params = default_params();
+        params.font_size_px = 30.0;
+        let mut memory = PresentationMemory::new();
+        let scaled = PresentationScene::build(core.presented_frame(), &mut memory, params);
+        params.tuning = Some(Tuning {
+            compact_sidebar: true,
+            ..Tuning::default()
+        });
+        let compact = PresentationScene::build(core.presented_frame(), &mut memory, params);
+        assert_eq!(compact.sidebar.width_px, 260.0);
+        assert_eq!(compact.editor_rect.x, 260.0);
+        assert_eq!(compact.editor_rect.width, scaled.editor_rect.width + 260.0);
+        assert_eq!(compact.metrics, scaled.metrics);
     }
 
     #[test]
