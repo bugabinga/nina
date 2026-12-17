@@ -4622,8 +4622,26 @@ mod tests {
             },
             RedrawEvent::Flush,
         ]));
-        core.step(wheel);
+        core.step(wheel.clone());
         assert_eq!(build(&core).cursor_rect.unwrap().y, h);
+
+        // Motion off must stop scheduling frames, not merely hide the displacement.
+        let off = Tuning {
+            motion_mode: MotionMode::None,
+            ..Tuning::default()
+        };
+        core.step(CoreInput::Tuning { value: off });
+        assert!(core.presented_frame().scroll.is_empty());
+        core.step(wheel);
+        core.step(redraw(vec![viewport(4, 1), RedrawEvent::Flush]));
+        assert!(core.presented_frame().scroll.is_empty());
+        assert!(!core.motion_active());
+        core.step(CoreInput::Tuning {
+            value: Tuning::default(),
+        });
+        assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
+        core.step(redraw(vec![viewport(5, 1), RedrawEvent::Flush]));
+        assert_eq!(build(&core).windows[0].scroll_frac_px, -h);
     }
 
     #[test]

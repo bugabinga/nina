@@ -2225,10 +2225,11 @@ impl SessionCore {
                         grid,
                     ) == Some(win)
                 {
-                    let frame = Arc::make_mut(&mut self.presented);
                     let motion = ScrollMotion::wheel(win, rows);
-                    if motion.active(frame.tuning) {
-                        frame.scroll.insert(grid, motion);
+                    if motion.active(self.presented.tuning) {
+                        Arc::make_mut(&mut self.presented)
+                            .scroll
+                            .insert(grid, motion);
                     }
                 }
             }
@@ -3017,7 +3018,9 @@ impl SessionCore {
                 }
                 let mut scroll = self.presented.scroll.clone();
                 for &grid in &self.pending.viewport_updates {
-                    if let Some(&next) = self.pending.viewports.get(&grid)
+                    if self.environment.tuning.motion_mode
+                        != crate::presentation::scene::MotionMode::None
+                        && let Some(&next) = self.pending.viewports.get(&grid)
                         && let Some(motion) = ScrollMotion::viewport(&self.presented, grid, next)
                     {
                         scroll.insert(grid, motion);

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use super::scene::Tuning;
+use super::scene::{MotionMode, Tuning};
 use crate::state::{Grid, PresentedFrame, ViewportState, scroll_window};
 
 /// One window's displacement from its published grid, in displayed rows.
@@ -33,7 +33,8 @@ impl ScrollMotion {
     }
 
     pub(crate) fn active(&self, tuning: Tuning) -> bool {
-        self.age_ms < self.hold_ms(tuning) + u64::from(tuning.scroll_settle_ms)
+        tuning.motion_mode != MotionMode::None
+            && self.age_ms < self.hold_ms(tuning) + u64::from(tuning.scroll_settle_ms)
     }
 
     fn hold_ms(&self, tuning: Tuning) -> u64 {
