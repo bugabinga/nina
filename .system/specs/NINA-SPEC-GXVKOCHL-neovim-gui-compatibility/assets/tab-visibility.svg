@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="912" height="414" viewBox="0 0 912 414" font-family="monospace" font-size="14" fill="#e1e6ed">
+<title>showtabline affects cards, never the buffer list</title>
+<rect width="912" height="414" rx="10" fill="#12161c"/>
+<defs>
+<g id="rail">
+<rect width="210" height="346" rx="8" fill="#1c212a"/>
+<text x="12" y="23">Nina</text>
+</g>
+<g id="first">
+<rect x="8" width="194" height="115" rx="9" fill="#323c4a"/>
+<rect x="12" y="4" width="186" height="84" rx="5" fill="#12161c"/>
+<path stroke="#64788f" stroke-width="3" d="M22 15h86m-86 7h66m-55 7h79m-79 7h42m-53 14h77m-66 7h72m-72 7h40m-51 14h66"/>
+<path stroke="#80cdbd" stroke-width="3" d="M22 15h22m-11 14h12m-23 21h19"/>
+<text x="22" y="106" fill="#acb7c8">1</text><text x="42" y="106">main.rs</text>
+</g>
+<g id="second">
+<rect x="12" y="4" width="186" height="84" rx="5" fill="#12161c"/>
+<path stroke="#64788f" stroke-width="3" d="M22 15h63m-63 7h54m-43 7h58m-58 7h42m-53 14h72m-61 7h42M120 15h62m-62 7h42m-32 7h53m-53 7h32"/>
+<path stroke="#374252" d="M107 4v84"/>
+<text x="22" y="106" fill="#acb7c8">2</text><text x="42" y="106">lib.rs</text>
+</g>
+<g id="buffers">
+<rect x="8" width="194" height="23" rx="6" fill="#3c495c"/>
+<text x="22" y="16" fill="#acb7c8">1</text><text x="42" y="16">main.rs</text>
+<text x="22" y="39" fill="#acb7c8">4</text><text x="42" y="39">lib.rs</text>
+</g>
+</defs>
+<g transform="translate(12 56)">
+<text y="-30" fill="#92dfca">showtabline=0</text>
+<text y="-10">2 tabs</text>
+<use xlink:href="#rail"/>
+
+<use xlink:href="#buffers" y="35"/>
+</g>
+<g transform="translate(238 56)">
+<text y="-30" fill="#92dfca">showtabline=1</text>
+<text y="-10">1 tab</text>
+<use xlink:href="#rail"/>
+
+<use xlink:href="#buffers" y="35"/>
+</g>
+<g transform="translate(464 56)">
+<text y="-30" fill="#92dfca">showtabline=1</text>
+<text y="-10">2 tabs</text>
+<use xlink:href="#rail"/>
+<use xlink:href="#first" y="35"/><use xlink:href="#second" y="156"/>
+<use xlink:href="#buffers" y="277"/>
+</g>
+<g transform="translate(690 56)">
+<text y="-30" fill="#92dfca">showtabline=2</text>
+<text y="-10">1 tab</text>
+<use xlink:href="#rail"/>
+<use xlink:href="#first" y="35"/>
+<use xlink:href="#buffers" y="156"/>
+</g>
+</svg>

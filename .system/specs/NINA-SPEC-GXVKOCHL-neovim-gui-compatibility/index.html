@@ -1,0 +1,50 @@
+<article id="NINA-SPEC-GXVKOCHL" data-research="NINA-RESEARCH-VNW_Q_5Z">
+<h1>Neovim GUI compatibility</h1>
+<p>Use the same Nvim config in Nina without translating native options into Nina settings.
+Honor every applicable setting at attachment and after live changes, including on surfaces Nina draws itself.
+Nina’s presentation defaults fill gaps without overriding user choices.</p>
+<h2>Which settings apply?</h2>
+<p>Account for Nvim v0.13.0 GUI options and UI events in the <a href="../../../docs/neovim-gui-options.adoc">compatibility inventory</a>.
+Distinguish effects already present in Nvim’s output from those Nina owes the user.
+Do not apply an effect twice.
+Missing metadata in one event does not make an option inapplicable.</p>
+<p>Identify extra observations explicitly.
+Document platform limits, unavailable state and terminal-only behavior with evidence and the resulting user-visible fallback.
+An unimplemented setting remains a gap, not an exception.</p>
+<h2>Tab visibility</h2>
+<figure><img src="assets/tab-visibility.svg" alt="Four sidebar views. With two tabs, zero hides both cards. With one tab, one hides the card and two shows it. With two tabs, one shows both. The buffer list stays visible throughout."><figcaption>Same two buffers in every view.
+Hidden cards leave no empty strip above the list.</figcaption></figure>
+<p><code>showtabline</code> governs the tab cards in the <a href="../NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html">workspace sidebar</a>, not the sidebar itself.
+Zero never shows cards, one shows them only with at least two tabs, two always shows them.
+Count tabs, not buffers, windows or available previews.
+Keep the title, global buffer list and current buffer selection independent.</p>
+<p>Hidden cards have no pointer, keyboard or accessibility targets.
+If a focused card disappears, cancel <a href="../NINA-SPEC-YFWXLKEE-neovim-mappings-and-sidebar-keyboard-focus/index.html">sidebar navigation</a> without activating another item.
+Showing cards again reflects the current tab without visiting hidden tabs.</p>
+<h2>Acceptance</h2>
+<p>Compare startup and live changes against independent expectations from the pinned docs and source.
+Verify actual rendered frames or input effects, not decoded values alone.</p>
+<ul>
+<li>Exercise all three visibility values with one and two tabs.
+Open and close the second tab under <code>showtabline=1</code>.
+Check pixels, focus, hit targets and the native accessibility tree.</li>
+<li>Change cursor shape, thickness, colors and blink timings across modes, language-map toggles, command entry and external windows.
+Check inversion, disabled styling and busy suppression.</li>
+<li>Change font families, wide font and line spacing.
+Exercise missing faces, fallback glyphs, icons and wide cells without reflowing Nvim’s text or misplacing a click.</li>
+<li>Change theme and overlap floats.
+Check highlights and <code>winblend</code> against independent color samples: same-layer cells overwrite before blending with lower layers.</li>
+<li>Compare completion borders, dimensions, truncation and blending near an edge.
+Check selected item visibility, paging and pointer acceptance.
+Changing a border must not add selectable rows.</li>
+<li>Verify title, command area, messages and bells against Nvim’s effective settings.
+Preserve routing, dismissal and input ownership.</li>
+<li>Toggle mouse input, movement reporting, hiding and <code>mousefocus</code> independently.
+Check pointer-driven focus and keyboard-driven pointer movement where supported.
+Do not synthesize clicks, lose a Visual selection or switch tabs on hover.</li>
+<li>Repeat in owned and attached sessions.
+Replay recorded option changes, external observations and elapsed blink time with the same geometry, visible state and input targets.
+Verify platform behavior separately.</li>
+</ul>
+<p>Origin: <a href="https://github.com/bugabinga/nina/issues/54">#54</a>.</p>
+</article>
