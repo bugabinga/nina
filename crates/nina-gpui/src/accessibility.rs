@@ -1,10 +1,10 @@
 //! Translate Nina's frame-local hierarchy to GPUI containers and AccessKit leaves.
 use gpui::{
     App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    accesskit, div,
+    accesskit, div, px,
 };
 use nina_core::accessibility::{Id, Node, Role};
-use nina_core::presentation::sidebar::SidebarTarget;
+use nina_core::presentation::sidebar::{SidebarLayout, SidebarTarget};
 
 fn role(role: Role) -> accesskit::Role {
     match role {
@@ -170,6 +170,7 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
 pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone + 'static>(
     mut node: Node,
     active: Option<Id>,
+    sidebar: Option<&SidebarLayout>,
     activate: Option<&F>,
 ) -> impl IntoElement + Styled + use<F> {
     let text_label = (matches!(node.role, Role::Dialog | Role::Alert | Role::Log)
@@ -181,15 +182,43 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
         .role(role(node.role))
         .aria_label(std::mem::take(&mut node.name));
     // Sidebar controls need real elements to register GPUI actions.
-    if matches!(node.id, Id::Tabs | Id::Buffers) {
-        for child in node.children.drain(..) {
+    if let Some(layout) = sidebar.filter(|_| matches!(node.id, Id::Tabs | Id::Buffers)) {
+        // The semantic tree and painted layout are produced together in visual order.
+        // Clip the native component bounds to the same viewport as pointer hit testing.
+        let row = |index: usize| {
+            let (y, height) = if node.id == Id::Tabs {
+                let card = &layout.tabs[index];
+                (card.y, card.height)
+            } else {
+                let item = &layout.buffers[index];
+                (item.y, item.height)
+            };
+            let top = y - layout.scroll_offset_px;
+            let clip = |v: f32| v.clamp(0.0, layout.viewport_height_px);
+            (clip(top), clip(top + height))
+        };
+        let mut origin = 0.0;
+        if let Some(last) = node.children.len().checked_sub(1) {
+            origin = row(0).0;
+            surface = surface
+                .left(px(0.0))
+                .top(px(origin))
+                .w(px(layout.width_px))
+                .h(px(row(last).1 - origin));
+        }
+        for (index, child) in node.children.drain(..).enumerate() {
             let target = match child.id {
                 Id::Tab(tab) => SidebarTarget::Tab(tab),
                 Id::Buffer(buffer) => SidebarTarget::Buffer(buffer),
                 _ => continue,
             };
+            let (top, bottom) = row(index);
             let mut item = div()
                 .absolute()
+                .left(px(0.0))
+                .top(px(top - origin))
+                .w(px(layout.width_px))
+                .h(px(bottom - top))
                 .id(gpui::SharedString::from(format!("{:?}", child.id)))
                 .role(role(child.role))
                 .aria_label(child.name)

@@ -1651,6 +1651,10 @@ impl Render for NinaWorkspaceView {
                         let surface = crate::accessibility::surface(
                             node,
                             tree.active,
+                            self.scene
+                                .borrow()
+                                .as_ref()
+                                .map(|scene| scene.sidebar.as_ref()),
                             frame.editable.then_some(&activate),
                         );
                         Some(if let Some(r) = bounds {

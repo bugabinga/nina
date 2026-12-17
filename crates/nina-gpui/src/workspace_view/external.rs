@@ -316,7 +316,7 @@ impl Render for External {
             .map(|node| {
                 let active = node.active.map(|_| node.id);
                 crate::accessibility::surface::<fn(SidebarTarget, accesskit::Action, &mut App)>(
-                    node, active, None,
+                    node, active, None, None,
                 )
             });
         let mut menu = scene
