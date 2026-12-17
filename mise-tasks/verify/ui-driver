@@ -40,7 +40,7 @@ def stop(process):
 def verify(pid, capture, inspector, high_contrast):
     """Runs the persisted scenarios against the live fixture; the harness only stages."""
     failures = 0
-    entry = "high_contrast" if high_contrast else "run"
+    entry = "high_contrast" if high_contrast else "dev" if inspector else "run"
     capture("01-initial")
     failures += run_one(pid, "generic/actionable-controls")
     failures += run_one(pid, "nina/accessibility", entry)
@@ -49,7 +49,7 @@ def verify(pid, capture, inspector, high_contrast):
         failures += run_one(pid, "nina/frame-lab")
         capture("03-frame-lab")
         if failures == 0:
-            run_one(pid, "nina/frame-lab", "end_session")
+            failures += run_one(pid, "nina/frame-lab", "end_session")
     if failures:
         raise RuntimeError(f"{failures} scenario(s) failed")
     print("AT-SPI: scenarios verified against the live workspace.")
@@ -135,6 +135,31 @@ def run_one(pid, name, entry="run"):
     if "error" in report:
         print(f"  error {report['error']}")
         return 1
+    if directory := os.environ.get("NINA_UI_EVIDENCE"):
+        steps = report.get("steps")
+        expected = skill.parent / "scenarios" / f"{name}.py"
+        if (
+            report.get("scenario") != str(expected)
+            or not isinstance(steps, list)
+            or not steps
+            or any(
+                type(step["ok"]) is not bool
+                or not isinstance(step["name"], str)
+                or not step["name"]
+                for step in steps
+            )
+            or report.get("ok") is not all(step["ok"] for step in steps)
+            or run.returncode != (0 if report["ok"] else 1)
+        ):
+            raise RuntimeError("inconsistent scenario report")
+        # Never persist native node text, error details or interaction payloads.
+        evidence = {
+            "case": f"{name}:{entry}",
+            "steps": len(steps),
+            "failed": next((s["name"] for s in steps if not s["ok"]), None),
+        }
+        with (Path(directory) / "results.jsonl").open("a", encoding="utf-8") as file:
+            print(json.dumps(evidence), file=file)
     for step in report.get("steps", []):
         mark = "ok  " if step["ok"] else "FAIL"
         print(
@@ -359,7 +384,9 @@ end})
         os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
         os.environ["AT_SPI_BUS_ADDRESS"] = env["AT_SPI_BUS_ADDRESS"]
         if screenshots:
-            output = Path(tempfile.mkdtemp(prefix="nina-ui-"))
+            output = Path(
+                os.environ.get("NINA_UI_EVIDENCE") or tempfile.mkdtemp(prefix="nina-ui-")
+            )
             print(f"Weston screenshots: {output}", flush=True)
 
         def capture(stage):
@@ -371,7 +398,19 @@ end})
             png.rename(output / f"{stage}.png")
 
         if scenarios:
-            run_scenarios(app.pid, scenario, high_contrast, inspector)
+            # The external scenario closes its window; retain the frame before activation.
+            if screenshots and scenario == "nina/external-window":
+                if not drive_ok(
+                    app.pid, "wait", "--role", "entry", "--name", "External editor"
+                ):
+                    raise RuntimeError("external editor did not appear")
+                # Native registration precedes Weston's first mapped frame and fade-in.
+                time.sleep(0.6)
+                capture("external")
+            try:
+                run_scenarios(app.pid, scenario, high_contrast, inspector)
+            finally:
+                capture("workspace")
             stop(app)
             return
         verify(app.pid, capture, inspector, high_contrast)
