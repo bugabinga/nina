@@ -2882,6 +2882,84 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_picker_clamps_counts_releases_prefixes_and_rejects_replaced_handles() {
+        use crate::protocol::{BufferEntry, TabEntry};
+        use crate::state::SidebarKey as Key;
+
+        let mut core = active_core();
+        let redraw = |buffers: &[i64]| CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 10,
+                    tabs: [10, 20]
+                        .map(|tab| TabEntry {
+                            tab,
+                            name: "same".into(),
+                        })
+                        .into(),
+                    current_buffer: 1,
+                    buffers: buffers
+                        .iter()
+                        .map(|&buffer| BufferEntry {
+                            buffer,
+                            name: "peer".into(),
+                        })
+                        .collect(),
+                },
+                RedrawEvent::Flush,
+            ],
+        };
+        let request = CoreInput::UserAction {
+            action: UserAction::SidebarFocusRequest,
+        };
+        let key = |key| CoreInput::UserAction {
+            action: UserAction::SidebarKey { key },
+        };
+        let focused = |core: &SessionCore| core.presented_frame().sidebar_focus.focused;
+        core.step(redraw(&[1, 2, 3, 4]));
+        assert_eq!(core.step(request.clone()), Vec::new());
+        assert_eq!(focused(&core), Some(SidebarTarget::Buffer(1)));
+        for k in [Key::Digit(2), Key::Down] {
+            assert_eq!(core.step(key(k)), Vec::new());
+        }
+        assert_eq!(focused(&core), Some(SidebarTarget::Buffer(3)));
+        core.step(request.clone());
+        assert_eq!(focused(&core), Some(SidebarTarget::Buffer(3)));
+        for k in [Key::Digit(9), Key::Digit(9), Key::Down, Key::Down] {
+            assert_eq!(core.step(key(k)), Vec::new());
+        }
+        assert_eq!(focused(&core), Some(SidebarTarget::Buffer(4)));
+        for k in [Key::G, Key::G, Key::Up] {
+            assert_eq!(core.step(key(k)), Vec::new());
+        }
+        assert_eq!(focused(&core), Some(SidebarTarget::Tab(10)));
+        assert_eq!(
+            core.step(key(Key::Enter)),
+            [CoreEffect::SetCurrentTabpage { tab: 10 }]
+        );
+        assert_eq!(focused(&core), None);
+        assert_eq!(core.step(key(Key::Enter)), Vec::new());
+
+        for prefix in [Key::Digit(3), Key::G] {
+            core.step(request.clone());
+            core.step(key(prefix));
+            assert_eq!(core.step(key(Key::Cancel)), Vec::new());
+            core.step(request.clone());
+            core.step(key(Key::Down));
+            assert_eq!(focused(&core), Some(SidebarTarget::Buffer(2)));
+            core.step(redraw(&[4, 3, 2, 1]));
+            assert_eq!(focused(&core), Some(SidebarTarget::Buffer(2)));
+            core.step(redraw(&[4, 3, 5, 1]));
+            assert_eq!(focused(&core), None);
+            assert_eq!(core.step(key(Key::Enter)), Vec::new());
+            core.step(redraw(&[1, 2, 3, 4]));
+        }
+        core.step(redraw(&[2]));
+        core.step(request);
+        assert_eq!(focused(&core), Some(SidebarTarget::Tab(10)));
+    }
+
+    #[test]
     fn showtabline_alone_reflows_warm_sidebar_and_cancels_stale_actions() {
         use crate::accessibility::{Announcements, tree};
         use crate::protocol::{BufferEntry, TabEntry};

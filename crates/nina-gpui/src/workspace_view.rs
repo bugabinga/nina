@@ -332,7 +332,11 @@ impl NinaWorkspaceView {
             self.advance_motion_clock(now);
         }
         let before = self.session.restart_count();
+        let focused = self.session.presented_frame().sidebar_focus.focused;
         let events = self.session.poll();
+        if self.session.presented_frame().sidebar_focus.focused != focused {
+            self.sync_sidebar_scroll_to_focus();
+        }
         if self.session.motion_active() {
             self.motion_clock.get_or_insert(now);
         } else {
@@ -594,10 +598,6 @@ impl NinaWorkspaceView {
         });
     }
 
-    /// Key chord that enters/leaves sidebar keyboard focus. Nina-owned chrome, so it is never
-    /// forwarded to Nvim. `<C-S-Tab>` is chosen to avoid every default Nvim mapping.
-    const SIDEBAR_FOCUS_CHORD: (&str, bool, bool, bool) = ("tab", true, true, false);
-
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -667,53 +667,20 @@ impl NinaWorkspaceView {
 
     /// Returns `true` when the key was consumed by sidebar navigation and must not reach Nvim.
     fn handle_sidebar_key(&mut self, event: &KeyDownEvent, cx: &mut Context<'_, Self>) -> bool {
+        use nina_core::state::SidebarKey;
+
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
-        let is_chord = ks.key == Self::SIDEBAR_FOCUS_CHORD.0
-            && mods.control == Self::SIDEBAR_FOCUS_CHORD.1
-            && mods.shift == Self::SIDEBAR_FOCUS_CHORD.2
-            && mods.alt == Self::SIDEBAR_FOCUS_CHORD.3
-            && !mods.platform;
-        let sidebar_focused = self
+        if self
             .session
             .presented_frame()
             .sidebar_focus
             .focused
-            .is_some();
-
-        if is_chord {
-            self.session
-                .send_user_action(UserAction::SidebarFocusToggle);
-            self.after_sidebar_action(cx);
-            return true;
-        }
-        if !sidebar_focused {
+            .is_none()
+        {
             return false;
         }
-        match ks.key.as_str() {
-            "escape" => {
-                self.session
-                    .send_user_action(UserAction::SidebarFocusToggle);
-            }
-            "up" => {
-                self.session
-                    .send_user_action(UserAction::SidebarMove { delta: -1 });
-            }
-            "down" => {
-                self.session
-                    .send_user_action(UserAction::SidebarMove { delta: 1 });
-            }
-            "tab" => {
-                self.session.send_user_action(UserAction::SidebarMove {
-                    delta: if mods.shift { -1 } else { 1 },
-                });
-            }
-            "home" | "end" => {
-                self.session.send_user_action(UserAction::SidebarJump {
-                    to_first: ks.key == "home",
-                });
-            }
-            // Only Nina chrome owns this chord. Never intercept editor Ctrl+W.
+        let key = match ks.key.as_str() {
             "w" if mods.control && !mods.alt && !mods.shift && !mods.platform => {
                 if !event.is_held
                     && let Some(win) = self.session.presented_frame().active_external_window()
@@ -721,13 +688,26 @@ impl NinaWorkspaceView {
                     self.session
                         .send_user_action(UserAction::CloseExternalWindow { win });
                 }
+                SidebarKey::Unbound
             }
-            "enter" => {
-                self.session.send_user_action(UserAction::SidebarActivate);
+            _ if mods.control || mods.alt || mods.platform => SidebarKey::Unbound,
+            "G" => SidebarKey::Last,
+            "g" if mods.shift => SidebarKey::Last,
+            _ if mods.shift => SidebarKey::Unbound,
+            "q" | "escape" => SidebarKey::Cancel,
+            "up" | "k" => SidebarKey::Up,
+            "down" | "j" => SidebarKey::Down,
+            "home" => SidebarKey::First,
+            "end" => SidebarKey::Last,
+            "g" => SidebarKey::G,
+            "enter" => SidebarKey::Enter,
+            digit if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() => {
+                SidebarKey::Digit(digit.as_bytes()[0] - b'0')
             }
-            // Chrome owns focus: unbound keys must not edit the buffer.
-            _ => return true,
-        }
+            _ => SidebarKey::Unbound,
+        };
+        self.session
+            .send_user_action(UserAction::SidebarKey { key });
         self.after_sidebar_action(cx);
         true
     }
@@ -4798,6 +4778,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn sidebar_picker_returns_the_old_chord_to_editor_mappings(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
+        let (_dir, mut session) = ui2_session(None);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: concat!(
+                ":nnoremap <lt>C-S-Tab> iowned<CR>",
+                ":badd next.txt<CR>:badd last.txt<CR>:redrawtabline<CR>"
+            )
+            .into(),
+        });
+        assert!(session.wait_until(Duration::from_secs(5), |s| {
+            s.presented_frame().tabline.buffers.len() == 3 && s.presented_frame().mode == "normal"
+        }));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.session
+                .send_user_action(UserAction::SidebarFocusRequest);
+            view.after_sidebar_action(cx);
+        });
+        for (keys, index) in [("2 j", 2), ("g g", 0), ("shift-g", 2), ("up", 1)] {
+            cx.simulate_keystrokes(keys);
+            view.update(cx, |view, _| {
+                let frame = view.session.presented_frame();
+                assert_eq!(
+                    frame.sidebar_focus.focused,
+                    Some(SidebarTarget::Buffer(frame.tabline.buffers[index].buffer))
+                );
+                assert_eq!(
+                    frame.tabline.current_buffer,
+                    frame.tabline.buffers[0].buffer
+                );
+            });
+        }
+        cx.simulate_keystrokes("g q ctrl-shift-tab x escape");
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(Duration::from_secs(5), |s| {
+                let frame = s.presented_frame();
+                frame.sidebar_focus.focused.is_none()
+                    && frame.mode == "normal"
+                    && row_texts(frame, 0).iter().any(|row| row.trim() == "ownedx")
+            }));
+        });
+    }
+
+    #[gpui::test]
     fn sidebar_focus_isolates_the_editor_from_keys_and_stale_ime(cx: &mut TestAppContext) {
         use std::time::Duration;
         let (_dir, mut session) = ui2_session(None);
@@ -4819,7 +4850,12 @@ mod tests {
             handler.replace_and_mark_text_in_range(None, "に", None, window, cx);
             assert_eq!(handler.marked_text_range(window, cx), Some(0..1));
         });
-        cx.simulate_keystrokes("ctrl-shift-tab x");
+        view.update(cx, |view, cx| {
+            view.session
+                .send_user_action(UserAction::SidebarFocusRequest);
+            view.after_sidebar_action(cx);
+        });
+        cx.simulate_keystrokes("2 g x");
         cx.update(|window, cx| {
             let frame = view.read(cx).session.presented_frame();
             assert!(frame.sidebar_focus.focused.is_some());

@@ -370,11 +370,11 @@ impl Announcements {
                 .sidebar_focus
                 .focused
                 .filter(|_| !matches!(root.active, Some(Id::Tabs | Id::Buffers)));
-            if let Some(tab) = frame.sidebar_focus.cancelled_tab
+            if let Some(SidebarTarget::Tab(tab)) = frame.sidebar_focus.cancelled
                 && frame.tabline.tabs.iter().any(|entry| entry.tab == tab)
             {
                 messages.push("Focused tab hidden. Nothing activated.".into());
-            } else if frame.sidebar_focus.cancelled_tab.is_some()
+            } else if frame.sidebar_focus.cancelled.is_some()
                 || vanished.is_some() && self.vanished != vanished
             {
                 messages.push("Focused item closed. Nothing activated.".into());

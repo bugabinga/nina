@@ -630,9 +630,40 @@ pub struct ImeState {
 pub struct SidebarFocus {
     /// `Some(target)` while the sidebar holds keyboard focus, pointing at the focused item.
     pub focused: Option<SidebarTarget>,
-    /// Card removed from navigation by this flush, for a one-time accessibility announcement.
+    /// Item removed from navigation by this flush, for a one-time accessibility announcement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cancelled_tab: Option<i64>,
+    pub cancelled: Option<SidebarTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<SidebarPrefix>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum SidebarPrefix {
+    Count(u32),
+    G,
+}
+
+/// Logical picker input, independent of platform key names and editor mappings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SidebarKey {
+    /// Append a decimal digit to the next move. Invalid digits cancel the count.
+    Digit(u8),
+    /// First `g` waits for a second; `gg` jumps to the first item.
+    G,
+    /// Move toward the start, stopping at the first item.
+    Up,
+    /// Move toward the end, stopping at the last item.
+    Down,
+    /// Jump to the first item.
+    First,
+    /// Jump to the last item.
+    Last,
+    /// Activate once and release focus, even if Nvim refuses the switch.
+    Enter,
+    /// Return to the editor without activation.
+    Cancel,
+    /// Consume an unrecognized key and forget the incomplete motion.
+    Unbound,
 }
 
 /// Original highlight definitions retained when a presentation override replaces them.
@@ -778,6 +809,14 @@ impl PresentedFrame {
             _ if tabs.len() < 2 => &[],
             _ => tabs,
         }
+    }
+
+    fn has_prompt(&self) -> bool {
+        self.mode.starts_with("cmdline")
+            || self
+                .ui2_windows
+                .dialog
+                .is_some_and(|win| self.placements.values().any(|p| p.win == win))
     }
 
     fn has_sidebar_tab(&self, tab: i64) -> bool {
@@ -1067,6 +1106,13 @@ pub enum UserAction {
     RequestClipboardRead,
     /// Request text from the host clipboard for one explicit user paste.
     RequestPaste,
+    /// Request picker focus from Nvim. Repeated requests preserve existing focus.
+    SidebarFocusRequest,
+    /// Consume a logical key locally while the picker holds focus.
+    SidebarKey {
+        /// Navigation input, never forwarded to Nvim.
+        key: SidebarKey,
+    },
     /// Keyboard: enter or leave Nina's sidebar focus mode.
     ///
     /// While active, `SidebarMove`/`SidebarActivate` navigate the tab and buffer list and
@@ -1806,7 +1852,7 @@ impl SessionCore {
     }
 
     /// Every sidebar item in visual order, keyed by handle, without consulting pixel layout.
-    fn sidebar_items(&self) -> Vec<SidebarTarget> {
+    fn sidebar_items(&self) -> impl Iterator<Item = SidebarTarget> + '_ {
         self.presented
             .sidebar_tabs()
             .iter()
@@ -1816,7 +1862,6 @@ impl SessionCore {
                     .listed_buffers_in_sidebar_order()
                     .map(|b| SidebarTarget::Buffer(b.buffer)),
             )
-            .collect()
     }
 
     /// Returns the deterministic virtual elapsed time in milliseconds.
@@ -2905,12 +2950,22 @@ impl SessionCore {
                     editable: self.lifecycle.accepts_input(),
                 };
                 // Validate at flush: tab topology and visibility can change in either order.
-                if let Some(SidebarTarget::Tab(tab)) = next_frame.sidebar_focus.focused
-                    && !next_frame.has_sidebar_tab(tab)
-                {
-                    next_frame.sidebar_focus.focused = None;
-                    next_frame.sidebar_focus.cancelled_tab = Some(tab);
-                    self.pending.sidebar_focus.focused = None;
+                if let Some(target) = next_frame.sidebar_focus.focused {
+                    let listed = match target {
+                        SidebarTarget::Tab(tab) => next_frame.has_sidebar_tab(tab),
+                        SidebarTarget::Buffer(buffer) => next_frame
+                            .tabline
+                            .buffers
+                            .iter()
+                            .any(|b| b.buffer == buffer),
+                    };
+                    if !listed || next_frame.has_prompt() {
+                        self.pending.sidebar_focus = SidebarFocus::default();
+                        next_frame.sidebar_focus = SidebarFocus {
+                            cancelled: (!listed).then_some(target),
+                            ..SidebarFocus::default()
+                        };
+                    }
                 }
                 self.external_paints.retain(|grid, old| {
                     old.external_windows.get(grid) == next_frame.external_windows.get(grid)
@@ -3158,13 +3213,67 @@ impl SessionCore {
 
     fn set_sidebar_focus(&mut self, target: Option<SidebarTarget>) {
         let frame = Arc::make_mut(&mut self.presented);
-        self.pending.sidebar_focus.focused = target;
-        frame.sidebar_focus.focused = target;
-        frame.sidebar_focus.cancelled_tab = None;
+        self.pending.sidebar_focus = SidebarFocus {
+            focused: target,
+            ..SidebarFocus::default()
+        };
+        frame.sidebar_focus.clone_from(&self.pending.sidebar_focus);
         if target.is_some() {
             self.pending.ime.preedit = None;
             frame.ime.preedit = None;
         }
+    }
+
+    fn picker_key(&mut self, key: SidebarKey, effects: &mut Vec<CoreEffect>) {
+        let Some(current) = self.presented.sidebar_focus.focused else {
+            return;
+        };
+        let prefix = self.pending.sidebar_focus.prefix.take();
+        let count = match prefix {
+            Some(SidebarPrefix::Count(n)) => n,
+            _ => 0,
+        };
+        match key {
+            SidebarKey::Digit(d @ 0..=9) => {
+                let next = count.saturating_mul(10).saturating_add(u32::from(d));
+                self.pending.sidebar_focus.prefix =
+                    (next > 0).then_some(SidebarPrefix::Count(next));
+            }
+            SidebarKey::G if prefix != Some(SidebarPrefix::G) => {
+                self.pending.sidebar_focus.prefix = Some(SidebarPrefix::G);
+            }
+            SidebarKey::Digit(_) | SidebarKey::Unbound => {}
+            SidebarKey::Cancel | SidebarKey::Enter => {
+                if key == SidebarKey::Enter {
+                    self.apply_user_action(UserAction::SidebarActivate, effects);
+                }
+                self.set_sidebar_focus(None);
+                return;
+            }
+            SidebarKey::First
+            | SidebarKey::G
+            | SidebarKey::Last
+            | SidebarKey::Up
+            | SidebarKey::Down => {
+                let Some(index) = self.sidebar_items().position(|item| item == current) else {
+                    self.set_sidebar_focus(None);
+                    return;
+                };
+                let step = usize::try_from(count.max(1)).unwrap_or(usize::MAX);
+                let last =
+                    self.presented.sidebar_tabs().len() + self.presented.tabline.buffers.len() - 1;
+                let next = match key {
+                    SidebarKey::Down => index.saturating_add(step).min(last),
+                    SidebarKey::Up => index.saturating_sub(step),
+                    SidebarKey::Last => last,
+                    _ => 0,
+                };
+                let target = self.sidebar_items().nth(next);
+                self.set_sidebar_focus(target);
+                return;
+            }
+        }
+        Arc::make_mut(&mut self.presented).sidebar_focus.prefix = self.pending.sidebar_focus.prefix;
     }
 
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
@@ -3182,10 +3291,19 @@ impl SessionCore {
         }
 
         // A click or native action may refer to a card from an older paint.
-        if let UserAction::SelectTab { tab } = action
-            && !self.presented.has_sidebar_tab(tab)
-        {
-            return;
+        match action {
+            UserAction::SelectTab { tab } if !self.presented.has_sidebar_tab(tab) => return,
+            UserAction::SelectBuffer { buffer }
+                if !self
+                    .presented
+                    .tabline
+                    .buffers
+                    .iter()
+                    .any(|b| b.buffer == buffer) =>
+            {
+                return;
+            }
+            _ => {}
         }
 
         // Clicking an editor or opening a sidebar item directly returns key handling
@@ -3201,8 +3319,7 @@ impl SessionCore {
                 _ => false,
             }
         {
-            self.pending.sidebar_focus.focused = None;
-            Arc::make_mut(&mut self.presented).sidebar_focus.focused = None;
+            self.set_sidebar_focus(None);
         }
         match action {
             // Motion reporting has its own option and does not require click handling.
@@ -3343,8 +3460,7 @@ impl SessionCore {
                 if self.lifecycle.accepts_input()
                     && self.presented.external_windows.get(&grid) == Some(&win)
                 {
-                    self.pending.sidebar_focus.focused = None;
-                    Arc::make_mut(&mut self.presented).sidebar_focus.focused = None;
+                    self.set_sidebar_focus(None);
                     if self.presented.active_external_window() != Some(win) {
                         effects.push(CoreEffect::SetCurrentWindow { win });
                     }
@@ -3422,6 +3538,32 @@ impl SessionCore {
                     effects.push(CoreEffect::ClipboardRead { request_id });
                 }
             }
+            UserAction::SidebarFocusRequest => {
+                if self.lifecycle != SessionLifecycle::Active
+                    || self.presented.sidebar_focus.focused.is_some()
+                    || self.presented.has_prompt()
+                    || self.pending.mode.starts_with("cmdline")
+                {
+                    return;
+                }
+                let line = &self.presented.tabline;
+                let target = line
+                    .buffers
+                    .iter()
+                    .find(|b| b.buffer == line.current_buffer)
+                    .map(|b| SidebarTarget::Buffer(b.buffer))
+                    .or_else(|| {
+                        self.presented
+                            .has_sidebar_tab(line.current_tab)
+                            .then_some(SidebarTarget::Tab(line.current_tab))
+                    });
+                self.set_sidebar_focus(target);
+            }
+            UserAction::SidebarKey { key } => {
+                if self.lifecycle.accepts_input() {
+                    self.picker_key(key, effects);
+                }
+            }
             UserAction::SidebarFocusToggle => {
                 if !self.lifecycle.accepts_input() {
                     return;
@@ -3448,7 +3590,10 @@ impl SessionCore {
                 self.set_sidebar_focus(next);
             }
             UserAction::SidebarFocusItem { target } => {
-                if self.lifecycle.accepts_input() && self.sidebar_items().contains(&target) {
+                if self.lifecycle.accepts_input()
+                    && !self.presented.has_prompt()
+                    && self.sidebar_items().any(|item| item == target)
+                {
                     self.set_sidebar_focus(Some(target));
                 }
             }
@@ -3456,7 +3601,8 @@ impl SessionCore {
                 if !self.lifecycle.accepts_input() || delta == 0 {
                     return;
                 }
-                let items = self.sidebar_items();
+                // Older captures encode wrapping movement rather than picker keys.
+                let items: Vec<_> = self.sidebar_items().collect();
                 if items.is_empty() {
                     return;
                 }
@@ -3478,11 +3624,10 @@ impl SessionCore {
                 if !self.lifecycle.accepts_input() {
                     return;
                 }
-                let items = self.sidebar_items();
                 let target = if to_first {
-                    items.first().copied()
+                    self.sidebar_items().next()
                 } else {
-                    items.last().copied()
+                    self.sidebar_items().last()
                 };
                 let Some(target) = target else {
                     return;
@@ -3499,7 +3644,7 @@ impl SessionCore {
                 };
                 // Activate only if the handle is still listed; a stale focus (closed tab or
                 // buffer) activates nothing instead of selecting a different object.
-                let still_listed = self.sidebar_items().contains(&target);
+                let still_listed = self.sidebar_items().any(|item| item == target);
                 if !still_listed {
                     tracing::warn!(focus = ?target, "sidebar focus target vanished");
                     return;
