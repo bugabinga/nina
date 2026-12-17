@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nina · Motion studies</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:clamp(14px,5vw,66px) 4%;max-width:1240px;background:#101319;color:#e5e9f1;font:16px/1.5 system-ui;color-scheme:dark}header,nav,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:clamp(22px,4vw,36px);letter-spacing:-.04em;margin:0}small,output{font:13px monospace;color:#90dcca}nav{margin:24px 0 16px}button,select{background:#232935;color:inherit;border:1px solid #3b4454;border-radius:7px;padding:9px 14px;font:inherit;cursor:pointer}button[aria-pressed=true],#play{background:#9de4cf;color:#132525;border-color:transparent}button:hover{border-color:white}svg{display:block;width:100%;border:1px solid #394150;border-radius:10px;background:#191e27;font:17px monospace;fill:#d7deec}footer{margin-top:20px}input{flex:1;min-width:120px;accent-color:#9de4cf}p{color:#bdc6d6;max-width:72ch;min-height:3em}output{min-width:64px;text-align:right}#play{min-width:94px}label{font-size:14px}select{padding:9px}path,line{pointer-events:none}
+</style>
+<header><h1>Motion studies</h1><small>NINA / WORKSPACE</small></header>
+<nav aria-label="Study"><button>Split</button><button>Focus</button><button>Hover</button><button>Pager</button></nav>
+<svg viewBox="0 0 1000 414" role="img" aria-labelledby="scene"><title id="scene">Editor motion preview</title>
+<defs>
+<linearGradient id="light"><stop stop-color="#8cf3d3" stop-opacity=".36"/><stop offset="1" stop-color="#8cf3d3" stop-opacity="0"/></linearGradient>
+<linearGradient id="lift" x2="0" y2="1"><stop stop-color="#080a10" stop-opacity="0"/><stop offset="1" stop-color="#080a10" stop-opacity=".7"/></linearGradient>
+<g id="source"><rect width="1000" height="414" fill="#1c222d"/><text x="24" y="31">src / <tspan fill="#a4ebd6">layout.rs</tspan></text><path d="M0 48H1000" stroke="#343d4c"/><g id="left"></g></g></defs>
+<use href="#source"/><g id="second"><rect x="500" width="500" height="414" fill="#191f29"/><text x="524" y="31">src / <tspan fill="#a4ebd6">frame.rs</tspan></text><path d="M500 48H1000" stroke="#343d4c"/><path id="glow" fill="url(#light)"/><path id="crease" stroke="#98efd2" stroke-width="2" fill="none"/><g id="right"></g></g>
+<rect id="shade" width="500" height="414" fill="#10141c" opacity="0"/><rect id="other" x="500" width="500" height="414" fill="#10141c" opacity="0"/>
+<path id="rim" stroke="#9ce9d0" stroke-width="3"/><rect id="cursor" width="10" height="21" fill="#9ce9d0" opacity=".8"/>
+<g id="hover" transform="translate(0 26)"><path id="stem" stroke="#9ce9d0" stroke-width="2" fill="none"/><rect x="248" y="199" width="492" height="110" rx="8" fill="#0c1018" opacity=".55"/><rect x="244" y="192" width="492" height="110" rx="8" fill="#303b4e" stroke="#617588"/><text x="266" y="226" fill="#a4ebd6">fn split_at(edge: usize) → View</text><text x="266" y="267">Keep the left view at its origin.</text><path id="lip" stroke="#9ce9d0" stroke-width="3"/></g>
+<g id="pager"><rect y="222" width="1000" height="44" fill="url(#lift)"/><rect y="266" width="1000" height="148" fill="#273142"/><rect y="313" width="1000" height="29" fill="#354357"/><text x="27" y="300">src/layout.rs  42L written</text><rect x="26" y="317" width="10" height="21" fill="#9ce9d0" opacity=".8"/><text x="27" y="334">src/frame.rs   96L written</text><text x="27" y="368">2 files processed</text><path id="edge" stroke="#9ce9d0" stroke-width="3"/></g>
+</svg>
+<footer><button id="play">Open</button><button id="reset">Reset</button><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Transition progress"><output id="time"></output><select id="speed" aria-label="Playback speed"><option value="1">1×</option><option value="4">¼×</option><option value="12">¹⁄₁₂×</option></select><label><input id="reduced" type="checkbox">Reduced</label></footer>
+<p id="note"></p>
+<script>
+const $=id=>document.getElementById(id),tabs=[...document.querySelectorAll('nav button')];
+const samples=[['use crate::frame::View;','','fn arrange(view: View) {','    let edge = view.midpoint();','    let next = view.split_at(edge);','','    next.focus();','    view.redraw();','}'],['use crate::grid::Grid;','','impl View {','    fn focus(&self) {','        self.grid.activate();','    }','','    fn redraw(&self) {','        self.grid.paint();','    }','}']];
+for(const [i,id] of ['left','right'].entries())$(id).innerHTML=samples[i].map((s,j)=>`<text x="${i*500+22}" y="${81+j*29}" xml:space="preserve"><tspan fill="#8593ac">${String(j+1).padStart(2)}   </tspan>${s.replace('&','&amp;').replace(/\b(use|let|impl|fn)\b/g,'<tspan fill="#dbadfa">$1</tspan>').replace(/(\w+)\(/g,'<tspan fill="#9ad7fe">$1</tspan>(')}</text>`).join('');
+const notes=['A crease curls at the separator and casts light into the new view. Neither view changes its type size.','The active edge passes to the other view. The caret changes sides immediately; the text stays still.','A visible anchor connects to the near rim. The signature is readable before the light finishes spreading.','History lights up at its reported width and height. The edge moves, not the rows.'];
+let mode=0,p=0,goal=0,frame=0,last=0;
+const duration=()=>[150,80,120,130][mode];
+function draw(){
+ const q=p*p*(3-2*p),bend=Math.sin(Math.PI*p),split=mode===0,focus=mode===1;
+ const show=(id,on)=>$(id).style.display=on?'':'none',path=(id,d)=>$(id).setAttribute('d',d);
+ const live=goal===1;
+ show('second',focus||split&&(live||p>0));show('hover',mode===2&&live);show('pager',mode===3&&live);
+ $('shade').setAttribute('opacity',(split||focus) ? .28*q : 0);$('other').setAttribute('opacity',focus ? .28*(1-q) : 0);
+ const x=500+18*(1-q),k=32*bend;
+ const curve=`M${x} 0 Q${x-k} 207 ${x} 414`;
+ path('crease',split?curve:focus?'M500 0V414':'');$('crease').style.opacity=split ? .32+.68*bend : .3;
+ path('glow',split?curve+`h${52+140*bend} V0Z`:'');$('glow').style.opacity=bend;
+ const a=(focus||split)&&live?500:0;
+ path('rim',`M${a} 2h${split&&!live||mode>1?1000:500}`);
+ $('rim').style.opacity=focus?1-.45*bend:1;
+ $('cursor').setAttribute('x',live&&(split||focus)?660:235);$('cursor').setAttribute('y',live&&(split||focus)?152:181);
+ show('cursor',mode!==3||!live);
+ path('stem',`M240 178 Q240 ${193+9*bend} ${252+25*q} 192`);
+ path('lip',`M252 192h${476*q}`);path('edge',`M${500*(1-q)} 267h${1000*q}`);
+ $('seek').value=Math.round(p*1000);$('time').value=Math.round(p*duration())+' ms';
+ $('play').textContent=frame?'Reverse':mode===1?(live?'Left':'Right'):(live?'Close':'Open');
+}
+function stop(){cancelAnimationFrame(frame);frame=0}
+function tick(now){p=Math.max(0,Math.min(1,p+(goal?1:-1)*(now-last)/duration()/+$('speed').value));last=now;frame=p===goal?0:requestAnimationFrame(tick);draw()}
+function reset(){stop();goal=p=0;draw()}
+$('play').onclick=()=>{stop();goal=1-goal;last=performance.now();if($('reduced').checked)p=goal;else frame=requestAnimationFrame(tick);draw()};
+$('reset').onclick=reset;
+$('seek').oninput=e=>{stop();p=e.target.value/1000;goal=+(p>0);if($('reduced').checked)p=goal;draw()};
+$('reduced').checked=matchMedia('(prefers-reduced-motion: reduce)').matches;
+$('reduced').onchange=()=>{stop();p=goal;draw()};
+tabs.forEach((b,i)=>b.onclick=()=>{mode=i;tabs.forEach(t=>t.setAttribute('aria-pressed',t===b));$('scene').textContent=$('note').textContent=notes[i];reset()});tabs[0].click();
+</script></html>

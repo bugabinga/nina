@@ -30,17 +30,20 @@ Keep name, distinguishing segment and remaining path in descending emphasis, wit
 When theme mixing cannot reach a floor, use a contrasting fallback for Nina-owned chrome only and expose the substitution in the inspector.</p>
 <h2>Command area and ui2 windows</h2>
 <figure><pre>cmdheight     idle                  command entry
-0             no reserved bar       editor cursor line:  [ :command ]
-N &gt; 0         N rows at bottom      same bottom area:    :command</pre><figcaption>Exactly one command surface. The interactive mockup shows the cursor-line variant; the positive-height variant stays at the bottom.</figcaption></figure>
+0             no reserved bar       reported command grid
+N &gt; 0         N rows at bottom      reported command grid</pre><figcaption>Exactly one command surface.
+Reservation does not determine placement.</figcaption></figure>
+<p>Use Nvim’s reported position, dimensions, cell layout and composition order for every ui2 window.
+Animate emphasis, never relocate or rewrap a grid to fit a preferred shape.</p>
 <table><thead><tr><th>Role</th><th>Presentation</th></tr></thead><tbody>
-<tr><td>Command</td><td>At zero height, center the active box on the last editor cursor line (≤84 columns) and grow it from the cursor. Scroll long input horizontally; expand long output up to maxheight with overflow indication and dismiss expanded output on the next key.</td></tr>
-<tr><td>Dialog</td><td>Scale up at center over a dimmed workspace. Leave choices as cells, never inferred buttons.</td></tr>
-<tr><td>Message</td><td>Slide and fade into a top-right card clear of the pager.</td></tr>
-<tr><td>Pager</td><td>Slide in at right, full height. Focused: accent edge and cursorline; peek: dimmed.</td></tr>
+<tr><td>Command</td><td>Light the active edge; follow reported input scrolling, output expansion and dismissal.</td></tr>
+<tr><td>Dialog</td><td>Dim the workspace beneath the prompt; leave choices as cells, never inferred buttons.</td></tr>
+<tr><td>Message</td><td>Brief edge emphasis in place, no duplicate toast.</td></tr>
+<tr><td>Pager</td><td>Reveal along the reported edge; stronger accent and cursorline on focus, quiet edge on peek.</td></tr>
 </tbody></table>
 <p>Reserve the configured bottom height independently of a transient command float’s dimensions.
 Command dismissal alone does not clear or move still-visible output; follow the reported message, focused pager or peek state.
-Constrain narrow prompts to the viewport while keeping text and choices reachable without interpreting their contents.
+Keep reported prompt cells visible at narrow widths without adding padding that clips choices.
 Match ui2 roles by window identity, including after recreation or reattach.
 Preserve configured message targets, visibility, content and input behavior.
 Render unrecognized floats at their reported positions even when they share a ui2 z-index.</p>

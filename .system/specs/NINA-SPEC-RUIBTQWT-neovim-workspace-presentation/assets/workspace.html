@@ -42,7 +42,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#000}
 </style>
 <aside id="helper">
   <header><strong>helper</strong><button id="insp" aria-pressed="false">inspector</button><button id="clr">clear log</button><button id="worst" aria-pressed="false">worst-case data</button><select id="scheme" style="min-height:30px;background:#222;color:#ccc;border:1px solid #3a3a3a;border-radius:4px;font:inherit"><option>dark</option><option>light</option><option>gruvboxish</option></select></header>
-  <div class="keys">ui2 targets: messages → <select id="tdef"><option>cmd</option><option>msg</option></select> · progress → <select id="tprog"><option value="">(default)</option><option>msg</option><option>cmd</option></select> <code id="tjson"></code><br>'cmdheight' <select id="ch"><option>0</option><option>1</option></select> · 'messagesopt' timeout <input id="mto" type="number" value="4000" step="500" min="0" style="width:6em"> ms · maxheight <input id="mmh" type="number" value="50" min="10" max="100" step="10" style="width:4.5em"> %<br>font scale: win <input class="sc" data-r="win" type="range" min="0.7" max="1.6" step="0.05" value="1" style="width:5em;vertical-align:middle"><span id="sv-win">1</span> · cmd <input class="sc" data-r="cmd" type="range" min="0.7" max="1.6" step="0.05" value="1.15" style="width:5em;vertical-align:middle"><span id="sv-cmd">1.15</span> · dialog <input class="sc" data-r="dialog" type="range" min="0.7" max="1.6" step="0.05" value="1.1" style="width:5em;vertical-align:middle"><span id="sv-dialog">1.1</span> · msg <input class="sc" data-r="msg" type="range" min="0.7" max="1.6" step="0.05" value="0.9" style="width:5em;vertical-align:middle"><span id="sv-msg">0.9</span> · pager <input class="sc" data-r="pager" type="range" min="0.7" max="1.6" step="0.05" value="0.95" style="width:5em;vertical-align:middle"><span id="sv-pager">0.95</span> · pum <input class="sc" data-r="pum" type="range" min="0.7" max="1.6" step="0.05" value="1" style="width:5em;vertical-align:middle"><span id="sv-pum">1</span><br>shaders: <label><input type="checkbox" class="fxc" data-k="trail" checked> cursor trail</label> <label><input type="checkbox" class="fxc" data-k="focus" checked> focus dim</label> <label><input type="checkbox" class="fxc" data-k="mode" checked> mode tint</label> <label><input type="checkbox" class="fxc" data-k="elev" checked> elevation</label> <label><input type="checkbox" class="fxc" data-k="scroll" checked> scroll fade</label> <label><input type="checkbox" class="fxc" data-k="busy" checked> busy shimmer</label> <label><input type="checkbox" class="fxc" data-k="ripple" checked> bell ripple</label> <label><input type="checkbox" class="fxc" data-k="glow" checked> change glow</label> <label><input type="checkbox" class="fxc" data-k="type" checked> typing ghost</label> debounce <input id="tdeb" type="number" value="300" step="50" min="100" style="width:5em"> ms<br>scroll input: <code id="wheeldiag">–</code> · render: <b id="fpsdiag">–</b> (while animating) · OS reduced motion: <b id="rmo"></b> · motion (GUI config) <select id="motion"><option value="auto">auto: OS limits decorative only</option><option value="full">full</option><option value="reduced">reduced: interactive only</option><option value="none">none</option></select><br>move <b>hjkl G gg PageUp/Down</b>, wheel / click in windows, <b>Tab</b> next window (tab 3 = long file, h-split) · <b>gt gT</b><br>insert <b>i a</b>: type · <b>Ctrl+Space</b> completion (↑↓ Enter) · <b>(</b> signature · normal <b>K</b> hover · <b>]d</b> diagnostic · <b>x ~</b> edit (change glow) · <b>z=</b> list dialog (digits, PageDown, Enter/Esc)<br><b>:set laststatus=3 · :set winbar=%f · :set title · :set mouse= · :set guifont=X:h18 · :set linespace=4 · :set belloff= </b>(then Esc) · <b>:make</b> (busy) · <b>:Detach</b> (external, fake)<br>try <b>:foo :w :echo hi :Progress</b> (msg/cmd) · <b>:confirm</b> (dialog) · <b>:ls :hi</b> (expanded cmd, next key closes) · <b>g&lt;</b> / <b>:messages</b> (enter pager: <b>j k gg G</b>, close <b>q</b>) · <b>:t</b>+Tab (pum)<br>
+  <div class="keys">ui2 targets: messages → <select id="tdef"><option>cmd</option><option>msg</option></select> · progress → <select id="tprog"><option value="">(default)</option><option>msg</option><option>cmd</option></select> <code id="tjson"></code><br>'cmdheight' <select id="ch"><option>0</option><option>1</option><option>2</option></select> · 'messagesopt' timeout <input id="mto" type="number" value="4000" step="500" min="0" style="width:6em"> ms · maxheight <input id="mmh" type="number" value="50" min="10" max="100" step="10" style="width:4.5em"> %<br>font scale: win <input class="sc" data-r="win" type="range" min="0.7" max="1.6" step="0.05" value="1" style="width:5em;vertical-align:middle"><span id="sv-win">1</span> · pum <input class="sc" data-r="pum" type="range" min="0.7" max="1.6" step="0.05" value="1" style="width:5em;vertical-align:middle"><span id="sv-pum">1</span><br>shaders: <label><input type="checkbox" class="fxc" data-k="trail" checked> cursor trail</label> <label><input type="checkbox" class="fxc" data-k="focus" checked> focus dim</label> <label><input type="checkbox" class="fxc" data-k="mode" checked> mode tint</label> <label><input type="checkbox" class="fxc" data-k="elev" checked> elevation</label> <label><input type="checkbox" class="fxc" data-k="scroll" checked> scroll fade</label> <label><input type="checkbox" class="fxc" data-k="busy" checked> busy shimmer</label> <label><input type="checkbox" class="fxc" data-k="ripple" checked> bell ripple</label> <label><input type="checkbox" class="fxc" data-k="glow" checked> change glow</label> <label><input type="checkbox" class="fxc" data-k="type" checked> typing ghost</label> debounce <input id="tdeb" type="number" value="300" step="50" min="100" style="width:5em"> ms<br>scroll input: <code id="wheeldiag">–</code> · render: <b id="fpsdiag">–</b> (while animating) · OS reduced motion: <b id="rmo"></b> · motion (GUI config) <select id="motion"><option value="auto">auto: OS limits decorative only</option><option value="full">full</option><option value="reduced">reduced: interactive only</option><option value="none">none</option></select><br>move <b>hjkl G gg PageUp/Down</b>, wheel / click in windows, <b>Tab</b> next window (tab 3 = long file, h-split) · <b>gt gT</b><br>insert <b>i a</b>: type · <b>Ctrl+Space</b> completion (↑↓ Enter) · <b>(</b> signature · normal <b>K</b> hover · <b>]d</b> diagnostic · <b>x ~</b> edit (change glow) · <b>z=</b> list dialog (digits, PageDown, Enter/Esc)<br><b>:set laststatus=3 · :set winbar=%f · :set title · :set mouse= · :set guifont=X:h18 · :set linespace=4 · :set belloff= </b>(then Esc) · <b>:make</b> (busy) · <b>:Detach</b> (external, fake)<br>try <b>:foo :w :echo hi :Progress</b> (msg/cmd) · <b>:confirm</b> (dialog) · <b>:ls :hi</b> (expanded cmd, next key closes) · <b>g&lt;</b> / <b>:messages</b> (enter pager: <b>j k gg G</b>, close <b>q</b>) · <b>:t</b>+Tab (pum)<br>
   <span style="color:#e0b050">yellow</span> = API call GUI → nvim · white = redraw event nvim → GUI</div>
   <div id="events"></div>
 </aside>
@@ -112,7 +112,7 @@ function metrics(){DPR=devicePixelRatio||1;const r=tgt.getBoundingClientRect();W
   sizeCanvas(cv);sizeCanvas(ov);ctx.font=FONT;CW=ctx.measureText('M').width;GX=SBW;
   return {cols:Math.max(20,Math.floor((W-GX)/CW)),rows:Math.max(6,Math.floor(Hpx/LH))}}
 // per-role font scale (multigrid: a UI may use a different font size per grid). Windows scale changes cols/rows → nvim_ui_try_resize.
-const SC={win:1,cmd:1.15,dialog:1.1,msg:.9,pager:.95,pum:1};
+const SC={win:1,pum:1};
 let LS=0,GUI_PX=15; // 'linespace' and 'guifont' :h size via option_set
 function setBase(px){BASE_PX=px;LH=Math.round(px*1.45)+LS;FONT=`${px}px "JetBrains Mono", ui-monospace, monospace`}
 function withScale(s,fn){const save=[CW,LH,FONT],px=BASE_PX*s;FONT=`${px}px "JetBrains Mono", ui-monospace, monospace`;LH=Math.round(px*1.45)+LS;ctx.font=FONT;CW=ctx.measureText('M').width;
@@ -206,64 +206,62 @@ const ui2Roles=new Map();
 // DECORATIVE motion = popups growing, trail, ripple, shimmer, glow. 'auto' follows the OS only for decorative motion.
 const OS_REDUCED=matchMedia('(prefers-reduced-motion: reduce)').matches;let MOTION='auto';
 let ANIM_MS=OS_REDUCED?0:190,IANIM_MS=190; // ANIM_MS = decorative, IANIM_MS = interactive
-const A={},lastGrid={},lastRects={};let cmdOrigin=null,raf=0;
+const A={},lastGrid={},lastRects={};let raf=0;
 function animTo(k,v){const now=performance.now(),a=A[k]??={from:0,to:0,t0:0};if(a.to===v)return;a.from=animVal(k,now);a.to=v;a.t0=now;kick()}
 function animVal(k,now=performance.now()){const a=A[k];if(!a)return 0;const t=ANIM_MS?Math.min(1,(now-a.t0)/ANIM_MS):1;return a.from+(a.to-a.from)*(1-Math.pow(1-t,3))}
 let lastFrame=0,fpsEma=0;function kick(){if(!raf)raf=requestAnimationFrame(()=>{raf=0;{const n=performance.now(),d=n-lastFrame;lastFrame=n;if(d<500){fpsEma=fpsEma?fpsEma*.85+(1000/d)*.15:1000/d;const el=document.getElementById('fpsdiag');if(el)el.textContent=Math.round(fpsEma)+' fps'}}drawTarget();drawOverlay();const now=performance.now();if(Object.values(A).some(a=>now-a.t0<ANIM_MS))kick()})}
 const roleGrid=r=>{for(const [g,f] of Object.entries(UI.floats))if(ui2Roles.get(f.win)===r)return +g;return null};
 function syncUI2(){
   for(const r of ['cmd','dialog','msg','pager']){const g=roleGrid(r);let vis=g!=null&&!UI.floats[g].hidden;
-    if(r==='cmd'&&vis&&!UI.modeName?.startsWith('cmdline')&&UI.grids[g].rows.every(row=>row.every(c=>c[0]===' '||c[0]==='')))vis=false; /* renderer choice: idle blank cmd window (cmdheight>=1) stays hidden */
     if(g!=null)lastGrid[r]=g;
-    if(r==='cmd'&&vis&&A.cmd?.to!==1){const c=UI.lastWinCursor,p=c&&UI.wins[c.g];cmdOrigin=p?{x:GX+(p.col+c.col)*CW,y:(p.row+c.row)*LH}:null}
     animTo(r,vis?1:0)}
   animTo('pum',UI.pum&&UI.pum.items.length?1:0);if(UI.pum)lastGrid.pumData=UI.pum}
 const lerp=(a,b,t)=>a+(b-a)*t;
-const contentCols=x=>Math.max(1,...x.rows.map(r=>{let i=r.length;while(i>0&&(r[i-1][0]===' '||r[i-1][0]===''))i--;return i}));
+
 function panelBg(){return hex(grp('Pmenu').background??mix(UI.defFg,UI.defBg,.08))}
 function drawBoxCells(g,x,y,start,ncols,shape){const grid=UI.grids[g];if(!grid)return;
   grid.rows.forEach((r,ri)=>{const cur=UI.cursor&&UI.cursor.g===g&&UI.cursor.row===ri?UI.cursor.col-start:-1;
     drawCells(x,y+ri*LH,r.slice(start,start+ncols),cur>=0&&cur<ncols?cur:-1,shape)})}
 function shadow(x,y,w,h,r,a){ctx.fillStyle=`rgba(0,0,0,${a})`;rr(ctx,x+2,y+5,w,h,r);ctx.fill()}
 function drawUI2(shape){
-  const areaW=W-GX;let t,cmdBox=null;
-  // ---- pager: right sidebar, slides in/out ----
-  withScale(SC.pager,()=>{
-  t=animVal('pager');if(t>.001&&UI.grids[lastGrid.pager]){const g=lastGrid.pager,pw=Math.min(620,areaW*.55),x=W-pw*t,focused=UI.cursor?.g===g;
-    ctx.save();ctx.globalAlpha=Math.min(1,t*1.5);ctx.fillStyle='rgba(0,0,0,.25)';ctx.fillRect(x-10,0,10,Hpx);ctx.fillStyle=panelBg();ctx.fillRect(x,0,pw,Hpx);if(focused){ctx.fillStyle=hex(grp('TabLineSel').background??mix(UI.defFg,UI.defBg,.3));ctx.fillRect(x,0,3,Hpx)}else ctx.globalAlpha*=.85;
-    ctx.beginPath();ctx.rect(x,0,pw,Hpx);ctx.clip();if(focused){ctx.fillStyle=hex(mix(UI.defFg,grp('Pmenu').background??UI.defBg,.07));ctx.fillRect(x,14+UI.cursor.row*LH,pw,LH)}drawBoxCells(g,x+14,14,0,Math.floor((pw-28)/CW),shape);ctx.restore();lastRects.pager={x,y:0,w:pw,h:Hpx,g}}else delete lastRects.pager;
-  });
-  // ---- msg: notification toast, top right, slides + fades ----
-  withScale(SC.msg,()=>{
-  t=animVal('msg');if(t>.001&&UI.grids[lastGrid.msg]){const g=lastGrid.msg,grid=UI.grids[g],right=lastRects.pager?lastRects.pager.x:W,w=Math.min((contentCols(grid)+3)*CW,520,right-GX-32),h=grid.h*LH+20,x=right-16-w+(1-t)*48,y=16; // never under the pager
-    ctx.save();ctx.globalAlpha=t;shadow(x,y,w,h,10,.3);ctx.fillStyle=panelBg();rr(ctx,x,y,w,h,10);ctx.fill();ctx.clip();drawBoxCells(g,x+CW*1.5,y+10,0,Math.floor((w-CW*3)/CW),shape);ctx.restore();lastRects.msg={x,y,w,h,g}}else delete lastRects.msg;
-  });
-  // ---- dialog: centered, scales up from center ----
-  withScale(SC.dialog,()=>{
-  t=animVal('dialog');if(t>.001&&UI.grids[lastGrid.dialog]){const g=lastGrid.dialog,grid=UI.grids[g],fw=Math.min((contentCols(grid)+3)*CW,areaW-20),fh=grid.h*LH+28,
-    s=.92+.08*t,w=fw*s,h=fh*s,x=GX+(areaW-w)/2,y=(Hpx-h)/2;
-    ctx.save();ctx.globalAlpha=t;ctx.fillStyle=`rgba(0,0,0,${.25*t})`;ctx.fillRect(GX,0,areaW,Hpx);shadow(x,y,w,h,12,.35);ctx.fillStyle=panelBg();rr(ctx,x,y,w,h,12);ctx.fill();ctx.clip();
-    ctx.translate(x,y);ctx.scale(s,s);drawBoxCells(g,CW*2,14,0,Math.floor((fw-CW*4)/CW),shape);ctx.restore();lastRects.dialog={x,y,w,h,g}}else delete lastRects.dialog;
-  });
-  // ---- cmd: at the cursor line, horizontally centered, grows out of the cursor cell ----
-  withScale(SC.cmd,()=>{
-  t=animVal('cmd');cmdBox=null;
-  if(t>.001&&UI.grids[lastGrid.cmd]){const g=lastGrid.cmd,grid=UI.grids[g],bw=Math.min(84*CW,areaW-48),bh0=grid.h*LH+14,bh=(A.cmdh&&t>=.999?(animTo('cmdh',bh0),animVal('cmdh')):(A.cmdh={from:bh0,to:bh0,t0:0},bh0)),
-    o=cmdOrigin||{x:GX+areaW/2,y:Hpx/2},fx=GX+(areaW-bw)/2,fy=Math.max(8,Math.min(Hpx-bh-8,o.y-7));
-    const x=lerp(o.x,fx,t),y=lerp(o.y,fy,t),w=lerp(CW,bw,t),h=lerp(LH,bh,t),pumOpen=animVal('pum')>.001&&lastGrid.pumData?.grid===-1;
-    const ncols=Math.floor((bw-24)/CW),cc=UI.cursor?.g===g?UI.cursor.col:0,start=Math.max(0,cc-ncols+1);
-    ctx.save();ctx.globalAlpha=Math.min(1,t*1.4);shadow(x,y,w,h,10,.35);ctx.fillStyle=panelBg();rr(ctx,x,y,w,h,pumOpen?[10,10,10,0]:10);ctx.fill();ctx.clip();
-    drawBoxCells(g,fx+12,fy+7,start,ncols,shape);ctx.restore();cmdBox={x:fx,y:fy,w:bw,h:bh,start,t,cw:CW};lastRects.cmd={x,y,w,h,g}}else delete lastRects.cmd;
-  });
+  let t,cmdBox=null;
+  const roles=['cmd','dialog','msg','pager'];
+  for(const role of roles)delete lastRects[role];
+  const visible=roles.filter(r=>A[r]?.to===1);
+  const position=r=>UI.floats[lastGrid[r]];
+  for(const role of visible.sort((a,b)=>position(a).compindex-position(b).compindex)){
+    const g=lastGrid[role],grid=UI.grids[g],f=position(role);
+    if(!grid||!f)continue;
+    const x=GX+f.scol*CW,y=f.srow*LH,w=grid.w*CW,h=grid.h*LH;
+    const focused=UI.cursor?.g===g;
+    lastRects[role]={x,y,w,h,g};
+    if(role==='cmd')cmdBox={x,y,w,h};
+    t=animVal(role);
+    ctx.save();
+    if(role==='dialog'){ctx.fillStyle='rgba(0,0,0,.2)';ctx.fillRect(GX,0,W-GX,Hpx)}
+    ctx.fillStyle=panelBg();ctx.fillRect(x,y,w,h);
+    if(focused&&role==='pager'){
+      ctx.fillStyle=hex(mix(UI.defFg,UI.defBg,.1));
+      ctx.fillRect(x,y+UI.cursor.row*LH,w,LH);
+    }
+    drawBoxCells(g,x,y,0,grid.w,shape);
+    ctx.fillStyle=hex(grp('MoreMsg').foreground??UI.defFg);
+    ctx.globalAlpha=focused ? .85 : .35;
+    ctx.fillRect(x,y,w*t,1);
+    ctx.restore();
+  }
   // ---- popupmenu: grows out of its anchor; merged into the cmd box when anchored to the cmdline (grid -1) ----
   withScale(SC.pum,()=>{
   t=animVal('pum');const p=lastGrid.pumData;
   if(t>.001&&p&&p.items.length&&p.grid!==-1){drawInsertPum(p,t);return}
   if(t>.001&&p&&p.items.length){ctx.font=FONT;const pm=grp('Pmenu'),ps=grp('PmenuSel'),pw=Math.max(...p.items.map(i=>ctx.measureText(i[0]).width))+28,ph=p.items.length*LH+8;
     let ax,ay,merged=false;
-    if(p.grid===-1&&cmdBox){ax=Math.max(cmdBox.x,cmdBox.x+12+(p.col-cmdBox.start)*cmdBox.cw-14);ay=cmdBox.y+cmdBox.h;merged=true}
+    if(p.grid===-1&&cmdBox){ax=cmdBox.x+p.col*CW-14;ay=cmdBox.y+cmdBox.h;merged=true}
     else{const win=UI.wins[p.grid]||UI.floats[p.grid];const r=(win?.row??win?.srow??0)+p.row,c=(win?.col??win?.scol??0)+p.col;ax=GX+c*CW-14;ay=(r+1)*LH}
-    const h=ph*t;ctx.save();if(!merged)shadow(ax,ay,pw,h,8,.3);ctx.fillStyle=merged?panelBg():hex(pm.background??mix(UI.defFg,UI.defBg,.08));
+    const h=Math.min(ph*t,Hpx);
+    ax=Math.max(GX,Math.min(ax,W-pw));
+    if(merged&&ay+ph>Hpx)ay=Math.max(0,cmdBox.y-h);
+    ctx.save();if(!merged)shadow(ax,ay,pw,h,8,.3);ctx.fillStyle=merged?panelBg():hex(pm.background??mix(UI.defBg,UI.defFg,.08));
     rr(ctx,ax,ay-(merged?1:0),pw,h+(merged?1:0),merged?[0,0,10,10]:8);ctx.fill();ctx.clip();
     p.items.forEach(([word],i)=>{const iy=ay+4+i*LH;if(i===p.selected){ctx.fillStyle=hex(ps.background??mix(UI.defFg,UI.defBg,.18));rr(ctx,ax+4,iy,pw-8,LH,5);ctx.fill()}
       ctx.fillStyle=hex((i===p.selected?ps.foreground:pm.foreground)??UI.defFg);ctx.textBaseline='middle';ctx.fillText(word,ax+14,iy+LH/2+1)});
@@ -548,7 +546,7 @@ document.getElementById('tdef').onchange=syncT;
 document.getElementById('mto').onchange=e=>{MO.timeout=+e.target.value||0;Helper.api('nvim_set_option_value',['messagesopt',`hit-enter,history:500,timeout:${MO.timeout},maxheight:${MO.maxheight}`])};
 document.getElementById('mmh').onchange=e=>{MO.maxheight=Math.max(10,Math.min(100,+e.target.value||50));Helper.api('nvim_set_option_value',['messagesopt',`hit-enter,history:500,timeout:${MO.timeout},maxheight:${MO.maxheight}`])};
 document.getElementById('ch').onchange=e=>{cmdheight=+e.target.value;Helper.api('nvim_set_option_value',['cmdheight',cmdheight]);
-  send([...showTab(T[curT]),...(cmdheight?u2Show('cmd',[[]],Fake.cols):[u2Hide('cmd')])]);tgt.focus()};document.getElementById('tprog').onchange=syncT;
+  send([...showTab(T[curT]),...cmdIdle()]);tgt.focus()};document.getElementById('tprog').onchange=syncT;
 document.getElementById('clr').onclick=()=>{document.getElementById('events').textContent='';tgt.focus()};
 
 // ================= FAKE NVIM + ui2 (scripted stand-in; layouts, ui2 floats and highlighting approximated) =================
@@ -975,7 +973,7 @@ function u2Pos(n){const u=U2[n],h=u.h,w=u.w;const srow=n==='msg'?Fake.rows-1-h:F
 function u2Show(n,lines,width){const u=U2[n];u.h=Math.max(1,lines.length);u.w=width;u.lines=lines;u.shown=true;
   return [['grid_resize',[u.grid,width,u.h]],['grid_clear',[u.grid]],['grid_line',...lines.map((l,i)=>rowLine(u.grid,i,l,width))],u2Pos(n)]}
 const u2Hide=n=>{U2[n].shown=false;return ['win_hide',[U2[n].grid]]};
-const cmdIdle=()=>cmdheight===0?[u2Hide('cmd')]:u2Show('cmd',[[]],Fake.cols);
+const cmdIdle=()=>cmdheight===0?[u2Hide('cmd')]:u2Show('cmd',Array.from({length:cmdheight},()=>[]),Fake.cols);
 function cmdSet(chunks){return U2.cmd.shown?[['grid_line',rowLine(U2.cmd.grid,0,chunks,Fake.cols)]]:u2Show('cmd',[chunks],Fake.cols)}
 const cmdline=()=>[...cmdSet([[firstc+line,0]]),['grid_cursor_goto',[U2.cmd.grid,0,1+pos]]];
 let lastOutput=[];
