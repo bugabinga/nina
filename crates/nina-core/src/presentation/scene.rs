@@ -2469,6 +2469,7 @@ fn resolve_cached_sidebar(
     if let Some((cached_key, cached_layout)) = &memory.cached_sidebar
         && cached_key.high_contrast == frame.high_contrast
         && cached_key.tabline_epoch == frame.tabline.epoch
+        && cached_layout.tabs.len() == frame.sidebar_tabs().len()
         && cached_key.buffer_metadata_version == frame.buffer_metadata_version
         && Arc::ptr_eq(&cached_key.terminals, &frame.terminals)
         && cached_key.snapshot_flush_max == snapshot_flush_max
@@ -2881,6 +2882,97 @@ mod tests {
     }
 
     #[test]
+    fn showtabline_alone_reflows_warm_sidebar_and_cancels_stale_actions() {
+        use crate::accessibility::{Announcements, tree};
+        use crate::protocol::{BufferEntry, TabEntry};
+        use crate::state::{CoreEffect, UserAction};
+
+        let mut core = active_core();
+        let mut memory = PresentationMemory::new();
+        let option = |value| RedrawEvent::OptionSet {
+            name: "showtabline".into(),
+            value: OptionValue::Int(value),
+        };
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                option(2),
+                RedrawEvent::TablineUpdate {
+                    current_tab: 42,
+                    tabs: vec![TabEntry {
+                        tab: 42,
+                        name: "a".into(),
+                    }],
+                    current_buffer: 7,
+                    buffers: vec![BufferEntry {
+                        buffer: 7,
+                        name: "a".into(),
+                    }],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let mut build =
+            |frame: &PresentedFrame| PresentationScene::build(frame, &mut memory, default_params());
+        let shown = build(core.presented_frame());
+        let y = shown.sidebar.tabs[0].y;
+        let action = |action| CoreInput::UserAction { action };
+        core.step(action(UserAction::SidebarFocusToggle));
+        let tab = SidebarTarget::Tab(42);
+        assert_eq!(core.presented_frame().sidebar_focus.focused, Some(tab));
+        core.step(CoreInput::RedrawBatch {
+            events: vec![option(0)],
+        });
+        assert_eq!(core.presented_frame().sidebar_focus.focused, Some(tab));
+        assert_eq!(
+            core.step(CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::Flush]
+            }),
+            Vec::new()
+        );
+
+        let frame = core.presented_frame();
+        let hidden = build(frame);
+        assert!(frame.sidebar_focus.focused.is_none());
+        assert_eq!(hidden.sidebar.tabs, Vec::new());
+        assert_eq!(hidden.sidebar.hit_test(40.0, y + 5.0), None);
+        let row = &hidden.sidebar.buffers[0];
+        assert!((row.y - y - 24.0 * hidden.sidebar.font_scale).abs() < 0.01);
+        assert_eq!(
+            hidden.sidebar.hit_test(40.0, row.y + 5.0),
+            Some(SidebarTarget::Buffer(7))
+        );
+        let mut speech = Announcements::default();
+        let root = tree(frame, &hidden, None);
+        assert_eq!(
+            speech.update(frame, &root, false),
+            ["Focused tab hidden. Nothing activated."]
+        );
+        assert_eq!(speech.update(frame, &root, false), Vec::<String>::new());
+        for stale in [
+            UserAction::SidebarFocusItem { target: tab },
+            UserAction::SidebarActivate,
+            UserAction::SelectTab { tab: 42 },
+        ] {
+            assert_eq!(core.step(action(stale)), Vec::new());
+            assert!(core.presented_frame().sidebar_focus.focused.is_none());
+        }
+        core.step(action(UserAction::SidebarFocusToggle));
+        core.step(action(UserAction::SidebarMove { delta: 1 }));
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Buffer(7))
+        );
+        core.step(CoreInput::RedrawBatch {
+            events: vec![option(2), RedrawEvent::Flush],
+        });
+        assert!(build(core.presented_frame()).sidebar.tabs[0].active);
+        assert_eq!(
+            core.step(action(UserAction::SidebarActivate)),
+            [CoreEffect::SetCurrentBuf { buffer: 7 }]
+        );
+    }
+
+    #[test]
     fn chrome_keeps_handle_identity_through_rename_and_rejects_vanished_targets() {
         use crate::accessibility::{Announcements, Id, tree};
         use crate::protocol::{BufferEntry, TabEntry};
@@ -2909,6 +3001,10 @@ mod tests {
         };
         core.step(CoreInput::RedrawBatch {
             events: vec![
+                RedrawEvent::OptionSet {
+                    name: "showtabline".into(),
+                    value: OptionValue::Int(2),
+                },
                 listed("first"),
                 RedrawEvent::GridResize {
                     grid: 10,
@@ -2986,8 +3082,10 @@ mod tests {
             ],
         });
         let closed = project(core.presented_frame());
+        assert_eq!(closed.children.len(), 1);
+        assert_eq!(closed.children[0].id, Id::Buffers);
         assert_eq!(closed.children[0].children, Vec::new());
-        assert_eq!(closed.children[1].children, Vec::new());
+        assert!(core.presented_frame().sidebar_focus.focused.is_none());
         assert_eq!(
             announcements.update(core.presented_frame(), &closed, false),
             ["Focused item closed. Nothing activated."]

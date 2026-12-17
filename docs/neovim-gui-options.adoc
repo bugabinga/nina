@@ -75,9 +75,13 @@ Nvim owns message routing, timeout, pager keys and dismissal.
 * `'title'`, `'titlestring'`, `'titlelen'`, `'titleold'`: Nvim computes title text; Nina applies `set_title` to the workspace title and main native window.
 External native windows keep their distinct labels.
 Nina does not apply `set_icon`: it is the minimized-window label, not a request to change the app icon, and `ui-global` permits ignoring it on platforms without a separate label.
-* `'showtabline'` is received but Nina keeps its fixed tab and buffer sidebar.
-`statusline.c:595` emits `tabline_update` before the normal visibility and format checks; `window.c:7373` reserves no grid rows under `ext_tabline`.
-External tab visibility and the internal `'tabline'` format are not applied to Nina's sidebar.
+* `'showtabline'`: Nina uses `option_set` at attach and on changes, counting tabs in `tabline_update`, not buffers or previews.
+Zero hides all cards, one (the default) shows them for two or more tabs, and two always shows them.
+Hidden cards take no space and expose no input or accessibility targets.
+Hiding the focused card ends sidebar navigation without selecting anything.
+The global buffer list moves up beneath the title and keeps Nvim's current buffer selected.
+`statusline.c:595` emits `tabline_update` before the internal visibility and format checks; `window.c:7373` reserves no grid rows under `ext_tabline`.
+Nina does not interpret the internal `'tabline'` format.
 * `'belloff'`, `'visualbell'`: Nvim controls delivery of the `bell` and `visual_bell` events; Nina's feedback is separate from the generation of those events.
 * `ext_*` updates describe negotiated UI capabilities, not style preferences.
 Nina uses line-based events, not legacy `highlight_set`, `put` and `cursor_goto`; ui2 draws command and message surfaces as grids instead of Nina recreating them from raw message events.

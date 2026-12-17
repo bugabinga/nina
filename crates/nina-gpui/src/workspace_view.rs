@@ -1633,7 +1633,7 @@ impl Render for NinaWorkspaceView {
                                 UserAction::SidebarFocusItem { target }
                             }
                             SidebarTarget::Tab(tab)
-                                if frame.tabline.tabs.iter().any(|t| t.tab == tab) =>
+                                if frame.sidebar_tabs().iter().any(|t| t.tab == tab) =>
                             {
                                 UserAction::SelectTab { tab }
                             }
@@ -3326,15 +3326,25 @@ fn reveal_changed_tab(
     sidebar: &nina_core::presentation::sidebar::SidebarLayout,
 ) -> Option<f32> {
     let tab = frame.tabline.current_tab;
-    let index = sidebar.index_of(&SidebarTarget::Tab(tab))?;
-    // The compositor can configure a smaller viewport after the first paint.
     // Key by content geometry, not scroll offset, to respect manual scrolling.
-    let card = sidebar.tabs.get(index)?;
-    let selection = (tab, card.y, card.height, sidebar.viewport_height_px);
-    if last_tab.replace(selection) == Some(selection) || frame.sidebar_focus.focused.is_some() {
+    let selection = sidebar
+        .tabs
+        .iter()
+        .find(|card| card.tab == tab)
+        .map(|card| (tab, card.y, card.height, sidebar.viewport_height_px));
+    let previous = std::mem::replace(last_tab, selection);
+    if previous == selection {
         return None;
     }
-    Some(sidebar.scroll_to_reveal(index))
+    let target = match frame.sidebar_focus.focused {
+        // Showing or hiding cards moves every buffer, including the keyboard target.
+        Some(buffer @ SidebarTarget::Buffer(_)) if previous.is_some() != selection.is_some() => {
+            buffer
+        }
+        Some(_) => return None,
+        None => SidebarTarget::Tab(tab),
+    };
+    Some(sidebar.scroll_to_reveal(sidebar.index_of(&target)?))
 }
 
 /// Largest sidebar scroll offset that still shows content; anything past it is blank space.
@@ -3757,6 +3767,22 @@ mod tests {
         assert_eq!(reveal_changed_tab(&mut last, &frame, &layout), None);
         Arc::make_mut(&mut frame.tabline).current_tab = 11;
         assert!(reveal_changed_tab(&mut last, &frame, &layout).is_some());
+
+        Arc::make_mut(&mut frame.tabline)
+            .buffers
+            .push(nina_core::protocol::BufferEntry {
+                buffer: 7,
+                name: "visible".into(),
+            });
+        frame.sidebar_focus.focused = Some(SidebarTarget::Buffer(7));
+        Arc::make_mut(&mut frame.options).insert("showtabline".into(), OptionValue::Int(0));
+        let hidden = SidebarLayout::build(&frame, 500.0, scroll, DEFAULT_FONT_SIZE_PX);
+        assert_eq!(reveal_changed_tab(&mut last, &frame, &hidden), Some(0.0));
+        Arc::make_mut(&mut frame.options).remove("showtabline");
+        let shown = SidebarLayout::build(&frame, 500.0, 0.0, DEFAULT_FONT_SIZE_PX);
+        let scroll = reveal_changed_tab(&mut last, &frame, &shown).unwrap();
+        let row = &shown.buffers[0];
+        assert!(row.y >= scroll && row.y + row.height <= scroll + 500.0);
     }
 
     #[test]
@@ -4234,7 +4260,7 @@ mod tests {
         view.update(cx, |view, cx| {
             assert!(view.pointer_gesture.is_none());
             view.session.send_user_action(UserAction::KeyInput {
-                keys: ":set mouse=<CR>".into(),
+                keys: ":set showtabline=2 mouse=<CR>".into(),
             });
             assert!(view.session.wait_until(Duration::from_secs(5), |s| {
                 !s.presented_frame().mouse_enabled

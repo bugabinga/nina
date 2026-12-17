@@ -984,15 +984,16 @@ impl SidebarLayout {
                 all_names.push(b.name.clone());
             }
         }
-        for t in &frame.tabline.tabs {
+        let cards = frame.sidebar_tabs();
+        for t in cards {
             if seen.insert(t.name.clone()) {
                 all_names.push(t.name.clone());
             }
         }
 
         let mut y = padding + title_band;
-        let mut tabs = Vec::with_capacity(frame.tabline.tabs.len());
-        for (idx, entry) in frame.tabline.tabs.iter().enumerate() {
+        let mut tabs = Vec::with_capacity(cards.len());
+        for (idx, entry) in cards.iter().enumerate() {
             let label = disambiguate_label(&entry.name, &all_names, 24, 26);
             tabs.push(TabCardItem {
                 tab: entry.tab,
@@ -1854,6 +1855,15 @@ mod tests {
             }),
             Vec::new(),
             "stale focus must not select a different object"
+        );
+
+        assert!(core.presented_frame().sidebar_focus.focused.is_none());
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarFocusToggle,
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Buffer(1))
         );
 
         // Toggle again -> released, keys flow back to Nvim.

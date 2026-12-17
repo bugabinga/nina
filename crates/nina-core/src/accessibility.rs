@@ -370,7 +370,13 @@ impl Announcements {
                 .sidebar_focus
                 .focused
                 .filter(|_| !matches!(root.active, Some(Id::Tabs | Id::Buffers)));
-            if vanished.is_some() && self.vanished != vanished {
+            if let Some(tab) = frame.sidebar_focus.cancelled_tab
+                && frame.tabline.tabs.iter().any(|entry| entry.tab == tab)
+            {
+                messages.push("Focused tab hidden. Nothing activated.".into());
+            } else if frame.sidebar_focus.cancelled_tab.is_some()
+                || vanished.is_some() && self.vanished != vanished
+            {
                 messages.push("Focused item closed. Nothing activated.".into());
             }
             self.vanished = vanished;
@@ -470,7 +476,10 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
         }
         buffers.children.push(buffer);
     }
-    root.children.extend([tabs, buffers]);
+    if !tabs.children.is_empty() {
+        root.children.push(tabs);
+    }
+    root.children.push(buffers);
     for w in &scene.windows {
         let name = frame
             .split_buffers

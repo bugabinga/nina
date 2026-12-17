@@ -1666,7 +1666,8 @@ mod tests {
         let without_layout = recorder.finish();
         let expect_options = |visible: std::ops::Range<usize>| Expectation::AccessibleNode {
             flush: 2,
-            path: vec![2],
+            // No tab cards: only the buffer list precedes completion.
+            path: vec![1],
             expected: Box::new(Node {
                 id: Id::Completion,
                 role: Role::ListBox,
@@ -2836,7 +2837,7 @@ mod tests {
         assert_eq!(divergence.step_index, Some(click));
 
         let root = accessible_tree(&run, 1).unwrap();
-        let right = &root.children[3];
+        let right = &root.children[2];
         assert_eq!(right.id, crate::accessibility::Id::Window(1001));
         assert_eq!(right.role, crate::accessibility::Role::MultilineText);
         assert_eq!(right.value.lines().next().unwrap().trim_end(), "n界Z");
@@ -3659,7 +3660,7 @@ mod tests {
 
         let check = |name: &str| Expectation::AccessibleNode {
             flush: 1,
-            path: vec![1, 0],
+            path: vec![0, 0],
             expected: Box::new(Node {
                 id: Id::Buffer(1),
                 role: Role::Option,
@@ -3680,14 +3681,14 @@ mod tests {
         assert_eq!(err.flush_index, Some(1));
         assert!(err.subject.contains("Buffer(1)"));
         let mut subtree = accessible_tree(&run, 1).unwrap();
-        subtree.children[1].children[1].id = Id::Buffer(999);
+        subtree.children[0].children[1].id = Id::Buffer(999);
         let wrong = Expectation::AccessibleNode {
             flush: 1,
             path: vec![],
             expected: Box::new(subtree),
         };
         let err = verify_expectations(&run, &[wrong]).unwrap_err();
-        assert!(err.subject.contains("[1, 1]"));
+        assert!(err.subject.contains("[0, 1]"));
         assert_eq!(err.actual, "Buffer(2)");
         // The dialog is identified before either buffer lookup completes.
         assert_eq!(

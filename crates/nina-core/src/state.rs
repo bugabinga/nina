@@ -630,6 +630,9 @@ pub struct ImeState {
 pub struct SidebarFocus {
     /// `Some(target)` while the sidebar holds keyboard focus, pointing at the focused item.
     pub focused: Option<SidebarTarget>,
+    /// Card removed from navigation by this flush, for a one-time accessibility announcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_tab: Option<i64>,
 }
 
 /// Original highlight definitions retained when a presentation override replaces them.
@@ -765,6 +768,22 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    /// Tab cards exposed by the external tabline, in Nvim order.
+    /// Until the first option update, use Nvim's default ('showtabline' = 1).
+    pub fn sidebar_tabs(&self) -> &[TabEntry] {
+        let tabs = &self.tabline.tabs;
+        match self.options.get("showtabline") {
+            Some(OptionValue::Int(0)) => &[],
+            Some(OptionValue::Int(2)) => tabs,
+            _ if tabs.len() < 2 => &[],
+            _ => tabs,
+        }
+    }
+
+    fn has_sidebar_tab(&self, tab: i64) -> bool {
+        self.sidebar_tabs().iter().any(|entry| entry.tab == tab)
+    }
+
     /// Listed ordinary buffers followed by listed terminal buffers, each in Nvim order.
     pub fn listed_buffers_in_sidebar_order(&self) -> impl Iterator<Item = &BufferEntry> {
         [false, true].into_iter().flat_map(move |terminal| {
@@ -1789,8 +1808,7 @@ impl SessionCore {
     /// Every sidebar item in visual order, keyed by handle, without consulting pixel layout.
     fn sidebar_items(&self) -> Vec<SidebarTarget> {
         self.presented
-            .tabline
-            .tabs
+            .sidebar_tabs()
             .iter()
             .map(|t| SidebarTarget::Tab(t.tab))
             .chain(
@@ -2886,6 +2904,14 @@ impl SessionCore {
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
                 };
+                // Validate at flush: tab topology and visibility can change in either order.
+                if let Some(SidebarTarget::Tab(tab)) = next_frame.sidebar_focus.focused
+                    && !next_frame.has_sidebar_tab(tab)
+                {
+                    next_frame.sidebar_focus.focused = None;
+                    next_frame.sidebar_focus.cancelled_tab = Some(tab);
+                    self.pending.sidebar_focus.focused = None;
+                }
                 self.external_paints.retain(|grid, old| {
                     old.external_windows.get(grid) == next_frame.external_windows.get(grid)
                 });
@@ -3134,6 +3160,7 @@ impl SessionCore {
         let frame = Arc::make_mut(&mut self.presented);
         self.pending.sidebar_focus.focused = target;
         frame.sidebar_focus.focused = target;
+        frame.sidebar_focus.cancelled_tab = None;
         if target.is_some() {
             self.pending.ime.preedit = None;
             frame.ime.preedit = None;
@@ -3150,6 +3177,13 @@ impl SessionCore {
                 | UserAction::SidebarActivate
         ) && (self.presented.mode.starts_with("cmdline")
             || self.pending.mode.starts_with("cmdline"))
+        {
+            return;
+        }
+
+        // A click or native action may refer to a card from an older paint.
+        if let UserAction::SelectTab { tab } = action
+            && !self.presented.has_sidebar_tab(tab)
         {
             return;
         }
@@ -3396,12 +3430,11 @@ impl SessionCore {
                     tracing::debug!("sidebar keyboard focus released");
                     None
                 } else {
-                    let tabline = &self.presented.tabline;
-                    let target = tabline
-                        .tabs
+                    let tabs = self.presented.sidebar_tabs();
+                    let target = tabs
                         .iter()
-                        .find(|tab| tab.tab == tabline.current_tab)
-                        .or_else(|| tabline.tabs.first())
+                        .find(|tab| tab.tab == self.presented.tabline.current_tab)
+                        .or_else(|| tabs.first())
                         .map(|tab| SidebarTarget::Tab(tab.tab))
                         .or_else(|| {
                             self.presented

@@ -175,6 +175,74 @@ fn scene_params() -> SceneParams {
 }
 
 #[test]
+fn showtabline_counts_tabs_not_listed_buffers_on_attach_and_live_changes() {
+    use nina_core::accessibility::{self, Id};
+
+    for (initial, initial_cards) in [(0, 0), (1, 0), (2, 1)] {
+        let dir = fresh_temp_dir("showtabline");
+        let init = dir.0.join("init.lua");
+        std::fs::write(
+            &init,
+            format!(
+                "vim.o.showtabline = {initial}\n\
+                 vim.api.nvim_create_autocmd('UIEnter', {{once=true, callback=function()\n\
+                   require('vim._core.ui2').enable({{}})\n\
+                   vim.cmd('badd beta.txt')\n\
+                 end}})"
+            ),
+        )
+        .unwrap();
+        let mut session = start_presentation_session(&dir.0, &init);
+        let mut memory = PresentationMemory::new();
+        for (command, option, count, cards) in [
+            ("", initial, 1, initial_cards),
+            ("set showtabline=1", 1, 1, 0),
+            ("tab split", 1, 2, 2),
+            ("set showtabline=0", 0, 2, 0),
+            ("set showtabline=2", 2, 2, 2),
+            ("set showtabline=1", 1, 2, 2),
+            ("tabclose", 1, 1, 0),
+            ("set showtabline=2", 2, 1, 1),
+            ("set showtabline=0", 0, 1, 0),
+        ] {
+            if !command.is_empty() {
+                session.send_user_action(UserAction::KeyInput {
+                    keys: format!(":{command}<CR>"),
+                });
+            }
+            assert!(
+                session.wait_until(Duration::from_secs(5), |s| {
+                    let frame = s.presented_frame();
+                    frame.options.get("showtabline") == Some(&OptionValue::Int(option))
+                        && frame.tabline.tabs.len() == count
+                        && frame.tabline.buffers.len() == 2
+                }),
+                "initial={initial}, command={command}"
+            );
+            let frame = session.presented_frame();
+            let scene = PresentationScene::build(frame, &mut memory, scene_params());
+            let sidebar = &scene.sidebar;
+            assert_eq!(sidebar.tabs.len(), cards);
+            assert_eq!(sidebar.buffers.len(), 2);
+            assert!(sidebar.buffers[0].active);
+            let tree = accessibility::tree(frame, &scene, None);
+            let tabs = tree.children.iter().find(|node| node.id == Id::Tabs);
+            assert_eq!(
+                tabs.map(|node| node.children.len()),
+                (cards > 0).then_some(cards)
+            );
+            let list = tree
+                .children
+                .iter()
+                .find(|node| node.id == Id::Buffers)
+                .unwrap();
+            assert_eq!(list.children.len(), 2);
+            assert_eq!(list.children[0].selected, Some(true));
+        }
+    }
+}
+
+#[test]
 fn warmed_sidebar_tracks_live_tabline_fill_link() {
     use nina_core::presentation::sidebar::Rgb;
 
