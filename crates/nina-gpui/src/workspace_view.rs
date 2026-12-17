@@ -1429,10 +1429,36 @@ impl NinaWorkspaceView {
         if !typography.is_empty()
             && (candidates_changed || spacing_changed || frame.role_fonts.is_empty())
         {
-            let fonts =
+            let mut fonts =
                 typography.resolve(&self.resolved_font, &window.text_system().all_font_names());
             let mut fallbacks = std::collections::BTreeMap::new();
-            for (&role, font) in &fonts {
+            for (&role, font) in &mut fonts {
+                if font.families.len() > 1 {
+                    fallbacks.insert(
+                        role,
+                        gpui::FontFallbacks::from_fonts(font.families[1..].to_vec()),
+                    );
+                }
+                if role == Role::Completion {
+                    let font_size =
+                        TypeScale::default().size_px(font.size_px, ChromeRole::Popupmenu);
+                    font.completion_metrics = Some(crate::cell_painter::measure_font_metrics(
+                        window,
+                        chrome_font(
+                            GridFont {
+                                family: &font.families[0],
+                                ink: Some(&font.ink),
+                                size_px: font.size_px,
+                                face: font.face,
+                                fallbacks: fallbacks.get(&role),
+                                wide: None,
+                            },
+                            false,
+                        ),
+                        font_size,
+                        font.linespace_px,
+                    ));
+                }
                 tracing::info!(
                     ?role,
                     families = ?font.families,
@@ -1442,12 +1468,6 @@ impl NinaWorkspaceView {
                     face = ?font.face,
                     "resolved typography"
                 );
-                if font.families.len() > 1 {
-                    fallbacks.insert(
-                        role,
-                        gpui::FontFallbacks::from_fonts(font.families[1..].to_vec()),
-                    );
-                }
             }
             self.font_fallbacks = fallbacks.get(&Role::Editor).cloned();
             self.role_fallbacks = Rc::new(fallbacks);

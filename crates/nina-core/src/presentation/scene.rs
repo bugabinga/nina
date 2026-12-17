@@ -1949,7 +1949,7 @@ impl PresentationScene {
                 anchor_cell,
                 anchor_pane,
                 metrics: params.metrics,
-                popup_scale: popup_scale(params.tuning),
+                type_scale: params.tuning.unwrap_or_default().type_scale(),
             },
             default_ink,
             default_canvas,
@@ -2212,12 +2212,7 @@ struct PopupGeometry {
     anchor_cell: Option<Rect>,
     anchor_pane: Option<Rect>,
     metrics: CellMetrics,
-    popup_scale: f32,
-}
-
-/// Popup scale relative to the built-in value, which the layout and the painter both use.
-fn popup_scale(tuning: Option<Tuning>) -> f32 {
-    tuning.map_or(1.0, |tuning| tuning.popupmenu_scale) / Tuning::default().popupmenu_scale
+    type_scale: TypeScale,
 }
 
 fn layout_popupmenu(
@@ -2243,10 +2238,25 @@ fn layout_popupmenu(
         anchor_cell,
         anchor_pane,
         metrics,
-        popup_scale,
+        type_scale,
     } = geometry;
-    // The popup font scales with the override, so its rows and columns scale with it too;
-    // anchoring stays in editor cells, because that is where Nvim placed the menu.
+    // Use the completion face's recorded geometry when available. The anchor was already
+    // resolved in editor cells and must not move to this independent row and column pitch.
+    let baseline = TypeScale::default();
+    let (metrics, popup_scale) = frame
+        .role_fonts
+        .get(&crate::typography::Role::Completion)
+        .and_then(|font| {
+            font.completion_metrics
+                .map(|metrics| (font.size_px, metrics))
+        })
+        .map_or_else(
+            || (metrics, type_scale.popupmenu / baseline.popupmenu),
+            |(size, metrics)| {
+                let size_at = |scale: TypeScale| scale.size_px(size, ChromeRole::Popupmenu);
+                (metrics, size_at(type_scale) / size_at(baseline))
+            },
+        );
     let row_height = metrics.line_height * popup_scale;
     let cell_width = metrics.cell_width * popup_scale;
     if (memory.pum_scale - popup_scale).abs() > f32::EPSILON {

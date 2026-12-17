@@ -613,8 +613,21 @@ pub fn measure_cell_metrics(
     grid_font: GridFont<'_>,
     linespace_px: f32,
 ) -> CellMetrics {
-    let font_size_px = grid_font.size_px;
-    let font = grid_font.styled(false);
+    measure_font_metrics(
+        window,
+        grid_font.styled(false),
+        grid_font.size_px,
+        linespace_px,
+    )
+}
+
+/// Measures the nominal advance and row pitch of a configured surface font.
+pub(crate) fn measure_font_metrics(
+    window: &Window,
+    font: Font,
+    font_size_px: f32,
+    linespace_px: f32,
+) -> CellMetrics {
     let run = TextRun {
         len: 1,
         font,
@@ -2122,6 +2135,144 @@ mod tests {
             assert_eq!(actual.family.as_str(), family);
             assert_eq!(actual.weight == FontWeight::BOLD, role == Role::Signature);
             assert!((f32::from(glyph.line.font_size) - size).abs() < 0.001);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_size_terminal_ink_follows_verified_buffers_between_splits() {
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+        use nina_core::state::{CoreEffect, SplitBuffer, WindowKind};
+        use nina_core::typography::Role;
+
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                typography: Some(r#"[{"role":"terminal","families":["Nugu Mono"]}]"#.into()),
+                ..CliConfigOverrides::default()
+            },
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+        )));
+        install_fonts(&system);
+        let fonts = config.typography.value.resolve(
+            &nina_core::font::EffectiveFont::default_with_scale(1.0),
+            &system.all_font_names(),
+        );
+        let text = gpui::WindowTextSystem::new(system);
+        let mut core = SessionCore::new(config.launch_mode(), 80, 24);
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: Ui2ProbeStatus::Active,
+            },
+        });
+        core.step(CoreInput::Typography {
+            fonts: fonts.into(),
+        });
+        let base = GridFont {
+            ink: None,
+            family: DEFAULT_FONT_FAMILY,
+            size_px: DEFAULT_FONT_SIZE_PX,
+            face: GridFace::default(),
+            fallbacks: None,
+            wide: None,
+        };
+        let mut warm = GlyphCache::new();
+        for (stage, displayed) in [[1, 3], [2, 1], [3, 1], [2, 1], [2, 3]]
+            .into_iter()
+            .enumerate()
+        {
+            let mut events = Vec::new();
+            if stage == 0 {
+                for (grid, win, start_col) in [(2, 1000, 0), (3, 1001, 40)] {
+                    events.push(RedrawEvent::GridResize {
+                        grid,
+                        width: 40,
+                        height: 23,
+                    });
+                    events.push(RedrawEvent::WinPos {
+                        grid,
+                        win,
+                        start_row: 0,
+                        start_col,
+                        width: 40,
+                        height: 23,
+                    });
+                }
+            }
+            // Inactive buffer replacement can emit the same tabline payload.
+            events.extend([
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: vec![],
+                    current_buffer: displayed[1],
+                    buffers: vec![],
+                },
+                RedrawEvent::Flush,
+            ]);
+            let effects = core.step(CoreInput::RedrawBatch { events });
+            let (epoch, windows) = effects
+                .iter()
+                .find_map(|effect| match effect {
+                    CoreEffect::QuerySplitBuffers { epoch, windows } => Some((*epoch, windows)),
+                    _ => None,
+                })
+                .expect("request fresh split identities");
+            assert_eq!(windows, &[1000, 1001]);
+            let check = |frame: &PresentedFrame, warm: &mut GlyphCache, verified: bool| {
+                for (win, buffer) in [1000, 1001].into_iter().zip(displayed) {
+                    let metadata = frame.split_buffers.get(&win);
+                    assert_eq!(metadata.map(|b| b.buffer), verified.then_some(buffer));
+                    let role = Role::window(metadata.and_then(|b| b.kind), None);
+                    let font = base.for_role(frame, role, None);
+                    let sample = "M".into();
+                    let shape = |cache: &mut GlyphCache| {
+                        let line = &cache.shape_cell(&text, font, None, false, &sample).line;
+                        (line.runs[0].font_id, line.font_size)
+                    };
+                    let (id, size) = shape(warm);
+                    assert_eq!((id, size), shape(&mut GlyphCache::new()));
+                    assert_eq!(size, px(DEFAULT_FONT_SIZE_PX));
+                    assert_eq!(
+                        text.get_font_for_id(id).unwrap().family.as_str(),
+                        if verified && buffer == 3 {
+                            "Nugu Mono"
+                        } else {
+                            "Nugu Code"
+                        }
+                    );
+                }
+            };
+            check(core.presented_frame(), &mut warm, false);
+            let result = [1000, 1001]
+                .into_iter()
+                .zip(displayed)
+                .map(|(win, buffer)| {
+                    (
+                        win,
+                        SplitBuffer {
+                            buffer,
+                            kind: (buffer == 3).then_some(WindowKind::Terminal),
+                            name: String::new(),
+                            inspection: None,
+                        },
+                    )
+                })
+                .collect();
+            core.step(CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::SplitBuffers {
+                    epoch,
+                    result: Some(result),
+                },
+            });
+            check(core.presented_frame(), &mut warm, true);
         }
     }
 

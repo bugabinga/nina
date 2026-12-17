@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::font::{EffectiveFont, GridFace};
-use crate::presentation::scene::FloatRole;
+use crate::presentation::scene::{CellMetrics, FloatRole};
 use crate::state::WindowKind;
 
 /// Targets recognized from workspace metadata, never from cell contents.
@@ -316,6 +316,7 @@ impl Typography {
             families,
             size_px: native.size_px,
             explicit_size: false,
+            completion_metrics: None,
             linespace_px: native.linespace_px,
             face: GridFace {
                 bold: native.bold,
@@ -351,6 +352,10 @@ pub struct RoleFont {
     pub size_px: f32,
     /// A role-specific absolute or relative size wins over compact sizing.
     pub explicit_size: bool,
+    /// Host-measured completion geometry at the default chrome type scale.
+    /// Only completion uses this; missing measurements retain editor-based layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_metrics: Option<CellMetrics>,
     /// Shared grid row padding in logical pixels.
     pub linespace_px: f32,
     /// Base emphasis before highlight attributes.
@@ -440,6 +445,153 @@ mod tests {
         assert!(hover.features["zero"] && !hover.features["ss01"]);
         assert_eq!(hover.axes["XXXX"], 99);
         assert_eq!(hover.weight(GridFace::default()), Some(500));
+    }
+
+    #[test]
+    fn replay_keeps_completion_ink_space_independent_of_editor_resize() {
+        use crate::config::LaunchMode;
+        use crate::presentation::scene::{LayoutParams, MotionMode, SceneHit, Tuning};
+        use crate::protocol::{PopupmenuItem, RedrawEvent};
+        use crate::replay::{Capture, Recorder, replay_capture, scenes_at_step};
+        use crate::state::CoreInput;
+
+        for explicit in [false, true] {
+            let rules = if explicit {
+                r#"[{"role":"sidebar","size":18},
+                    {"role":"completion","families":["Nugu Serif"],"size":42}]"#
+            } else {
+                r#"[{"role":"sidebar","families":["Nugu Sans"]}]"#
+            };
+            let config = Typography::parse(rules).unwrap();
+            let mut recorder = Recorder::new(
+                LaunchMode::Owned {
+                    executable: None,
+                    args: vec![],
+                },
+                80,
+                24,
+                "clean",
+                "font resize with identical candidates",
+            );
+            recorder.record(CoreInput::Tuning {
+                value: Tuning {
+                    compact_sidebar: true,
+                    motion_mode: MotionMode::None,
+                    ..Tuning::default()
+                },
+            });
+            let show = RedrawEvent::PopupmenuShow {
+                items: ["abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyZ"]
+                    .map(|word| PopupmenuItem {
+                        word: word.into(),
+                        kind: String::new(),
+                        menu: String::new(),
+                        info: String::new(),
+                    })
+                    .to_vec(),
+                selected: 0,
+                row: 0,
+                col: 0,
+                grid: 1,
+            };
+            recorder.record(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 1,
+                        width: 80,
+                        height: 24,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            let mut samples = Vec::new();
+            for fresh in [false, true] {
+                for (n, (height, editor_px, cell_width, row_height)) in [
+                    (22.5, 30.0, 18.0, 44.0),
+                    (7.5, 10.0, 6.0, 15.0),
+                    (22.5, 30.0, 18.0, 44.0),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let native =
+                        resolve_effective_font(Some(&format!("Nugu_Code:h{height}")), None, 1000);
+                    let mut fonts =
+                        config.resolve(&native, &["Nugu Serif".into(), "Nugu Sans".into()]);
+                    if let Some(font) = fonts.get_mut(&Role::Completion) {
+                        // Synthetic host observation, independent of the editor metrics.
+                        font.completion_metrics = Some(CellMetrics {
+                            cell_width: 26.0,
+                            line_height: 58.0,
+                        });
+                    }
+                    recorder.record(CoreInput::Typography {
+                        fonts: fonts.into(),
+                    });
+                    recorder.record(CoreInput::Presentation {
+                        layout: LayoutParams {
+                            metrics: CellMetrics {
+                                cell_width,
+                                line_height: row_height,
+                            },
+                            font_size_px: editor_px,
+                            ..LayoutParams::default()
+                        },
+                    });
+                    recorder.record(CoreInput::RedrawBatch {
+                        events: if fresh || n == 0 {
+                            vec![show.clone(), RedrawEvent::Flush]
+                        } else {
+                            vec![RedrawEvent::Flush]
+                        },
+                    });
+                    samples.push((fresh, n, row_height));
+                    if fresh || n == 2 {
+                        recorder.record(CoreInput::RedrawBatch {
+                            events: vec![RedrawEvent::PopupmenuHide, RedrawEvent::Flush],
+                        });
+                    }
+                }
+            }
+            let capture: Capture =
+                serde_json::from_slice(&serde_json::to_vec(&recorder.finish()).unwrap()).unwrap();
+            let run = replay_capture(&capture);
+            // Observe the flush immediately after each recorded layout (one-based steps).
+            let steps = capture.inputs.iter().enumerate().filter_map(|(i, input)| {
+                matches!(input, CoreInput::Presentation { .. }).then_some(i + 2)
+            });
+            let mut held_generation = None;
+            for (step, (fresh, n, row_height)) in steps.zip(samples) {
+                let (frame, scene, _) = scenes_at_step(&run, step).unwrap();
+                let generation = frame.popupmenu.as_ref().unwrap().generation;
+                if !fresh {
+                    assert_eq!(*held_generation.get_or_insert(generation), generation);
+                }
+                let menu = scene.popupmenu.as_ref().unwrap();
+                let (row, width, sidebar_width) = if explicit {
+                    (58.0, 808.0, 312.0)
+                } else if n == 1 {
+                    (
+                        15.0,
+                        if fresh { 208.0 } else { 568.0 },
+                        260.0 * (10.0 / 15.0),
+                    )
+                } else {
+                    (44.0, 568.0, 260.0)
+                };
+                assert_eq!(
+                    menu.row_height_px, row,
+                    "explicit={explicit}, fresh={fresh}, n={n}"
+                );
+                assert_eq!(menu.rect.width, width);
+                assert!((scene.sidebar.width_px - sidebar_width).abs() < 0.001);
+                assert_eq!(menu.rect.y, row_height, "anchor stays in editor rows");
+                assert_eq!(
+                    scene.hit_test_px(frame, menu.rect.x + 10.0, menu.first_row_y() + 1.5 * row),
+                    Some(SceneHit::Completion { item: Some(1) })
+                );
+            }
+        }
     }
 
     #[test]
