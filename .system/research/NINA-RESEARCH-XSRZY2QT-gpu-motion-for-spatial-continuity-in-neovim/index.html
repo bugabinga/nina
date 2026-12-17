@@ -1,0 +1,60 @@
+<article id="NINA-RESEARCH-XSRZY2QT">
+<h1>GPU motion for spatial continuity in Neovim</h1>
+<p>Which pane survived a split, where did the new view come from, and where will the next key land?
+The strongest candidate is a moving boundary with stable text: exaggerate the change in the space between objects, not the objects the user reads.
+This is a design inference, not an editor usability result.</p>
+<h2>Shadertoy: what makes a surface feel alive?</h2>
+<p>Selected for community response and distinct techniques, not an all-time ranking.
+Approximate hearts from indexed Shadertoy pages, not live counters.
+Descriptions and tags were available; shader playback and performance were not verified.</p>
+<table><thead><tr><th>Work</th><th>Source evidence</th><th>Possible transfer to Nina</th></tr></thead><tbody>
+<tr><td><a href="https://www.shadertoy.com/view/3lsSzf">Happy Jumping</a> · iq · 924</td><td>Procedural signed distance field (SDF) character animation with a <a href="https://www.youtube.com/watch?v=Cfe5UQ-1L9Q">making-of</a>.</td><td>A split can look like one surface pinching into two without making the letters bounce.</td></tr>
+<tr><td><a href="https://www.shadertoy.com/view/Xds3zN">Raymarching – Primitives</a> · iq · 1,693</td><td>Distance functions for different shapes; the author distinguishes exact distances from the ellipsoid approximation.</td><td>Distance to a contour can drive a reveal, rim and shadow together; simple 2D edges need no 3D ray march.</td></tr>
+<tr><td><a href="https://www.shadertoy.com/view/ltffzl">Heartfelt</a> · BigWIngs · 1,117</td><td>Rain on glass separates a moving foreground material from the scene behind it.</td><td>A narrow moving highlight on the edge of a floating window could convey elevation without refracting underlying code.</td></tr>
+<tr><td><a href="https://www.shadertoy.com/view/3l23Rh">Protean clouds</a> · nimitz · 1,603</td><td>The author describes a procedural volume with three evaluations per shading step.</td><td>Useful counterexample: rich depth alone explains neither focus nor ownership; the author’s throughput claim is not a Nina frame budget.</td></tr>
+</tbody></table>
+<h2>Games: what should move?</h2>
+<ul>
+<li><a href="https://www.famitsu.com/news/201711/13145540.html">Persona 5 · Atlus presentation reported by Famitsu</a>: a white line guides the eye on menu entry; a 2D illustration matches the final 3D pose.
+The handoff matters: a moving line ending exactly on the new divider can guide attention and then disappear.</li>
+<li><a href="https://www.gamedeveloper.com/art/a-closer-look-at-i-control-i-s-reality-bending-vfx">Control · Elmeri Raitanen</a>: previous-frame imagery is reprojected, advected by a fluid simulation and separated into colors.
+A trail can show origin, but stale letters or a second caret would suggest two input targets.</li>
+<li><a href="https://gdcvault.com/play/1018819/Crafting-Destruction-The-Evolution-of">Dead Space · Dino Ignacio, GDC 2013</a>: the interface was developed as part of the game world.
+For Nina the equivalent is local context: a completion growing from its anchor says more than a generic zoom from screen center.</li>
+</ul>
+<h2>Graphics research: where the analogy breaks</h2>
+<table><thead><tr><th>Source</th><th>Finding and limit</th></tr></thead><tbody>
+<tr><td><a href="https://www.tau.ac.il/~levin/arap.pdf">Alexa, Cohen-Or &amp; Levin · SIGGRAPH 2000</a></td><td>Interpolates rotations and stretch over corresponding mesh elements to minimize local distortion.
+A split changes topology: one rectangle becoming two lacks that correspondence.
+A surviving window and a newly revealed sibling are different cases.</td></tr>
+<tr><td><a href="https://maverick.inria.fr/Publications/2008/OBWBTS08/">Orzan et al. · SIGGRAPH 2008</a></td><td>Diffusion curves carry different colors on each side and control edge sharpness; the image follows from a Poisson solve.
+A divider can illuminate only the destination side.
+The full solve is not evidence that a narrow glow needs one.</td></tr>
+<tr><td><a href="https://dl.acm.org/doi/10.1145/3641519.3657457">Basset, Bénard &amp; Barla · SIGGRAPH 2024</a></td><td><a href="https://github.com/MoStyle/SMEAR">SMEAR</a> produces elongated or repeated in-betweens and motion lines for 3D animation.
+A stretched focus accent could bridge a rapid jump without leaving duplicate windows behind.
+Not a real-time UI benchmark.</td></tr>
+<tr><td><a href="https://cdn.akamai.steamstatic.com/apps/valve/2007/SIGGRAPH2007_AlphaTestedMagnification.pdf">Green · Valve, SIGGRAPH 2007 course</a></td><td>One distance texture supports outlines, glows and offset shadows; low resolution rounds sharp corners.
+Glyph silhouettes are promising effect masks, not evidence for replacing hinted text.</td></tr>
+<tr><td><a href="https://www.comp.nus.edu.sg/~tants/jfa.html">Rong &amp; Tan · I3D 2006</a></td><td>Jump flooding approximates nearest seeds on a grid.
+A reveal could spread from several occupied glyph contours, but approximate distance is unsuitable as an input boundary.</td></tr>
+</tbody></table>
+<p><a href="https://radar.inria.fr/report/2014/aviz/uid51.html">Chevalier, Dragicevic &amp; Franconeri · IEEE TVCG 2014</a> found negligible or negative tracking effects from staggering moving dots, even where crowding decreased.
+A wave of individually delayed letters risks breaking perceptual grouping.
+The study did not test source code.</p>
+<h2>What Nina can know and paint</h2>
+<p><a href="https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api-ui-events.txt#L646-L721">Nvim 0.13 multigrid</a> reports window handles, placements and viewport deltas, not the causal ancestry of a split.
+A retained handle is stronger evidence than matching text.
+<code>compindex</code> gives exact float order; <code>zindex</code> groups layers, not physical distances or semantic roles.
+Separate shadows between same-layer pieces can visually tear apart a plugin’s composite border.</p>
+<p><a href="https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/window.rs#L5346-L5622">GPUI 0.3.0</a> exposes layers, drop and inset shadows, quads and paths.
+Its <a href="https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui_renderer_wgpu/src/shaders.wgsl#L1109-L1133">wgpu shadow shader</a> already evaluates rounded-box distance and blur.
+The <a href="https://github.com/zed-industries/gpui/blob/v0.3.0/crates/gpui/src/scene.rs#L493-L503">scene primitive list</a> shows no arbitrary shader callback.
+Custom element painting does not establish access to previous frames or glyph textures.</p>
+<h2>Unresolved</h2>
+<ul>
+<li>Does a crease spreading from the old cursor toward a new split improve first-keystroke targeting over a static divider or simple reveal, including rapid reversal and reduced motion?</li>
+<li>Can a prefix-shaped reveal keep the first selectable completion readable immediately, including wide glyphs, combining marks and right-to-left text?</li>
+<li>When several windows change in one flush, is there enough evidence to show origin, or only destination?</li>
+<li>Which effects need custom GPU access beyond GPUI primitives, and what are their measured input latency, missed frames and replay costs at 60 and 144 Hz?</li>
+</ul>
+</article>
