@@ -140,8 +140,36 @@ text = [
   "This changes the whole editor font, not just Arabic.",
   "Guifontwide applies only to Neovim's two-cell spans and never sets grid metrics; choose a wide face with matching height and twice the advance.",
   "If the protocol supplies a highlight font, Nina uses the family when installed, but still fits its glyphs to the grid span rather than moving later cells.",
-  "Arbitrary variable-font axes and Nina-specific family syntax are not supported.",
+  "Arbitrary variable-font axes are not supported.",
 ]
+
+[[section]]
+title = "Workshop typography"
+text = [
+  "Enlarge the editor, keep the sidebar fixed and let the terminal follow at 80%.",
+  "Try docs/workshop.kdl from the source tree, or pass the same JSON array to --typography or NINA_TYPOGRAPHY.",
+  "The winning list replaces the whole list below it; [] restores native settings.",
+  "Declare a named style before referring to it with use.",
+  "Later rules for the same role replace only the properties they specify.",
+  "Choose families in fallback order, bold and italic as booleans, and either size in logical pixels or scale as a percentage.",
+  "Use whole numbers for sizes and percentages.",
+  "The editor inherits guifont and linespace; only the editor rule can override linespace.",
+  "Other roles inherit the effective editor settings, including live changes.",
+  "An explicit sidebar size or scale overrides compact-sidebar.",
+  "Smaller terminal text still occupies the same cells.",
+  "Available roles: editor, terminal, sidebar, completion, hover, signature, diagnostic, command, message, dialog and pager.",
+]
+example = '''
+typography #"""
+    [
+      {"role":"editor","scale":160},
+      {"name":"small","families":["Nugu Sans"],"size":15},
+      {"role":"sidebar","use":"small"},
+      {"role":"completion","use":"small"},
+      {"role":"terminal","families":["Nugu Mono"],"scale":80}
+    ]
+    """#
+'''
 
 [[section]]
 title = "Replay"

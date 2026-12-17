@@ -435,6 +435,15 @@ impl Sample {
             return sample;
         }
         sample.target = Some(target);
+        let role = nina_core::typography::Role::window(
+            win.and_then(|id| frame.split_buffers.get(&id)?.kind),
+            scene
+                .floats
+                .iter()
+                .find(|f| f.grid == target.grid)
+                .map(|f| f.role),
+        );
+        let font = font.for_role(frame, role, None);
         let request_at = |col: usize| {
             let is_wide = if row[col].text.is_empty() {
                 col > 0 && !row[col - 1].text.is_empty()

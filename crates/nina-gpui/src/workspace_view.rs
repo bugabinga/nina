@@ -24,6 +24,7 @@ use nina_core::presentation::sidebar::{DisambiguatedLabel, Rgb, RowPalette, Side
 use nina_core::presentation::{ChromeRole, TypeScale};
 use nina_core::protocol::{CursorShape, CursorStyle, OptionValue};
 use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
+use nina_core::typography::Role;
 
 use crate::cell_painter::{
     DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridFont, GridPaint, make_font,
@@ -78,6 +79,7 @@ pub struct NinaWorkspaceView {
     pending_editor_blur: Option<gpui::Task<()>>,
     last_tile: Option<i64>,
     font_candidates: Vec<GuifontCandidate>,
+    role_fallbacks: Rc<std::collections::BTreeMap<Role, gpui::FontFallbacks>>,
     font_fallbacks: Option<gpui::FontFallbacks>,
     resolved_font: EffectiveFont,
     wide_font_option: SharedString,
@@ -293,6 +295,7 @@ impl NinaWorkspaceView {
             pending_editor_blur: None,
             last_tile: None,
             font_candidates: Vec::new(),
+            role_fallbacks: Rc::default(),
             font_fallbacks: None,
             resolved_font: EffectiveFont::default_with_scale(1.0),
             wide_font_option: SharedString::default(),
@@ -1360,7 +1363,8 @@ impl NinaWorkspaceView {
         // `'guifont'` is a fallback list. GPUI's own fallback for a missing family is arbitrary
         // (a proportional face is possible), so the first installed candidate wins; the list is
         // only re-resolved when Neovim reports a different one.
-        if effective.candidates != self.font_candidates {
+        let candidates_changed = effective.candidates != self.font_candidates;
+        if candidates_changed {
             self.font_candidates.clone_from(&effective.candidates);
             let installed = window.text_system().all_font_names();
             let installed_family =
@@ -1406,7 +1410,37 @@ impl NinaWorkspaceView {
         }
         // `'linespace'` applies on every frame: it changes on its own, and the installed-family
         // cache above must never pin a stale value or reset it on the fallback path.
+        let spacing_changed =
+            self.resolved_font.linespace_px.to_bits() != effective.linespace_px.to_bits();
         self.resolved_font.linespace_px = effective.linespace_px;
+        let typography = &self.session.config().typography.value;
+        if !typography.is_empty()
+            && (candidates_changed || spacing_changed || frame.role_fonts.is_empty())
+        {
+            let fonts =
+                typography.resolve(&self.resolved_font, &window.text_system().all_font_names());
+            let mut fallbacks = std::collections::BTreeMap::new();
+            for (&role, font) in &fonts {
+                tracing::info!(
+                    ?role,
+                    families = ?font.families,
+                    size_px = font.size_px,
+                    face = ?font.face,
+                    "resolved typography"
+                );
+                if font.families.len() > 1 {
+                    fallbacks.insert(
+                        role,
+                        gpui::FontFallbacks::from_fonts(font.families[1..].to_vec()),
+                    );
+                }
+            }
+            self.font_fallbacks = fallbacks.get(&Role::Editor).cloned();
+            self.role_fallbacks = Rc::new(fallbacks);
+            if fonts != *frame.role_fonts {
+                self.session.set_typography(fonts);
+            }
+        }
         let effective = &self.resolved_font;
         self.session
             .record_resource_resolution("guifont", Some(&effective.family));
@@ -1414,26 +1448,32 @@ impl NinaWorkspaceView {
             "guifontwide",
             self.wide_font.as_ref().map(|font| font.family.as_str()),
         );
-        let face = nina_core::font::GridFace {
-            bold: effective.bold,
-            italic: effective.italic,
-        };
+        let editor = self.session.presented_frame().role_fonts.get(&Role::Editor);
+        let face = editor.map_or(
+            nina_core::font::GridFace {
+                bold: effective.bold,
+                italic: effective.italic,
+            },
+            |font| font.face,
+        );
+        let family = editor.map_or(&effective.family, |font| &font.families[0]);
+        let size_px = editor.map_or(effective.size_px, |font| font.size_px);
+        let linespace_px = editor.map_or(effective.linespace_px, |font| font.linespace_px);
         let changed = face != self.grid_face
-            || effective.family != self.font_family.as_ref()
-            || (effective.size_px - self.font_size_px).abs() > f32::EPSILON
-            || (effective.linespace_px - self.linespace_px).abs() > f32::EPSILON;
+            || family != self.font_family.as_ref()
+            || (size_px - self.font_size_px).abs() > f32::EPSILON
+            || (linespace_px - self.linespace_px).abs() > f32::EPSILON;
         if changed {
             tracing::info!(
-                family = %effective.family,
-                size_px = effective.size_px,
-                linespace_px = effective.linespace_px,
-                from_defaults = effective.from_defaults,
-                "applying Neovim guifont/linespace to workspace"
+                family,
+                size_px,
+                linespace_px,
+                "applying effective workspace font"
             );
             self.grid_face = face;
-            self.font_family = SharedString::new(effective.family.clone());
-            self.font_size_px = effective.size_px;
-            self.linespace_px = effective.linespace_px;
+            self.font_family = SharedString::new(family.clone());
+            self.font_size_px = size_px;
+            self.linespace_px = linespace_px;
             self.font_changed_this_frame = true;
         }
     }
@@ -1485,6 +1525,7 @@ impl Render for NinaWorkspaceView {
             },
         );
         self.apply_nvim_font(&frame, window);
+        let frame = self.session.presented_frame_arc();
         let metrics = measure_cell_metrics(window, self.grid_font(), self.linespace_px);
         let bounds = window.viewport_size();
         let viewport_bounds = Bounds {
@@ -1568,6 +1609,7 @@ impl Render for NinaWorkspaceView {
         let font_family = self.font_family.clone();
         let wide_font = self.wide_font.clone();
         let font_fallbacks = self.font_fallbacks.clone();
+        let role_fallbacks = self.role_fallbacks.clone();
         let font_size_px = self.font_size_px;
         let glyph_cache = Rc::clone(&self.glyph_cache);
         let scene_ref = Rc::clone(&self.scene);
@@ -1781,6 +1823,7 @@ impl Render for NinaWorkspaceView {
                                 &frame,
                                 refusal_banner.as_deref(),
                                 font,
+                                &role_fallbacks,
                                 overlay,
                             );
                             if let (Some(inspector), Some(baseline)) =
@@ -1819,11 +1862,31 @@ fn paint_scene(
     frame: &PresentedFrame,
     refusal_banner: Option<&str>,
     grid_font: GridFont<'_>,
+    role_fallbacks: &std::collections::BTreeMap<Role, gpui::FontFallbacks>,
     overlay: Option<Rect>,
 ) {
     #[cfg(feature = "profiling-tracy")]
     profiling::scope!("nina::paint_scene");
-    // Neovim owns the font: every chrome size below is the editor font scaled per role.
+    let for_role = |role| grid_font.for_role(frame, role, role_fallbacks.get(&role));
+    let for_window = |win, float| {
+        for_role(Role::window(
+            frame.split_buffers.get(&win).and_then(|b| b.kind),
+            float,
+        ))
+    };
+    let cursor_font = frame
+        .cursor
+        .and_then(|cursor| frame.placements.get(&cursor.grid))
+        .map_or(grid_font, |p| {
+            for_window(
+                p.win,
+                scene
+                    .floats
+                    .iter()
+                    .find(|f| f.grid == p.grid)
+                    .map(|f| f.role),
+            )
+        });
     let type_scale = &scene.type_scale;
 
     let font_family = grid_font.family;
@@ -1843,7 +1906,7 @@ fn paint_scene(
                 text,
                 cur,
                 clip,
-                grid_font,
+                cursor_font,
                 (scene.default_fg, bg),
             );
         }
@@ -1890,6 +1953,7 @@ fn paint_scene(
         ));
     }
     for win in &scene.windows {
+        let grid_font = for_window(win.win, None);
         let (style, canvas) = if win.dimmed {
             (
                 GridPaint::Inactive(scene.default_bg),
@@ -1966,13 +2030,14 @@ fn paint_scene(
             cx,
             scene,
             frame.sidebar_focus.focused.as_ref(),
-            font_family,
+            for_role(Role::Sidebar),
             type_scale,
         );
     }
 
     // 4. Floating & ui2 surfaces.
     for fl in &scene.floats {
+        let grid_font = for_window(fl.win, Some(fl.role));
         let mut paint = |window: &mut Window| {
             if fl.dim_workspace {
                 let backdrop = if fl.rect.x < scene.editor_rect.x {
@@ -2131,8 +2196,8 @@ fn paint_scene(
         glyph_cache,
         scene.popupmenu.as_ref(),
         frame,
-        font_family,
-        type_scale.size_px(font_size_px, ChromeRole::Popupmenu),
+        for_role(Role::Completion),
+        type_scale.size_px(for_role(Role::Completion).size_px, ChromeRole::Popupmenu),
     );
 
     // 6. Active cursor (hidden while busy or replaced by marked text).
@@ -2146,7 +2211,7 @@ fn paint_scene(
                 line_height: cur.height,
                 ..scene.metrics
             },
-            grid_font,
+            cursor_font,
             (scene.default_fg, scene.default_bg),
         );
     }
@@ -2159,7 +2224,7 @@ fn paint_scene(
             cx,
             scene,
             frame.sidebar_focus.focused.as_ref(),
-            font_family,
+            for_role(Role::Sidebar),
             type_scale,
         );
     }
@@ -2378,7 +2443,7 @@ fn paint_ime_preedit(
     let fg = rgb_to_hsla(fg, 1.0);
     let run = gpui::TextRun {
         len: text.len(),
-        font: make_font(font.family, font.face.bold, font.face.italic),
+        font: chrome_font(font, false),
         color: fg,
         background_color: None,
         underline: Some(gpui::UnderlineStyle {
@@ -2417,13 +2482,25 @@ fn paint_ime_preedit(
     true
 }
 
+fn chrome_font(font: GridFont<'_>, bold: bool) -> gpui::Font {
+    let mut paint = make_font(font.family, bold || font.face.bold, font.face.italic);
+    if let Some(extra) = font.fallbacks {
+        let mut families = extra.fallback_list().to_vec();
+        if let Some(defaults) = paint.fallbacks {
+            families.extend_from_slice(defaults.fallback_list());
+        }
+        paint.fallbacks = Some(gpui::FontFallbacks::from_fonts(families));
+    }
+    paint
+}
+
 fn paint_completion(
     window: &mut Window,
     cx: &mut App,
     glyph_cache: &mut GlyphCache,
     layout: Option<&nina_core::presentation::scene::PopupmenuSurface>,
     frame: &PresentedFrame,
-    font_family: &str,
+    font: GridFont<'_>,
     pum_text_px: f32,
 ) {
     let clip = layout
@@ -2439,15 +2516,7 @@ fn paint_completion(
             }
         });
     window.with_content_mask(clip, |window| {
-        paint_completion_rows(
-            window,
-            cx,
-            glyph_cache,
-            layout,
-            frame,
-            font_family,
-            pum_text_px,
-        );
+        paint_completion_rows(window, cx, glyph_cache, layout, frame, font, pum_text_px);
         let strength = frame.feedback.completion_emphasis();
         if let Some(menu) = layout.filter(|_| strength > 0.0) {
             let r = menu.rect;
@@ -2497,7 +2566,7 @@ fn paint_completion_rows(
     glyph_cache: &mut GlyphCache,
     layout: Option<&nina_core::presentation::scene::PopupmenuSurface>,
     frame: &PresentedFrame,
-    font_family: &str,
+    font: GridFont<'_>,
     pum_text_px: f32,
 ) {
     if let (Some(pum_surf), Some(pum_data)) = (layout, &frame.popupmenu)
@@ -2508,12 +2577,12 @@ fn paint_completion_rows(
             a: color.a * frame.menu_alpha,
             ..color
         };
-        let item_font = make_font(font_family, false, false);
+        let item_font = chrome_font(font, false);
         completion_border::paint(
             window,
             cx,
             pum_surf,
-            font_family,
+            font.family,
             pum_text_px,
             frame.menu_alpha,
         );
@@ -2588,7 +2657,7 @@ fn paint_completion_rows(
             };
             let fields = [item.word.as_str(), item.kind.as_str(), item.menu.as_str()];
             let widths = fields.map(|text| {
-                measure_text_width(window, glyph_cache, font_family, pum_text_px, text)
+                measure_text_width(window, glyph_cache, font.family, pum_text_px, text)
             });
             let row = Rect::new(
                 panel.x + inset,
@@ -2713,7 +2782,7 @@ fn paint_sidebar(
     cx: &mut App,
     scene: &PresentationScene,
     focus: Option<&SidebarTarget>,
-    font_family: &str,
+    font: GridFont<'_>,
     type_scale: &TypeScale,
 ) {
     let sb = &scene.sidebar;
@@ -2747,7 +2816,7 @@ fn paint_sidebar(
                 sb.padding_px(),
                 sb.padding_px(),
                 sb.title_band_height_px(),
-                make_font(font_family, true, false),
+                chrome_font(font, true),
                 role_px(ChromeRole::Title),
                 rgb_to_hsla(sb.theme.fill_fg, 1.0),
             );
@@ -2798,7 +2867,7 @@ fn paint_sidebar(
                     mini_rect.x + 8.0 * s,
                     mini_rect.y + (mini_rect.height - line_h(label_px)) / 2.0,
                     line_h(label_px),
-                    make_font(font_family, false, false),
+                    chrome_font(font, false),
                     label_px,
                     rgb_to_hsla(fg, 1.0),
                 );
@@ -2811,7 +2880,7 @@ fn paint_sidebar(
                 padding,
                 label_y,
                 line_h(label_px),
-                make_font(font_family, false, false),
+                chrome_font(font, false),
                 label_px,
                 rgb_to_hsla(pal.remaining, 1.0),
             );
@@ -2823,7 +2892,7 @@ fn paint_sidebar(
                 label_y,
                 pal,
                 card.active,
-                font_family,
+                font,
                 type_scale,
                 font_size_px,
                 s,
@@ -2852,7 +2921,7 @@ fn paint_sidebar(
                     padding + 2.0 * s,
                     header_y,
                     line_h(header_px),
-                    make_font(font_family, false, false),
+                    chrome_font(font, false),
                     header_px,
                     rgb_to_hsla(sb.theme.fill_fg, 1.0),
                 );
@@ -2886,7 +2955,7 @@ fn paint_sidebar(
                 padding,
                 y + 2.0 * s,
                 row.height - 4.0 * s,
-                make_font(font_family, false, false),
+                chrome_font(font, false),
                 label_px,
                 rgb_to_hsla(pal.remaining, 1.0),
             );
@@ -2903,7 +2972,7 @@ fn paint_sidebar(
                     padding + idx_w + s,
                     y,
                     row.height,
-                    make_font(font_family, false, false),
+                    chrome_font(font, false),
                     8.0 * s,
                     rgb_to_hsla(pal.base, 1.0),
                 );
@@ -2944,7 +3013,7 @@ fn paint_sidebar(
                         x,
                         y,
                         height,
-                        make_font(font_family, row.active, false),
+                        chrome_font(font, row.active),
                         label_px.min(height),
                         rgb_to_hsla(pal.base, 1.0),
                     );
@@ -2956,7 +3025,7 @@ fn paint_sidebar(
                             x,
                             y + half,
                             half,
-                            make_font(font_family, false, false),
+                            chrome_font(font, false),
                             header_px.min(half),
                             rgb_to_hsla(pal.distinguishing, 1.0),
                         );
@@ -2976,7 +3045,7 @@ fn paint_sidebar(
                         status_x,
                         baseline,
                         status_height,
-                        make_font(font_family, false, false),
+                        chrome_font(font, false),
                         header_px.min(status_height),
                         rgb_to_hsla(pal.base, 1.0),
                     );
@@ -2990,7 +3059,7 @@ fn paint_sidebar(
                     y + 2.0 * s,
                     pal,
                     row.active,
-                    font_family,
+                    font,
                     type_scale,
                     font_size_px,
                     s,
@@ -3092,7 +3161,7 @@ fn paint_disambiguated_label(
     y: f32,
     pal: RowPalette,
     bold: bool,
-    font_family: &str,
+    font: GridFont<'_>,
     type_scale: &TypeScale,
     font_size_px: f32,
     font_scale: f32,
@@ -3107,7 +3176,7 @@ fn paint_disambiguated_label(
         x,
         y,
         label_line_h,
-        make_font(font_family, bold, false),
+        chrome_font(font, bold),
         label_px,
         rgb_to_hsla(pal.base, 1.0),
     );
@@ -3118,7 +3187,7 @@ fn paint_disambiguated_label(
     };
     let dy = if dir_on_new_line { y + label_line_h } else { y };
     let header_px = type_scale.size_px(font_size_px, ChromeRole::Header);
-    let small_font = make_font(font_family, false, false);
+    let small_font = chrome_font(font, false);
     for seg in &label.segments {
         let color = if seg.distinguishing {
             pal.distinguishing

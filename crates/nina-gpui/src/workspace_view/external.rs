@@ -301,6 +301,7 @@ impl Render for External {
         let wide_font = view.wide_font.clone();
         let font_fallbacks = view.font_fallbacks.clone();
         let font_size = view.font_size_px;
+        let role_fallbacks = view.role_fallbacks.clone();
         let cache = view.glyph_cache.clone();
         let size = window.viewport_size();
         let rect = Rect::new(
@@ -342,9 +343,13 @@ impl Render for External {
                 info.y += HEADER;
             }
         }
-        let menu_font = scene
-            .type_scale
-            .size_px(font_size, super::ChromeRole::Popupmenu);
+        let menu_font = scene.type_scale.size_px(
+            frame
+                .role_fonts
+                .get(&super::Role::Completion)
+                .map_or(font_size, |f| f.size_px),
+            super::ChromeRole::Popupmenu,
+        );
         let close = self.owner.clone();
         let button = self.owner.clone();
         let keys = self.owner.clone();
@@ -429,6 +434,14 @@ impl Render for External {
                             fallbacks: font_fallbacks.as_ref(),
                             wide: wide_font.as_deref(),
                         };
+                        let completion = super::Role::Completion;
+                        let menu_ink =
+                            grid_font.for_role(&frame, completion, role_fallbacks.get(&completion));
+                        let role = super::Role::window(
+                            frame.split_buffers.get(&win).and_then(|b| b.kind),
+                            None,
+                        );
+                        let grid_font = grid_font.for_role(&frame, role, role_fallbacks.get(&role));
                         let surface = TiledWindowSurface::external(
                             &frame,
                             grid,
@@ -511,7 +524,7 @@ impl Render for External {
                             &mut cache.borrow_mut(),
                             menu.as_ref(),
                             &frame,
-                            &family,
+                            menu_ink,
                             menu_font,
                         );
                         if let Some(cur) = cursor {

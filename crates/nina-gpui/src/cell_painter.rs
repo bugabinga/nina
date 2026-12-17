@@ -409,6 +409,36 @@ pub struct GridFont<'a> {
 }
 
 impl<'a> GridFont<'a> {
+    /// Apply the role's recorded ink without changing the grid's metrics or wide face.
+    pub(crate) fn for_role(
+        self,
+        frame: &'a PresentedFrame,
+        role: nina_core::typography::Role,
+        fallbacks: Option<&'a FontFallbacks>,
+    ) -> Self {
+        use nina_core::typography::Role;
+        if let Some(font) = frame.role_fonts.get(&role)
+            && let Some(family) = font.families.first()
+        {
+            Self {
+                family,
+                size_px: font.size_px,
+                face: font.face,
+                fallbacks,
+                ..self
+            }
+        } else if frame.role_fonts.is_empty() && matches!(role, Role::Sidebar | Role::Completion) {
+            // With no declarations, keep the original regular chrome face.
+            Self {
+                face: GridFace::default(),
+                fallbacks: None,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     /// Base font request for a narrow or wide span, before highlight and fallback.
     pub(crate) fn for_span(self, is_wide: bool) -> (&'a str, f32, GridFace) {
         match self.wide.filter(|_| is_wide) {
@@ -1620,6 +1650,62 @@ mod tests {
                     .shape_cell(&text, font, None, is_wide, &"\u{10ffff}".into())
                     .missing
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workshop_shapes_role_faces_without_system_fonts_or_stale_terminal_ink() {
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+        use nina_core::state::WindowKind;
+        use nina_core::typography::Role;
+
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides::default(),
+            &BTreeMap::new(),
+            Some((
+                std::path::Path::new("workshop.kdl"),
+                include_str!("../../../docs/workshop.kdl"),
+            )),
+        )
+        .unwrap();
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+        )));
+        install_fonts(&system);
+        let fonts = config.typography.value.resolve(
+            &nina_core::font::EffectiveFont::default_with_scale(1.0),
+            &system.all_font_names(),
+        );
+        let mut core = SessionCore::new(config.launch_mode(), 80, 24);
+        core.step(CoreInput::Typography {
+            fonts: fonts.into(),
+        });
+        let text = gpui::WindowTextSystem::new(system);
+        let mut cache = GlyphCache::new();
+        let base = GridFont {
+            family: DEFAULT_FONT_FAMILY,
+            size_px: DEFAULT_FONT_SIZE_PX,
+            face: GridFace::default(),
+            fallbacks: None,
+            wide: None,
+        };
+        for (role, family, size) in [
+            (
+                Role::window(Some(WindowKind::Terminal), None),
+                "Nugu Mono",
+                19.2,
+            ),
+            (Role::window(None, None), "Nugu Code", 24.0),
+            (Role::Sidebar, "Nugu Sans", 15.0),
+            (Role::Signature, "Nugu Sans Condensed", 21.6),
+        ] {
+            let ink = base.for_role(core.presented_frame(), role, None);
+            let glyph = cache.shape_cell(&text, ink, None, false, &"M".into());
+            let actual = text.get_font_for_id(glyph.line.runs[0].font_id).unwrap();
+            assert_eq!(actual.family.as_str(), family);
+            assert_eq!(actual.weight == FontWeight::BOLD, role == Role::Signature);
+            assert!((f32::from(glyph.line.font_size) - size).abs() < 0.001);
         }
     }
 
