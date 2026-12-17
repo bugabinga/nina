@@ -1,0 +1,102 @@
+#!/usr/bin/env -S nu --no-config-file
+use latency-analysis.nu [manifest populations measure metrics]
+
+def progress [activity: string current: int] {
+    if $env.PI_LOOP_GATE_PROGRESS? != null {
+        {activity: $activity current: $current total: 32} | to json -r | save -rf $env.PI_LOOP_GATE_PROGRESS
+    }
+}
+
+def report [summary: string verdict: string latency: list refresh: list blockers: list] {
+    {
+        version: 2
+        summary: $summary
+        verdict: $verdict
+        confidence: estimated
+        metrics: []
+        tables: [
+            {title: 'Input latency' columns: [Population Samples 'Ref p95 ns' 'New p95 ns' 'Ref p99 ns' 'New p99 ns'] rows: $latency}
+            {title: 'Refresh delivery' columns: [Population Scheduled 'Ref misses' 'New misses' 'Delta pp'] rows: $refresh}
+            {title: 'Performance blockers' columns: [Population Reason] rows: $blockers}
+        ]
+    }
+}
+
+def blocked [reason: string] {
+    report $reason blocked [] [] [[all $reason]] | insert next 'Check scripts/loop/latency-contract.adoc and the Weston collector.'
+}
+
+def evaluate [dir: path m: record] {
+    mut latency = []
+    mut refresh = []
+    mut blockers = []
+    mut findings = []
+    mut complete = []
+    mut missing = false
+    mut unstable = false
+    mut failed = false
+    for item in (populations | enumerate) {
+        let c = $item.item
+        progress $'Checking ($c.id)' $item.index
+        if $c.hz in $m.unavailable { continue }
+        let r = (try { measure $dir $m $c } catch { null })
+        let reason = if $r == null {
+            $missing = true
+            'Missing or invalid pair'
+        } else {
+            $complete = ($complete | append $r)
+            $latency = ($latency | append [[$c.id $r.a.3 $r.a.0 $r.b.0 $r.a.1 $r.b.1]])
+            $refresh = ($refresh | append [[$c.id $r.a.3 $r.a.2 $r.b.2 ($r.delta.2 | math round -p 6)]])
+            if ($r.exceeded | is-not-empty) {
+                $failed = true
+                let names = ($r.exceeded | each {|i| [p95 p99 misses] | get $i } | str join ', ')
+                $'Over budget: ($names)'
+            } else if $r.unstable {
+                $unstable = true
+                'Unstable paired results'
+            }
+        }
+        if $reason != null {
+            $blockers = ($blockers | append [[$c.id $reason]])
+            $findings = ($findings | append {id: $'perf.($c.id)' severity: error message: $reason})
+        }
+    }
+    progress 'Checked presentation data' 32
+    let verdict = if $missing { 'blocked' } else if $failed { 'failed' } else if $unstable { 'inconclusive' } else { 'passed' }
+    let issue = if ($blockers | is-empty) { 'within budgets' } else { $'($blockers.0.0): ($blockers.0.1)' }
+    let result = (report $'($complete | length) measured populations; ($issue).' $verdict $latency $refresh $blockers | insert findings $findings)
+    let with_modes = if ($m.unavailable | is-empty) { $result } else {
+        let probe = ($m.modes | where available == false | first)
+        $result | insert markdown $'Unsupported: ($probe.hz) Hz. Weston capability probe SHA-256: `($probe.probe)`.'
+    }
+    if $missing { $with_modes } else { $with_modes | update metrics (metrics $complete) }
+}
+
+def collect [dir: path] {
+    progress 'Checking native presentation collector' 0
+    let collector = ($env.FILE_PWD | path join latency-collect.nu)
+    if ($collector | path type) != 'file' {
+        return (blocked 'No native input → applied surface commit → Weston presentation collector.')
+    }
+    let nonce = (random uuid)
+    let revision = (^git rev-parse --verify HEAD | str trim)
+    if (^git status --porcelain | is-not-empty) { return (blocked 'Dirty candidate cannot be bound to a release build.') }
+    # Never reprocess a pre-existing capture or ingest raw collector diagnostics.
+    ^nu --no-config-file $collector $dir $nonce out+err> /dev/null
+    if $env.LAST_EXIT_CODE != 0 { return (blocked 'Native presentation collection failed.') }
+    if (^git rev-parse --verify HEAD | str trim) != $revision or (^git status --porcelain | is-not-empty) {
+        return (blocked 'Candidate changed during collection.')
+    }
+    evaluate $dir (manifest $dir $nonce $revision)
+}
+
+def main [] {
+    let dir = (mktemp -d -t nina-latency.XXXXXXXX)
+    let result = (try { collect $dir } catch { blocked 'Invalid native presentation capture or collector failure.' })
+    rm -rf $dir
+    let json = ($result | to json -r)
+    let oversized = (($json | encode utf-8 | bytes length) > 16384)
+    let output = if $oversized { blocked 'Presentation report exceeds 16 KiB.' | to json -r } else { $json }
+    $output | save -rf $env.PI_LOOP_GATE_REPORT
+    if $oversized or $result.verdict != 'passed' { exit 1 }
+}

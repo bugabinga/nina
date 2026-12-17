@@ -1,0 +1,49 @@
+= Native presentation capture
+
+`latency.nu` runs `nu --no-config-file scripts/loop/latency-collect.nu DIR NONCE` from the repository root.
+The collector is not yet available; until implemented, gate 7 exits nonzero, without a timing metric.
+Run `mise exec -- nu --no-config-file scripts/loop/latency-test.nu` for synthetic validator tests, not performance evidence.
+
+== Collector obligations
+
+Build the exact reference `99a64bdf4b5959382f4d0632593564eb71474998` and clean candidate HEAD in release mode, using identical measurement instrumentation, toolchain, hardware, viewport, fixture, font resources and compositor settings.
+Use `mise` tasks, private Weston headless GL with fake seat and an isolated bus.
+Never attach to the user's desktop.
+Verify actual profile, motion policy, output and native actions; exclude warm-up before the measured interval.
+Reject missing observations, unintended actions, failed commands and unverifiable configurations, exiting nonzero.
+Update `PI_LOOP_GATE_PROGRESS` periodically during collection.
+Do not record editor content, keystrokes or clipboard data.
+
+Instrument native input delivery in the compositor clock domain, propagate an opaque input sequence through the observed edit and the exact surface commit containing it, and obtain `wp_presentation_feedback.presented` for that commit.
+If a commit is discarded, follow the edit to the first presented commit actually containing it.
+Do not count callbacks, redraws, elapsed RPC time or redraw gaps as presentation evidence.
+Record the compositor's actual refresh ordinal; if MSC is unavailable, instrument the compositor's refresh sequence, never synthesize it by dividing elapsed time.
+Drive one requested update per scheduled refresh, retaining the target refresh even when processing falls behind.
+A miss means no presentation reflecting that update by its scheduled refresh.
+Stop if the input, outcome, timestamps or refresh counters cannot be correlated.
+This measures compositor presentation, not photons.
+
+== Fresh private capture format
+
+Write strict JSON regular files ≤256 kB each under the supplied fresh directory only.
+`manifest.json` binds `version` (1), `nonce`, `reference` and `candidate` (full commit IDs), `source` (`weston-gl-native`), `feedback` (`wp_presentation_feedback.presented`), `clock` (`CLOCK_MONOTONIC`), `host`, `toolchain`, `collector` (SHA-256 environment and harness fingerprints) and `modes` (records with integer `hz` and boolean `available` for 60 and 144).
+Only an unsupported output mode may be excluded, never a failure to obtain feedback.
+For that mode supply `reason: unsupported-mode` and `probe` (SHA-256 of `probe-HZ.json` with `nonce`, `request_hz`, `source: weston-gl-headless`, `status: unsupported-mode` and the native mode probe details).
+Retain independent probe evidence for QA; the private capture directory is removed after evaluation.
+
+For every supported combination of `editing|scrolling|completion|split`, `clean|bugabinga`, `off|on`, `60|144`, create seven `WORK.PROFILE.MOTION.HZ.PAIR.json` files.
+`case` is the four dot-separated components, `pair` the zero-based integer, plus the same `nonce`, `host`, `toolchain`, `collector` fields and `reference`, `candidate` records.
+Run reference first on even pairs, candidate first on odd pairs, sequentially on one monotonic clock.
+Each record provides `revision`, measured `refresh_ns` and `samples`, an array of exactly 300 seven-integer rows:
+
+----
+[input_id, input_ns, commit_ns, presented_ns, target_refresh, actual_refresh, applied_input_id]
+----
+
+IDs start at zero per run; each applied ID identifies a verified outcome, not the latest received input.
+Refresh ordinals start positive and remain in the same epoch for the run.
+First-to-last native event timestamps must span 299 refresh periods within two periods; otherwise the driven workload is not comparable.
+Gate uses pooled nearest-rank p95 and p99 (2,100 samples per side), plus absolute percentage-point change in missed deadlines.
+Every population must satisfy all budgets; dropping any one pair must not overturn a pass.
+The sensitivity check is not a statistical confidence interval.
+A susceptible pass is inconclusive; an observed budget violation still fails.
