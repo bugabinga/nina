@@ -56,9 +56,12 @@ Nina must not independently reflow that grid.
 Raw UI strings, such as completion labels, are not grids; option parity for their shaping and width is unverified.
 * `'termguicolors'`: documented as a TUI switch, not a desktop RGB switch.
 Nina explicitly attaches with RGB and consumes `default_colors_set`, `hl_attr_define` and `hl_group_set` for theme changes.
-* `'winblend'` and float-local highlight blend: the per-cell `blend` metadata is available, but general float compositing is not implemented.
-`ui-multigrid` requires overlapping grids within the same layer to overwrite, not alpha-blend with each other, before compositing against lower layers.
-Existing decorative panel opacity does not implement that contract.
+* `'winblend'`: Nvim https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/highlight.c#L345-L359[applies the window default] unless the highlight specifies `blend`, including zero.
+Nina uses the resulting cell attributes without another option query.
+For ordinary floats, the last covering cell in `compindex` order wins within each `zindex` before Nina blends it with the lower layers.
+Spaces can show text underneath; other glyphs use https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/highlight.c#L750-L838[half the blend percentage] for their foreground.
+High contrast keeps the canvas opaque.
+Specialized ui2 panels keep their own opacity and do not participate in this composition.
 
 == Completion and chrome
 

@@ -572,7 +572,18 @@ pub fn layout_row_cells(
 
 /// Distinguishes translucent surfaces from opaque, muted editor splits.
 #[derive(Clone, Copy)]
-pub enum GridPaint {
+pub enum GridPaint<'a> {
+    /// Resolve blended ordinary cells against lower scene layers, not the panel fill.
+    Float {
+        /// Geometry for this paint.
+        scene: &'a nina_core::presentation::scene::PresentationScene,
+        /// Published grids and highlights for this scene.
+        frame: &'a PresentedFrame,
+        /// Ordinary float being drawn.
+        surface: &'a nina_core::presentation::scene::FloatingSurface,
+        /// Completion span, only on its own row.
+        word: Option<nina_core::presentation::scene::CompletionWord>,
+    },
     /// Preserve highlight colors at this opacity (0 to 1).
     Opacity(f32),
     /// Desaturate against the workspace canvas without showing underlying grids.
@@ -588,10 +599,10 @@ pub enum GridPaint {
     },
 }
 
-impl GridPaint {
+impl GridPaint<'_> {
     fn color(self, rgb: Rgb) -> Hsla {
         match self {
-            Self::Completing(_) => rgb_to_hsla(rgb, 1.0),
+            Self::Completing(_) | Self::Float { .. } => rgb_to_hsla(rgb, 1.0),
             Self::Opacity(alpha) | Self::Cursor { alpha, .. } => rgb_to_hsla(rgb, alpha),
             Self::Inactive(canvas) => rgb_to_hsla(rgb.inactive(canvas), 1.0),
         }
@@ -687,7 +698,7 @@ pub fn paint_grid_row(
     grid_font: GridFont<'_>,
     default_ink: Rgb,
     default_canvas: Rgb,
-    paint: GridPaint,
+    paint: GridPaint<'_>,
     hl_attrs: &std::collections::BTreeMap<u64, HlAttr>,
 ) {
     let start_idx = col_start as usize;
@@ -708,8 +719,9 @@ pub fn paint_grid_row(
             .is_some_and(|target| std::ptr::eq(row, target))
     });
 
+    let mut transmitted_tail = false;
     for (rel_idx, cell) in slice.iter().enumerate() {
-        if cell.text.is_empty() {
+        if std::mem::take(&mut transmitted_tail) || cell.text.is_empty() {
             continue;
         }
         #[expect(
@@ -720,21 +732,56 @@ pub fn paint_grid_row(
         let is_wide = row
             .get(start_idx + rel_idx + 1)
             .is_some_and(|next| next.text.is_empty());
+        let attr = hl_attrs.get(&cell.hl_id);
+        let blended = match paint {
+            GridPaint::Float {
+                scene,
+                frame,
+                surface,
+                ..
+            } if attr.is_some_and(|a| a.blend.unwrap_or_default() > 0) => scene.float_cell(
+                frame,
+                surface,
+                cell_x + metrics.cell_width * 0.5,
+                row_origin_y + metrics.line_height * 0.5,
+            ),
+            _ => None,
+        };
+        let (cell, attr, is_wide, fg_rgb, bg_opt, special) = if let Some(b) = blended {
+            transmitted_tail = b.wide && !is_wide;
+            (
+                b.cell,
+                b.attr,
+                b.wide,
+                b.foreground,
+                Some(b.background),
+                b.special,
+            )
+        } else {
+            let (ink, bg) = match paint {
+                GridPaint::Cursor { foreground, .. } => (foreground, None),
+                _ => resolve_cell_colors(attr, default_ink, default_canvas),
+            };
+            (
+                cell,
+                attr,
+                is_wide,
+                ink,
+                bg,
+                attr.and_then(|a| a.special).map(Rgb),
+            )
+        };
         let span_w = if is_wide {
             metrics.cell_width * 2.0
         } else {
             metrics.cell_width
         };
-
-        let attr = hl_attrs.get(&cell.hl_id);
-        let (fg_rgb, bg_opt) = match paint {
-            GridPaint::Cursor { foreground, .. } => (foreground, None),
-            _ => resolve_cell_colors(attr, default_ink, default_canvas),
-        };
         let background = match paint {
             GridPaint::Completing(word)
-                if (word.start as usize..word.end as usize).contains(&(start_idx + rel_idx))
-                    && !attr.is_some_and(|a| a.reverse) =>
+            | GridPaint::Float {
+                word: Some(word), ..
+            } if (word.start as usize..word.end as usize).contains(&(start_idx + rel_idx))
+                && !attr.is_some_and(|a| a.reverse) =>
             {
                 Some(word.background)
             }
@@ -755,7 +802,7 @@ pub fn paint_grid_row(
             cell_x,
             row_origin_y,
             span_w,
-            fg_rgb,
+            special.unwrap_or(fg_rgb),
             metrics,
             paint,
         );
@@ -1017,7 +1064,7 @@ pub(crate) fn paint_scrolling_grid(
     metrics: CellMetrics,
     font: GridFont<'_>,
     (fg, bg): (Rgb, Rgb),
-    style: GridPaint,
+    style: GridPaint<'_>,
 ) {
     let Some(grid) = frame.grids.get(&surface.grid) else {
         return;
@@ -1103,7 +1150,7 @@ pub fn paint_grid_piece(
     metrics: CellMetrics,
     font: GridFont<'_>,
     (ink, background, canvas): (Rgb, Rgb, Rgb),
-    style: GridPaint,
+    style: GridPaint<'_>,
     attrs: &std::collections::BTreeMap<u64, HlAttr>,
 ) {
     let (origin, start) = piece.paint_region(settled, metrics);
@@ -1147,7 +1194,7 @@ pub fn paint_grid(
     grid_font: GridFont<'_>,
     default_ink: Rgb,
     default_canvas: Rgb,
-    style: GridPaint,
+    style: GridPaint<'_>,
     hl_attrs: &std::collections::BTreeMap<u64, HlAttr>,
 ) {
     let max_cols = if metrics.cell_width > 0.0 {
@@ -1182,6 +1229,19 @@ pub fn paint_grid(
             }
             let mut paint = |window: &mut Window| {
                 let style = match style {
+                    GridPaint::Float {
+                        scene,
+                        frame,
+                        surface,
+                        word,
+                    } => GridPaint::Float {
+                        scene,
+                        frame,
+                        surface,
+                        word: word.filter(|w| {
+                            w.row.checked_sub(row_start).map(|r| r as usize) == Some(row_idx)
+                        }),
+                    },
                     GridPaint::Completing(word)
                         if word.row.checked_sub(row_start).map(|r| r as usize) != Some(row_idx) =>
                     {
@@ -1242,7 +1302,7 @@ fn paint_cell_decorations(
     span_w: f32,
     ink: Rgb,
     metrics: CellMetrics,
-    paint: GridPaint,
+    paint: GridPaint<'_>,
 ) {
     let Some(attr) = attr else {
         return;
@@ -1250,7 +1310,7 @@ fn paint_cell_decorations(
     if !(attr.underline || attr.undercurl || attr.strikethrough) {
         return;
     }
-    let color = paint.color(attr.special.map_or(ink, Rgb));
+    let color = paint.color(ink);
     let thickness = decoration_thickness(metrics);
     if attr.underline {
         window.paint_quad(fill(
@@ -1304,22 +1364,7 @@ fn paint_cell_decorations(
     }
 }
 
-pub(crate) fn resolve_cell_colors(
-    attr: Option<&HlAttr>,
-    default_ink: Rgb,
-    default_canvas: Rgb,
-) -> (Rgb, Option<Rgb>) {
-    let Some(a) = attr else {
-        return (default_ink, None);
-    };
-    let fg = a.foreground.map_or(default_ink, Rgb);
-    let bg = a.background.map(Rgb);
-    if a.reverse {
-        (bg.unwrap_or(default_canvas), Some(fg))
-    } else {
-        (fg, bg)
-    }
-}
+pub(crate) use nina_core::presentation::blend::resolve_cell_colors;
 
 /// Computes deterministic `Size<Pixels>` from logical pixel dimensions.
 pub fn size_px(width: f32, height: f32) -> Size<Pixels> {

@@ -593,6 +593,11 @@ impl TiledWindowSurface {
         x: f32,
         y: f32,
     ) -> Option<HitTarget> {
+        let (row, col) = self.source_cell(metrics, x, y)?;
+        frame.grid_cell_target(self.grid, row, col)
+    }
+
+    pub(super) fn source_cell(&self, metrics: CellMetrics, x: f32, y: f32) -> Option<(u32, u32)> {
         let (x, y) = if let Some(pieces) = &self.pieces {
             let [dx, dy] = pieces
                 .iter()
@@ -617,7 +622,7 @@ impl TiledWindowSurface {
         };
         let row = px_to_index(source_y - self.rect.y, metrics.line_height);
         let col = px_to_index(x - self.rect.x, metrics.cell_width);
-        frame.grid_cell_target(self.grid, row, col)
+        Some((row, col))
     }
 
     /// Resolve wheel input over the outgoing strip to the adjacent live viewport edge.

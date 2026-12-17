@@ -2091,9 +2091,18 @@ fn paint_scene(
                         grid_font,
                         scene.default_fg,
                         fl.background,
-                        scene
-                            .completion_word(fl.grid)
-                            .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing),
+                        if matches!(fl.role, FloatRole::PluginFloat | FloatRole::UnknownFloat) {
+                            GridPaint::Float {
+                                scene,
+                                frame,
+                                surface: fl,
+                                word: scene.completion_word(fl.grid),
+                            }
+                        } else {
+                            scene
+                                .completion_word(fl.grid)
+                                .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing)
+                        },
                         &frame.hl_attrs,
                     );
                 } else {

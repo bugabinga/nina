@@ -554,6 +554,119 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
 }
 
 #[test]
+fn ordinary_float_blend_tracks_overlaps_and_theme_changes_in_live_and_replay() {
+    use nina_core::presentation::sidebar::Rgb;
+
+    let dir = fresh_temp_dir("float-blend");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        local api = vim.api
+        api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
+            require('vim._core.ui2').enable({})
+            api.nvim_buf_set_lines(0, 0, -1, false, {'', '', '', '', string.rep('x', 40), ''})
+            vim.cmd('hi Normal guibg=#204060 guifg=#f0f0f0')
+            vim.cmd('hi Lower guibg=#20c060 guifg=#f0f0f0')
+            vim.cmd('hi Peer guibg=#e02020')
+            vim.cmd('hi Upper guibg=#2040e0 guifg=#303030')
+            vim.cmd('hi Solid guibg=#e0e020 blend=0')
+            vim.cmd('hi ClearCell guibg=#e0e020 blend=100')
+            vim.cmd('hi Tint guibg=#e0e020 blend=75')
+            local function float(group, col, width, z, blend)
+                local buf = api.nvim_create_buf(false, true)
+                local lines = group == 'Lower' and {'MMMMMMMMMMMMMMMMMM', '      界'}
+                    or {'MMMM    ABC', '           '}
+                api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+                local win = api.nvim_open_win(buf, false, {relative='editor', row=4,
+                    col=col, width=width, height=2, zindex=z, style='minimal', border='none'})
+                vim.wo[win].winhighlight = 'Normal:'..group
+                vim.wo[win].winblend = blend
+                return win, buf
+            end
+            float('Lower', 2, 22, 40, 50)
+            local win, buf = float('Upper', 8, 24, 50, 50)
+            float('Peer', 5, 11, 50, 0)
+            local ns = api.nvim_create_namespace('samples')
+            vim.cmd('hi BasePatch guibg=#a04060')
+            api.nvim_buf_set_extmark(0, ns, 4, 10, {end_col=12, hl_group='BasePatch'})
+            api.nvim_buf_set_extmark(buf, ns, 0, 4, {end_col=6, hl_group='Solid'})
+            api.nvim_buf_set_extmark(buf, ns, 0, 6, {end_col=8, hl_group='ClearCell'})
+            api.nvim_buf_set_extmark(buf, ns, 0, 8, {end_col=10, hl_group='Tint'})
+            vim.keymap.set('n', '<F3>', function()
+                vim.cmd('hi Upper guibg=#e04020 guifg=#303030')
+                vim.wo[win].winblend = 25
+                vim.cmd('hi Normal guifg=#c0c0c0')
+            end)
+        end})
+    ",
+    )
+    .unwrap();
+    let config = presentation_config(&init);
+    let recorder = Recorder::new(config.launch_mode(), 80, 24, "clean+ui2", "ordinary floats");
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir.0, None), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    for (ink, overlap, patch, outside, foreground) in [
+        (0xf0_f0_f0, 0x20_60_a0, 0x40_60_a0, 0x20_40_a0, 0x60_60_60),
+        (0xc0_c0_c0, 0xb0_50_30, 0xc0_50_30, 0xb0_40_30, 0x45_45_45),
+    ] {
+        if ink == 0xc0_c0_c0 {
+            session.send_user_action(UserAction::KeyInput {
+                keys: "<F3>".into(),
+            });
+        }
+        assert!(session.wait_until(timeout, |s| {
+            let f = s.presented_frame();
+            f.default_colors.is_some_and(|c| c.0 == ink)
+                && f.placements.values().filter(|p| p.floating).count() == 3
+        }));
+        session.frame_tick(500);
+        let replay = nina_core::replay::verify_determinism_and_rebatch_invariance(
+            &session.snapshot_capture().unwrap(),
+        )
+        .unwrap();
+        for frame in [session.presented_frame(), &replay.final_frame] {
+            let scene =
+                PresentationScene::build(frame, &mut PresentationMemory::new(), scene_params());
+            let upper = scene.floats.last().unwrap();
+            assert_eq!(frame.placements[&upper.grid].screen_col, 8);
+            let sample = |col: f32| {
+                scene
+                    .float_cell(
+                        frame,
+                        upper,
+                        upper.rect.x + (col + 0.5) * scene.metrics.cell_width,
+                        upper.rect.y + 0.5 * scene.metrics.line_height,
+                    )
+                    .unwrap()
+            };
+            // Lower green over editor blue = #208060. Red peer must not contribute.
+            assert_eq!(sample(0.0).background, Rgb(overlap));
+            assert_eq!(sample(0.0).foreground, Rgb(foreground));
+            assert_eq!(sample(2.0).background, Rgb(patch));
+            assert_eq!(sample(4.0).background, Rgb(0xe0_e0_20));
+            assert_eq!(sample(6.0).background, Rgb(0x20_80_60));
+            assert_eq!(sample(6.0).cell.text, "M");
+            assert_eq!(sample(8.0).background, Rgb(0x50_98_50));
+            assert_eq!(sample(18.0).background, Rgb(outside));
+            let wide = scene
+                .float_cell(
+                    frame,
+                    upper,
+                    upper.rect.x + scene.metrics.cell_width * 0.5,
+                    upper.rect.y + 1.5 * scene.metrics.line_height,
+                )
+                .unwrap();
+            assert!(wide.wide && wide.cell.text == "界");
+        }
+    }
+}
+
+#[test]
 fn external_completion_border_surrounds_only_visible_choices_in_live_and_replay() {
     use nina_core::presentation::scene::{PopupBorderStyle, SceneHit};
     use nina_core::presentation::sidebar::Rgb;
