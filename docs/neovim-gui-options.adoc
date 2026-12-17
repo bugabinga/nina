@@ -26,7 +26,7 @@ Nina still finishes a drag started before `mouse_off`.
 Nvim interprets `'mousemodel'`, `'mousescroll'` and mouse mappings when it handles requests.
 * `'mousemoveevent'`: Nina sends `nvim_input_mouse('move', …)` for cell changes without a pressed button, separately from the mouse click gate.
 `win_float_pos` carries the float's `mouse` flag, not its keyboard `focusable` setting.
-Nina's scene can still hit a mouse-disabled float in front of a split; https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/mouse.c#L1854-L1868[Nvim rejects an explicitly targeted mouse-disabled float grid] rather than retargeting the split behind it.
+For ordinary floats with `mouse=false`, Nina passes pointer input through to the next eligible surface as specified by https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api.txt#L4024-L4026[`nvim_open_win`].
 * `'mousehide'`: Nina sets GPUI's hide-on-typing policy from `option_set`.
 Native restoration still belongs to the platform; toggling the policy off does not itself warp or move an already hidden pointer.
 * `'mousefocus'`: in Normal mode, moving the pointer into another tiled split in the active main window requests focus without clicking or positioning the text cursor.

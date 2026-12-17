@@ -4489,6 +4489,50 @@ mod tests {
                     .any(|row| row.trim() == "hover 3")
             }));
         });
+        view.update(cx, |view, cx| {
+            use nina::msgpack::Value;
+            view.session
+                .rpc_call_sync(
+                    "nvim_exec_lua",
+                    vec![
+                        Value::Str(
+                            concat!(
+                                "vim.api.nvim_open_win(vim.api.nvim_create_buf(false,true),false,",
+                                "{relative='editor',row=0,col=0,width=12,height=3,",
+                                "focusable=true,mouse=false})"
+                            )
+                            .into(),
+                        ),
+                        Value::Array(vec![]),
+                    ],
+                    timeout,
+                )
+                .unwrap();
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .placements
+                    .values()
+                    .any(|p| p.floating && !p.focusable && p.width == 12)
+            }));
+            cx.notify();
+        });
+        let rect = painted_window_rect(&view, cx);
+        cx.simulate_event(MouseMoveEvent {
+            position: point(px(rect.x + 4.5 * width), px(rect.y + 2.0)),
+            pressed_button: None,
+            modifiers: gpui::Modifiers::default(),
+        });
+        view.update(cx, |view, _| {
+            assert!(
+                view.pointer_hover
+                    .is_some_and(|(_, _, row, col)| (row, col) == (0, 4))
+            );
+            assert!(view.session.wait_until(timeout, |s| {
+                row_texts(s.presented_frame(), 0)
+                    .iter()
+                    .any(|row| row.trim() == "hover 5")
+            }));
+        });
         drop(view);
     }
 

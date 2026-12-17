@@ -505,7 +505,7 @@ pub enum RedrawEvent {
         anchor_row: f64,
         /// Anchor column in `anchor_grid`.
         anchor_col: f64,
-        /// Whether pointer/focus can enter the float.
+        /// Nvim’s `mouse_enabled` flag, not keyboard focusability.
         focusable: bool,
         /// Layering z-index.
         zindex: u32,

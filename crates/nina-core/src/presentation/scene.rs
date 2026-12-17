@@ -2032,7 +2032,8 @@ impl PresentationScene {
                     .get(&float_surf.grid)
                     .is_some_and(|p| !p.focusable)
                 {
-                    return None;
+                    // win_float_pos reports mouse eligibility, independent of keyboard focus.
+                    continue;
                 }
                 let metrics = float_surf.cell_metrics(self.metrics);
                 let content = float_surf.content_rect(self.command_area.cmdheight, metrics);
@@ -5642,6 +5643,74 @@ mod tests {
                 scene.hit_test_px(frame, float.rect.x + 1.0, float.rect.y + 1.0),
                 Some(SceneHit::EditorCell(t)) if (t.grid, t.row, t.col) == (5, 0, 0)
             ));
+        }
+    }
+
+    #[test]
+    fn mouse_disabled_floats_pass_through_to_the_first_eligible_window() {
+        let mut core = active_core();
+        let float = |grid, win, focusable, zindex| RedrawEvent::WinFloatPos {
+            grid,
+            win,
+            anchor: "NW".into(),
+            anchor_grid: 1,
+            anchor_row: 2.0,
+            anchor_col: 3.0,
+            focusable,
+            zindex,
+            compindex: None,
+            screen_row: Some(2),
+            screen_col: Some(3),
+        };
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 40,
+                    height: 20,
+                },
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 20,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 40,
+                    height: 20,
+                },
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 12,
+                    height: 4,
+                },
+                RedrawEvent::GridResize {
+                    grid: 4,
+                    width: 12,
+                    height: 4,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        for (lower, upper, expected) in [
+            (true, true, (4, 1, 1)),
+            (true, false, (3, 1, 1)),
+            (false, false, (2, 3, 4)),
+        ] {
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    float(3, 30, lower, 50),
+                    float(4, 40, upper, 60),
+                    RedrawEvent::Flush,
+                ],
+            });
+            let frame = core.presented_frame();
+            let scene =
+                PresentationScene::build(frame, &mut PresentationMemory::new(), default_params());
+            let x = scene.editor_rect.x + 4.5 * scene.metrics.cell_width;
+            let y = 3.5 * scene.metrics.line_height;
+            let Some(SceneHit::EditorCell(hit)) = scene.hit_test_px(frame, x, y) else {
+                panic!("no target for {lower}/{upper}")
+            };
+            assert_eq!((hit.grid, hit.row, hit.col), expected);
         }
     }
 
