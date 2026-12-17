@@ -3,7 +3,7 @@ use gpui::{
     App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     accesskit, div, px,
 };
-use nina_core::accessibility::{Id, Node, Role};
+use nina_core::accessibility::{Id, Node, Role, TextCell};
 use nina_core::presentation::scene::PresentationScene;
 use nina_core::presentation::sidebar::SidebarTarget;
 
@@ -77,7 +77,13 @@ fn apply_uniform_style(parent: &mut accesskit::Node, styles: &[nina_core::access
 
 // AccessKit exposes native text ranges only when the text input has TextRun
 // children. These are formatting data, filtered out of the platform widget tree.
-fn text_runs(builder: &mut gpui::A11ySubtreeBuilder<'_>, node: &Node) {
+fn text_runs(
+    builder: &mut gpui::A11ySubtreeBuilder<'_>,
+    node: &Node,
+    cells: &[TextCell],
+    scale: f32,
+) {
+    let mut cells = cells.iter().peekable();
     let mut previous = None;
     let mut spans = node.styles.iter().peekable();
     let mut start = 0;
@@ -94,12 +100,44 @@ fn text_runs(builder: &mut gpui::A11ySubtreeBuilder<'_>, node: &Node) {
         let id = builder.synthetic_node_id(("text", start));
         let mut run = accesskit::Node::new(accesskit::Role::TextRun);
         run.set_value(text);
-        // Read-only ranges use Unicode scalars, never grid columns or a synthetic caret.
-        run.set_character_lengths(
-            text.chars()
-                .map(|c| u8::try_from(c.len_utf8()).unwrap_or_default())
-                .collect::<Vec<_>>(),
-        );
+        let mut lengths = Vec::with_capacity(text.len());
+        // AccessKit offsets are Unicode scalars, but Nvim owns the grid advance.
+        // Combining scalars share a box and wide cells include their continuation.
+        let mut origin = None;
+        let mut current = None;
+        let mut positions = Vec::with_capacity(text.len());
+        let mut widths = Vec::with_capacity(text.len());
+        for (byte, ch) in text.char_indices() {
+            lengths.push(u8::try_from(ch.len_utf8()).unwrap_or_default());
+            let offset = start + byte;
+            while cells.next_if(|cell| cell.bytes.end <= offset).is_some() {}
+            if ch != '\n' {
+                current = cells
+                    .peek()
+                    .filter(|cell| cell.bytes.contains(&offset))
+                    .map(|cell| cell.bounds);
+            }
+            if let Some(rect) = current {
+                let left = *origin.get_or_insert(rect);
+                let newline = ch == '\n';
+                positions.push((rect.x - left.x + if newline { rect.width } else { 0.0 }) * scale);
+                widths.push(if newline { 0.0 } else { rect.width * scale });
+            }
+        }
+        run.set_character_lengths(lengths);
+        if let (Some(first), Some(last)) = (origin, current)
+            && positions.len() == run.character_lengths().len()
+        {
+            run.set_text_direction(accesskit::TextDirection::LeftToRight);
+            run.set_bounds(accesskit::Rect {
+                x0: f64::from(first.x * scale),
+                y0: f64::from(first.y * scale),
+                x1: f64::from((last.x + last.width) * scale),
+                y1: f64::from((first.y + first.height) * scale),
+            });
+            run.set_character_positions(positions);
+            run.set_character_widths(widths);
+        }
         if let Some(style) = style {
             apply_uniform_style(&mut run, std::slice::from_ref(style));
         }
@@ -211,6 +249,8 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
     mut node: Node,
     active: Option<Id>,
     scene: Option<&PresentationScene>,
+    cells: Vec<TextCell>,
+    scale: f32,
     activate: Option<&F>,
 ) -> impl IntoElement + Styled + use<F> {
     let text_label = (matches!(node.role, Role::Dialog | Role::Alert | Role::Log)
@@ -313,7 +353,7 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
     };
     let surface = surface.a11y_synthetic_children(move |builder| {
         if node.role == Role::MultilineText {
-            text_runs(builder, &node);
+            text_runs(builder, &node, &cells, scale);
         }
         let parent = builder.parent_node();
         if matches!(

@@ -1626,12 +1626,20 @@ impl Render for NinaWorkspaceView {
                 px(self.font_size_px),
             )
         });
+        let mut text_cells = std::collections::BTreeMap::new();
         let tree = self
             .scene
             .borrow()
             .as_ref()
             .filter(|_| window.is_a11y_active())
-            .map(|scene| nina_core::accessibility::tree(&frame, scene, refusal_banner.as_deref()));
+            .map(|scene| {
+                nina_core::accessibility::tree_with_cells(
+                    &frame,
+                    scene,
+                    refusal_banner.as_deref(),
+                    Some(&mut text_cells),
+                )
+            });
         let font_family = self.font_family.clone();
         let wide_font = self.wide_font.clone();
         let font_fallbacks = self.font_fallbacks.clone();
@@ -1763,10 +1771,18 @@ impl Render for NinaWorkspaceView {
                         } else {
                             None
                         };
+                        let cells = match node.id {
+                            nina_core::accessibility::Id::Window(win) => {
+                                text_cells.remove(&win).unwrap_or_default()
+                            }
+                            _ => Vec::new(),
+                        };
                         let surface = crate::accessibility::surface(
                             node,
                             tree.active,
                             self.scene.borrow().as_ref(),
+                            cells,
+                            window.scale_factor(),
                             frame.editable.then_some(&activate),
                         );
                         Some(if let Some(r) = bounds {

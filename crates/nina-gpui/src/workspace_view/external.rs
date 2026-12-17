@@ -317,14 +317,28 @@ impl Render for External {
             size.width.into(),
             (f32::from(size.height) - HEADER).max(0.0),
         );
+        let mut cells = Vec::new();
         let text = window
             .is_a11y_active()
-            .then(|| nina_core::accessibility::external_window(&frame, scene, grid, rect))
+            .then(|| {
+                nina_core::accessibility::external_window_with_cells(
+                    &frame,
+                    scene,
+                    grid,
+                    rect,
+                    Some(&mut cells),
+                )
+            })
             .flatten()
             .map(|node| {
                 let active = node.active.map(|_| node.id);
                 crate::accessibility::surface::<fn(SidebarTarget, accesskit::Action, &mut App)>(
-                    node, active, None, None,
+                    node,
+                    active,
+                    None,
+                    cells,
+                    window.scale_factor(),
+                    None,
                 )
                 .left(px(rect.x))
                 .top(px(rect.y))

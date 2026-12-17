@@ -264,8 +264,28 @@ fn active_interline_yields_to_scroll_and_dismissal_keeps_the_new_viewport() {
     let closed = settle(&mut recorder);
     let run = replay_fixture(recorder);
 
-    let (_, scene, _) = scenes_at_step(&run, opened).unwrap();
+    let (frame, scene, _) = scenes_at_step(&run, opened).unwrap();
     assert!(scene.inspection_gap.is_some());
+    let mut cells = crate::accessibility::TextCells::new();
+    let tree = crate::accessibility::tree_with_cells(frame, &scene, None, Some(&mut cells));
+    let source = tree
+        .children
+        .iter()
+        .find(|n| n.id == crate::accessibility::Id::Window(SOURCE_WIN))
+        .unwrap();
+    let x = scene.editor_rect.x;
+    for (text, y) in [("B", 22.0), ("C", 88.0)] {
+        let byte = source.value.find(text).unwrap();
+        let cell = cells[&SOURCE_WIN]
+            .iter()
+            .find(|c| c.bytes.start == byte)
+            .unwrap();
+        assert_eq!(cell.bounds, Rect::new(x, y, 9.0, 22.0));
+    }
+    assert_eq!(
+        cells[&PREVIEW_WIN][0].bounds,
+        Rect::new(x + 18.0, 44.0, 9.0, 22.0)
+    );
     let (frame, scene, _) = scenes_at_step(&run, wheel).unwrap();
     assert_eq!(frame.viewports[&SOURCE].topline, 0);
     assert_eq!(

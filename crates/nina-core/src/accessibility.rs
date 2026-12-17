@@ -123,6 +123,7 @@ impl Node {
         grid: u64,
         win: i64,
         clip: GridClip,
+        mut geometry: Option<&mut Vec<TextCell>>,
     ) {
         let Some(cells) = frame.grids.get(&grid) else {
             return;
@@ -141,6 +142,11 @@ impl Node {
             .filter(|font| !font.families.is_empty())
             .map_or(scene.grid_face, |font| font.face);
         let metrics = float.map_or(scene.metrics, |f| f.cell_metrics(scene.metrics));
+        let tile = scene.windows.iter().find(|tile| tile.grid == grid);
+        let viewport = float.map_or(
+            clip.rect,
+            crate::presentation::scene::FloatingSurface::visible_rect,
+        );
         let wrapped = float.filter(|f| !f.wrapped_rows.is_empty());
         let height = wrapped.map_or(cells.height, |f| {
             u32::try_from(f.wrapped_rows.len()).unwrap_or(u32::MAX)
@@ -155,7 +161,9 @@ impl Node {
             let (source, start, len) = wrapped.map_or((clip.row + row, clip.start, cols), |f| {
                 f.wrapped_rows[(clip.row + row) as usize]
             });
-            let content = content_cols(cells.row_slice(source).unwrap_or_default());
+            let source_cells = cells.row_slice(source).unwrap_or_default();
+            let first_column = start;
+            let content = content_cols(source_cells);
             let visible = content.saturating_sub(start as usize).min(len as usize);
             self.omitted_cells = self.omitted_cells.saturating_sub(visible as u64);
             let span = word.filter(|w| w.row == source);
@@ -163,9 +171,7 @@ impl Node {
             if row != 0 && start == clip.start {
                 self.value.push('\n');
             }
-            for (col, cell) in cells
-                .row_slice(source)
-                .unwrap_or_default()
+            for (col, cell) in source_cells
                 .iter()
                 .enumerate()
                 .skip(start as usize)
@@ -179,6 +185,38 @@ impl Node {
                     .map(|w| w.background);
                 let start = self.value.len();
                 self.value.push_str(&cell.text);
+                if let Some(output) = geometry.as_mut() {
+                    let column = u32::try_from(col).unwrap_or(u32::MAX);
+                    let bounds = if let Some(tile) = tile {
+                        tile.painted_cell_rect(source, column, metrics)
+                    } else {
+                        let x = clip.rect.x
+                            + crate::presentation::scene::row_px(
+                                column.saturating_sub(first_column),
+                                metrics.cell_width,
+                            );
+                        let y = clip.rect.y
+                            + crate::presentation::scene::row_px(row, metrics.line_height);
+                        Some(Rect::new(x, y, metrics.cell_width, metrics.line_height))
+                    };
+                    if let Some(mut bounds) = bounds {
+                        if source_cells.get(col + 1).is_some_and(|c| c.text.is_empty()) {
+                            bounds.width *= 2.0;
+                        }
+                        let right = (bounds.x + bounds.width).min(viewport.x + viewport.width);
+                        let bottom = (bounds.y + bounds.height).min(viewport.y + viewport.height);
+                        bounds.x = bounds.x.max(viewport.x);
+                        bounds.y = bounds.y.max(viewport.y);
+                        bounds.width = right - bounds.x;
+                        bounds.height = bottom - bounds.y;
+                        if bounds.width > 0.0 && bounds.height > 0.0 {
+                            output.push(TextCell {
+                                bytes: start..self.value.len(),
+                                bounds,
+                            });
+                        }
+                    }
+                }
                 if let Some(last) = self.styles.last_mut()
                     && previous_background == Some(background)
                     && last.highlight == cell.hl_id
@@ -298,6 +336,17 @@ pub fn external_window(
     grid: u64,
     rect: Rect,
 ) -> Option<Node> {
+    external_window_with_cells(frame, scene, grid, rect, None)
+}
+
+/// Like [`external_window`], reporting each exposed cell's UTF-8 start and logical bounds.
+pub fn external_window_with_cells(
+    frame: &PresentedFrame,
+    scene: &PresentationScene,
+    grid: u64,
+    rect: Rect,
+    geometry: Option<&mut Vec<TextCell>>,
+) -> Option<Node> {
     let win = *frame.external_windows.get(&grid)?;
     let mut node = Node::new(Id::Window(win), Role::MultilineText, "External editor");
     node.grid(
@@ -312,6 +361,7 @@ pub fn external_window(
             row: 0,
             background: scene.default_bg,
         },
+        geometry,
     );
     Some(node)
 }
@@ -465,6 +515,32 @@ impl Announcements {
 /// # Panics
 /// Panics if scene and frame refer to different flushes.
 pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&str>) -> Node {
+    tree_with_cells(frame, scene, banner, None)
+}
+
+/// One visible grid cell, including its continuation and combining characters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextCell {
+    /// Half-open UTF-8 range within the window node's value.
+    pub bytes: std::ops::Range<usize>,
+    /// Clipped bounds in logical window pixels.
+    pub bounds: Rect,
+}
+
+/// Text geometry by window handle, ordered by UTF-8 offset in each window's value.
+pub type TextCells = std::collections::BTreeMap<i64, Vec<TextCell>>;
+
+/// Like [`tree`], appending window handle, UTF-8 start in its value and logical bounds
+/// for each visible cell. Wide continuations belong to their leading cell.
+///
+/// # Panics
+/// Panics if scene and frame refer to different flushes.
+pub fn tree_with_cells(
+    frame: &PresentedFrame,
+    scene: &PresentationScene,
+    banner: Option<&str>,
+    mut geometry: Option<&mut TextCells>,
+) -> Node {
     assert_eq!(frame.flush_index, scene.flush_index);
     let mut root = Node::new(
         Id::Application,
@@ -540,6 +616,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
                 row: 0,
                 background: scene.default_bg,
             },
+            geometry.as_mut().map(|map| map.entry(w.win).or_default()),
         );
         root.children.push(split);
     }
@@ -564,9 +641,8 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
             let skipped =
                 crate::presentation::scene::px_to_index(clip.y - content.y, metrics.line_height);
             row += skipped;
-            content.height = clip.y + clip.height
-                - content.y
-                - crate::presentation::scene::row_px(skipped, metrics.line_height);
+            content.y += crate::presentation::scene::row_px(skipped, metrics.line_height);
+            content.height = clip.y + clip.height - content.y;
         }
         node.grid(
             frame,
@@ -580,6 +656,7 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
                 row,
                 background: f.background,
             },
+            geometry.as_mut().map(|map| map.entry(f.win).or_default()),
         );
         root.children.push(node);
     }
@@ -702,7 +779,7 @@ mod tests {
         };
         let project = |frame: &PresentedFrame, scene: &PresentationScene, clip| {
             let mut node = Node::new(Id::Window(42), Role::Dialog, "Command");
-            node.grid(frame, scene, 42, 42, clip);
+            node.grid(frame, scene, 42, 42, clip, None);
             node
         };
         assert_eq!(project(&frame, &scene, clip).omitted_cells, 0);
@@ -751,5 +828,13 @@ mod tests {
             ..clip
         };
         assert_eq!(project(&frame, &scene, all_wrapped).omitted_cells, 0);
+        let mut node = Node::new(Id::Window(42), Role::Log, "Pager");
+        let mut cells = Vec::new();
+        scene.floats[0].rect = all_wrapped.rect;
+        node.grid(&frame, &scene, 42, 42, all_wrapped, Some(&mut cells));
+        assert_eq!(&node.value[cells[3].bytes.clone()], "界");
+        assert_eq!(cells[3].bounds, Rect::new(0.0, 10.0, 20.0, 10.0));
+        assert_eq!(&node.value[cells[4].bytes.clone()], "c");
+        assert_eq!(cells[4].bounds, Rect::new(20.0, 10.0, 10.0, 10.0));
     }
 }
