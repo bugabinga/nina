@@ -210,6 +210,56 @@ fn assert_source_hit(
 }
 
 #[test]
+fn active_interline_yields_to_scroll_and_dismissal_keeps_the_new_viewport() {
+    let mut recorder = fixture();
+    recorder.record(metadata(1, 3));
+    let opened = settle(&mut recorder);
+    recorder.record(CoreInput::FramePainted);
+    recorder.record(CoreInput::WheelOffset {
+        grid: SOURCE,
+        win: SOURCE_WIN,
+        rows: -0.5,
+    });
+    let wheel = recorder.capture().inputs.len();
+    recorder.record(redraw(vec![
+        RedrawEvent::GridScroll {
+            grid: SOURCE,
+            top: 0,
+            bot: 6,
+            left: 0,
+            right: 10,
+            rows: 1,
+            cols: 0,
+        },
+        line(SOURCE, 5, " "),
+        viewport(SOURCE_WIN, 1, 1),
+        RedrawEvent::Flush,
+    ]));
+    // Skip painting the scrolled frame until after dismissing the inspection.
+    recorder.record(close_preview());
+    let closed = settle(&mut recorder);
+    let run = replay_fixture(recorder);
+
+    let (_, scene, _) = scenes_at_step(&run, opened).unwrap();
+    assert!(scene.inspection_gap.is_some());
+    let (frame, scene, _) = scenes_at_step(&run, wheel).unwrap();
+    assert_eq!(frame.viewports[&SOURCE].topline, 0);
+    assert_eq!(
+        scene.inspection_gap, None,
+        "a cut must not mask fractional scroll"
+    );
+    assert!(scene.windows[0].scroll_frac_px < 0.0);
+    assert_eq!(scene.floats[0].rect.y, 0.0);
+
+    let (frame, scene, _) = scenes_at_step(&run, closed).unwrap();
+    assert_eq!(frame.viewports[&SOURCE].topline, 1);
+    assert_eq!(scene.inspection_gap, None);
+    assert_eq!(scene.floats, []);
+    assert_source_hit(frame, &scene, 0, 0, "B");
+    assert_source_hit(frame, &scene, 1, 1, "C");
+}
+
+#[test]
 fn moving_source_reanchors_and_reused_preview_grid_does_not_inherit_the_cut() {
     let mut recorder = fixture();
     recorder.record(metadata(1, 3));

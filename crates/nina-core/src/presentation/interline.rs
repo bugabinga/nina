@@ -291,6 +291,11 @@ impl Inspection {
         else {
             return;
         };
+        // Fractional wheel input can move a retained frame before the next flush.
+        // Its live displacement takes precedence over the decorative cut.
+        if tile.scroll_frac_px != 0.0 {
+            return;
+        }
         let r = tile.rect;
         let h = super::scene::row_px(self.height, m.line_height);
         let cut =
