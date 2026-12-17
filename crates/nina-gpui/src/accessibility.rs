@@ -4,7 +4,8 @@ use gpui::{
     accesskit, div, px,
 };
 use nina_core::accessibility::{Id, Node, Role};
-use nina_core::presentation::sidebar::{SidebarLayout, SidebarTarget};
+use nina_core::presentation::scene::PresentationScene;
+use nina_core::presentation::sidebar::SidebarTarget;
 
 pub(crate) fn announcements(speech: String) -> impl IntoElement {
     div()
@@ -209,7 +210,7 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
 pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone + 'static>(
     mut node: Node,
     active: Option<Id>,
-    sidebar: Option<&SidebarLayout>,
+    scene: Option<&PresentationScene>,
     activate: Option<&F>,
 ) -> impl IntoElement + Styled + use<F> {
     let text_label = (matches!(node.role, Role::Dialog | Role::Alert | Role::Log)
@@ -221,7 +222,10 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
         .role(role(node.role))
         .aria_label(std::mem::take(&mut node.name));
     // Sidebar controls need real elements to register GPUI actions.
-    if let Some(layout) = sidebar.filter(|_| matches!(node.id, Id::Tabs | Id::Buffers)) {
+    if let Some(layout) = scene
+        .map(|scene| &scene.sidebar)
+        .filter(|_| matches!(node.id, Id::Tabs | Id::Buffers))
+    {
         // The semantic tree and painted layout are produced together in visual order.
         // Clip the native component bounds to the same viewport as pointer hit testing.
         let row = |index: usize| {
@@ -285,11 +289,24 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
     // A value on a dialog, alert or log alone does not expose text ranges.
     let container = if let Some(label) = text_label {
         node.role = Role::MultilineText;
-        let text = div()
+        let mut text = div()
             .absolute()
             .id("contents")
             .role(role(node.role))
             .aria_label(label);
+        if let (Some(scene), Id::Window(win)) = (scene, node.id)
+            && let Some(panel) = scene.floats.iter().find(|f| f.win == win)
+        {
+            let cells = panel.content_rect(
+                scene.command_area.cmdheight,
+                panel.cell_metrics(scene.metrics),
+            );
+            text = text
+                .left(px(cells.x - panel.rect.x))
+                .top(px(cells.y - panel.rect.y))
+                .w(px(cells.width))
+                .h(px(cells.height));
+        }
         Some(std::mem::replace(&mut surface, text))
     } else {
         None

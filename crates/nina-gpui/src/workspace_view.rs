@@ -17,8 +17,8 @@ use gpui::{
 use nina::session::LiveSession;
 use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
 use nina_core::presentation::scene::{
-    CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit, SceneParams,
-    TiledWindowSurface, Tuning,
+    CellMetrics, FloatRole, FloatingSurface, PresentationMemory, PresentationScene, Rect, SceneHit,
+    SceneParams, TiledWindowSurface, Tuning,
 };
 use nina_core::presentation::sidebar::{DisambiguatedLabel, Rgb, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
@@ -1762,7 +1762,11 @@ impl Render for NinaWorkspaceView {
                                     .find(|p| p.win == win)
                                     .map(TiledWindowSurface::visible_bounds)
                                     .or_else(|| {
-                                        scene.floats.iter().find(|p| p.win == win).map(|p| p.rect)
+                                        scene
+                                            .floats
+                                            .iter()
+                                            .find(|p| p.win == win)
+                                            .map(FloatingSurface::visible_rect)
                                     })
                             })
                         } else {
@@ -1771,10 +1775,7 @@ impl Render for NinaWorkspaceView {
                         let surface = crate::accessibility::surface(
                             node,
                             tree.active,
-                            self.scene
-                                .borrow()
-                                .as_ref()
-                                .map(|scene| scene.sidebar.as_ref()),
+                            self.scene.borrow().as_ref(),
                             frame.editable.then_some(&activate),
                         );
                         Some(if let Some(r) = bounds {

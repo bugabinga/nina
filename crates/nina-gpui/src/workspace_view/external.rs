@@ -326,6 +326,10 @@ impl Render for External {
                 crate::accessibility::surface::<fn(SidebarTarget, accesskit::Action, &mut App)>(
                     node, active, None, None,
                 )
+                .left(px(rect.x))
+                .top(px(rect.y))
+                .w(px(rect.width))
+                .h(px(rect.height))
             });
         let mut menu = scene
             .external_popupmenu
