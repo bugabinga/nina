@@ -1,6 +1,7 @@
 //! Ordered launch declarations and host-independent decisions for grid and chrome text.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +56,61 @@ impl Role {
     }
 }
 
+/// Face slot selected after combining the base style with highlight attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Emphasis {
+    /// Plain text.
+    Regular,
+    /// Bold text.
+    Bold,
+    /// Italic text.
+    Italic,
+    /// Simultaneously bold and italic text.
+    BoldItalic,
+}
+
+impl From<GridFace> for Emphasis {
+    fn from(face: GridFace) -> Self {
+        match (face.bold, face.italic) {
+            (false, false) => Self::Regular,
+            (true, false) => Self::Bold,
+            (false, true) => Self::Italic,
+            (true, true) => Self::BoldItalic,
+        }
+    }
+}
+
+/// Shaping inputs recorded alongside the host's available family choices.
+/// Feature requests are not evidence that a selected font implements them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ink {
+    /// Requested family order, including unavailable names.
+    pub requested_families: Vec<String>,
+    /// Requested overrides, including unavailable names.
+    pub requested_faces: BTreeMap<Emphasis, String>,
+    /// Available emphasis families in canonical host spelling.
+    pub faces: BTreeMap<Emphasis, String>,
+    /// Requested percentages keyed by fallback family, never by list position.
+    pub requested_scales: BTreeMap<String, u16>,
+    /// Canonical available names; only matching shaped fallback runs are scaled.
+    pub fallback_scales: BTreeMap<String, u16>,
+    /// OpenType tags and toggles submitted to the shaper.
+    pub features: BTreeMap<String, bool>,
+    /// Requested integer axis coordinates. Unsupported axes remain requests only.
+    pub axes: BTreeMap<String, i32>,
+}
+
+impl Ink {
+    /// GPUI selects a matching weight, not an arbitrary variable font instance.
+    /// Explicit bold emphasis retains priority over the base weight.
+    pub fn weight(&self, face: GridFace) -> Option<u16> {
+        let weight = u16::try_from(*self.axes.get("wght")?).ok()?;
+        (!face.bold && (1..=1000).contains(&weight)).then_some(weight)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Declaration {
@@ -77,6 +133,25 @@ struct Declaration {
     italic: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     linespace: Option<u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    faces: BTreeMap<Emphasis, String>,
+    #[serde(
+        default,
+        rename = "fallback-scales",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    fallback_scales: BTreeMap<String, u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    features: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    axes: BTreeMap<String, i32>,
+}
+
+fn overlay_scales(target: &mut BTreeMap<String, u16>, patch: &BTreeMap<String, u16>) {
+    for (name, &scale) in patch {
+        target.retain(|old, _| !old.eq_ignore_ascii_case(name));
+        target.insert(name.clone(), scale);
+    }
 }
 
 impl Declaration {
@@ -91,11 +166,33 @@ impl Declaration {
         self.bold = patch.bold.or(self.bold);
         self.italic = patch.italic.or(self.italic);
         self.linespace = patch.linespace.or(self.linespace);
+        self.faces.extend(patch.faces.clone());
+        overlay_scales(&mut self.fallback_scales, &patch.fallback_scales);
+        self.features.extend(patch.features.clone());
+        self.axes.extend(patch.axes.clone());
     }
 
     fn apply(&self, base: &RoleFont, installed: &[String]) -> RoleFont {
         let mut font = base.clone();
+        let ink = Arc::make_mut(&mut font.ink);
+        ink.features.extend(self.features.clone());
+        ink.axes.extend(self.axes.clone());
+        overlay_scales(&mut ink.requested_scales, &self.fallback_scales);
+        for (name, &scale) in &self.fallback_scales {
+            if let Some(family) = installed.iter().find(|f| f.eq_ignore_ascii_case(name)) {
+                ink.fallback_scales.insert(family.clone(), scale);
+            }
+        }
+        for (&slot, name) in &self.faces {
+            ink.requested_faces.insert(slot, name.clone());
+            if let Some(family) = installed.iter().find(|f| f.eq_ignore_ascii_case(name)) {
+                ink.faces.insert(slot, family.clone());
+            } else {
+                ink.faces.remove(&slot);
+            }
+        }
         if let Some(requested) = &self.families {
+            ink.requested_families.clone_from(requested);
             let mut available = Vec::new();
             for name in requested {
                 if let Some(canonical) = installed.iter().find(|f| f.eq_ignore_ascii_case(name))
@@ -144,6 +241,24 @@ impl Typography {
                 names.is_empty() || names.iter().any(|name| name.trim().is_empty())
             }) {
                 return Err("expected a nonempty family list without blank names".into());
+            }
+            if rule.faces.values().any(|name| name.trim().is_empty())
+                || rule
+                    .fallback_scales
+                    .iter()
+                    .any(|(name, pct)| name.trim().is_empty() || !(1..=400).contains(pct))
+            {
+                return Err(
+                    "expected nonblank faces and fallback scales in 1..=400 percent".into(),
+                );
+            }
+            if rule
+                .features
+                .keys()
+                .chain(rule.axes.keys())
+                .any(|tag| tag.len() != 4 || !tag.bytes().all(|b| (32..=126).contains(&b)))
+            {
+                return Err("OpenType tags require four printable ASCII bytes".into());
             }
             let mut patch = Declaration::default();
             if let Some(name) = &rule.style {
@@ -194,6 +309,10 @@ impl Typography {
             }
         }
         let mut editor = RoleFont {
+            ink: Arc::new(Ink {
+                requested_families: native.candidates.iter().map(|c| c.family.clone()).collect(),
+                ..Ink::default()
+            }),
             families,
             size_px: native.size_px,
             explicit_size: false,
@@ -223,6 +342,9 @@ pub type RoleFonts = BTreeMap<Role, RoleFont>;
 /// Effective ink choices, independent of host enumeration during replay.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoleFont {
+    /// Original requests and host-resolved emphasis choices, also on retained frames.
+    #[serde(default)]
+    pub ink: Arc<Ink>,
     /// Primary family followed by available configured fallbacks.
     pub families: Vec<String>,
     /// Logical pixels before per-span fitting and chrome hierarchy.
@@ -279,6 +401,48 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_requests_separate_from_host_choices_and_partial_overrides() {
+        let config = Typography::parse(
+            r#"[
+            {"role":"editor","families":["missing","nugu code"],
+             "faces":{"bold":"missing","italic":"Nugu Mono"},
+             "features":{"ss01":true},"axes":{"wght":500,"XXXX":99},
+             "fallback-scales":{"Missing":110,"Nugu Sans Arabic":140}},
+            {"name":"reading","faces":{"bold":"nugu serif"},"features":{"zero":true}},
+            {"role":"hover","use":"reading","features":{"ss01":false}},
+            {"role":"hover","fallback-scales":{"nugu sans arabic":95}}
+        ]"#,
+        )
+        .unwrap();
+        let installed =
+            ["Nugu Code", "Nugu Mono", "Nugu Serif", "Nugu Sans Arabic"].map(String::from);
+        let fonts = config.resolve(&EffectiveFont::default_with_scale(1.0), &installed);
+        let input = crate::state::CoreInput::Typography {
+            fonts: fonts.into(),
+        };
+        let bytes = serde_json::to_vec(&input).unwrap();
+        let crate::state::CoreInput::Typography { fonts } = serde_json::from_slice(&bytes).unwrap()
+        else {
+            panic!("expected typography")
+        };
+        let editor = &fonts[&Role::Editor];
+        assert_eq!(editor.families, ["Nugu Code"]);
+        assert_eq!(editor.ink.requested_families, ["missing", "nugu code"]);
+        assert_eq!(editor.ink.requested_faces[&Emphasis::Bold], "missing");
+        assert!(!editor.ink.faces.contains_key(&Emphasis::Bold));
+        assert_eq!(editor.ink.fallback_scales["Nugu Sans Arabic"], 140);
+        let hover = &fonts[&Role::Hover].ink;
+        assert_eq!(hover.faces[&Emphasis::Bold], "Nugu Serif");
+        assert_eq!(hover.faces[&Emphasis::Italic], "Nugu Mono");
+        assert_eq!(hover.requested_scales["Missing"], 110);
+        assert_eq!(hover.fallback_scales.len(), 1);
+        assert_eq!(hover.fallback_scales["Nugu Sans Arabic"], 95);
+        assert!(hover.features["zero"] && !hover.features["ss01"]);
+        assert_eq!(hover.axes["XXXX"], 99);
+        assert_eq!(hover.weight(GridFace::default()), Some(500));
+    }
+
+    #[test]
     fn invalid_declarations_fail_at_launch() {
         for rule in [
             r#"{"role":"editor","size":0}"#,
@@ -287,6 +451,10 @@ mod tests {
             r#"{"role":"hover","families":[" "]}"#,
             r#"{"role":"typo"}"#,
             r#"{"role":"editor","szie":15}"#,
+            r#"{"role":"editor","faces":{"bold":" "}}"#,
+            r#"{"role":"editor","fallback-scales":{"Nugu Mono":0}}"#,
+            r#"{"role":"editor","features":{"bad":true}}"#,
+            r#"{"role":"editor","axes":{"éé":700}}"#,
             r#"{"name":"shared"},{"name":"shared"}"#,
         ] {
             assert!(Typography::parse(&format!("[{rule}]")).is_err(), "{rule}");
