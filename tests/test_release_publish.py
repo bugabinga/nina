@@ -24,6 +24,12 @@ REPO = "example/nina"
 HEAD_REPO = {"id": 7, "full_name": REPO}
 BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
 CHECKS = ["Resolve target revision", "Native / Linux", "Native / macOS", "Native / Windows", "Replay / offline CLI"]
+REVISION = "c" * 40
+RUN = 209
+CI = {"NINA_RELEASE_ENABLED": "true", "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push",
+      "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true", "GITHUB_REPOSITORY": "bugabinga/nina",
+      "GITHUB_REPOSITORY_ID": "7", "GITHUB_RUN_ID": str(RUN), "GITHUB_SHA": REVISION,
+      "GH_TOKEN": "read-only-workflow-token", "RELEASE_MERGER_IDS": "42"}
 
 
 class CandidateGitHub(release.GitHub):
@@ -94,12 +100,11 @@ None.
 
 class AuthorizationTests(unittest.TestCase):
     def test_disabled_or_untrusted_event_cannot_reach_github(self):
-        enabled = {"NINA_RELEASE_ENABLED": "true", "GITHUB_EVENT_NAME": "push",
-                   "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true"}
         for key, value in (("NINA_RELEASE_ENABLED", "TRUE"), ("GITHUB_EVENT_NAME", "pull_request"),
-                           ("GITHUB_REF", "refs/heads/topic"), ("GITHUB_REF_PROTECTED", "false")):
-            with self.subTest(key=key), patch.dict(os.environ, {**enabled, key: value}, clear=True), \
-                    patch.object(sys, "argv", ["publish.py", "--authorize-build"]), \
+                           ("GITHUB_REF", "refs/heads/topic"), ("GITHUB_REF_PROTECTED", "false"),
+                           ("GITHUB_ACTIONS", ""), ("GH_TOKEN", ""), ("GITHUB_REPOSITORY", "other/nina")):
+            with self.subTest(key=key), patch.dict(os.environ, {**CI, key: value}, clear=True), \
+                    patch.object(sys, "argv", ["publish.py", "authorize"]), \
                     patch.object(release, "GitHub", side_effect=AssertionError("GitHub should not be queried")):
                 with self.assertRaises(ValueError):
                     release.main()
@@ -219,9 +224,8 @@ class AuthorizationTests(unittest.TestCase):
                 os.chdir(saved)
 
 
-REVISION = "c" * 40
-RUN = 209
 TAG = "v0.1.1"
+APP_SLUG = "nina-release-test"
 TRIPLES = {
     "nina-linux-x86_64.zip": "x86_64-unknown-linux-gnu",
     "nina-macos-aarch64.zip": "aarch64-apple-darwin",
@@ -230,9 +234,9 @@ TRIPLES = {
 PUBLIC_FILES = {*TRIPLES, "SHA256SUMS", "provenance.json"}
 
 
-class PublicationGitHub(release.GitHub):
+class PublicationGitHub(CandidateGitHub):
     def __init__(self):
-        super().__init__(REPO)
+        super().__init__()
         self.tag = None
         self.release = None
         self.artifacts = []
@@ -241,27 +245,12 @@ class PublicationGitHub(release.GitHub):
         self.starters = set()
         self.interrupt_upload = None
         self.edit_body_during_upload = False
-        self.build = {"id": RUN, "path": ".github/workflows/release-publish.yml", "event": "push",
-                      "repository": HEAD_REPO, "head_repository": HEAD_REPO, "head_branch": "main",
-                      "head_sha": REVISION, "status": "completed", "conclusion": "success"}
-        self.runs = [self.build]
-        self.gate = {"name": "authorize", "run_attempt": 1, "conclusion": "success"}
+        self.immutable = True
 
     def api(self, path, *, paginate=False):
         match path, paginate:
-            case "actions/variables?per_page=100", True:
-                return [{"variables": [{"name": "NINA_RELEASE_ENABLED", "value": "true"},
-                                       {"name": "RELEASE_MERGER_IDS", "value": "42"}]}]
-            case "branches/main", False:
-                return {"protected": True, "commit": {"sha": "d" * 40}}
             case "immutable-releases", False:
-                return {"enabled": True}
-            case path, True if path == (
-                f"actions/workflows/release-publish.yml/runs?event=push&branch=main&head_sha={REVISION}&per_page=100"
-            ):
-                return [{"workflow_runs": self.runs}]
-            case "actions/runs/209/jobs?filter=all&per_page=100", True:
-                return [{"jobs": [self.gate]}]
+                return {"enabled": self.immutable}
             case "actions/runs/209/artifacts?per_page=100", True:
                 return [{"artifacts": self.artifacts}]
             case "releases?per_page=100", True:
@@ -278,7 +267,7 @@ class PublicationGitHub(release.GitHub):
                 return [completed + [{"name": name, "state": "starter", "size": 0, "digest": None}
                                      for name in self.starters]]
             case _:
-                raise AssertionError(f"Unexpected API read: {path}")
+                return super().api(path, paginate=paginate)
 
     def write(self, method, path, payload):
         match method, path:
@@ -288,7 +277,7 @@ class PublicationGitHub(release.GitHub):
                 return payload
             case "POST", "releases" if self.release is None:
                 assert payload["draft"] is True and self.tag == REVISION
-                self.release = {**payload, "id": 77, "author": {"id": 42, "type": "User"}}
+                self.release = {**payload, "id": 77, "author": {"login": f"{APP_SLUG}[bot]", "type": "Bot"}}
             case "PATCH", "releases/77" if self.release["draft"] is True:
                 assert payload["draft"] is False and set(self.uploaded) == PUBLIC_FILES
                 self.release["draft"] = False
@@ -340,56 +329,86 @@ class PublicationTests(unittest.TestCase):
         release.prepare_assets(self.directory, self.select(), self.proof, REPO, RUN)
 
     def publish(self):
-        release.publish(self.gh, self.directory, self.proof, RUN, 42)
+        release.publish(self.gh, self.directory, self.proof, RUN, APP_SLUG)
 
-    def test_local_command_requires_owner_and_successful_protected_build_before_writing(self):
+    def test_protected_push_publishes_without_a_local_login_and_retries_same_assets(self):
         def download(artifact_id, file):
+            self.assertEqual(os.environ["GH_TOKEN"], CI["GH_TOKEN"])
             item, = [a for a in self.gh.artifacts if a["id"] == artifact_id]
             shutil.copyfile(self.assets / item["name"], file)
 
-        def command(*args):
-            return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
-                    ("git", "branch"): "main", ("git", "rev-parse"): "d" * 40, ("git", "log"): REVISION,
-                    ("gh", "user"): '{"id":42,"type":"User"}',
-                    ("gh", "repos/bugabinga/nina"): '{"id":7}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
+        def write(*args):
+            self.assertEqual(os.environ["GH_TOKEN"], "app-installation-token")
+            return write_api(*args)
 
-        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py"]), \
-                patch.object(release, "GitHub", return_value=self.gh), patch.object(release, "command", command), \
-                patch.object(release, "authorize", return_value=self.proof), patch.object(self.gh, "download", download):
-            with patch.dict(os.environ, GITHUB_ACTIONS="true"), self.assertRaisesRegex(ValueError, "locally"):
+        def run(stage, directory=None):
+            args = [] if directory is None else [str(directory)]
+            with patch.object(sys, "argv", ["publish.py", stage, *args]):
                 release.main()
-            with patch.object(release, "command", side_effect=lambda *a: '{"id":99,"type":"User"}'
-                              if a[-1] == "user" else command(*a)), self.assertRaisesRegex(ValueError, "publisher"):
-                release.main()
-            for field, value in (("path", ".github/workflows/targets.yml"), ("event", "pull_request"),
-                                 ("head_sha", "b" * 40), ("conclusion", "failure")):
-                with self.subTest(field=field), patch.dict(self.gh.build, {field: value}), self.assertRaises(ValueError):
-                    release.main()
-            with patch.dict(self.gh.gate, conclusion="skipped"), self.assertRaisesRegex(ValueError, "authorized"):
-                release.main()
-            for runs in ([], [self.gh.build, dict(self.gh.build, id=RUN + 1)]):
-                with patch.object(self.gh, "runs", runs), self.assertRaisesRegex(ValueError, "exactly one"):
-                    release.main()
-            with patch.object(sys, "argv", ["publish.py", str(RUN + 1)]), self.assertRaisesRegex(ValueError, "Run ID"):
-                release.main()
-            for cmd, value in (("branch", "topic"), ("branch", ""), ("status", "?? new"), ("rev-parse", REVISION)):
-                with self.subTest(cmd=cmd, value=value), patch.object(
-                    release, "command", side_effect=lambda *a: value if a[:2] == ("git", cmd) else command(*a)
-                ), self.assertRaisesRegex(ValueError, "main|clean"):
-                    release.main()
-            with patch.object(release, "checked_main", side_effect=["d" * 40, "e" * 40]), \
-                    self.assertRaisesRegex(ValueError, "changed during verification"):
-                release.main()
+
+        write_api = self.gh.write
+        output = self.directory / "output"
+        attempt = self.directory / "runner-1"
+        retry = self.directory / "runner-2"
+        with (
+            patch.dict(os.environ, {**CI, "GITHUB_OUTPUT": str(output)}, clear=True),
+            patch.object(release, "GitHub", return_value=self.gh),
+            patch.object(release, "command", side_effect=AssertionError("Unexpected local command")),
+            patch.object(release, "verify_history", return_value=self.proof),
+            patch.object(self.gh, "download", download),
+            patch.object(self.gh, "write", write),
+        ):
+            for associated in ([], [dict(self.gh.summary, user={"id": 99, "login": "contributor", "type": "User"})]):
+                with patch.object(self.gh, "list", return_value=associated):
+                    run("authorize")
+                    with self.assertRaisesRegex(ValueError, "Not a managed release squash"):
+                        run("prepare", attempt)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(attempt.exists())
+            run("authorize")
+            self.assertEqual(output.read_text(), f"revision={REVISION}\n")
+            with patch.object(self.gh, "download", side_effect=OSError("Download interrupted")):
+                with self.assertRaisesRegex(OSError, "Download interrupted"):
+                    run("prepare", self.directory / "interrupted-download")
             self.assertIsNone(self.gh.tag)
-            release.main()
+            self.assertIsNone(self.gh.release)
+            run("prepare", attempt)
+            with self.assertRaisesRegex(ValueError, "App identity"):
+                run("publish", attempt)
+            with patch.dict(os.environ, GH_TOKEN="app-installation-token", RELEASE_APP_SLUG=APP_SLUG):
+                with patch.dict(os.environ, GITHUB_RUN_ID=str(RUN + 1)), self.assertRaisesRegex(ValueError, "proof"):
+                    run("publish", attempt)
+                with patch.object(self.gh, "immutable", False), self.assertRaisesRegex(ValueError, "immutable"):
+                    run("publish", attempt)
+                self.assertIsNone(self.gh.tag)
+                self.gh.interrupt_upload = "accepted"
+                with self.assertRaises(OSError):
+                    run("publish", attempt)
+            self.assertTrue(self.gh.release["draft"])
+            self.assertFalse(self.gh.public)
+            name, = self.gh.uploaded
+            uploaded = self.gh.uploaded[name]
+            self.gh.interrupt_upload = None
+            run("prepare", retry)
+            with patch.dict(os.environ, GH_TOKEN="app-installation-token", RELEASE_APP_SLUG=APP_SLUG):
+                run("publish", retry)
+                run("publish", retry)
             self.assertEqual(set(self.gh.public), PUBLIC_FILES)
+            self.assertEqual(self.gh.public[name], uploaded)
+            self.assertEqual(self.gh.tag, REVISION)
+            checksums = "".join(f"{hashlib.sha256(self.gh.public[n]).hexdigest()}  {n}\n" for n in sorted(TRIPLES))
+            self.assertEqual(self.gh.public["SHA256SUMS"].decode(), checksums)
+            provenance = release.read_json(retry / "assets/provenance.json")
+            self.assertEqual(provenance["source_commit"], REVISION)
+            self.assertEqual(provenance["build"]["run_id"], RUN)
+            self.assertEqual({name: p["target"] for name, p in provenance["packages"].items()}, TRIPLES)
 
     def test_refuses_another_publishers_draft(self):
         self.prepare()
         self.gh.interrupt_upload = "accepted"
         with self.assertRaises(OSError):
             self.publish()
-        self.gh.release["author"]["id"] = 99
+        self.gh.release["author"]["login"] = "other-app[bot]"
         with self.assertRaisesRegex(ValueError, "metadata differs"):
             self.publish()
         self.assertFalse(self.gh.public)
@@ -416,26 +435,6 @@ class PublicationTests(unittest.TestCase):
             self.prepare()
         self.assertIsNone(self.gh.tag)
         self.assertFalse(self.gh.public)
-
-    def test_retries_after_lost_upload_response_without_exposing_partial_draft(self):
-        self.prepare()
-        self.gh.interrupt_upload = "accepted"
-        with self.assertRaises(OSError):
-            self.publish()
-        self.assertEqual(self.gh.tag, REVISION)
-        self.assertTrue(self.gh.release["draft"])
-        self.assertFalse(self.gh.public)
-        self.assertEqual(len(self.gh.uploaded), 1)
-        self.gh.interrupt_upload = None
-        self.publish()
-        self.publish()  # A retry after an accepted publish response cannot modify the public release.
-        self.assertEqual(set(self.gh.public), PUBLIC_FILES)
-        hashes = "".join(f"{hashlib.sha256(self.gh.public[name]).hexdigest()}  {name}\n" for name in sorted(TRIPLES))
-        self.assertEqual(self.gh.public["SHA256SUMS"].decode(), hashes)
-        provenance = release.read_json(self.assets / "provenance.json")
-        self.assertEqual(provenance["source_commit"], REVISION)
-        self.assertEqual(provenance["build"]["run_id"], RUN)
-        self.assertEqual({name: p["target"] for name, p in provenance["packages"].items()}, TRIPLES)
 
     def test_starter_blocks_publication_until_maintainer_removes_the_empty_placeholder(self):
         self.prepare()

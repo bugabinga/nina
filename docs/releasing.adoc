@@ -1,33 +1,43 @@
 = Release Nina
 
-. Review the bot's version, notes and migrations.
-Never merge a preview.
-. Mark the candidate ready and squash it once all required checks pass on its exact head.
-. Wait for *Release build* on that squash to succeed.
-. From a clean, up-to-date `main` checkout, signed into `gh` as an allowlisted administrator, publish once:
+. Review the bot's version, notes and migrations, then mark the managed PR ready.
+. Check that `Replay / offline CLI`, `Native / Linux`, `Native / macOS` and `Native / Windows` succeeded on the current head.
+If the bot did not trigger CI, approve the pending run if GitHub offers it, or reopen the same PR to trigger checks without changing the head.
+. An allowlisted maintainer squashes the PR to protected `main`.
+Do not edit its release metadata after merging.
+. Watch *Release publication* on the squash commit.
+The workflow checks the merger and reviewed tree, rebuilds that commit on all three platforms, then verifies the ZIPs from that run before it can tag or publish.
+No local publisher, tag push or separate dispatch is needed.
 
-[source,console]
-----
-mise run release:publish
-----
+The https://github.com/bugabinga/nina/releases/latest[latest published release] shows the three ZIPs, `SHA256SUMS`, `provenance.json` and the reviewed notes once the draft becomes public.
+Provenance records the source commit, reviewed PR and checks, build run, artifact IDs and digests; it is not a signed attestation.
 
-This finds the unique build for the latest release squash, creates the tag and publishes without another prompt.
-Check https://github.com/bugabinga/nina/releases/latest[the release] for three ZIPs, `SHA256SUMS`, `provenance.json` and the reviewed notes.
+== Repository setup
+
+* Protect `main`: squash-only PRs, resolved reviews and required GitHub Actions classification, Rust, Nushell, replay and three native checks.
+Do not bypass these rules for release mergers.
+Restrict who can change workflows, release scripts, the managed branch and `refs/notes/nina-release`; the publisher trusts these inputs.
+* Restrict environment `nina-release` to the `main` branch only, with no tag deployments.
+Install a dedicated GitHub App on Nina only, with Contents: Read and write for publication and Administration: Read to verify immutable releases are enabled.
+Set `RELEASE_APP_CLIENT_ID` and `RELEASE_APP_PRIVATE_KEY` as an environment variable and secret respectively, not at repository scope.
+The workflow uses a read-only Actions token for the build and verification, then creates a short-lived App token to publish.
+Ordinary PR jobs do not receive the App key or token.
+* In the `v*` tag creation ruleset, allow the dedicated App to create tags.
+Keep tag updates and deletions blocked by a separate rule; do not grant the App a bypass for those rules or for `main`.
+Do not grant tag bypass to the general Actions token.
+Keep immutable releases enabled.
+* Set `RELEASE_MERGER_IDS` to comma-separated numeric GitHub user IDs without spaces.
+Set `NINA_RELEASE_ENABLED=true` only once the setup is ready.
+If the flag was already enabled for the previous release workflow, keep the next candidate in draft until the App and tag creation rule are ready.
+Do not override the merger or baseline settings in the release environment.
 
 == If interrupted
 
-* Missing candidate checks: reopen the same PR to trigger CI.
-* Failed build: rerun only failed jobs in the original run.
-* Failed publication: repeat the command with the same account.
-Do not run two publishers, retag, edit a draft or replace uploaded files.
+* Rerun failed jobs in the original *Release publication* run while the artifacts are retained.
+Do not rerun successful upload jobs or change the App, tag, draft or candidate metadata mid-release.
+A retry reuses only the matching tag, draft and uploaded bytes from that run; a matching published release is left alone.
 * Conflicting bytes, expired artifacts or changed metadata: stop and investigate.
-After a https://docs.github.com/en/rest/releases/assets[502], remove only a confirmed zero-byte `starter` asset by ID from your stopped draft after verifying the tag and commit.
-
-== Repository settings
-
-* Protect `main`: squash-only PRs, resolved reviews and required classification, Rust, Nushell, replay and three native checks.
-Restrict writes to workflows, release scripts, the managed branch and `refs/notes/nina-release`.
-* Allow only admins to create `v*` tags, forbid changes and deletions, and enable immutable releases.
-* Set `RELEASE_MERGER_IDS` to comma-separated numeric GitHub user IDs without spaces, then `NINA_RELEASE_ENABLED=true`.
-The release build needs read access only.
-No App or stored publication key.
+After a GitHub https://docs.github.com/en/rest/releases/assets[502 during upload], a maintainer may remove only a confirmed zero-byte `starter` asset by ID after verifying the failed job has stopped, the release is still a draft from the App, and the tag points to the intended commit.
+Never delete an uploaded file or change a published release to recover a run.
+* Once publication succeeds, the preview workflow can pick up reviewed changes that landed while the release was pending.
+If preview refresh fails, retry *Release preview*; it cannot publish anything.
