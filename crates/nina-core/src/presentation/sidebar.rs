@@ -1584,8 +1584,23 @@ mod tests {
         assert_eq!(layout.buffers[0].index_label, "   1");
         assert_eq!(layout.buffers[59].index_label, "  60");
 
-        assert!(layout.tabs[0].snapshot.is_some());
+        let original = layout.tabs[0].snapshot.as_ref().unwrap();
         assert!(layout.tabs[1].snapshot.is_none());
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::DefaultColorsSet {
+                    fg: 0x0011_2233,
+                    bg: 0x00ee_ddcc,
+                    sp: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let recolored = &core.presented_frame().tab_snapshots[&10];
+        assert_eq!(recolored.fg_rgb, Some(0x0011_2233));
+        assert_eq!(recolored.bg_rgb, 0x00ee_ddcc);
+        assert_eq!(recolored.windows[0].spans[0].fg_rgb, 0x0011_2233);
+        assert_ne!(original.bg_rgb, recolored.bg_rgb);
 
         let first = SidebarTarget::Tab(10);
         assert_eq!(

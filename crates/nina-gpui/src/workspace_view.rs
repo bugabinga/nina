@@ -2913,7 +2913,12 @@ fn paint_sidebar(
             let mini_rect = Rect::new(padding, y, card_w, sb.tab_card_mini_height_px());
             window.paint_quad(fill(
                 rect_to_bounds(mini_rect),
-                rgb_to_hsla(scene.default_bg, 1.0),
+                rgb_to_hsla(
+                    card.snapshot
+                        .as_ref()
+                        .map_or(scene.default_bg, |snap| Rgb(snap.bg_rgb)),
+                    1.0,
+                ),
             ));
             let label_px = role_px(ChromeRole::Label);
             if let Some(snap) = &card.snapshot {
@@ -3197,6 +3202,20 @@ fn paint_tab_snapshot(window: &mut Window, snap: &TabSnapshot, rect: Rect) {
             reason = "window grid positions fit cleanly in exact f32 integer range"
         )]
         let wy = rect.y + pad + (win.screen_row as f32) * ch;
+        // A faint footprint keeps even empty splits distinguishable. Use only captured colors.
+        if let Some(ink) = snap.fg_rgb {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "same grid dimensions as the snapshot scale"
+            )]
+            let footprint = Rect::new(
+                wx,
+                wy,
+                (win.width as f32 * cw - 1.0).max(0.0),
+                (win.height as f32 * ch - 1.0).max(0.0),
+            );
+            window.paint_quad(fill(rect_to_bounds(footprint), rgb_to_hsla(Rgb(ink), 0.04)));
+        }
         for span in &win.spans {
             #[expect(
                 clippy::cast_precision_loss,

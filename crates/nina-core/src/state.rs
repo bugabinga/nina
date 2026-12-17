@@ -651,6 +651,9 @@ pub struct TabSnapshot {
     pub total_rows: u32,
     /// Frozen background RGB at capture time.
     pub bg_rgb: u32,
+    /// Default ink used to tint window footprints, absent in older snapshots.
+    #[serde(default)]
+    pub fg_rgb: Option<u32>,
     /// Frozen window layouts and text runs.
     pub windows: Vec<SnapshotWindow>,
 }
@@ -1742,6 +1745,7 @@ impl PendingWorkspace {
             let mut spans = Vec::new();
             let max_rows = (placement.height as usize).min(grid.height as usize);
             for (r_idx, row) in grid.rows_iter().take(max_rows).enumerate() {
+                let row = &row[..row.len().min(placement.width as usize)];
                 let row_u32 = u32::try_from(r_idx).unwrap_or(u32::MAX);
                 // A span inherits only its first cell's ink, even across highlight changes.
                 let gap = |cell: &GridCell| matches!(cell.text.as_str(), "" | " ");
@@ -1782,6 +1786,7 @@ impl PendingWorkspace {
             total_cols: total_cols.max(1),
             total_rows: total_rows.max(1),
             bg_rgb: default_canvas,
+            fg_rgb: Some(default_ink),
             windows,
         })
     }
@@ -2836,6 +2841,7 @@ impl SessionCore {
             RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
                 if self.pending.default_colors != Some((fg, bg, sp)) {
                     tracing::debug!(fg, bg, sp, "received Neovim default colors");
+                    self.pending.snapshot_dirty = true;
                 }
                 self.contrast_attrs = None;
                 self.pending.default_colors = Some((fg, bg, sp));
