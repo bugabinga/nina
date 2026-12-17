@@ -1004,14 +1004,11 @@ impl LiveSession {
                     staged.push(encode_notification(
                         "nvim_exec_lua",
                         vec![
-                            Value::Str(
-                                "local ok, err = pcall(vim.api.nvim_set_current_buf, ...)
-                                 if not ok then
-                                   vim.api.nvim_echo({{tostring(err), 'ErrorMsg'}}, true, {})
-                                 end"
-                                .into(),
-                            ),
-                            Value::Array(vec![Value::Int(buffer)]),
+                            Value::Str(include_str!("select_buffer.lua").into()),
+                            Value::Array(vec![
+                                Value::Int(buffer),
+                                Value::Uint(self.channel.unwrap_or_default()),
+                            ]),
                         ],
                     ));
                 }

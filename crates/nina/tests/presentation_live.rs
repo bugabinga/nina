@@ -364,6 +364,90 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
 }
 
 #[test]
+fn sidebar_returns_to_recent_views_without_replacing_other_splits() {
+    let dir = fresh_temp_dir("sidebar-views");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        "vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let lua = |s: &mut LiveSession, code: &str| {
+        s.rpc_call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(code.into()), Value::Array(vec![])],
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    };
+    let buffer = lua(
+        &mut session,
+        "local api = vim.api
+         current = api.nvim_get_current_win
+         focus = api.nvim_set_current_win
+         target = api.nvim_get_current_buf()
+         api.nvim_buf_set_name(target, 'target.txt')
+         first = current()
+         vim.cmd('vsplit')
+         second = current()
+         vim.cmd('new')
+         spare = current()
+         spare_buf = api.nvim_get_current_buf()
+         vim.cmd('tab split')
+         other = current()
+         api.nvim_set_current_buf(target)
+         vim.cmd('tabnew')
+         empty = current()
+         return target",
+    )
+    .as_i64()
+    .unwrap();
+    // Each synchronous query follows the sidebar notification on the same RPC stream.
+    let mut check = |setup: &str, expected: &str| {
+        lua(&mut session, setup);
+        session.send_user_action(UserAction::SelectBuffer { buffer });
+        let result = lua(
+            &mut session,
+            &format!(
+                "return current() == {expected} and vim.api.nvim_get_current_buf() == target
+                 and vim.api.nvim_win_get_buf(spare) == spare_buf"
+            ),
+        );
+        assert_eq!(result, Value::Bool(true), "{setup} → {expected}");
+    };
+    check("focus(empty)", "other");
+    check("focus(first); focus(spare)", "first");
+    check("focus(second); focus(spare)", "second");
+    check("focus(other); focus(spare)", "second");
+    // The last matching window visited was in another tab, but the last matching
+    // *tab* visited was the one containing the spare split.
+    check("focus(other); focus(spare); focus(empty)", "second");
+    check("focus(first)", "first");
+    check(
+        "vim.api.nvim_win_close(first, true); focus(spare)",
+        "second",
+    );
+    check("vim.api.nvim_open_term(target, {}); focus(spare)", "second");
+    // Neither a stale view nor an ineligible float may take the next edit.
+    check(
+        "focus(empty)
+         local api = vim.api
+         api.nvim_win_set_buf(second, spare_buf)
+         api.nvim_win_set_buf(other, spare_buf)
+         for _, hidden in ipairs({true, false}) do
+           api.nvim_open_win(target, false, {
+             relative='editor', row=1, col=1, width=12, height=2,
+             hide=hidden, focusable=hidden,
+           })
+         end",
+        "empty",
+    );
+}
+
+#[test]
 fn pending_delete_stays_on_the_visible_buffer_across_sidebar_activation() {
     let dir = fresh_temp_dir("command-target");
     let init = dir.0.join("init.lua");

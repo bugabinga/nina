@@ -1,6 +1,6 @@
 """Nina workspace accessibility: targets, guards, activation, text and style ranges.
 
-Assumes the headless fixture: two tabs (`alpha.txt`, `beta.txt`), `alpha.txt` holding
+Assumes the headless fixture: three tabs (`alpha.txt`, two views of `beta.txt`), `alpha.txt` holding
 `A界Z` / `second`, with `FixtureWide` on `界` and `FixtureEnd` on `Z`.
 High contrast substitutes both runs; pass `high_contrast=True` to expect that palette.
 """
@@ -51,10 +51,13 @@ def run(s, high_contrast=False):
         s.absent(name="Frame lab")
 
     s.step("initial selection is reported")
-    selected("tab", "beta.txt")
+    selected("item", "beta.txt")
+    tabs = s.tree(role="tab", name="beta.txt")
+    s.check(len(tabs) == 2, "expected two existing beta views", tabs=tabs)
+    selected("tab", "beta.txt", tabs[1]["path"])
 
     s.step("ambiguous selector is rejected before any action")
-    s.expect_error("2 matches", s.act, "activate", role="tab")
+    s.expect_error("3 matches", s.act, "activate", role="tab")
     s.step("missing selector is rejected before any action")
     s.expect_error("no matching node", s.act, "activate", role="tab", name="missing")
 
@@ -118,9 +121,10 @@ def run(s, high_contrast=False):
             run=run,
         )
 
-    s.step("buffer activation reaches Nvim and refreshes text")
+    s.step("buffer activation returns to the recent beta view without replacing alpha")
     s.act("activate", role="item", name="beta.txt")
     selected("item", "beta.txt")
+    s.wait(role="tab", name="alpha.txt")
     first = s.text(role="entry", name="beta.txt").splitlines()[0].rstrip()
     s.check(first == "Beta", "buffer switch left stale accessible text", first=first)
 
@@ -146,11 +150,11 @@ def run(s, high_contrast=False):
     s.step("same-name tabs disambiguate through a fresh path")
     tabs = s.tree(role="tab", name="beta.txt")
     s.check(
-        len(tabs) == 2 and "selected" in tabs[0]["states"],
-        "expected two same-name tabs with the first selected",
+        len(tabs) == 2 and "selected" in tabs[1]["states"],
+        "expected the more recently visited second beta tab",
         tabs=tabs,
     )
-    target = tabs[1]["path"]
+    target = tabs[0]["path"]
     s.expect_error("2 matches", s.act, "activate", role="tab", name="beta.txt")
     s.act("activate", role="tab", name="beta.txt", path=target)
     selected("tab", "beta.txt", target)

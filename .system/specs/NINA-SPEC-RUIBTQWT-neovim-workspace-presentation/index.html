@@ -8,7 +8,16 @@ Keep title and card dimensions fixed at high tab counts; scroll overflow instead
 Each card shows its last known layout and content, label below; highlight the current tab and leave never-visited cards empty at the same size.
 Remember previews as historical snapshots; do not guess hidden-window membership or reinterpret stale colors as current evidence.
 Use handles for selection, not labels; a rename must not select a different object.
-Selecting a card switches tabs; selecting a buffer opens it in the current window.</p>
+Selecting a card switches tabs.</p>
+<h3>Buffer activation (trial)</h3>
+<p>Click, keyboard and accessibility activation use one policy for ordinary and terminal buffers.
+Keep the current window if it already displays the buffer.
+Otherwise prefer a visible, focusable match in the current tab, then the most recently visited other tab with a match.
+Within the winning tab, return to its most recently focused matching window.
+Count visits observed since attachment, breaking ties in Nvim’s window order.
+Resolve live handles at activation, not from historical cards.
+Only when no eligible view exists, open the buffer in the current window.
+Surface a refused switch without retrying against another target.</p>
 <p>Right-align 1-based tab positions and buffer numbers in quiet columns (2 and 4 digits).
 Nina adds no filetype badge by default; icons supplied in Nvim cells remain untouched.
 When filetype metadata is wanted, display the row without waiting for it.

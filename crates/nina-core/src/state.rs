@@ -1230,6 +1230,7 @@ pub enum CoreEffect {
         options: UiAttachOptions,
     },
     /// Read ui2 identities and effective command options without delaying presentation.
+    /// Subscribing also starts per-attachment sidebar focus history in Nvim.
     ObserveUi2 {
         /// Install session-scoped change notifications on the initial read only.
         subscribe: bool,
@@ -1328,7 +1329,8 @@ pub enum CoreEffect {
         /// Persistent tabpage handle.
         tab: i64,
     },
-    /// Open buffer in current window by handle (`nvim_set_current_buf`).
+    /// Activate a sidebar buffer by handle. Prefer an existing view, otherwise load it
+    /// in the current window. Nvim resolves live views and reports the resulting redraw.
     SetCurrentBuf {
         /// Buffer handle.
         buffer: i64,

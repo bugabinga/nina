@@ -1,6 +1,6 @@
 """Nina Frame lab in a live dev session: tuning, objects, overlay and pick mode.
 
-Requires `NINA_DEV=1` and the two-tab fixture (`alpha.txt` holding `A界Z`, `beta.txt`).
+Requires `NINA_DEV=1` and the three-tab fixture (`alpha.txt` holding `A界Z`, two views of `beta.txt`).
 """
 
 import time

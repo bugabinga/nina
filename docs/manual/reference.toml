@@ -27,9 +27,21 @@ title = "Navigate the sidebar with the keyboard"
 text = [
   "Press Ctrl+Shift+Tab to move focus from the editor to the sidebar.",
   "Use Up and Down or Tab and Shift+Tab to move between tabs and buffers; Home and End jump to the first and last item.",
-  "Press Enter to activate the focused tab or buffer.",
+  "Press Enter to activate a tab or buffer without leaving the sidebar.",
   "Press Esc or Ctrl+Shift+Tab to return focus to the editor, then continue editing.",
   "While the sidebar has focus, other keys do not reach Neovim.",
+]
+
+[[section]]
+title = "Which window opens when I choose a buffer?"
+text = [
+  "The same rules apply to files and terminal buffers, whether you click, press Enter or use assistive technology.",
+  "If your current window already shows the buffer, you stay there.",
+  "Otherwise Nina looks in this tab first, then in other tabs from most to least recently visited.",
+  "In the first matching tab, Nina returns to the most recently focused window showing that buffer.",
+  "Nina remembers focus since attachment and breaks ties in Neovim’s window order.",
+  "Hidden windows and windows that cannot take focus are skipped.",
+  "If no window qualifies, Nina opens the buffer in your current window.",
 ]
 
 [[section]]

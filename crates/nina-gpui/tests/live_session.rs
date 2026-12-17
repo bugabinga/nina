@@ -408,7 +408,8 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
             "nvim_exec_lua",
             vec![
                 Value::Str(
-                    "local group = 'nina.ui2.' .. ...; return vim.fn.exists('#' .. group) == 0"
+                    "local channel = ...; return vim.fn.exists('#nina.ui2.' .. channel) == 0
+                     and package.loaded['nina.sidebar.' .. channel] == nil"
                         .into()
                 ),
                 Value::Array(vec![old_channel]),

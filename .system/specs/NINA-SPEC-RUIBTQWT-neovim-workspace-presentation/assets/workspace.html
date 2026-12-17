@@ -195,7 +195,7 @@ function drawSidebar(){hits.length=0;if(!UI.tab)return;
     hits.push({x:pad,y:y-sbScroll,w:cw,h,act:()=>Fake.api.nvim_set_current_tabpage(t.tab)});y+=h+16});
   y+=6;ctx.font=SMALL;ctx.fillStyle=lad('rest',false);ctx.fillText('buffers',pad+2,y);y+=18;
   for(const b of UI.tab.bufs){const on=b.buffer===UI.tab.curbuf;if(on){ctx.fillStyle=hex(grp('TabLineSel').background??mix(UI.defFg,fillBg(),.09));rr(ctx,pad-4,y-11,cw+8,22,6);ctx.fill()}num(b.buffer,pad+2+BNW,y,on);drawLabel(b.name,allNames,pad+2+BNW+GAP,y,cw-4-BNW-GAP,on,false);
-    hits.push({x:pad,y:y-10-sbScroll,w:cw,h:20,act:()=>Fake.api.nvim_set_current_buf(b.buffer)});y+=22}
+    hits.push({x:pad,y:y-10-sbScroll,w:cw,h:20,act:()=>Fake.activateBuffer(b.buffer)});y+=22}
   sbContent=y+pad;ctx.restore();
   if(sbContent>Hpx){const th=Math.max(24,Hpx*Hpx/sbContent),ty=sbScroll/(sbContent-Hpx)*(Hpx-th);ctx.fillStyle=rgba(UI.defFg,.15);rr(ctx,SBW-6,ty+2,3,th-4,2);ctx.fill()}}
 tgt.addEventListener('wheel',e=>{const r=tgt.getBoundingClientRect();if(e.clientX-r.left>SBW)return;e.preventDefault();
@@ -1060,12 +1060,28 @@ function pumAccept(){const w=curWin(),lines=bl(w.buf),l=lines[w.cr]||'',word=P2.
 // ---------- misc ----------
 function gotoTab(i){if(i===curT)return [];const ev=[...closeFloats(),...hideTab(tab())];curT=(i+T.length)%T.length;return [...ev,...showTab(tab()),tabline()]}
 function setBuf(b){const w=curWin();w.buf=b;w.top=0;w.cr=0;w.cc=0;return [...closeFloats(),...showTab(tab()),tabline()]}
-function send(ev){redraw([...ev,['flush',[]]])}
+let visit=0;
+function send(ev){tab().visited=curWin().visited=++visit;redraw([...ev,['flush',[]]])}
 function extDraw(){const e=EXT,L={...e,ref:e,row:0,col:0},wb=0,rows=[];
   for(let r=0;r<e.h;r++)rows.push(rowLine(e.grid,r,textRowCells(e,r,e.w),e.w));
   return [['grid_resize',[e.grid,e.w,e.h]],['grid_line',...rows],['win_external_pos',[e.grid,e.win]],['win_viewport',[e.grid,e.win,e.top,e.top+e.h,e.cr,e.cc,bl(e.buf).length,0]]]}
 Fake.api.nvim_set_current_tabpage=t=>{Helper.api('nvim_set_current_tabpage',[t]);send(gotoTab(T.findIndex(x=>x.tab===t)))};
-Fake.api.nvim_set_current_buf=b=>{Helper.api('nvim_set_current_buf',[b]);send(setBuf(b))};
+// Sidebar activation only. An explicit :buffer still replaces the current view.
+Fake.activateBuffer=b=>{
+  if(curWin().buf===b)return;
+  const recent=(a,b)=>(b.visited??0)-(a.visited??0);
+  for(const t of [tab(),...T.filter(x=>x!==tab()).sort(recent)]){
+    const views=t===tab()&&EXT?[...t.wins,EXT]:t.wins;
+    const w=views.filter(x=>x.buf===b).sort(recent)[0];
+    if(!w)continue;
+    Helper.api('nvim_set_current_win',[w.win]);
+    focusExt=w===EXT;
+    if(!focusExt)t.cur=t.wins.indexOf(w);
+    send(t===tab()?[...closeFloats(),...showTab(t),tabline()]:gotoTab(T.indexOf(t)));
+    return;
+  }
+  Helper.api('nvim_set_current_buf',[b]);send(setBuf(b));
+};
 Fake.api.nvim_input_mouse=(button,action,mods,grid,row,col)=>{Helper.api('nvim_input_mouse',[button,action,mods,grid,row,col]);if(!opts.mouse)return;
   const ev=[...closeFloats()];
   if(button==='wheel'){const isExt=EXT&&EXT.grid===grid,i=tab().wins.findIndex(w=>w.grid===grid);if(!isExt&&i<0)return;
