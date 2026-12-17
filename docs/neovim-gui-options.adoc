@@ -14,9 +14,13 @@ Main, command and external grids share the caret painter; blink visibility chang
 `busy_start` and `busy_stop` suppress and restore the caret independently of blink.
 Blink timings are in recorded `FrameTick` deltas, with a new visible phase on focus, accepted key or IME input, movement, mode or effective style change.
 * `attr_id_lm`: Nvim sends the alternate ID, but `mode_change` does not announce whether language mappings are active.
-Nina currently uses the primary ID only.
-https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ex_getln.c#L1721-L1744[`ex_getln.c`] toggles language mappings on Ctrl-^ by changing mode flags and buffer state directly, so watching UI options alone cannot detect all toggles.
-A complete implementation needs a replayable observation of the effective language-map state, including `imsearch=-1` inheritance and command-line kind.
+Nina uses the alternate ID while mappings are active, including zero for inversion.
+After attachment, `nvim_exec_lua` installs a per-channel observer removed on `UILeave`.
+It samples on installation and schedules one pending read after `ModeChanged` or a mapped Ctrl-^ from `vim.on_key`.
+Only the initial boolean and changes cross RPC and enter replay as `AsyncCompletion::LanguageMap`.
+On v0.13.0 with LuaJIT and an exported https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/state.c#L201-L217[`get_real_state()`], Nina reads the private https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/state_defs.h#L29[`MODE_LANGMAP` bit] via FFI.
+Otherwise Nina falls back to buffer-local `iminsert` in Insert and Replace, and `imsearch` in searches and `input()` (`-1` inherits `iminsert`).
+This fallback keeps the primary cursor for `:` even after Ctrl-^: https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ex_getln.c#L1720-L1744[Nvim toggles the flag] there without updating either option.
 * `'mouse'`: apply `mouse_on` and `mouse_off`, not the option string; Nvim decides when click handling is active.
 Nina still finishes a drag started before `mouse_off`.
 Nvim interprets `'mousemodel'`, `'mousescroll'` and mouse mappings when it handles requests.

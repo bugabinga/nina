@@ -857,13 +857,18 @@ impl LiveSession {
                             ],
                         ));
                         if subscribe {
-                            staged.push(encode_notification(
-                                "nvim_exec_lua",
-                                vec![
-                                    Value::Str(include_str!("observe_terminals.lua").into()),
-                                    Value::Array(vec![Value::Uint(channel)]),
-                                ],
-                            ));
+                            for observer in [
+                                include_str!("observe_terminals.lua"),
+                                include_str!("observe_language_map.lua"),
+                            ] {
+                                staged.push(encode_notification(
+                                    "nvim_exec_lua",
+                                    vec![
+                                        Value::Str(observer.into()),
+                                        Value::Array(vec![Value::Uint(channel)]),
+                                    ],
+                                ));
+                            }
                             if let Some(rpc) = self.transport.rpc() {
                                 let msgid = rpc.alloc_msgid();
                                 self.pending_rpcs.insert(msgid, PendingRpc::SidebarBridge);
@@ -1172,6 +1177,11 @@ impl LiveSession {
                         completion: AsyncCompletion::Ui2Windows { windows },
                     });
                 }
+            }
+            RpcEvent::LanguageMap(active) => {
+                self.feed_core_input(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::LanguageMap { active },
+                });
             }
             RpcEvent::Terminal { buffer, update } => {
                 self.feed_core_input(CoreInput::AsyncCompletion {

@@ -352,6 +352,99 @@ fn cursor_style_follows_live_neovim_modes_and_external_grid() {
 }
 
 #[test]
+fn language_map_cursor_tracks_nvim_in_live_and_replay() {
+    let dir = fresh_temp_dir("language-map");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.cmd('highlight Primary guibg=#123456')
+        vim.cmd('highlight Alternate guibg=#abcdef')
+        vim.o.guicursor = 'a:block-Primary/Alternate'
+        vim.cmd('lnoremap x y')
+        vim.cmd('inoremap <F6> <C-^>')
+        vim.bo.iminsert = 1
+        vim.bo.imsearch = -1
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+    ",
+    )
+    .unwrap();
+    let config = presentation_config(&init);
+    let recorder = Recorder::new(config.launch_mode(), 80, 24, "clean+ui2", "language map");
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir.0, None), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    let primary = 0x0012_3456;
+    let alternate = 0x00ab_cdef;
+    for (step, (keys, mode, color, external)) in [
+        ("i", "insert", alternate, false),
+        ("x<C-^>", "insert", primary, false),
+        ("x<F6>", "insert", alternate, false),
+        ("<Esc>", "normal", primary, false),
+        ("/", "cmdline", alternate, false),
+        ("<C-^>", "cmdline", primary, false),
+        ("<Esc>i", "insert", primary, false),
+        (
+            "<Esc>:setlocal imsearch=1<CR>?",
+            "cmdline",
+            alternate,
+            false,
+        ),
+        ("<Esc>:", "cmdline", primary, false),
+        ("<C-^>", "cmdline", alternate, false),
+        ("<C-^>", "cmdline", primary, false),
+        (
+            concat!(
+                "<Esc>:lua vim.api.nvim_open_win(vim.api.nvim_create_buf(false,true),true,",
+                "{external=true,width=30,height=6})<CR>:setlocal iminsert=1<CR>i"
+            ),
+            "insert",
+            alternate,
+            true,
+        ),
+        ("<C-^>", "insert", primary, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+        let matches = |f: &nina_core::state::PresentedFrame| {
+            f.mode.starts_with(mode)
+                && f.active_external_window().is_some() == external
+                && f.hl_attrs
+                    .get(&f.cursor_attr_id())
+                    .and_then(|hl| hl.background)
+                    == Some(color)
+        };
+        assert!(
+            session.wait_until(timeout, |s| matches(s.presented_frame())),
+            "step {step}: {} {:?}, language map {}",
+            session.presented_frame().mode,
+            session.presented_frame().cursor_style,
+            session.presented_frame().language_map
+        );
+        assert!(matches(
+            &replay_capture(&session.snapshot_capture().unwrap()).final_frame
+        ));
+        if step == 2 {
+            // Nvim still owns both mappings: first character translated, second literal.
+            assert!(session.wait_until(timeout, |s| {
+                let frame = s.presented_frame();
+                frame.cursor.is_some_and(|cursor| {
+                    frame.cell_text(cursor.grid, 0, 0) == Some("y")
+                        && frame.cell_text(cursor.grid, 0, 1) == Some("x")
+                })
+            }));
+        }
+    }
+}
+
+#[test]
 fn external_completion_honors_startup_and_live_size_and_blend() {
     let dir = fresh_temp_dir("pumheight");
     let init = dir.0.join("init.lua");

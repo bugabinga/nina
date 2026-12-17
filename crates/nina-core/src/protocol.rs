@@ -312,6 +312,9 @@ pub struct CursorStyle {
     /// Highlight attribute ID for the cursor (`attr_id`).
     #[serde(default)]
     pub attr_id: u64,
+    /// Language-map attribute. Explicit zero inverts the cell; absent uses the primary ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attr_id_lm: Option<u64>,
     /// Initial visible interval in milliseconds.
     #[serde(default)]
     pub blinkwait: u32,

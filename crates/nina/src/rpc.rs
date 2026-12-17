@@ -64,6 +64,8 @@ pub enum RpcError {
 pub enum RpcEvent {
     /// Decoded batch of ordered Neovim UI redraw events.
     Redraw(Vec<RedrawEvent>),
+    /// Effective language mapping state observed inside Nvim.
+    LanguageMap(bool),
     /// Ordered notification from the session's ui2 observer.
     Ui2 {
         /// Window handles verified against ui2's current buffers.
@@ -556,6 +558,9 @@ fn dispatch_frame(
                 };
                 events_tx.send(event).is_ok()
             }
+            (Some("nina_language_map"), Some([Value::Bool(active)])) => {
+                events_tx.send(RpcEvent::LanguageMap(*active)).is_ok()
+            }
             (Some("nina_terminal"), Some(params)) => {
                 parse_terminal(params).is_some_and(|event| events_tx.send(event).is_ok())
             }
@@ -824,6 +829,7 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
                             cursor_shape,
                             cell_percentage,
                             attr_id: number("attr_id"),
+                            attr_id_lm: m.map_get("attr_id_lm").and_then(Value::as_u64),
                             blinkwait: interval("blinkwait"),
                             blinkon: interval("blinkon"),
                             blinkoff: interval("blinkoff"),

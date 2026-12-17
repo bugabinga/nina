@@ -2355,9 +2355,9 @@ fn cursor_colors(
     (default_ink, default_canvas): (Rgb, Rgb),
 ) -> (Rgb, Rgb, f32) {
     use crate::cell_painter::resolve_cell_colors;
-    if let Some(attr) = (frame.cursor_style.attr_id != 0)
-        .then(|| frame.hl_attrs.get(&frame.cursor_style.attr_id))
-        .flatten()
+    let id = frame.cursor_attr_id();
+    if id != 0
+        && let Some(attr) = frame.hl_attrs.get(&id)
     {
         let (fg, bg) = resolve_cell_colors(Some(attr), default_ink, default_canvas);
         (
@@ -3745,6 +3745,17 @@ mod tests {
             (Rgb(0x0000_22cc), Rgb(0x00cc_0022), 1.0)
         );
         frame.cursor_style.attr_id = 2;
+        assert_eq!(
+            cursor_colors(&frame, 1, defaults),
+            (Rgb(0x00ff_ff00), Rgb(0x0000_6600), 0.5)
+        );
+        frame.language_map = true;
+        frame.cursor_style.attr_id_lm = Some(0);
+        assert_eq!(
+            cursor_colors(&frame, 1, defaults),
+            (Rgb(0x0000_22cc), Rgb(0x00cc_0022), 1.0)
+        );
+        frame.cursor_style.attr_id_lm = None;
         assert_eq!(
             cursor_colors(&frame, 1, defaults),
             (Rgb(0x00ff_ff00), Rgb(0x0000_6600), 0.5)

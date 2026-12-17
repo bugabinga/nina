@@ -717,6 +717,9 @@ pub struct PresentedFrame {
     /// Active cursor geometry resolved from `mode_info_set` and `mode_change`.
     #[serde(default)]
     pub cursor_style: CursorStyle,
+    /// Whether Nvim is currently applying language mappings.
+    #[serde(default)]
+    pub language_map: bool,
     /// Whether the blink phase currently shows the caret. Geometry is retained for IME and hit testing.
     pub cursor_visible: bool,
     /// Latest external tabline state (shared via `Arc` across unchanged flushes).
@@ -805,6 +808,16 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    /// Effective cursor highlight, including zero for cell inversion.
+    pub fn cursor_attr_id(&self) -> u64 {
+        if self.language_map
+            && let Some(id) = self.cursor_style.attr_id_lm
+        {
+            return id;
+        }
+        self.cursor_style.attr_id
+    }
+
     /// Tab cards exposed by the external tabline, in Nvim order.
     /// Until the first option update, use Nvim's default ('showtabline' = 1).
     pub fn sidebar_tabs(&self) -> &[TabEntry] {
@@ -1195,6 +1208,11 @@ pub struct PopupShadow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "completion")]
 pub enum AsyncCompletion {
+    /// Nvim language mapping state, independent of mode and redraw flushes.
+    LanguageMap {
+        /// True while language mappings are active.
+        active: bool,
+    },
     /// A new transport is ready for UI attachment, including after an explicit retry.
     TransportReady,
     /// Nvim's own restart succeeded and its successor transport is ready for UI attachment.
@@ -1807,6 +1825,7 @@ impl SessionCore {
             mode: SmolStr::new_static("normal"),
             mode_idx: 0,
             cursor_style: CursorStyle::default(),
+            language_map: false,
             cursor_visible: true,
             tabline: Arc::clone(&pending.tabline),
             terminals: Arc::default(),
@@ -2991,6 +3010,7 @@ impl SessionCore {
                     mode: self.pending.mode.clone(),
                     mode_idx: self.pending.mode_idx,
                     cursor_style: self.pending.resolved_cursor_style(),
+                    language_map: self.presented.language_map,
                     cursor_visible: true,
                     tabline: Arc::clone(&self.pending.tabline),
                     terminals: Arc::clone(&self.presented.terminals),
@@ -3958,6 +3978,15 @@ impl SessionCore {
                 let presented = Arc::make_mut(&mut self.presented);
                 presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
                 presented.buffer_metadata_version = self.buffer_metadata_version;
+            }
+            AsyncCompletion::LanguageMap { active } => {
+                if self.lifecycle.accepts_input() && self.presented.language_map != active {
+                    let previous = self.presented.cursor_attr_id();
+                    Arc::make_mut(&mut self.presented).language_map = active;
+                    if self.presented.cursor_attr_id() != previous {
+                        self.restart_cursor_blink();
+                    }
+                }
             }
             AsyncCompletion::Ui2Windows { windows } => {
                 if self.lifecycle.accepts_input() && self.presented.ui2_windows != windows {
