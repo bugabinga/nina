@@ -1686,17 +1686,7 @@ impl Render for NinaWorkspaceView {
                     ),
                 )
                 .join(". ");
-            let live = div()
-                .absolute()
-                .id("announcements")
-                .role(gpui::Role::Status)
-                .aria_label(speech)
-                .a11y_synthetic_children(|builder| {
-                    builder
-                        .parent_node()
-                        .set_live(gpui::accesskit::Live::Polite);
-                    builder.parent_node().set_live_atomic();
-                });
+            let live = crate::accessibility::announcements(speech);
             let view = cx.entity().downgrade();
             let activate =
                 move |target: SidebarTarget, request: gpui::accesskit::Action, cx: &mut App| {

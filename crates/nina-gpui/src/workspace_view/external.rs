@@ -27,6 +27,7 @@ struct External {
     focus: FocusHandle,
     painted: Rc<RefCell<Option<Painted>>>,
     requested: Size<Pixels>,
+    announcements: nina_core::accessibility::Announcements,
 }
 
 struct Painted {
@@ -132,6 +133,7 @@ impl NinaWorkspaceView {
                             win,
                             focus,
                             painted: Rc::default(),
+                            announcements: nina_core::accessibility::Announcements::default(),
                             requested,
                         }
                     })
@@ -340,19 +342,26 @@ impl Render for External {
                 info.y += HEADER;
             }
         }
-        let completion = menu
-            .as_ref()
-            .filter(|_| window.is_a11y_active())
-            .and_then(|layout| {
-                let node = nina_core::accessibility::completion(&frame, Some(layout))?;
-                NinaWorkspaceView::completion_accessibility(
-                    node,
-                    &frame,
-                    layout,
-                    Some(grid),
-                    self.owner.clone(),
-                )
-            });
+        let options = window
+            .is_a11y_active()
+            .then(|| nina_core::accessibility::completion(&frame, menu.as_ref()))
+            .flatten();
+        let live = window.is_a11y_active().then(|| {
+            let speech = self
+                .announcements
+                .external(&frame, options.as_ref())
+                .join(". ");
+            crate::accessibility::announcements(speech)
+        });
+        let completion = options.zip(menu.as_ref()).and_then(|(node, layout)| {
+            NinaWorkspaceView::completion_accessibility(
+                node,
+                &frame,
+                layout,
+                Some(grid),
+                self.owner.clone(),
+            )
+        });
         let menu_font = scene.type_scale.size_px(
             frame
                 .role_fonts
@@ -565,6 +574,7 @@ impl Render for External {
                 .w_full(),
             )
             .children(text)
+            .children(live)
             .children(completion)
             .into_any_element()
     }

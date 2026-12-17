@@ -6,6 +6,18 @@ use gpui::{
 use nina_core::accessibility::{Id, Node, Role};
 use nina_core::presentation::sidebar::{SidebarLayout, SidebarTarget};
 
+pub(crate) fn announcements(speech: String) -> impl IntoElement {
+    div()
+        .absolute()
+        .id("announcements")
+        .role(accesskit::Role::Status)
+        .aria_label(speech)
+        .a11y_synthetic_children(|builder| {
+            builder.parent_node().set_live(accesskit::Live::Polite);
+            builder.parent_node().set_live_atomic();
+        })
+}
+
 fn role(role: Role) -> accesskit::Role {
     match role {
         Role::Application => accesskit::Role::Application,

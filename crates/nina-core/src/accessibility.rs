@@ -401,25 +401,45 @@ impl Announcements {
             }
             self.known = known;
         }
+        self.update_surfaces(frame, root.children.iter(), new_flush, messages)
+    }
+
+    /// Announce only the completion menu belonging to this native window.
+    /// Use one tracker per window and pass `None` on paints without a menu.
+    pub fn external(&mut self, frame: &PresentedFrame, menu: Option<&Node>) -> Vec<String> {
+        let new_flush = self.flush.replace(frame.flush_index) != Some(frame.flush_index);
+        self.update_surfaces(frame, menu.into_iter(), new_flush, Vec::new())
+    }
+
+    fn update_surfaces<'a>(
+        &mut self,
+        frame: &PresentedFrame,
+        nodes: impl Iterator<Item = &'a Node> + Clone,
+        new_flush: bool,
+        mut messages: Vec<String>,
+    ) -> Vec<String> {
+        // A late ui2 observation can identify a dialog after its first paint.
+        // Retain already spoken identities through the flush, even across a
+        // transient reclassification, but forget closed surfaces on the next one.
         if new_flush {
-            let mut surfaces = Vec::new();
-            for node in &root.children {
-                if node.id == Id::Completion
-                    || matches!(node.id, Id::Window(_))
-                        && matches!(node.role, Role::Dialog | Role::Alert)
-                {
-                    let key = (node.id, node.role);
-                    if !self.surfaces.contains(&key) {
-                        messages.push(
-                            format!("{} {}", node.name, node.value.trim())
-                                .trim_end()
-                                .to_owned(),
-                        );
-                    }
-                    surfaces.push(key);
+            self.surfaces
+                .retain(|key| nodes.clone().any(|n| (n.id, n.role) == *key));
+        }
+        for node in nodes {
+            if node.id == Id::Completion
+                || matches!(node.id, Id::Window(_))
+                    && matches!(node.role, Role::Dialog | Role::Alert)
+            {
+                let key = (node.id, node.role);
+                if !self.surfaces.contains(&key) {
+                    self.surfaces.push(key);
+                    messages.push(
+                        format!("{} {}", node.name, node.value.trim())
+                            .trim_end()
+                            .to_owned(),
+                    );
                 }
             }
-            self.surfaces = surfaces;
         }
         if frame.busy {
             messages.clear();

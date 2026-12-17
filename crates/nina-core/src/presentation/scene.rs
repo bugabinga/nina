@@ -3429,6 +3429,38 @@ mod tests {
         assert_eq!(muted.update(&frame, &root, true), Vec::<String>::new());
         frame.busy = false;
         assert_eq!(muted.update(&frame, &root, true), ["Ready"]);
+
+        let mut delayed = Announcements::default();
+        let mut unknown = root.clone();
+        for node in &mut unknown.children {
+            if matches!(node.id, Id::Window(_)) {
+                node.role = crate::accessibility::Role::MultilineText;
+            }
+        }
+        assert_eq!(
+            delayed.update(&frame, &unknown, false),
+            ["Completion, 1 items"]
+        );
+        assert_eq!(delayed.update(&frame, &root, false), ["Message", "Dialog"]);
+        assert_eq!(delayed.update(&frame, &root, false), Vec::<String>::new());
+
+        let mut external = Announcements::default();
+        assert_eq!(
+            external.external(&frame, Some(completion)),
+            ["Completion, 1 items"]
+        );
+        frame.flush_index += 1;
+        assert_eq!(
+            external.external(&frame, Some(completion)),
+            Vec::<String>::new()
+        );
+        frame.flush_index += 1;
+        assert_eq!(external.external(&frame, None), Vec::<String>::new());
+        frame.flush_index += 1;
+        assert_eq!(
+            external.external(&frame, Some(completion)),
+            ["Completion, 1 items"]
+        );
     }
 
     #[test]
