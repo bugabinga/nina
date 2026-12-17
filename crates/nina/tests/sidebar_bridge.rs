@@ -260,13 +260,10 @@ fn deleting_a_hidden_picker_target_cancels_without_another_editor_key() {
             && s.presented_frame().tabline.buffers.len() == 2),
         "deleting an inactive buffer must invalidate the picker while Nvim is idle"
     );
-    assert!(
-        session
-            .send_user_action(UserAction::SidebarKey {
-                key: SidebarKey::Enter
-            })
-            .is_empty()
-    );
+    let effects = session.send_user_action(UserAction::SidebarKey {
+        key: SidebarKey::Enter,
+    });
+    assert_eq!(effects, []);
 }
 
 #[test]
