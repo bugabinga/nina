@@ -833,12 +833,13 @@ impl NinaWorkspaceView {
             && event.button == MouseButton::Left
             && self.pointer_gesture.is_none()
         {
+            // Keep the painted index, but let queued replacement or hide events veto it.
+            self.poll_session();
             self.session.send_user_action(UserAction::SelectCompletion {
                 item,
                 flush_index,
                 external_grid,
             });
-            self.poll_session();
             cx.notify();
         }
     }
@@ -4734,6 +4735,72 @@ mod tests {
                     item: 6,
                     accept: false,
                 }]
+            );
+        });
+        // Force a replacement onto the RPC reader queue without yielding to GPUI's waker.
+        // A click on the previous paint must not redirect index 6 to the new menu.
+        view.update(cx, |view, cx| {
+            use nina::msgpack::Value;
+            let core = view.session.core();
+            let painted = grid
+                .map_or_else(|| core.painted_frame(), |g| core.grid_paint(g))
+                .unwrap();
+            let flush = painted.flush_index;
+            let generation = painted.popupmenu.as_ref().unwrap().generation;
+            view.session
+                .rpc_call_sync(
+                    "nvim_exec_lua",
+                    vec![
+                        Value::Str(
+                            "vim.fn.complete(1, {'a','b','c','d','e','f','g'}); vim.cmd.redraw()"
+                                .into(),
+                        ),
+                        Value::Array(vec![]),
+                    ],
+                    timeout,
+                )
+                .unwrap();
+            view.session
+                .rpc_call_sync(
+                    "nvim_eval",
+                    vec![Value::Str("pumvisible()".into())],
+                    timeout,
+                )
+                .unwrap();
+            assert_eq!(
+                view.session
+                    .presented_frame()
+                    .popupmenu
+                    .as_ref()
+                    .unwrap()
+                    .generation,
+                generation
+            );
+            let event = MouseDownEvent {
+                position: pos,
+                button: MouseButton::Left,
+                click_count: 1,
+                modifiers: mods,
+                first_mouse: false,
+            };
+            view.press_completion(&event, Some(6), flush, grid, cx);
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .popupmenu
+                    .as_ref()
+                    .is_some_and(|menu| menu.generation != generation && menu.items.len() == 7)
+            }));
+            let run = replay::verify_determinism_and_rebatch_invariance(
+                &view.session.snapshot_capture().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                run.all_effects
+                    .iter()
+                    .filter(|e| matches!(e, CoreEffect::SelectPopupmenuItem { .. }))
+                    .count(),
+                1,
+                "queued replacement must veto the old click"
             );
         });
     }
