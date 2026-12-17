@@ -281,6 +281,25 @@ impl Grid {
         self.cells.get(start..start + w)
     }
 
+    // Avoid copying a whole shared grid when Nvim repeats a line verbatim.
+    // Zip against the destination first so even an oversized repeat stops at the edge.
+    fn matches_line(&self, row: u32, start: u32, runs: &[crate::protocol::GridLineCell]) -> bool {
+        let Some(dest) = self
+            .row_slice(row)
+            .and_then(|line| line.get(start as usize..))
+        else {
+            return true;
+        };
+        let mut hl = 0;
+        let incoming = runs.iter().flat_map(|run| {
+            hl = run.hl_id.unwrap_or(hl);
+            std::iter::repeat_n((hl, run.text.as_str()), run.repeat as usize)
+        });
+        dest.iter()
+            .zip(incoming)
+            .all(|(cell, (id, text))| cell.hl_id == id && cell.text == text)
+    }
+
     /// Returns a mutable contiguous slice of cells for `row`, if in bounds.
     pub fn row_slice_mut(&mut self, row: u32) -> Option<&mut [GridCell]> {
         if row >= self.height {
@@ -1823,7 +1842,11 @@ impl SessionCore {
         let buffer_metadata = Arc::new(BTreeMap::new());
         let presented = Arc::new(PresentedFrame {
             menu_alpha: 1.0,
-            role_fonts: Arc::default(),
+            role_fonts: {
+                static EMPTY: std::sync::LazyLock<Arc<crate::typography::RoleFonts>> =
+                    std::sync::LazyLock::new(Arc::default);
+                Arc::clone(&EMPTY)
+            },
             source_palette: None,
             high_contrast: false,
             tuning: crate::presentation::scene::Tuning::default(),
@@ -2504,6 +2527,13 @@ impl SessionCore {
                     .is_some_and(|p| !p.floating);
                 if is_tiled {
                     self.pending.snapshot_dirty = true;
+                }
+                // Keep the tab snapshot boundary, but retain shared cells on a no-op.
+                if let Some(target) = self.pending.grids.get(&grid)
+                    && (Arc::strong_count(&self.pending.grids) > 1 || Arc::strong_count(target) > 1)
+                    && target.matches_line(row, col_start, &cells)
+                {
+                    return;
                 }
                 let track_change = is_tiled && !self.pending.scrolled_rows.contains(&(grid, row));
                 if let Some(g) = grid_mut_in(&mut self.pending.grids, grid, &mut self.grid_pool)

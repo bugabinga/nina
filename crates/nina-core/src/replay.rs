@@ -1455,6 +1455,78 @@ mod tests {
     }
 
     #[test]
+    fn repeated_line_shares_storage_until_text_or_inherited_highlights_change() {
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        for input in active_owned_prefix() {
+            core.step(input);
+        }
+        let line = |hl, text: &str| RedrawEvent::GridLine {
+            grid: 3,
+            row: 0,
+            col_start: 1,
+            wrap: false,
+            cells: vec![
+                GridLineCell {
+                    text: "界".into(),
+                    hl_id: Some(5),
+                    repeat: 1,
+                },
+                GridLineCell {
+                    text: String::new(),
+                    hl_id: None,
+                    repeat: 1,
+                },
+                GridLineCell {
+                    text: "ignored".into(),
+                    hl_id: Some(hl),
+                    repeat: 0,
+                },
+                GridLineCell {
+                    text: text.into(),
+                    hl_id: None,
+                    repeat: u32::MAX,
+                },
+            ],
+        };
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 5,
+                    height: 1,
+                },
+                line(7, "x"),
+                RedrawEvent::Flush,
+            ],
+        });
+        let first = core.presented_frame_arc();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![line(7, "x"), RedrawEvent::Flush],
+        });
+        let second = core.presented_frame_arc();
+        assert_eq!(second.flush_index, first.flush_index + 1);
+        assert!(std::sync::Arc::ptr_eq(&first.grids[&3], &second.grids[&3]));
+        core.step(CoreInput::RedrawBatch {
+            events: vec![line(9, "x"), RedrawEvent::Flush],
+        });
+        let third = core.presented_frame_arc();
+        assert_eq!(first.grids[&3].cell(0, 4).unwrap().hl_id, 7);
+        assert_eq!(third.grids[&3].cell(0, 4).unwrap().hl_id, 9);
+        core.step(CoreInput::RedrawBatch {
+            events: vec![line(9, "y"), RedrawEvent::Flush],
+        });
+        assert_eq!(third.cell_text(3, 0, 4), Some("x"));
+        assert_eq!(core.presented_frame().cell_text(3, 0, 4), Some("y"));
+    }
+
+    #[test]
     fn startup_observes_new_floats_once_per_flush_across_redraw_chunks() {
         let mut recorder = Recorder::new(
             LaunchMode::Owned {
