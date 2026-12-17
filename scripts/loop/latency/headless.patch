@@ -1,0 +1,49 @@
+--- headless.c
++++ headless.c
+@@ -55,0 +56 @@
++#include "refresh-backend.h"
+@@ -86 +87 @@
+-	struct wl_event_source *finish_frame_timer;
++	struct scanout scan;
+@@ -137,10 +137,0 @@
+-static int
+-finish_frame_handler(void *data)
+-{
+-	struct headless_output *output = data;
+-
+-	weston_output_finish_frame_from_timer(&output->base);
+-
+-	return 1;
+-}
+-
+@@ -169,0 +161,3 @@
++	if (output->scan.queued)
++		_exit(1);
++	output->scan.api.idle += consume_refreshes(&output->scan);
+@@ -181 +175,3 @@
+-	weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
++	/* No tick before this buffer was ready can present it. */
++	output->scan.api.during_paint += consume_refreshes(&output->scan);
++	output->scan.queued = true;
+@@ -245 +241 @@
+-	wl_event_source_remove(output->finish_frame_timer);
++	stop_scanout(&output->scan);
+@@ -437,7 +433 @@
+-	output->finish_frame_timer =
+-		wl_event_loop_add_timer(loop, finish_frame_handler, output);
+-
+-	if (output->finish_frame_timer == NULL) {
+-		weston_log("failed to add finish frame timer\n");
+-		return -1;
+-	}
++	start_scanout(&output->scan, base, loop);
+@@ -462 +452 @@
+-		wl_event_source_remove(output->finish_frame_timer);
++		stop_scanout(&output->scan);
+@@ -477 +467 @@
+-		wl_event_source_timer_update(output->finish_frame_timer, 0);
++		output->scan.queued = false;
+@@ -670,2 +660 @@
+-	b->base.supported_presentation_clocks =
+-			WESTON_PRESENTATION_CLOCKS_SOFTWARE;
++	b->base.supported_presentation_clocks = 1 << CLOCK_MONOTONIC;

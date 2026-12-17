@@ -11,9 +11,11 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))  # -I drops the script directory as well as PYTHONPATH.
+from private_weston import SOURCE_SHA256, build_weston, module_map, verify_runtime
 
 
-def build(root):
+def build(root, src, weston):
     xml = "/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml"
     for mode, suffix in [("client-header", "h"), ("private-code", "c")]:
         sp.run(
@@ -39,14 +41,29 @@ def build(root):
             "pkg-config",
             "--cflags",
             "--libs",
-            "weston",
-            "libweston-15",
+            "pixman-1",
             "wayland-server",
         ],
         text=True,
     ).split()
     sp.run(
-        [*cc, "-Wno-attributes", HERE / "weston.c", "-o", root / "probe.so", *flags],
+        [
+            *cc,
+            "-Wno-attributes",
+            "-I",
+            src / "frontend",
+            "-I",
+            src / "include",
+            "-I",
+            weston / "include",
+            HERE / "weston.c",
+            "-o",
+            root / "probe.so",
+            "-L",
+            weston / "libweston",
+            "-lweston-15",
+            *flags,
+        ],
         check=True,
     )
 
@@ -84,7 +101,10 @@ def exercise(channel, stream, applied, nina, hz):
             event, values = receive()
             if event == expected:
                 return values
-            if event != "presented":
+            if event == "waiting" and command == b"F":
+                time.sleep(0.05)
+                channel.sendall(command)
+            elif event != "presented":
                 raise RuntimeError("unexpected native event")
         raise RuntimeError(f"missing {expected}")
 
@@ -93,9 +113,12 @@ def exercise(channel, stream, applied, nina, hz):
     check_edit(0)
     if control(b"F", "focus") != [nina.pid, 1200, 760, hz * 1000]:
         raise RuntimeError("unexpected focus or mode")
+    idle = 0
     for seq in (1, 2):
-        if control(b"I", "input")[0] != seq:
-            raise RuntimeError("calibration input")
+        input_id, _, _, _, idle_ticks, _ = control(b"I", "input")
+        if input_id != seq or idle_ticks <= idle + 1:
+            raise RuntimeError("calibration input or idle refresh sequence")
+        idle = idle_ticks
         deadline = time.monotonic() + 4
         while True:
             event, row = receive()
@@ -112,23 +135,30 @@ def exercise(channel, stream, applied, nina, hz):
     # Each new action starts only after the opposite state was presented.
     for seq in (3, 4, 5, 6, 7):
         deadline = time.monotonic() + 4
-        input_id, start = control(b"I", "input")
+        stalled = seq == 6
+        input_id, start, target, tick, idle, painting = control(
+            b"S" if stalled else b"I", "input"
+        )
         if input_id != seq:
             raise RuntimeError("unexpected input sequence")
         while True:
             event, row = receive()
             if event != "presented" or time.monotonic() > deadline:
                 raise RuntimeError("missing matching presentation")
-            outcome, pattern, commit, presented, refresh, msc = row
+            outcome, pattern, commit, presented, refresh, msc, painted = row
             if commit < start or pattern == (seq - 1) % 2:
                 continue
             if (
                 outcome != seq
                 or pattern != seq % 2
-                or presented < commit
+                or presented <= commit
+                or not 0 < target <= tick + 1 <= msc
+                or not 0 <= painted - painting < msc - tick
                 or refresh != 1_000_000_000 // hz
             ):
                 raise RuntimeError("unverified commit or feedback")
+            if stalled and (painted - painting < 2 or msc <= target):
+                raise RuntimeError("paint stall did not miss real refreshes")
             check_edit(seq)
             if seq <= 4:
                 break
@@ -143,6 +173,12 @@ def exercise(channel, stream, applied, nina, hz):
                         "presented_ns": presented,
                         "feedback_refresh_ns": refresh,
                         "msc": msc,
+                        "target_refresh": target,
+                        "input_refresh": tick,
+                        "idle_ticks": idle,
+                        "ticks_in_paint": painted - painting,
+                        "stalled": stalled,
+                        "source_sha256": SOURCE_SHA256,
                     }
                 ),
                 flush=True,
@@ -150,7 +186,7 @@ def exercise(channel, stream, applied, nina, hz):
             break
 
 
-def probe(root, nina, hz):
+def probe(root, nina, hz, weston_build):
     # No inherited display, bus, activation services, user config or editor endpoint.
     env = {
         "PATH": "/usr/bin",
@@ -195,7 +231,7 @@ def probe(root, nina, hz):
         with applied.open("rb") as markers:
             weston = sp.Popen(
                 [
-                    "weston",
+                    weston_build / "frontend/weston",
                     "--no-config",
                     "--backend=headless",
                     "--renderer=gl",
@@ -207,14 +243,17 @@ def probe(root, nina, hz):
                     "--width=1200",
                     "--height=760",
                     f"--refresh-rate={hz * 1000}",
-                    f"--modules={root}/probe.so",
+                    f"--modules={root.parent}/probe.so",
                 ],
                 cwd=root,
                 start_new_session=True,
                 pass_fds=(child.fileno(), markers.fileno()),
                 stderr=sp.DEVNULL,
                 env=dict(
-                    env, PROBE_FD=str(child.fileno()), APPLIED_FD=str(markers.fileno())
+                    env,
+                    PROBE_FD=str(child.fileno()),
+                    APPLIED_FD=str(markers.fileno()),
+                    WESTON_MODULE_MAP=module_map(weston_build),
                 ),
             )
         child.close()
@@ -224,12 +263,15 @@ def probe(root, nina, hz):
                 or "Using GL renderer" not in (root / "weston.log").read_text()
             ):
                 raise RuntimeError("headless GL module failed")
+            verify_runtime(weston_build, weston.pid)
             nina_proc = sp.Popen(
                 args,
                 cwd=root,
                 start_new_session=True,
                 env=dict(
-                    env, LD_PRELOAD=str(root / "client.so"), PROBE_APPLIED=str(applied)
+                    env,
+                    LD_PRELOAD=str(root.parent / "client.so"),
+                    PROBE_APPLIED=str(applied),
                 ),
                 stdout=sp.DEVNULL,
                 stderr=sp.DEVNULL,
@@ -251,5 +293,20 @@ def terminate(signum, frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, terminate)
     with tempfile.TemporaryDirectory() as tmp:
-        build(Path(tmp))
-        probe(Path(tmp), Path(sys.argv[1]).resolve(), int(sys.argv[2]))
+        root = Path(tmp)
+        src, weston_build = build_weston(root)
+        build(root, src, weston_build)
+        for rate in sys.argv[2:]:
+            if progress := os.environ.get("PI_LOOP_GATE_PROGRESS"):
+                Path(progress).write_text(
+                    json.dumps(
+                        {
+                            "activity": f"Checking Weston GL presentation at {int(rate)} Hz",
+                            "current": 0,
+                            "total": 32,
+                        }
+                    )
+                )
+            private = root / str(int(rate))
+            private.mkdir(mode=0o700)
+            probe(private, Path(sys.argv[1]).resolve(), int(rate), weston_build)

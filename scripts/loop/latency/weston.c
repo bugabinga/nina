@@ -6,13 +6,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "refresh.h"
 
 static int channel, applied;
 static struct wl_client *clock_client;
 static struct weston_compositor *compositor;
 static struct weston_surface *surface;
 static struct wl_client *client;
-static struct wl_listener commit, repaint;
+static struct wl_listener commit, repaint, tick;
+static const struct nina_refresh *refresh;
+static uint64_t target;
+static int stall_phase = -1;
 static uint32_t requested;
 static int phase;
 static int width, height;
@@ -82,6 +86,13 @@ static void painted(struct wl_listener *listener, void *data)
     if (f->sampled)
         return;
     f->sampled = true;
+    // Negative control inside GL repaint, before the backend can queue this buffer.
+    if (f->outcome == stall_phase && stall_phase > 0) {
+        struct timespec delay = {.tv_nsec = 65000000};
+        if (clock_nanosleep(CLOCK_MONOTONIC, 0, &delay, NULL))
+            fail("paint-stall");
+        stall_phase = -1;
+    }
     snapshot(pixels);
     f->pattern = -1;
     for (int i = 0; i < 2; i++)
@@ -106,7 +117,8 @@ static void protocol(void *data, enum wl_protocol_logger_type direction,
         if (a[2].u != KEY_X)
             fail("unexpected-input");
         if (a[3].u == WL_KEYBOARD_KEY_STATE_PRESSED)
-            dprintf(channel, "input %d %lld\n", phase, now());
+            dprintf(channel, "input %d %lld %lu %lu %lu %lu\n", phase, now(), target,
+                    refresh->output->msc, refresh->idle, refresh->during_paint);
     }
     if (!strcmp(type, "wp_presentation") && !strcmp(event, "feedback") &&
         (struct wl_resource *)a[0].o == surface->resource) {
@@ -126,8 +138,10 @@ static void protocol(void *data, enum wl_protocol_logger_type direction,
                 fail("presented-without-readback");
             uint64_t sec = ((uint64_t)a[0].u << 32) | a[1].u;
             uint64_t msc = ((uint64_t)a[4].u << 32) | a[5].u;
-            dprintf(channel, "presented %d %d %lld %llu %u %llu\n", f->outcome, f->pattern, f->time,
-                    sec * 1000000000ULL + a[2].u, a[3].u, (unsigned long long)msc);
+            if (!msc || msc != refresh->output->msc)
+                fail("feedback-msc");
+            dprintf(channel, "presented %d %d %lld %llu %u %lu %lu\n", f->outcome, f->pattern,
+                    f->time, sec * 1000000000ULL + a[2].u, a[3].u, msc, refresh->during_paint);
         } else if (strcmp(event, "discarded"))
             fail("unknown-feedback");
         wl_list_remove(&f->link);
@@ -139,21 +153,46 @@ static void protocol(void *data, enum wl_protocol_logger_type direction,
 static void destroyed(struct wl_listener *listener, void *data) { fail("surface-destroyed"); }
 static struct wl_listener destroy = {.notify = destroyed};
 
+static struct weston_keyboard *keyboard(void)
+{
+    if (wl_list_length(&compositor->seat_list) != 1)
+        fail("seat");
+    struct weston_seat *seat = wl_container_of(compositor->seat_list.next, seat, link);
+    struct weston_keyboard *kbd = weston_seat_get_keyboard(seat);
+    if (!kbd || (surface && kbd->focus != surface))
+        fail("keyboard-focus");
+    return kbd;
+}
+
+static void refreshed(struct wl_listener *listener, void *data)
+{
+    if (!target || refresh->output->msc + 1 < target)
+        return;
+    struct weston_keyboard *kbd = keyboard();
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t))
+        fail("input-clock");
+    phase++;
+    weston_keyboard_send_key(kbd, &t, KEY_X, WL_KEYBOARD_KEY_STATE_PRESSED);
+    weston_keyboard_send_key(kbd, &t, KEY_X, WL_KEYBOARD_KEY_STATE_RELEASED);
+    target = 0;
+}
+
 static int drive(int fd, uint32_t mask, void *data)
 {
     char command;
     if (read(fd, &command, 1) != 1)
         _exit(0);
-    if (wl_list_length(&compositor->seat_list) != 1 ||
-        wl_list_length(&compositor->output_list) != 1)
-        fail("seat-or-output");
-    struct weston_seat *seat = wl_container_of(compositor->seat_list.next, seat, link);
-    struct weston_keyboard *kbd = weston_seat_get_keyboard(seat);
-    if (!kbd || !kbd->focus || !kbd->focus->resource)
-        fail("keyboard-focus");
+    if (wl_list_length(&compositor->output_list) != 1)
+        fail("output");
+    struct weston_keyboard *kbd = keyboard();
     if (!surface) {
         if (command != 'F')
             fail("missing-focus-check");
+        if (!kbd->focus || !kbd->focus->resource) {
+            dprintf(channel, "waiting\n");
+            return 0;
+        }
         surface = kbd->focus;
         client = wl_resource_get_client(surface->resource);
         if (client != clock_client)
@@ -161,6 +200,8 @@ static int drive(int fd, uint32_t mask, void *data)
         pid_t pid;
         wl_client_get_credentials(client, &pid, NULL, NULL);
         struct weston_output *output = wl_container_of(compositor->output_list.next, output, link);
+        if (output != refresh->output || !output->msc)
+            fail("refresh-source");
         struct weston_mode *mode = output->current_mode;
         dprintf(channel, "focus %d %d %d %u\n", pid, mode->width, mode->height, mode->refresh);
         weston_surface_get_content_size(surface, &width, &height);
@@ -176,7 +217,7 @@ static int drive(int fd, uint32_t mask, void *data)
         wl_signal_add(&surface->destroy_signal, &destroy);
         return 0;
     }
-    if (kbd->focus != surface || requested)
+    if (target || requested || stall_phase > 0)
         fail("not-settled");
     if (command == 'C') {
         int i = phase % 2;
@@ -198,13 +239,13 @@ static int drive(int fd, uint32_t mask, void *data)
         dprintf(channel, "calibrated %d\n", i);
         return 0;
     }
-    if (command != 'I' || phase >= 9)
+    if ((command != 'I' && command != 'S') || phase >= 9)
         fail("command");
-    phase++;
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    weston_keyboard_send_key(kbd, &t, KEY_X, WL_KEYBOARD_KEY_STATE_PRESSED);
-    weston_keyboard_send_key(kbd, &t, KEY_X, WL_KEYBOARD_KEY_STATE_RELEASED);
+    if (command == 'S')
+        stall_phase = phase + 1;
+    // Deliver on the next tick, due at the following one. A late dispatch
+    // must not move this deadline forward.
+    target = refresh->output->msc + 2;
     return 0;
 }
 
@@ -216,8 +257,11 @@ int wet_module_init(struct weston_compositor *ec, int *argc, char *argv[])
     channel = atoi(getenv("PROBE_FD"));
     applied = atoi(getenv("APPLIED_FD"));
     wl_list_init(&pending);
-    // Select the clock before the first client binds or the event loop starts.
-    ec->presentation_clock = CLOCK_MONOTONIC;
+    refresh = weston_plugin_api_get(ec, NINA_REFRESH_API, sizeof *refresh);
+    if (!refresh || ec->presentation_clock != CLOCK_MONOTONIC)
+        fail("private-refresh-backend");
+    tick.notify = refreshed;
+    wl_signal_add(refresh->tick, &tick);
     struct wl_event_loop *loop = wl_display_get_event_loop(ec->wl_display);
     if (!wl_display_add_protocol_logger(ec->wl_display, protocol, NULL) ||
         !wl_event_loop_add_fd(loop, channel, WL_EVENT_READABLE, drive, NULL))

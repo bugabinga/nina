@@ -1,5 +1,5 @@
 #!/usr/bin/env -S nu --no-config-file
-# Capability probe only. No manifest until refresh ordinals and paired runs exist.
+# Capability probe only. Never feed deliberate paint stalls to gate analysis.
 def progress [activity: string] {
     if $env.PI_LOOP_GATE_PROGRESS? != null {
         {activity: $activity current: 0 total: 32} | to json -r | save -rf $env.PI_LOOP_GATE_PROGRESS
@@ -19,20 +19,19 @@ def main [dir: path nonce: string] {
     }
     let probe = ($env.FILE_PWD | path join latency probe.py)
     let binary = ('target/release/nina' | path expand --strict)
-    mut missing_msc = true
-    for hz in [60 144] {
-        progress $'Checking Weston GL presentation at ($hz) Hz'
-        let observations = (^python3 -I $probe $binary $hz | lines | each { from json --strict })
-        if $env.LAST_EXIT_CODE != 0 or ($observations | length) != 3 {
-            error make {msg: $'Incomplete native probe at ($hz) Hz'}
-        }
-        for row in $observations {
-            print ($row | to json -r)
-            if $row.msc != 0 { $missing_msc = false }
-        }
+    progress 'Building private Weston with periodic headless scanout'
+    let run = (^python3 -IB $probe $binary 60 144 | complete)
+    if $run.exit_code != 0 {
+        print -e $run.stderr
+        error make {msg: 'Private Weston probe failed'}
     }
-    if $missing_msc {
-        error make {msg: 'Weston reported zero MSC at both rates; no independent refresh counter. Cannot measure misses.'}
+    let observations = ($run.stdout | lines | each { from json --strict })
+    for hz in [60 144] {
+        let rows = ($observations | where probe_hz == $hz)
+        if $rows.stalled != [false true false] or $rows.1.msc <= $rows.1.target_refresh {
+            error make {msg: $'Incomplete native stall control at ($hz) Hz'}
+        }
+        for row in $rows { print ($row | to json -r) }
     }
     error make {msg: 'Probe only: scheduled workload populations and paired capture are unavailable.'}
 }
