@@ -1,0 +1,255 @@
+"""Probe one outstanding native edit at a time. Never issue gate measurements."""
+
+import json
+import os
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def build(root):
+    xml = "/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml"
+    for mode, suffix in [("client-header", "h"), ("private-code", "c")]:
+        sp.run(
+            ["wayland-scanner", mode, xml, root / f"presentation.{suffix}"], check=True
+        )
+    cc = ["cc", "-shared", "-fPIC", "-Wall", "-Werror"]
+    sp.run(
+        [
+            *cc,
+            "-I",
+            root,
+            HERE / "client.c",
+            root / "presentation.c",
+            "-o",
+            root / "client.so",
+            "-lwayland-client",
+            "-ldl",
+        ],
+        check=True,
+    )
+    flags = sp.check_output(
+        [
+            "pkg-config",
+            "--cflags",
+            "--libs",
+            "weston",
+            "libweston-15",
+            "wayland-server",
+        ],
+        text=True,
+    ).split()
+    sp.run(
+        [*cc, "-Wno-attributes", HERE / "weston.c", "-o", root / "probe.so", *flags],
+        check=True,
+    )
+
+
+def stop(p):
+    if p is None:
+        return
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=2)
+    except sp.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+    except ProcessLookupError:
+        p.wait()
+
+
+def exercise(channel, stream, applied, nina, hz):
+    def receive():
+        row = stream.readline().split()
+        if not row or row[0] == "error":
+            raise RuntimeError(" ".join(row) or "Weston stopped")
+        return row[0], list(map(int, row[1:]))
+
+    def check_edit(seq):
+        if nina.poll() is not None or applied.read_text().splitlines() != list(
+            map(str, range(seq + 1))
+        ):
+            raise RuntimeError("unexpected fixture outcome")
+
+    def control(command, expected):
+        channel.sendall(command)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            event, values = receive()
+            if event == expected:
+                return values
+            if event != "presented":
+                raise RuntimeError("unexpected native event")
+        raise RuntimeError(f"missing {expected}")
+
+    # Do not use any startup or calibration interval as a latency observation.
+    time.sleep(2)
+    check_edit(0)
+    if control(b"F", "focus") != [nina.pid, 1200, 760, hz * 1000]:
+        raise RuntimeError("unexpected focus or mode")
+    for seq in (1, 2):
+        if control(b"I", "input")[0] != seq:
+            raise RuntimeError("calibration input")
+        deadline = time.monotonic() + 4
+        while True:
+            event, row = receive()
+            if event != "presented" or time.monotonic() > deadline:
+                raise RuntimeError("missing calibration presentation")
+            if row[0] == seq:
+                break
+        time.sleep(0.25)
+        check_edit(seq)
+        if control(b"C", "calibrated") != [seq % 2]:
+            raise RuntimeError("calibration order")
+
+    # Repeat both transitions as controls before reporting any observation.
+    # Each new action starts only after the opposite state was presented.
+    for seq in (3, 4, 5, 6, 7):
+        deadline = time.monotonic() + 4
+        input_id, start = control(b"I", "input")
+        if input_id != seq:
+            raise RuntimeError("unexpected input sequence")
+        while True:
+            event, row = receive()
+            if event != "presented" or time.monotonic() > deadline:
+                raise RuntimeError("missing matching presentation")
+            outcome, pattern, commit, presented, refresh, msc = row
+            if commit < start or pattern == (seq - 1) % 2:
+                continue
+            if (
+                outcome != seq
+                or pattern != seq % 2
+                or presented < commit
+                or refresh != 1_000_000_000 // hz
+            ):
+                raise RuntimeError("unverified commit or feedback")
+            check_edit(seq)
+            if seq <= 4:
+                break
+            print(
+                json.dumps(
+                    {
+                        "probe_hz": hz,
+                        "input_id": seq,
+                        "applied_input_id": outcome,
+                        "input_ns": start,
+                        "commit_ns": commit,
+                        "presented_ns": presented,
+                        "feedback_refresh_ns": refresh,
+                        "msc": msc,
+                    }
+                ),
+                flush=True,
+            )
+            break
+
+
+def probe(root, nina, hz):
+    # No inherited display, bus, activation services, user config or editor endpoint.
+    env = {
+        "PATH": "/usr/bin",
+        "HOME": str(root),
+        "XDG_RUNTIME_DIR": str(root),
+        "XDG_SESSION_TYPE": "wayland",
+        "WAYLAND_DISPLAY": "probe",
+        "LANG": "C.UTF-8",
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={root}/bus",
+    }
+    config = root / "bus.conf"
+    config.write_text(f"""<busconfig><type>session</type><listen>unix:path={root}/bus</listen>
+        <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/>
+        <allow own="*"/></policy></busconfig>""")
+    args = [
+        nina,
+        "--motion",
+        "none",
+        "--nvim",
+        "/usr/bin/nvim",
+        "--nvim-arg=--clean",
+        "--nvim-arg=-u",
+        f"--nvim-arg={HERE}/fixture.lua",
+    ]
+    resolved = sp.check_output([*args, "--print-config"], cwd=root, env=env, text=True)
+    if "motion = none [source: cli]" not in resolved.splitlines():
+        raise RuntimeError("motion policy not verified")
+    applied = root / "applied"
+    applied.touch(exist_ok=False)
+    parent, child = socket.socketpair()
+    parent.settimeout(6)
+    nina_proc = weston = bus = None
+    try:
+        bus = sp.Popen(
+            ["dbus-daemon", "--nofork", "--print-address", f"--config-file={config}"],
+            start_new_session=True,
+            env=env,
+            stdout=sp.PIPE,
+        )
+        if not bus.stdout.readline():
+            raise RuntimeError("private bus failed")
+        with applied.open("rb") as markers:
+            weston = sp.Popen(
+                [
+                    "weston",
+                    "--no-config",
+                    "--backend=headless",
+                    "--renderer=gl",
+                    "--fake-seat",
+                    "--shell=kiosk-shell.so",
+                    "--socket=probe",
+                    "--idle-time=0",
+                    f"--log={root}/weston.log",
+                    "--width=1200",
+                    "--height=760",
+                    f"--refresh-rate={hz * 1000}",
+                    f"--modules={root}/probe.so",
+                ],
+                cwd=root,
+                start_new_session=True,
+                pass_fds=(child.fileno(), markers.fileno()),
+                stderr=sp.DEVNULL,
+                env=dict(
+                    env, PROBE_FD=str(child.fileno()), APPLIED_FD=str(markers.fileno())
+                ),
+            )
+        child.close()
+        with parent.makefile("r") as stream:
+            if (
+                stream.readline() != "ready\n"
+                or "Using GL renderer" not in (root / "weston.log").read_text()
+            ):
+                raise RuntimeError("headless GL module failed")
+            nina_proc = sp.Popen(
+                args,
+                cwd=root,
+                start_new_session=True,
+                env=dict(
+                    env, LD_PRELOAD=str(root / "client.so"), PROBE_APPLIED=str(applied)
+                ),
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
+            exercise(parent, stream, applied, nina_proc, hz)
+    finally:
+        parent.close()
+        child.close()
+        stop(nina_proc)
+        stop(weston)
+        stop(bus)
+
+
+def terminate(signum, frame):
+    # Unwind the private process groups on cancellation as well as on errors.
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    with tempfile.TemporaryDirectory() as tmp:
+        build(Path(tmp))
+        probe(Path(tmp), Path(sys.argv[1]).resolve(), int(sys.argv[2]))
