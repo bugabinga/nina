@@ -75,7 +75,7 @@ pub enum TerminalUpdate {
     Prompt,
     /// An explicit command started.
     CommandStarted,
-    /// A command boundary was reported; a result is used only after a start.
+    /// An explicit result stands alone; a bare boundary only finishes an observed command.
     CommandFinished(Option<u8>),
     /// Explicit progress update or reset.
     Progress(Option<Progress>),
@@ -116,7 +116,7 @@ impl TerminalState {
                 self.progress = None;
             }
             TerminalUpdate::CommandFinished(status) => {
-                if self.command == Command::Running {
+                if status.is_some() || self.command == Command::Running {
                     self.command = Command::Finished(status);
                 }
                 self.progress = None;

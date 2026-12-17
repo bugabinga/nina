@@ -202,6 +202,43 @@ return {buf, job}"#,
                 == expected)
         );
     }
+    // Join after C. The live job alone cannot establish command history.
+    let recorder = Recorder::new(config.launch_mode(), 80, 24, "clean+ui2", "mid-command");
+    let mut joined = LiveSession::start(config.clone(), env.clone(), Some(recorder));
+    assert_eq!(joined.wait_for_eligibility(WAIT), SessionLifecycle::Active);
+    assert!(joined.wait_until(WAIT, |s| {
+        s.presented_frame()
+            .terminals
+            .get(&buffer)
+            .is_some_and(|t| t.job == Job::Live)
+    }));
+    assert_eq!(
+        joined.presented_frame().terminals[&buffer].command,
+        ShellCommand::Unknown
+    );
+    let other = lua(&session, "return vim.g.existing_job", vec![])
+        .as_i64()
+        .unwrap();
+    shell(
+        &session,
+        other,
+        // Bare D, then aborted input (B → D without C). Neither reports a
+        // command result. The directory update fences both observations.
+        concat!(
+            r"printf '\033]133;D\007\033]133;A\007\033]133;B\007",
+            r"\033]133;D;0\007\033]7;file:///other\007'",
+        ),
+    );
+    assert!(joined.wait_until(WAIT, |s| {
+        s.presented_frame().terminals[&existing]
+            .directory
+            .as_deref()
+            == Some("/other")
+    }));
+    assert_eq!(
+        joined.presented_frame().terminals[&existing].command,
+        ShellCommand::Unknown
+    );
     shell(
         &session,
         job,
@@ -216,7 +253,17 @@ return {buf, job}"#,
         })
     }));
 
-    // A second attachment can recover the title and live job, not the first
+    assert!(joined.wait_until(WAIT, |s| s.presented_frame().terminals[&buffer].unread));
+    let observed = &joined.presented_frame().terminals;
+    assert_eq!(observed[&buffer].command, ShellCommand::Finished(Some(1)));
+    assert_eq!(observed[&buffer].job, Job::Live);
+    assert_eq!(observed[&existing].command, ShellCommand::Unknown);
+    let replay = replay_capture(&joined.snapshot_capture().unwrap());
+    assert_eq!(&replay.final_frame.terminals, observed);
+    joined.send_user_action(UserAction::RequestClose);
+    assert_eq!(*joined.lifecycle(), SessionLifecycle::Detached);
+
+    // A later attachment can recover the title and live job, not the first
     // attachment's command, progress, directory or unread notification history.
     let mut late = LiveSession::start(config, env, None);
     assert_eq!(late.wait_for_eligibility(WAIT), SessionLifecycle::Active);

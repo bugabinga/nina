@@ -54,6 +54,8 @@ local function observe(buf, opening)
   if known[buf] and not opening then return end
 
   local terminal = { initial_name = api.nvim_buf_get_name(buf), title = '' }
+  -- An existing terminal may have emitted OSC 133 C before we subscribed.
+  terminal.accept_result = not opening
   known[buf] = terminal
   pending_progress[buf] = nil
   local job = api.nvim_get_option_value('channel', { buf = buf })
@@ -142,10 +144,13 @@ api.nvim_create_autocmd('TermRequest', {
       local mark, suffix = payload:match('^([ABCD])(.*)$')
       if not mark or (suffix ~= '' and suffix:sub(1, 1) ~= ';') then return end
       pending_progress[buf] = nil
+      -- B followed by D without C can mean aborted input, even with a status.
+      local accept_result = terminal.accept_result
+      terminal.accept_result = mark == 'C'
       if mark == 'C' then send(buf, 'command-start')
       elseif mark == 'D' then
         local status = tonumber(suffix:match('^;(%d%d?%d?)$') or '')
-        if status and status <= 255 then send(buf, 'command-finish', status)
+        if accept_result and status and status <= 255 then send(buf, 'command-finish', status)
         else send(buf, 'command-finish') end
       else send(buf, 'prompt') end
     elseif osc == '9' then
