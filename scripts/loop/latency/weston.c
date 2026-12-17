@@ -78,8 +78,36 @@ static void committed(struct wl_listener *listener, void *data)
     wl_list_insert(&pending, &f->link);
 }
 
-// Each mask turns a different subset of the 300 edits dark. Assign all
-// differing pixels to their edit, without knowing any grid coordinates.
+// Green vs magenta is invariant to channel order, inactive-pane dimming and
+// changing luminance. Only interiors that switch strongly in both controls
+// can identify edits. Every such pixel must agree, not a majority vote.
+static int chroma(uint32_t p)
+{
+    int green = (p >> 8) & 255;
+    int other = ((p & 255) + ((p >> 16) & 255)) / 2;
+    return green - other;
+}
+
+static bool witness(size_t j)
+{
+    return chroma(templates[0][j]) > 90 && chroma(templates[1][j]) < -90;
+}
+
+static int whole_image(void)
+{
+    bool first = true, second = true;
+    for (size_t j = 0; j < size / 4; j++) {
+        if (!witness(j))
+            continue;
+        int c = chroma(pixels[j]);
+        first &= c > 0;
+        second &= c < 0;
+    }
+    return first ? 0 : second ? 1 : -1;
+}
+
+// Each mask turns a different subset of the 300 edits magenta. Assign all
+// witness pixels to their edit, without knowing any grid coordinates.
 static void label_pixels(void)
 {
     if (phase < 8 || phase >= RESET || !templates[0] || !templates[1] || (phase > 8 && !cell))
@@ -87,25 +115,27 @@ static void label_pixels(void)
     if (phase == 8 && !(cell = calloc(size / 4, sizeof *cell)))
         fail("allocation");
     for (size_t j = 0; j < size / 4; j++) {
-        if (pixels[j] == templates[0][j])
+        if (!witness(j) || chroma(pixels[j]) > 0)
             continue;
-        if (pixels[j] != templates[1][j])
+        if (chroma(pixels[j]) == 0)
             fail("unstable-mask");
         cell[j] |= 1u << (phase - 8);
     }
 }
 
-// A valid image contains exactly a prefix of dark cells. Compare every
-// pixel, including those outside the edits. No latest-input attribution.
+// A valid image contains exactly a prefix of changed cells. Ignore unrelated
+// animation outside the calibrated regions. Never use latest-input attribution.
 static int visible_prefix(void)
 {
     int last_dark = 0, first_light = EDITS + 1;
     for (size_t j = 0; j < size / 4; j++) {
         int id = cell[j];
-        if (pixels[j] == templates[0][j]) {
-            if (id && id < first_light)
+        if (!id)
+            continue;
+        if (chroma(pixels[j]) > 0) {
+            if (id < first_light)
                 first_light = id;
-        } else if (id && pixels[j] == templates[1][j]) {
+        } else if (chroma(pixels[j]) < 0) {
             if (id > last_dark)
                 last_dark = id;
         } else {
@@ -140,10 +170,7 @@ static void painted(struct wl_listener *listener, void *data)
         f->pattern = visible_prefix();
         return;
     }
-    f->pattern = -1;
-    for (int i = 0; i < 2; i++)
-        if (templates[i] && !memcmp(templates[i], pixels, size))
-            f->pattern = i;
+    f->pattern = templates[0] && templates[1] ? whole_image() : -1;
 }
 
 static void protocol(void *data, enum wl_protocol_logger_type direction,
@@ -280,9 +307,7 @@ static int drive(int fd, uint32_t mask, void *data)
             // Reject identical templates or unrelated changes (e.g. a cursor).
             size_t count = 0;
             for (size_t j = 0; j < size / 4; j++) {
-                unsigned a = (templates[0][j] >> 8) & 255;
-                unsigned b = (templates[1][j] >> 8) & 255;
-                if (a > 220 && b < 35)
+                if (witness(j))
                     count++;
             }
             if (count < 1000)
@@ -299,12 +324,12 @@ static int drive(int fd, uint32_t mask, void *data)
     if (command == 'R' && phase == RESET && cell) {
         int counts[EDITS + 1] = {0};
         for (size_t j = 0; j < size / 4; j++) {
-            if (cell[j] > EDITS || (cell[j] == 0) != (templates[0][j] == templates[1][j]))
+            if (cell[j] > EDITS || (cell[j] != 0) != witness(j))
                 fail("uncalibrated-pixel");
             counts[cell[j]]++;
         }
         for (int id = 1; id <= EDITS; id++)
-            if (!counts[id])
+            if (counts[id] < 8)
                 fail("invisible-edit");
         if (visible_prefix() != 0)
             fail("reset-image");

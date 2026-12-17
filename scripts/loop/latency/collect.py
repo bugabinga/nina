@@ -101,7 +101,7 @@ def fingerprints(binaries, root):
         "host": digest(
             [
                 str(os.uname()).encode(),
-                sp.check_output(["fc-list"]),
+                b"\n".join(sorted(sp.check_output(["fc-list"]).splitlines())),
                 Path("/proc/sys/kernel/random/boot_id").read_bytes(),
             ]
         ),
@@ -140,6 +140,8 @@ def pair(root, binaries, weston, revisions, case, number, shared):
             raise RuntimeError(f"{name}: overlapping or incomplete runs")
         end = rows[-1][3]
         data[side] = dict(result, revision=revisions[side])
+    if data["reference"]["settings"] != data["candidate"]["settings"]:
+        raise RuntimeError(f"{name}: profile settings changed between builds")
     return data
 
 

@@ -12,6 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # -I drops the script directory as well as PYTHONPATH.
+from editor_profile import nvim_args
 from private_weston import SOURCE_SHA256, build_weston, module_map, verify_runtime
 
 
@@ -267,8 +268,9 @@ def probe(
     profile="clean",
     motion="off",
 ):
-    if (work, profile, motion) != ("editing", "clean", "off"):
-        raise RuntimeError(f"unverified workload: {work}.{profile}.{motion}")
+    if work not in ("editing", "split"):
+        raise RuntimeError(f"unverified workload: {work}")
+    policy = {"off": "none", "on": "full"}[motion]
     # No inherited display, bus, activation services, user config or editor endpoint.
     env = {
         "PATH": "/usr/bin",
@@ -283,20 +285,12 @@ def probe(
     config.write_text(f"""<busconfig><type>session</type><listen>unix:path={root}/bus</listen>
         <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/>
         <allow own="*"/></policy></busconfig>""")
-    args = [
-        nina,
-        "--motion",
-        "none",
-        "--nvim",
-        "/usr/bin/nvim",
-        "--nvim-arg=--clean",
-        "--nvim-arg=-u",
-        f"--nvim-arg={HERE}/fixture.lua",
-    ]
+    (root / "events").mkdir()
+    args = [nina, "--motion", policy, *nvim_args(root, profile, work)]
     resolved = sp.check_output([*args, "--print-config"], cwd=root, env=env, text=True)
-    if "motion = none [source: cli]" not in resolved.splitlines():
+    if f"motion = {policy} [source: cli]" not in resolved.splitlines():
         raise RuntimeError("motion policy not verified")
-    applied = root / "applied"
+    applied = root / "events/applied"
     applied.touch(exist_ok=False)
     parent, child = socket.socketpair()
     parent.settimeout(6)
@@ -354,6 +348,8 @@ def probe(
                     env,
                     LD_PRELOAD=str(root.parent / "client.so"),
                     PROBE_APPLIED=str(applied),
+                    PROBE_WORK=work,
+                    PROBE_PROFILE=profile,
                 ),
                 stdout=sp.DEVNULL,
                 stderr=sp.DEVNULL,
@@ -361,6 +357,14 @@ def probe(
             result = exercise(parent, stream, applied, nina_proc, hz, controls)
             if any(p.poll() is not None for p in (nina_proc, weston, bus)):
                 raise RuntimeError("private session exited during capture")
+            settings = json.loads(applied.with_suffix(".settings").read_text())
+            if (
+                settings["profile"] != profile
+                or settings["work"] != work
+                or settings["ui2"] is not True
+            ):
+                raise RuntimeError("wrong active fixture or editor profile")
+            result.update(settings=settings, motion=policy)
             return result
     finally:
         parent.close()
