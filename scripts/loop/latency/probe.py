@@ -1,4 +1,4 @@
-"""Probe one outstanding native edit at a time. Never issue gate measurements."""
+"""Validate private Weston scanout, then capture a continuous native editing run."""
 
 import json
 import os
@@ -21,7 +21,7 @@ def build(root, src, weston):
         sp.run(
             ["wayland-scanner", mode, xml, root / f"presentation.{suffix}"], check=True
         )
-    cc = ["cc", "-shared", "-fPIC", "-Wall", "-Werror"]
+    cc = ["cc", "-O2", "-shared", "-fPIC", "-Wall", "-Werror"]
     sp.run(
         [
             *cc,
@@ -89,9 +89,9 @@ def exercise(channel, stream, applied, nina, hz):
         return row[0], list(map(int, row[1:]))
 
     def check_edit(seq):
-        if nina.poll() is not None or applied.read_text().splitlines() != list(
-            map(str, range(seq + 1))
-        ):
+        if nina.poll() is not None or applied.read_text().splitlines() != [
+            f"{i:03d}" for i in range(seq + 1)
+        ]:
             raise RuntimeError("unexpected fixture outcome")
 
     def control(command, expected):
@@ -184,6 +184,86 @@ def exercise(channel, stream, applied, nina, hz):
                 flush=True,
             )
             break
+
+    for seq in range(8, 18):
+        if control(b"I", "input")[0] != seq:
+            raise RuntimeError("mask input")
+        deadline = time.monotonic() + 4
+        while True:
+            event, row = receive()
+            if event != "presented" or time.monotonic() > deadline:
+                raise RuntimeError("missing mask presentation")
+            if row[0] == seq:
+                break
+        check_edit(seq)
+        if seq != 17 and control(b"M", "mask") != [seq]:
+            raise RuntimeError("mask calibration order")
+    samples = editing(channel, receive, hz)
+    check_edit(317)
+    print(
+        json.dumps(
+            {
+                "probe_hz": hz,
+                "profile": "clean+fixture",
+                "motion": "none",
+                "source_sha256": SOURCE_SHA256,
+                "samples": samples,
+            }
+        ),
+        flush=True,
+    )
+
+
+def editing(channel, receive, hz):
+    # Append rows only when feedback confirms a frame containing the edit.
+    # One cumulative image can prove several edits after discarded commits.
+    inputs = []
+    rows = []
+    deadline = time.monotonic() + 12
+    channel.sendall(b"R")
+    while len(rows) < 300:
+        event, row = receive()
+        if time.monotonic() > deadline:
+            raise RuntimeError("incomplete edit stream")
+        if event == "input":
+            seq, start, target, tick, _, _ = row
+            if (
+                seq != 18 + len(inputs)
+                or target > tick + 1
+                or (inputs and (start <= inputs[-1][0] or target != inputs[-1][1] + 1))
+            ):
+                raise RuntimeError("input sequence or deadline changed")
+            inputs.append((start, target))
+            continue
+        if event != "presented":
+            raise RuntimeError("unexpected event during editing")
+        outcome, visible, commit, presented, refresh, msc, _ = row
+        if (
+            not len(rows) <= visible <= outcome - 17 <= len(inputs)
+            or presented <= commit
+            or refresh != 1_000_000_000 // hz
+            or (
+                rows
+                and (
+                    commit < rows[-1][2]
+                    or presented < rows[-1][3]
+                    or msc < rows[-1][5]
+                    or (msc == rows[-1][5]) != (presented == rows[-1][3])
+                )
+            )
+        ):
+            raise RuntimeError("unverified cumulative image or feedback")
+        for index in range(len(rows), visible):
+            start, target = inputs[index]
+            if commit < start or msc < target:
+                raise RuntimeError("presentation predates edit")
+            rows.append([index, start, commit, presented, target, msc, index])
+    if (
+        len(inputs) != 300
+        or abs(inputs[-1][0] - inputs[0][0] - 299 * refresh) > 2 * refresh
+    ):
+        raise RuntimeError("input span outside two refresh periods")
+    return rows
 
 
 def probe(root, nina, hz, weston_build):

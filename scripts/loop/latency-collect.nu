@@ -28,10 +28,14 @@ def main [dir: path nonce: string] {
     let observations = ($run.stdout | lines | each { from json --strict })
     for hz in [60 144] {
         let rows = ($observations | where probe_hz == $hz)
-        if $rows.stalled != [false true false] or $rows.1.msc <= $rows.1.target_refresh {
+        let controls = ($rows | where {|row| $row.stalled? != null })
+        if $controls.stalled != [false true false] or $controls.1.msc <= $controls.1.target_refresh {
             error make {msg: $'Incomplete native stall control at ($hz) Hz'}
+        }
+        if ($rows | length) != 4 or ($rows.3.samples | length) != 300 {
+            error make {msg: $'Incomplete native editing run at ($hz) Hz'}
         }
         for row in $rows { print ($row | to json -r) }
     }
-    error make {msg: 'Probe only: scheduled workload populations and paired capture are unavailable.'}
+    error make {msg: 'Probe only: continuous clean editing verified, remaining populations and paired capture unavailable.'}
 }

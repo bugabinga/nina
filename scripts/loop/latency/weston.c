@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include "refresh.h"
 
 static int channel, applied;
@@ -17,8 +18,11 @@ static struct wl_listener commit, repaint, tick;
 static const struct nina_refresh *refresh;
 static uint64_t target;
 static int stall_phase = -1;
-static uint32_t requested;
-static int phase;
+static uint32_t requested, sampled_id;
+static bool sample_presented;
+enum { RESET = 17, EDITS = 300 };
+static int phase, remaining;
+static uint16_t *cell;
 static int width, height;
 static size_t size;
 static uint32_t *pixels, *templates[2];
@@ -65,14 +69,50 @@ static void committed(struct wl_listener *listener, void *data)
     f->id = requested;
     requested = 0;
     f->time = timestamp;
-    // A single outstanding edit: the fixture appends its verified sequence
-    // before returning to Nvim. A marker alone never identifies the image.
-    char marker[2];
-    f->outcome = -1;
-    if (pread(applied, marker, sizeof marker, phase * 2) == 2 && marker[0] == '0' + phase &&
-        marker[1] == '\n')
-        f->outcome = phase;
+    // Fixed-width, append-only outcome journal. The driver validates every
+    // entry. This upper bound alone never identifies the rendered edit.
+    struct stat status;
+    if (fstat(applied, &status) || status.st_size < 4 || status.st_size > 4 * (phase + 1))
+        fail("outcome-journal");
+    f->outcome = status.st_size / 4 - 1;
     wl_list_insert(&pending, &f->link);
+}
+
+// Each mask turns a different subset of the 300 edits dark. Assign all
+// differing pixels to their edit, without knowing any grid coordinates.
+static void label_pixels(void)
+{
+    if (phase < 8 || phase >= RESET || !templates[0] || !templates[1] || (phase > 8 && !cell))
+        fail("mask-order");
+    if (phase == 8 && !(cell = calloc(size / 4, sizeof *cell)))
+        fail("allocation");
+    for (size_t j = 0; j < size / 4; j++) {
+        if (pixels[j] == templates[0][j])
+            continue;
+        if (pixels[j] != templates[1][j])
+            fail("unstable-mask");
+        cell[j] |= 1u << (phase - 8);
+    }
+}
+
+// A valid image contains exactly a prefix of dark cells. Compare every
+// pixel, including those outside the edits. No latest-input attribution.
+static int visible_prefix(void)
+{
+    int last_dark = 0, first_light = EDITS + 1;
+    for (size_t j = 0; j < size / 4; j++) {
+        int id = cell[j];
+        if (pixels[j] == templates[0][j]) {
+            if (id && id < first_light)
+                first_light = id;
+        } else if (id && pixels[j] == templates[1][j]) {
+            if (id > last_dark)
+                last_dark = id;
+        } else {
+            return -1;
+        }
+    }
+    return last_dark + 1 == first_light ? last_dark : -1;
 }
 
 // commit_signal can still expose the previous GL texture. Sample the newest
@@ -94,6 +134,12 @@ static void painted(struct wl_listener *listener, void *data)
         stall_phase = -1;
     }
     snapshot(pixels);
+    sampled_id = f->id;
+    sample_presented = false;
+    if (phase > RESET) {
+        f->pattern = visible_prefix();
+        return;
+    }
     f->pattern = -1;
     for (int i = 0; i < 2; i++)
         if (templates[i] && !memcmp(templates[i], pixels, size))
@@ -136,6 +182,8 @@ static void protocol(void *data, enum wl_protocol_logger_type direction,
         if (!strcmp(event, "presented")) {
             if (!f->sampled)
                 fail("presented-without-readback");
+            if (sampled_id == f->id)
+                sample_presented = true;
             uint64_t sec = ((uint64_t)a[0].u << 32) | a[1].u;
             uint64_t msc = ((uint64_t)a[4].u << 32) | a[5].u;
             if (!msc || msc != refresh->output->msc)
@@ -166,16 +214,17 @@ static struct weston_keyboard *keyboard(void)
 
 static void refreshed(struct wl_listener *listener, void *data)
 {
-    if (!target || refresh->output->msc + 1 < target)
-        return;
-    struct weston_keyboard *kbd = keyboard();
-    struct timespec t;
-    if (clock_gettime(CLOCK_MONOTONIC, &t))
-        fail("input-clock");
-    phase++;
-    weston_keyboard_send_key(kbd, &t, KEY_X, WL_KEYBOARD_KEY_STATE_PRESSED);
-    weston_keyboard_send_key(kbd, &t, KEY_X, WL_KEYBOARD_KEY_STATE_RELEASED);
-    target = 0;
+    while (remaining && refresh->output->msc + 1 >= target) {
+        struct weston_keyboard *kbd = keyboard();
+        struct timespec t;
+        if (clock_gettime(CLOCK_MONOTONIC, &t))
+            fail("input-clock");
+        phase++;
+        weston_keyboard_send_key(kbd, &t, KEY_X, WL_KEYBOARD_KEY_STATE_PRESSED);
+        weston_keyboard_send_key(kbd, &t, KEY_X, WL_KEYBOARD_KEY_STATE_RELEASED);
+        target++;
+        remaining--;
+    }
 }
 
 static int drive(int fd, uint32_t mask, void *data)
@@ -217,13 +266,15 @@ static int drive(int fd, uint32_t mask, void *data)
         wl_signal_add(&surface->destroy_signal, &destroy);
         return 0;
     }
-    if (target || requested || stall_phase > 0)
+    if (remaining || requested || stall_phase > 0)
         fail("not-settled");
+    if ((command == 'C' || command == 'M' || command == 'R') && !sample_presented)
+        fail("unpresented-calibration");
     if (command == 'C') {
         int i = phase % 2;
         if (templates[i] || !(templates[i] = malloc(size)))
             fail("calibration");
-        snapshot(templates[i]);
+        memcpy(templates[i], pixels, size);
         if (templates[0] && templates[1]) {
             // Reject identical templates or unrelated changes (e.g. a cursor).
             size_t count = 0;
@@ -239,8 +290,29 @@ static int drive(int fd, uint32_t mask, void *data)
         dprintf(channel, "calibrated %d\n", i);
         return 0;
     }
-    if ((command != 'I' && command != 'S') || phase >= 9)
+    if (command == 'M') {
+        label_pixels();
+        dprintf(channel, "mask %d\n", phase);
+        return 0;
+    }
+    if (command == 'R' && phase == RESET && cell) {
+        int counts[EDITS + 1] = {0};
+        for (size_t j = 0; j < size / 4; j++) {
+            if (cell[j] > EDITS || (cell[j] == 0) != (templates[0][j] == templates[1][j]))
+                fail("uncalibrated-pixel");
+            counts[cell[j]]++;
+        }
+        for (int id = 1; id <= EDITS; id++)
+            if (!counts[id])
+                fail("invisible-edit");
+        if (visible_prefix() != 0)
+            fail("reset-image");
+        remaining = EDITS;
+    } else if ((command == 'I' || command == 'S') && phase < RESET) {
+        remaining = 1;
+    } else {
         fail("command");
+    }
     if (command == 'S')
         stall_phase = phase + 1;
     // Deliver on the next tick, due at the following one. A late dispatch
