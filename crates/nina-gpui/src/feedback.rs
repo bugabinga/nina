@@ -1,6 +1,7 @@
 //! Bounded overlays painted above their own tiled grid, below floats and completion.
 
 use gpui::{ContentMask, Window, fill, outline, px};
+use nina_core::presentation::feedback::Pulse;
 use nina_core::presentation::scene::{BusyIndicator, PresentationScene, Rect, TiledWindowSurface};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::state::{CursorPosition, PresentedFrame};
@@ -181,7 +182,7 @@ pub(crate) fn tile(
                 && let Some(p) = clock.bell.filter(|p| p.origin.grid == tile.grid)
             {
                 let c = cell(p.origin);
-                let remaining = p.remaining(700);
+                let remaining = p.remaining(Pulse::ACCENT_MS);
                 let radius = m.line_height * (0.5 + 6.0 * (1.0 - remaining));
                 let ring = Rect::new(
                     c.x + c.width / 2.0 - radius,
@@ -224,9 +225,9 @@ pub(crate) fn tile(
             }
             for p in clock.cells.iter().filter(|p| p.origin.grid == tile.grid) {
                 let (color, opacity) = if fx.typing_ghost {
-                    (scene.default_bg, 0.44 * p.remaining(190))
+                    (scene.default_bg, 0.44 * p.remaining(Pulse::TYPING_MS))
                 } else if !frame.mode.starts_with("insert") && frame.tuning.effects.change_glow {
-                    (scene.default_fg, 0.16 * p.remaining(900))
+                    (scene.default_fg, 0.16 * p.remaining(Pulse::ACCENT_MS))
                 } else {
                     continue;
                 };

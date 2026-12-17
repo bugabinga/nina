@@ -22,6 +22,12 @@ pub struct Pulse {
 }
 
 impl Pulse {
+    /// Maximum lifetime of a bell or edit accent, including any stagger.
+    pub const ACCENT_MS: u16 = 180;
+    /// Fade time for a typed glyph after its share of the stagger.
+    pub const TYPING_MS: u16 = 120;
+    const STAGGER_MS: u16 = Self::ACCENT_MS - Self::TYPING_MS;
+
     fn new(origin: CursorPosition) -> Self {
         Self {
             origin,
@@ -429,10 +435,10 @@ impl FeedbackClock {
                     .is_some_and(|cell| cell.text.is_empty());
                 let index = (col - a.col).saturating_sub(u32::from(continuation));
                 let span = b.col - a.col;
-                let sweep = span.saturating_mul(16).min(100);
+                let sweep = span.saturating_mul(16).min(u32::from(Pulse::STAGGER_MS));
                 let stagger = u16::try_from(u64::from(index) * u64::from(sweep) / u64::from(span))
-                    .unwrap_or(100);
-                pulse.delay_ms = pending.saturating_add(stagger).min(100);
+                    .unwrap_or(Pulse::STAGGER_MS);
+                pulse.delay_ms = pending.saturating_add(stagger).min(Pulse::STAGGER_MS);
             }
             clock.cells.push(pulse);
         }
@@ -500,10 +506,18 @@ impl FeedbackClock {
             self.jump = None;
             self.glide = None;
         }
-        if self.bell.as_mut().is_some_and(|p| !advance(p, 700)) {
+        if self
+            .bell
+            .as_mut()
+            .is_some_and(|p| !advance(p, Pulse::ACCENT_MS))
+        {
             self.bell = None;
         }
-        self.cells
-            .retain_mut(|p| advance(p, if insert { 190 } else { 900 }));
+        let fade_ms = if insert {
+            Pulse::TYPING_MS
+        } else {
+            Pulse::ACCENT_MS
+        };
+        self.cells.retain_mut(|p| advance(p, fade_ms));
     }
 }

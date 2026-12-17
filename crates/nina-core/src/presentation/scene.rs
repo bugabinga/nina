@@ -5592,7 +5592,7 @@ mod tests {
             build(&core).cursor_rect.unwrap().x,
             start.editor_rect.x + 10.0 * start.metrics.cell_width
         );
-        core.step(CoreInput::FrameTick { delta_ms: 815 });
+        core.step(CoreInput::FrameTick { delta_ms: 95 });
         assert!(!core.motion_active());
         assert!(!build(&core).feedback.bell_ripple);
         core.step(CoreInput::FramePainted);
@@ -5644,13 +5644,13 @@ mod tests {
                 .iter()
                 .find(|p| p.origin.col == col)
                 .unwrap()
-                .remaining(190)
+                .remaining(crate::presentation::feedback::Pulse::TYPING_MS)
         };
         assert!(ghost(12) < ghost(13));
         assert_eq!(ghost(13), ghost(14));
         assert!(ghost(14) < ghost(15));
         assert!(ghost(15) <= ghost(16));
-        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        core.step(CoreInput::FrameTick { delta_ms: 80 });
         assert!(!core.motion_active());
         core.step(CoreInput::FramePainted);
         core.step(CoreInput::EnvironmentChange {
