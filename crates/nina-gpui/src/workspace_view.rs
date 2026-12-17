@@ -32,6 +32,7 @@ use crate::cell_painter::{
 };
 
 mod appearance;
+mod completion_border;
 mod external;
 
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
@@ -2076,6 +2077,7 @@ fn paint_scene(
     // 5. External popupmenu (`Pmenu`/`PmenuSel`).
     if scene.feedback.elevation
         && let Some(menu) = &scene.popupmenu
+        && menu.allows_elevation()
     {
         paint_shadow(window, menu.reveal(frame.menu_alpha), frame.menu_alpha);
     }
@@ -2463,7 +2465,15 @@ fn paint_completion_rows(
             ..color
         };
         let item_font = make_font(font_family, false, false);
-        let panel = pum_surf.rect;
+        completion_border::paint(
+            window,
+            cx,
+            pum_surf,
+            font_family,
+            pum_text_px,
+            frame.menu_alpha,
+        );
+        let panel = pum_surf.panel();
         let start = pum_surf.first_row_y();
         let padding = start - panel.y;
         let normal_bg = fade(rgb_to_hsla(
@@ -2488,6 +2498,20 @@ fn paint_completion_rows(
                 normal_bg,
             );
         }
+        let marker = frame
+            .options
+            .get("fillchars")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.split(',').find_map(|part| part.strip_prefix("trunc:")))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(">");
+        let inset = if pum_surf.border.is_some() {
+            0.0
+        } else {
+            12.0_f32.min(panel.width * 0.1)
+        };
+        let scrollbar = pum_surf.scrollbar();
+        let gutter = scrollbar.map_or(inset, |bar| inset.max(panel.x + panel.width - bar.x));
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -2497,7 +2521,7 @@ fn paint_completion_rows(
             let row_height = pum_surf.row_height_px;
             let row_offset = f32::from(u16::try_from(row_idx).unwrap_or(0)) * row_height;
             let row_y = start + row_offset;
-            if is_selected && panel.width > 8.0 {
+            if is_selected && inset >= 4.0 {
                 for x in [panel.x, panel.x + panel.width - 4.0] {
                     paint_background(window, Rect::new(x, row_y, 4.0, row_height), normal_bg);
                 }
@@ -2510,7 +2534,7 @@ fn paint_completion_rows(
                 paint_background(
                     window,
                     Rect::new(panel.x, row_y, panel.width, row_height),
-                    normal_bg,
+                    if is_selected { selected_bg } else { normal_bg },
                 );
             }
             let fg = if is_selected {
@@ -2522,15 +2546,26 @@ fn paint_completion_rows(
             let widths = fields.map(|text| {
                 measure_text_width(window, glyph_cache, font_family, pum_text_px, text)
             });
-            let inset = 12.0_f32.min(pum_surf.rect.width * 0.25);
             let row = Rect::new(
-                pum_surf.rect.x + inset,
+                panel.x + inset,
                 row_y,
-                pum_surf.rect.width - 2.0 * inset,
-                pum_surf.row_height_px,
+                panel.width - inset - gutter,
+                row_height,
             );
-            let rects = completion_field_rects(row, pum_surf.cell_width_px, widths);
-            for ((text, rect), opacity) in fields.into_iter().zip(rects).zip([1.0, 0.65, 0.65]) {
+            let [mut word, kind, menu] =
+                completion_field_rects(row, pum_surf.cell_width_px, widths);
+            let mut trunc = Rect::new(row.x + row.width, row_y, 0.0, row_height);
+            if widths[0] > word.width {
+                trunc.width = pum_surf.cell_width_px.min(word.width);
+                word.width -= trunc.width;
+                trunc.x -= trunc.width;
+            }
+            for (text, rect, opacity) in [
+                (fields[0], word, 1.0),
+                (fields[1], kind, 0.65),
+                (fields[2], menu, 0.65),
+                (marker, trunc, 1.0),
+            ] {
                 if rect.width <= 0.0 || text.is_empty() {
                     continue;
                 }
@@ -2553,26 +2588,26 @@ fn paint_completion_rows(
             }
         }
         // Scrollbar once entries overflow the visible rows.
-        if pum_surf.has_scrollbar
+        if let Some(bar) = scrollbar
             && let (Ok(total), Ok(visible)) = (
                 u16::try_from(pum_data.items.len()),
                 u16::try_from(pum_surf.visible_rows),
             )
             && total > visible
         {
-            let track_x = pum_surf.rect.x + pum_surf.rect.width - 5.0;
+            let track_x = bar.x + (bar.width - 2.0) * 0.5;
             window.paint_quad(fill(
                 Bounds {
-                    origin: point(px(track_x), px(pum_surf.rect.y + 4.0)),
-                    size: size(px(2.0), px((pum_surf.rect.height - 8.0).max(0.0))),
+                    origin: point(px(track_x), px(panel.y + 4.0)),
+                    size: size(px(2.0), px((panel.height - 8.0).max(0.0))),
                 },
                 fade(rgb_to_hsla(pum_surf.foreground, 0.15)),
             ));
-            let track_h = (pum_surf.rect.height - 8.0).max(0.0);
+            let track_h = (panel.height - 8.0).max(0.0);
             let thumb_h = (track_h * f32::from(visible) / f32::from(total)).max(8.0);
             let max_top = f32::from(total - visible);
             let top = f32::from(u16::try_from(pum_surf.scroll_top).unwrap_or(0));
-            let thumb_y = pum_surf.rect.y + 4.0 + (track_h - thumb_h) * (top / max_top.max(1.0));
+            let thumb_y = panel.y + 4.0 + (track_h - thumb_h) * (top / max_top.max(1.0));
             window.paint_quad(fill(
                 Bounds {
                     origin: point(px(track_x), px(thumb_y)),
@@ -2587,10 +2622,7 @@ fn paint_completion_rows(
             && let Some(item) = selected.and_then(|i| pum_data.items.get(i))
             && !item.info.trim().is_empty()
         {
-            window.paint_quad(fill(
-                rect_to_bounds(info_rect),
-                fade(rgb_to_hsla(pum_surf.background, 1.0)),
-            ));
+            window.paint_quad(fill(rect_to_bounds(info_rect), normal_bg));
             let panel = gpui::ContentMask {
                 bounds: rect_to_bounds(info_rect),
             };

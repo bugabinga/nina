@@ -162,6 +162,9 @@ enum PendingRpc {
     OptionValue {
         name: String,
     },
+    PopupShadow {
+        through: bool,
+    },
     SyncBackground {
         requested: &'static str,
     },
@@ -1026,6 +1029,28 @@ impl LiveSession {
                         vec![Value::Uint(u64::from(rows))],
                     ));
                 }
+                CoreEffect::QueryPopupShadow { through } => {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let msgid = rpc.alloc_msgid();
+                        let name = if through {
+                            "PmenuShadowThrough"
+                        } else {
+                            "PmenuShadow"
+                        };
+                        let opts = Value::Map(vec![
+                            (Value::Str("name".into()), Value::Str(name.into())),
+                            (Value::Str("link".into()), Value::Bool(false)),
+                            (Value::Str("create".into()), Value::Bool(false)),
+                        ]);
+                        self.pending_rpcs
+                            .insert(msgid, PendingRpc::PopupShadow { through });
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_get_hl",
+                            vec![Value::Uint(0), opts],
+                        ));
+                    }
+                }
                 CoreEffect::QueryOption { name } => {
                     if let Some(rpc) = self.transport.rpc() {
                         let msgid = rpc.alloc_msgid();
@@ -1336,6 +1361,16 @@ impl LiveSession {
                                 epoch,
                                 result: result.ok().as_ref().and_then(parse_split_buffers),
                             },
+                        });
+                    }
+                    PendingRpc::PopupShadow { through } => {
+                        let number = |key| result.as_ref().ok()?.map_get(key)?.as_i64();
+                        let fill = nina_core::state::PopupShadow {
+                            background: number("bg").and_then(|n| u32::try_from(n).ok()),
+                            blend: number("blend").and_then(|n| u8::try_from(n.clamp(0, 100)).ok()),
+                        };
+                        self.feed_core_input(CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::PopupShadow { through, fill },
                         });
                     }
                     PendingRpc::OptionValue { name } => {

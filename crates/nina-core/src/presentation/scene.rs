@@ -807,6 +807,81 @@ pub struct CompletionWord {
     pub background: Rgb,
 }
 
+/// External completion border, with Nvim's clockwise order for custom cells.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PopupBorderStyle {
+    /// A one-stroke box.
+    Single,
+    /// A heavier one-stroke box.
+    Bold,
+    /// Two concentric strokes.
+    Double,
+    /// A one-stroke box with curved corners.
+    Rounded,
+    /// Whitespace padding only.
+    Solid,
+    /// Right and bottom shading only.
+    Shadow,
+    /// Eight entries starting at top left; empty sides take no space.
+    Custom(Box<[SmolStr; 8]>),
+}
+
+impl PopupBorderStyle {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "" | "none" => return None,
+            "single" => Self::Single,
+            "bold" => Self::Bold,
+            "double" => Self::Double,
+            "rounded" => Self::Rounded,
+            "solid" => Self::Solid,
+            "shadow" => Self::Shadow,
+            custom => {
+                let mut entries = custom.split(',');
+                let cells =
+                    std::array::from_fn(|_| SmolStr::from(entries.next().unwrap_or_default()));
+                if custom.matches(',').count() != 7 || cells.iter().all(SmolStr::is_empty) {
+                    return None;
+                }
+                Self::Custom(Box::new(cells))
+            }
+        })
+    }
+
+    fn insets(&self, width: f32, height: f32) -> [f32; 4] {
+        let mut sides = [height, width, height, width];
+        match self {
+            Self::Shadow => return [0.0, width, height, 0.0],
+            Self::Custom(cells) => {
+                for (i, side) in sides.iter_mut().enumerate() {
+                    if cells[i * 2 + 1].is_empty() {
+                        *side = 0.0;
+                    }
+                }
+            }
+            _ => {}
+        }
+        sides
+    }
+}
+
+/// Decoration outside the candidate panel, never part of a selectable row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PopupBorder {
+    /// Effective style after fitting the viewport.
+    pub style: PopupBorderStyle,
+    /// Inner panel in the same logical coordinates as the outer menu.
+    pub panel: Rect,
+    /// Border glyph or stroke color.
+    pub foreground: Rgb,
+    /// Border cell or shadow fill.
+    pub background: Rgb,
+    /// Transparency percentage of the fill, independent of the glyphs.
+    pub blend: u8,
+    /// Shadow tip background and transparency, top right and bottom left.
+    pub through: (Rgb, u8),
+}
+
 /// Positioned external completion popupmenu (`Pmenu` / `PmenuSel`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PopupmenuSurface {
@@ -815,6 +890,9 @@ pub struct PopupmenuSurface {
     pub word: Option<CompletionWord>,
     /// Menu bounding rectangle in logical pixels (kept strictly on-screen).
     pub rect: Rect,
+    /// Optional border included in `rect`, excluded from candidate sizing.
+    #[serde(default)]
+    pub border: Option<PopupBorder>,
     /// Optional info panel rectangle, shrunk or omitted when neither side has room.
     pub info_rect: Option<Rect>,
     /// Whether this menu is joined to the active command area with shared background.
@@ -825,7 +903,7 @@ pub struct PopupmenuSurface {
     pub scroll_top: usize,
     /// Number of visible rows (`<= MAX_PUM_ROWS`).
     pub visible_rows: usize,
-    /// Whether a scrollbar is shown (`items.len() > MAX_PUM_ROWS`).
+    /// Whether the candidate list exceeds the visible row count.
     pub has_scrollbar: bool,
     /// Height of one entry in logical pixels, including the popup scale.
     pub row_height_px: f32,
@@ -848,6 +926,11 @@ pub struct PopupmenuSurface {
 }
 
 impl PopupmenuSurface {
+    /// Decorative elevation must not tint translucent rows or double an explicit border.
+    pub fn allows_elevation(&self) -> bool {
+        self.border.is_none() && self.background_blend == 0 && self.selected_blend == 0
+    }
+
     /// Paint bounds during an insert-menu entrance. Grow away from the word
     /// without reflowing entries or delaying selection or accessible content.
     pub fn reveal(&self, progress: f32) -> Rect {
@@ -861,11 +944,41 @@ impl PopupmenuSurface {
         r
     }
 
+    /// Candidate panel excluding border cells, including any padding and scrollbar.
+    pub fn panel(&self) -> Rect {
+        self.border
+            .as_ref()
+            .map_or(self.rect, |border| border.panel)
+    }
+
+    /// Scrollbar gutter. Use the right border when present, except for shadows.
+    pub fn scrollbar(&self) -> Option<Rect> {
+        if !self.has_scrollbar {
+            return None;
+        }
+        let panel = self.panel();
+        let right = panel.x + panel.width;
+        let edge = self.rect.x + self.rect.width - right;
+        let (x, width) = if edge >= self.cell_width_px * 0.5
+            && self
+                .border
+                .as_ref()
+                .is_some_and(|b| b.style != PopupBorderStyle::Shadow)
+        {
+            (right, edge)
+        } else {
+            let width = 8.0_f32.min(panel.width * 0.25);
+            (right - width, width)
+        };
+        Some(Rect::new(x, panel.y, width, panel.height))
+    }
+
     /// Logical Y of the first row, excluding the menu's outer vertical padding.
     pub fn first_row_y(&self) -> f32 {
         #[expect(clippy::cast_precision_loss, reason = "at most ten visible rows")]
         let rows_height = self.visible_rows as f32 * self.row_height_px;
-        self.rect.y + (self.rect.height - rows_height).clamp(0.0, 8.0) * 0.5
+        let panel = self.panel();
+        panel.y + (panel.height - rows_height).clamp(0.0, 8.0) * 0.5
     }
 
     /// Resolve a click in this surface's coordinate space, including its painted reveal.
@@ -878,8 +991,9 @@ impl PopupmenuSurface {
         let revealed = self.reveal(frame.menu_alpha);
         if revealed.contains(x, y) {
             let start = self.first_row_y();
+            let panel = self.panel();
             let is_row =
-                y >= start && (!self.has_scrollbar || x < self.rect.x + self.rect.width - 8.0);
+                panel.contains(x, y) && y >= start && self.scrollbar().is_none_or(|bar| x < bar.x);
             let item = is_row
                 .then(|| px_to_index(y - start, self.row_height_px) as usize)
                 .filter(|&row| row < self.visible_rows)
@@ -2151,7 +2265,25 @@ fn layout_popupmenu(
     if available < row_height {
         return None;
     }
-    let padding = (available - row_height).min(8.0);
+    // Size options count candidates and columns, not surrounding border cells.
+    // Drop decoration rather than losing the last usable row or column.
+    let style = frame
+        .options
+        .get("pumborder")
+        .and_then(OptionValue::as_str)
+        .and_then(PopupBorderStyle::parse)
+        .filter(|style| {
+            let [t, r, b, l] = style.insets(cell_width, row_height);
+            available >= t + row_height + b && editor_rect.width >= l + cell_width + r
+        });
+    let [top, right_edge, bottom, left_edge] = style
+        .as_ref()
+        .map_or([0.0; 4], |s| s.insets(cell_width, row_height));
+    let padding = if style.is_some() {
+        top + bottom
+    } else {
+        (available - row_height).min(8.0)
+    };
     let rows_fit = usize::try_from(px_to_index(available - padding, row_height))
         .unwrap_or(1)
         .max(1);
@@ -2187,11 +2319,12 @@ fn layout_popupmenu(
         let cols = frame.options.get(option)?.as_int()?;
         (cols > 0).then(|| col_px(u32::try_from(cols).unwrap_or(u32::MAX), cell_width))
     };
-    let pw = memory
+    let panel_width = memory
         .pum_widest_px
         .max(width_limit("pumwidth").unwrap_or(0.0))
         .min(width_limit("pummaxwidth").unwrap_or(f32::INFINITY))
-        .min(editor_rect.width);
+        .min(editor_rect.width - left_edge - right_edge);
+    let pw = panel_width + left_edge + right_edge;
     let ph =
         (row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + padding).min(available);
 
@@ -2223,7 +2356,12 @@ fn layout_popupmenu(
             right = pane_right;
         }
     }
-    let rect = Rect::new(cell.x.clamp(left, (right - pw).max(left)), ay, pw, ph);
+    let rect = Rect::new(
+        (cell.x - left_edge).clamp(left, (right - pw).max(left)),
+        ay,
+        pw,
+        ph,
+    );
 
     // Attach to one side without covering any choices. Prefer the right when the
     // full panel fits; otherwise use whichever side can show more documentation.
@@ -2283,7 +2421,7 @@ fn layout_popupmenu(
         Some(OptionValue::Int(level)) => u8::try_from((*level).clamp(0, 100)).unwrap_or(0),
         _ => 0,
     };
-    let blend = |group| {
+    let blend = |group, fallback| {
         if frame.high_contrast {
             return 0;
         }
@@ -2292,9 +2430,45 @@ fn layout_popupmenu(
             .get(group)
             .and_then(|id| frame.hl_attrs.get(id))
             .and_then(|attr| attr.blend)
-            .unwrap_or(default_blend)
+            .unwrap_or(fallback)
     };
+    let border = style.map(|style| {
+        let [shadow, through] = frame.popup_shadows;
+        let (background, transparency) = if frame.high_contrast {
+            (bg, 0)
+        } else if style == PopupBorderStyle::Shadow {
+            (
+                Rgb(shadow.background.unwrap_or(0)),
+                shadow.blend.unwrap_or(80),
+            )
+        } else {
+            (
+                group_bg(frame, "PmenuBorder").unwrap_or(bg),
+                blend("PmenuBorder", default_blend),
+            )
+        };
+        PopupBorder {
+            style,
+            panel: Rect::new(rect.x + left_edge, ay + top, panel_width, ph - top - bottom),
+            foreground: if frame.high_contrast {
+                fg
+            } else {
+                group_fg(frame, "PmenuBorder").unwrap_or(fg)
+            },
+            background,
+            blend: transparency,
+            through: if frame.high_contrast {
+                (bg, 0)
+            } else {
+                (
+                    Rgb(through.background.unwrap_or(0)),
+                    through.blend.unwrap_or(100),
+                )
+            },
+        }
+    });
     Some(PopupmenuSurface {
+        border,
         word,
         rect,
         info_rect,
@@ -2309,8 +2483,8 @@ fn layout_popupmenu(
         selected_background,
         foreground: fg,
         selected_foreground,
-        background_blend: blend("Pmenu"),
-        selected_blend: blend("PmenuSel"),
+        background_blend: blend("Pmenu", default_blend),
+        selected_blend: blend("PmenuSel", default_blend),
     })
 }
 

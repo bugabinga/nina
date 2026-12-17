@@ -461,6 +461,109 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
 }
 
 #[test]
+fn external_completion_border_surrounds_only_visible_choices_in_live_and_replay() {
+    use nina_core::presentation::scene::{PopupBorderStyle, SceneHit};
+    use nina_core::presentation::sidebar::Rgb;
+
+    let dir = fresh_temp_dir("pumborder");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.o.pumheight = 2
+        vim.o.pumwidth = 28
+        vim.o.pummaxwidth = 12
+        vim.o.pumblend = 35
+        vim.o.completeopt = 'menuone,noselect'
+        vim.cmd('hi PmenuBorder guifg=#abc123 guibg=#304050 blend=0')
+        vim.cmd('hi PmenuShadow guibg=#403020 blend=20')
+        vim.cmd('hi PmenuShadowThrough guibg=#201010 blend=75')
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+        vim.keymap.set('i', '<F2>', function()
+            vim.fn.complete(1, {'alpha', 'beta', 'gamma', 'delta'})
+        end)
+    ",
+    )
+    .unwrap();
+    let config = presentation_config(&init);
+    let recorder = Recorder::new(config.launch_mode(), 80, 24, "clean+ui2", "popup borders");
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir.0, None), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    for (style, horizontal, vertical, left, top) in [
+        ("rounded", 2.0, 2.0, 1.0, 1.0),
+        ("shadow", 1.0, 1.0, 0.0, 0.0),
+        (",,,|,,,,|", 2.0, 0.0, 1.0, 0.0),
+        ("none", 0.0, 0.0, 0.0, 0.0),
+    ] {
+        session.send_user_action(UserAction::KeyInput {
+            keys: format!("<Esc>:lua vim.o.pumborder='{style}'<CR>i<F2><Down><Down><Down>"),
+        });
+        assert!(
+            session.wait_until(timeout, |s| {
+                let frame = s.presented_frame();
+                frame.options.get("pumborder").and_then(|v| v.as_str()) == Some(style)
+                    && (style != "shadow" || frame.popup_shadows[1].blend == Some(75))
+                    && frame.popupmenu.as_ref().is_some_and(|p| p.selected == 2)
+            }),
+            "{style}"
+        );
+        session.frame_tick(500);
+        let replay = replay_capture(&session.snapshot_capture().unwrap());
+        for frame in [session.presented_frame(), &replay.final_frame] {
+            let menu =
+                PresentationScene::build(frame, &mut PresentationMemory::new(), scene_params())
+                    .popupmenu
+                    .unwrap();
+            let (w, h) = (menu.cell_width_px, menu.row_height_px);
+            let rect = menu.rect;
+            assert_eq!(
+                (menu.visible_rows, menu.scroll_top, menu.background_blend),
+                (2, 1, 35)
+            );
+            assert!((rect.width - (12.0 + horizontal) * w).abs() < 0.01);
+            let padding = if style == "none" { 8.0 } else { 0.0 };
+            assert!((rect.height - (2.0 + vertical) * h - padding).abs() < 0.01);
+            let y = rect.y + (top + 1.5) * h + padding * 0.5;
+            assert_eq!(
+                menu.hit_test_px(frame, rect.x + (left + 1.0) * w, y),
+                Some(SceneHit::Completion { item: Some(2) })
+            );
+            if style == "none" {
+                assert!(menu.border.is_none());
+            } else {
+                assert_eq!(
+                    menu.hit_test_px(frame, rect.x + rect.width - w * 0.5, y),
+                    Some(SceneHit::Completion { item: None })
+                );
+            }
+            if style == "shadow" {
+                let border = menu.border.as_ref().unwrap();
+                assert_eq!((border.background, border.blend), (Rgb(0x40_30_20), 20));
+                assert_eq!(border.through, (Rgb(0x20_10_10), 75));
+            }
+            if style == "rounded" {
+                let border = menu.border.as_ref().unwrap();
+                assert_eq!(border.style, PopupBorderStyle::Rounded);
+                assert_eq!(
+                    (border.foreground, border.background, border.blend),
+                    (Rgb(0xab_c1_23), Rgb(0x30_40_50), 0)
+                );
+                assert_eq!(
+                    menu.hit_test_px(frame, rect.x + 3.0 * w, rect.y + h * 0.5),
+                    Some(SceneHit::Completion { item: None })
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sidebar_returns_to_recent_views_without_replacing_other_splits() {
     let dir = fresh_temp_dir("sidebar-views");
     let init = dir.0.join("init.lua");

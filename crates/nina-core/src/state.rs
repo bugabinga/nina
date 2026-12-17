@@ -754,6 +754,9 @@ pub struct PresentedFrame {
     /// Built-in highlight group name to attribute ID map (`TabLine`, `Pmenu`, `NormalFloat`, ...).
     #[serde(default)]
     pub hl_groups: Arc<BTreeMap<String, u64>>,
+    /// Global shadow fills not published by `hl_group_set`, regular then through.
+    #[serde(default)]
+    pub popup_shadows: [PopupShadow; 2],
     /// Time-bounded effects computed from published frames and recorded ticks.
     #[serde(default)]
     pub feedback: FeedbackClock,
@@ -1155,6 +1158,15 @@ pub struct Ui2Windows {
     pub pager: Option<i64>,
 }
 
+/// Background components of a resolved `PmenuShadow` or `PmenuShadowThrough` highlight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopupShadow {
+    /// Optional RGB background from `nvim_get_hl`.
+    pub background: Option<u32>,
+    /// Explicit transparency percentage, including zero.
+    pub blend: Option<u8>,
+}
+
 /// Asynchronous external observation entering [`SessionCore::step`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "completion")]
@@ -1208,6 +1220,13 @@ pub enum AsyncCompletion {
     InheritedGuifont {
         /// The unchanged Nvim default value, to match against the reported option.
         value: String,
+    },
+    /// Resolved popup shadow highlight, recorded independently of redraws.
+    PopupShadow {
+        /// True for the two shadow tips (`PmenuShadowThrough`).
+        through: bool,
+        /// Observed background components, empty on lookup failure.
+        fill: PopupShadow,
     },
     /// Non-blocking public API option read (`nvim_get_option_value`) completed.
     OptionValue {
@@ -1443,6 +1462,11 @@ pub enum CoreEffect {
     SetPopupmenuHeight {
         /// Positive number of rows visible after placement and clipping.
         rows: u16,
+    },
+    /// Read a global popup shadow highlight with `nvim_get_hl`.
+    QueryPopupShadow {
+        /// True for `PmenuShadowThrough`, false for `PmenuShadow`.
+        through: bool,
     },
     /// Query a public Nvim option not included in `option_set` (such as `'cmdheight'`).
     QueryOption {
@@ -1762,6 +1786,7 @@ impl SessionCore {
             default_colors: None,
             hl_attrs: Arc::clone(&pending.hl_attrs),
             hl_groups: Arc::clone(&pending.hl_groups),
+            popup_shadows: Default::default(),
             feedback: FeedbackClock::default(),
             scroll: BTreeMap::new(),
             viewports: Arc::clone(&pending.viewports),
@@ -2864,8 +2889,14 @@ impl SessionCore {
                 if menu_opened {
                     self.menu_shown_at_ms = Some(self.virtual_time_ms);
                     if self.pending.popupmenu.is_some() && self.lifecycle.accepts_input() {
-                        // ext_popupmenu exposes items/anchor, not configured size limits.
-                        for name in ["pumheight", "pumwidth", "pummaxwidth"] {
+                        // ext_popupmenu exposes items/anchor, not size limits or borders.
+                        for name in [
+                            "pumheight",
+                            "pumwidth",
+                            "pummaxwidth",
+                            "pumborder",
+                            "fillchars",
+                        ] {
                             effects.push(CoreEffect::QueryOption { name: name.into() });
                         }
                     }
@@ -2935,6 +2966,7 @@ impl SessionCore {
                     default_colors,
                     hl_attrs,
                     hl_groups: Arc::clone(&self.pending.hl_groups),
+                    popup_shadows: self.presented.popup_shadows,
                     viewports: Arc::clone(&self.pending.viewports),
                     viewport_margins: Arc::clone(&self.pending.viewport_margins),
                     external_windows: Arc::clone(&self.pending.external_windows),
@@ -3943,7 +3975,18 @@ impl SessionCore {
                 Arc::make_mut(&mut self.presented).inherited_guifont =
                     self.pending.inherited_guifont && unchanged(&self.presented.options);
             }
+            AsyncCompletion::PopupShadow { through, fill } => {
+                Arc::make_mut(&mut self.presented).popup_shadows[usize::from(through)] = fill;
+            }
             AsyncCompletion::OptionValue { name, value } => {
+                if name == "pumborder"
+                    && value.as_str() == Some("shadow")
+                    && self.lifecycle.accepts_input()
+                {
+                    for through in [false, true] {
+                        effects.push(CoreEffect::QueryPopupShadow { through });
+                    }
+                }
                 tracing::debug!(option = %name, "applied public API option value");
                 Arc::make_mut(&mut self.pending.options).insert(name.clone(), value.clone());
                 // The reply is an independent observation, not a flush of pending redraw options.
