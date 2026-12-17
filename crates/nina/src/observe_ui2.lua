@@ -50,4 +50,20 @@ api.nvim_create_autocmd('OptionSet', {
   pattern = { 'cmdheight', 'messagesopt' },
   callback = changed,
 })
+-- ext_popupmenu doesn't include layout options. Opening reads cover startup
+-- and missed events; send changes without closing or reopening the menu.
+local function popup_option(name)
+  vim.rpcnotify(channel, 'nina_popup_option', name, vim.o[name])
+end
+api.nvim_create_autocmd('OptionSet', {
+  group = group,
+  pattern = { 'pumheight', 'pumwidth', 'pummaxwidth', 'pumborder', 'fillchars' },
+  callback = function(event) popup_option(event.match) end,
+})
+api.nvim_create_autocmd('ColorScheme', {
+  group = group,
+  callback = function()
+    if vim.o.pumborder == 'shadow' then popup_option('pumborder') end
+  end,
+})
 changed()

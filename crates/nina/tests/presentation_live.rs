@@ -770,6 +770,98 @@ fn external_completion_border_surrounds_only_visible_choices_in_live_and_replay(
 }
 
 #[test]
+fn changing_completion_options_keeps_the_same_menu_and_selected_target() {
+    use nina_core::presentation::scene::{PopupBorderStyle, SceneHit};
+
+    let dir = fresh_temp_dir("pum-live-options");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.o.pumheight = 4
+        vim.o.pumborder = 'none'
+        vim.o.completeopt = 'menuone,noselect'
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+        vim.keymap.set('i', '<F2>', function()
+            vim.fn.complete(1, {'alpha', 'beta', 'gamma', 'delta'})
+        end)
+    ",
+    )
+    .unwrap();
+    let config = presentation_config(&init);
+    let recorder = Recorder::new(
+        config.launch_mode(),
+        80,
+        24,
+        "clean+ui2",
+        "live popup options",
+    );
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir.0, None), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: "i<F2><Down><Down><Down>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        let frame = s.presented_frame();
+        frame.options.get("pumborder").and_then(|v| v.as_str()) == Some("none")
+            && frame.popupmenu.as_ref().is_some_and(|p| p.selected == 2)
+    }));
+    let generation = session
+        .presented_frame()
+        .popupmenu
+        .as_ref()
+        .unwrap()
+        .generation;
+    let resize = "assert(vim.fn.pumvisible() == 1)
+                  vim.o.pumheight = 2
+                  vim.o.pumwidth = 28
+                  vim.o.pummaxwidth = 12
+                  vim.o.pumborder = 'double'";
+    session
+        .rpc_call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(resize.into()), Value::Array(vec![])],
+            timeout,
+        )
+        .unwrap();
+    assert!(session.wait_until(timeout, |s| {
+        s.presented_frame()
+            .options
+            .get("pumborder")
+            .and_then(|v| v.as_str())
+            == Some("double")
+    }));
+    session.frame_tick(500);
+    let replay = replay_capture(&session.snapshot_capture().unwrap());
+    for frame in [session.presented_frame(), &replay.final_frame] {
+        assert_eq!(frame.popupmenu.as_ref().unwrap().generation, generation);
+        let menu = PresentationScene::build(frame, &mut PresentationMemory::new(), scene_params())
+            .popupmenu
+            .unwrap();
+        assert_eq!(
+            menu.border.as_ref().unwrap().style,
+            PopupBorderStyle::Double
+        );
+        assert_eq!((menu.visible_rows, menu.scroll_top), (2, 1));
+        assert!((menu.panel().width - 12.0 * menu.cell_width_px).abs() < 0.01);
+        assert_eq!(
+            menu.hit_test_px(
+                frame,
+                menu.panel().x + 1.0,
+                menu.panel().y + 1.5 * menu.row_height_px
+            ),
+            Some(SceneHit::Completion { item: Some(2) })
+        );
+    }
+}
+
+#[test]
 fn sidebar_returns_to_recent_views_without_replacing_other_splits() {
     let dir = fresh_temp_dir("sidebar-views");
     let init = dir.0.join("init.lua");

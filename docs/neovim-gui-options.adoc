@@ -69,7 +69,9 @@ Specialized ui2 panels keep their own opacity and do not participate in this com
 Nina applies it to the backgrounds rather than making text transparent.
 * `'pumheight'`: https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L368-L421[`popupmenu.c:368–421`] emits all external items, selected index and anchor without the internal grid's row limit or borders.
 Nina reads `pumheight`, `pumwidth`, `pummaxwidth`, `pumborder` and `fillchars` with `nvim_get_option_value` once per menu opening and records each reply as an `AsyncCompletion::OptionValue` for replay.
-The viewport, candidate count and Nina's ten-row cap remain upper bounds; a change to an already open menu is not detected until it is shown again.
+The viewport, candidate count and Nina's ten-row cap remain upper bounds.
+While the menu is open, Nina applies changes reported by `OptionSet` without restarting completion.
+Changes that suppress autocommands are sampled on the next opening.
 The menu may initially lay out using the last known option until the nonblocking reply arrives.
 Nina reports the visible candidate count with `nvim_ui_pum_set_height` for PageUp and PageDown, recording the presenter observation for replay.
 * `'pumwidth'` and `'pummaxwidth'`: Nina constrains the menu width in popup font columns, with the maximum taking precedence over the minimum and the menu always fitting the viewport.
@@ -81,7 +83,8 @@ Empty and `none` leave the menu unbordered.
 Border cells consume clicks but never count as candidates; Nina drops the border if it would leave less than one row or column.
 As in the https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L608-L643[internal painter], `PmenuBorder` supplies the ordinary border highlight.
 For `shadow` only, Nina requests the effective global `PmenuShadow` and `PmenuShadowThrough` highlights with `nvim_get_hl` and records their backgrounds and blend levels as `AsyncCompletion::PopupShadow`.
-Like the size options, these shadow highlights refresh on reopening.
+Nina refreshes the shadow highlights on `ColorScheme`, on switching to `shadow` and on reopening.
+An isolated `:highlight` edit without a theme or border change waits until the next opening.
 * `'winborder'`, `'winhighlight'`, `'fillchars'`, `'laststatus'`, `'statusline'`, `'winbar'`, `'number'`, `'signcolumn'` and `'foldcolumn'`: Nvim applies these to its grid layout, cells and highlights.
 Nina receives float placement and cells, not a separate styling command to fabricate a buffer border; Nina-owned overlays and shadows are separate.
 * `'cmdheight'` and `'messagesopt'`: Nina observes both at attach and on `OptionSet`.

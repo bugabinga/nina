@@ -734,6 +734,7 @@ impl LiveSession {
         if self.core.painted_frame().is_none_or(|frame| {
             frame.flush_index != self.presented_frame().flush_index
                 || frame.menu_alpha.to_bits() != self.presented_frame().menu_alpha.to_bits()
+                || self.presented_frame().popup_options_changed(frame)
                 || frame.feedback.origins != origins
         }) {
             self.feed_core_input(if origins.is_empty() {
@@ -750,6 +751,7 @@ impl LiveSession {
         if self.core.grid_paint(grid).is_none_or(|painted| {
             painted.flush_index != current.flush_index
                 || painted.menu_alpha.to_bits() != current.menu_alpha.to_bits()
+                || current.popup_options_changed(painted)
                 || painted.scroll.get(&grid) != current.scroll.get(&grid)
         }) {
             self.feed_core_input(CoreInput::ExternalFramePainted { grid });
@@ -1175,6 +1177,13 @@ impl LiveSession {
                 if self.presented_frame().ui2_windows != windows {
                     self.feed_core_input(CoreInput::AsyncCompletion {
                         completion: AsyncCompletion::Ui2Windows { windows },
+                    });
+                }
+            }
+            RpcEvent::PopupOption(name, value) => {
+                if self.presented_frame().popupmenu.is_some() {
+                    self.feed_core_input(CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::OptionValue { name, value },
                     });
                 }
             }

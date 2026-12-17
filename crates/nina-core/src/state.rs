@@ -808,6 +808,14 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    /// Whether an open menu received a new option snapshot or shadow colors.
+    /// These observations can change layout and hit targets without a redraw flush.
+    pub fn popup_options_changed(&self, painted: &Self) -> bool {
+        self.popupmenu.is_some()
+            && (!Arc::ptr_eq(&self.options, &painted.options)
+                || self.popup_shadows != painted.popup_shadows)
+    }
+
     /// Effective cursor highlight, including zero for cell inversion.
     pub fn cursor_attr_id(&self) -> u64 {
         if self.language_map

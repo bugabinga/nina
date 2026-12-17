@@ -4536,10 +4536,13 @@ mod tests {
             ),
         });
         assert!(session.wait_until(timeout, |s| {
-            s.presented_frame()
-                .popupmenu
-                .as_ref()
-                .is_some_and(|menu| menu.selected == 13)
+            let frame = s.presented_frame();
+            // The selection redraw can precede the nonblocking option reply.
+            frame.options.get("pumborder").and_then(OptionValue::as_str) == Some(border)
+                && frame
+                    .popupmenu
+                    .as_ref()
+                    .is_some_and(|menu| menu.selected == 13)
         }));
         let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         cx.run_until_parked();

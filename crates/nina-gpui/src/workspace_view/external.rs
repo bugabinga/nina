@@ -274,7 +274,12 @@ impl Render for External {
         };
         // A covered main window may stop painting entirely. Never pair a new grid with
         // its old completion layout or palette.
-        let refreshed = (scene.flush_index != frame.flush_index).then(|| {
+        let options_changed = view
+            .session
+            .core()
+            .painted_frame()
+            .is_none_or(|painted| frame.popup_options_changed(painted));
+        let refreshed = (scene.flush_index != frame.flush_index || options_changed).then(|| {
             let params = view.scene_params(
                 &frame,
                 scene.viewport.width,

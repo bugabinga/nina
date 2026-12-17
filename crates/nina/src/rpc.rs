@@ -66,6 +66,8 @@ pub enum RpcEvent {
     Redraw(Vec<RedrawEvent>),
     /// Effective language mapping state observed inside Nvim.
     LanguageMap(bool),
+    /// Effective layout option for an external completion menu.
+    PopupOption(String, OptionValue),
     /// Ordered notification from the session's ui2 observer.
     Ui2 {
         /// Window handles verified against ui2's current buffers.
@@ -557,6 +559,19 @@ fn dispatch_frame(
                     return false;
                 };
                 events_tx.send(event).is_ok()
+            }
+            (Some("nina_popup_option"), Some([Value::Str(name), value]))
+                if matches!(
+                    (name.as_str(), value),
+                    (
+                        "pumheight" | "pumwidth" | "pummaxwidth",
+                        Value::Int(_) | Value::Uint(_)
+                    ) | ("pumborder" | "fillchars", Value::Str(_))
+                ) =>
+            {
+                events_tx
+                    .send(RpcEvent::PopupOption(name.clone(), value_to_option(value)))
+                    .is_ok()
             }
             (Some("nina_language_map"), Some([Value::Bool(active)])) => {
                 events_tx.send(RpcEvent::LanguageMap(*active)).is_ok()
