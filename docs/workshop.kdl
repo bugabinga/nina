@@ -1,0 +1,17 @@
+// Ordered JSON array, shared by --typography and NINA_TYPOGRAPHY.
+// Size in logical pixels, scale in percent of the inherited size.
+// Replace the entire list with [] to return to native settings.
+typography #"""
+    [
+      {"role":"editor", "families":["Nugu Code"], "scale":160},
+      {"name":"compact", "families":["Nugu Sans"], "size":15},
+      {"role":"sidebar", "use":"compact"},
+      {"role":"completion", "use":"compact"},
+      {"role":"terminal", "families":["Nugu Mono"], "scale":80},
+      {"name":"inspect", "families":["Nugu Sans Condensed"], "scale":90},
+      {"role":"hover", "use":"inspect"},
+      {"role":"diagnostic", "use":"inspect"},
+      {"role":"signature", "use":"inspect"},
+      {"role":"signature", "bold":true}
+    ]
+    """#

@@ -1,9 +1,7 @@
-//! Relative type scale for Nina's native chrome against the editor font from `'guifont'`.
+//! Relative hierarchy within Nina's native chrome.
 //!
-//! Neovim owns the font: `'guifont'` (with its fallback list), `'guifontwide'` and `'linespace'`
-//! set the editor grid, and the chrome derives from that base, so `:set guifont` changes the
-//! whole workspace. Chrome roles only scale the base; nothing in Nina picks a family or an
-//! absolute size on its own.
+//! The base follows the effective editor font unless a role rule sets its own size.
+//! Sidebar layout and painting share that base before applying the label and header ratios.
 
 use serde::{Deserialize, Serialize};
 

@@ -131,6 +131,9 @@ where
             }
             "--motion" => overrides.motion = Some(next_value(&items, &mut i, "--motion")?),
             "--interline" => overrides.interline = Some(next_value(&items, &mut i, "--interline")?),
+            "--typography" => {
+                overrides.typography = Some(next_value(&items, &mut i, "--typography")?);
+            }
             "--compact-sidebar" => {
                 overrides.compact_sidebar = Some(next_value(&items, &mut i, "--compact-sidebar")?);
             }
@@ -201,6 +204,11 @@ where
                         }
                         "--interline" => {
                             overrides.interline = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
+                        "--typography" => {
+                            overrides.typography = Some(val.to_string());
                             i += 1;
                             continue;
                         }
@@ -344,6 +352,7 @@ Options:\n\
       --log <FILTER>       Tracing filter directive (env: NINA_LOG / RUST_LOG)\n\
       --motion <MODE>      auto, full, reduced, none (env: NINA_MOTION)\n\
       --interline <BOOL>   Allow verified interline inspections (env: NINA_INTERLINE)\n\
+      --typography <JSON>  Ordered text styles and role rules (env: NINA_TYPOGRAPHY)\n\
       --compact-sidebar <BOOL>  Cap sidebar at default size (env: NINA_COMPACT_SIDEBAR)\n\
       --high-contrast <BOOL>  High-contrast palette: true or false (env: NINA_HIGH_CONTRAST)\n\
       --log-format <FMT>   Log format: compact or json (env: NINA_LOG_FORMAT)\n\

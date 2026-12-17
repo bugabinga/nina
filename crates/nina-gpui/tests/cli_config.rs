@@ -182,6 +182,47 @@ fn four_value_override_cascade_across_successive_launches() {
 }
 
 #[test]
+fn typography_replaces_the_whole_workshop_list_at_each_launch_layer() {
+    let mut launch = Command::new(nina_bin());
+    launch
+        .env_clear()
+        .args(["--print-config", "--config"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/workshop.kdl"
+        ));
+    let report = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("typography = "))
+            .unwrap()
+            .to_owned()
+    };
+    let file = report(&mut launch);
+    assert!(file.contains("Nugu Mono") && file.contains("[source: config-file:"));
+    let env = report(launch.env("NINA_TYPOGRAPHY", r#"[{"role":"sidebar","size":20}]"#));
+    assert!(env.contains("sidebar") && !env.contains("terminal") && env.contains("[source: env]"));
+    let cli = report(launch.args(["--typography", "[]"]));
+    assert!(!cli.contains("sidebar") && cli.contains("[source: cli]"));
+    let equals = report(launch.arg(r#"--typography=[{"role":"pager","size":20}]"#));
+    assert!(equals.contains("pager") && equals.contains("[source: cli]"));
+    let invalid = launch.arg("--typography=[{}]").output().unwrap();
+    assert!(!invalid.status.success());
+    let error = String::from_utf8(invalid.stderr).unwrap();
+    assert!(
+        error.contains("typography") && error.contains("cli") && error.contains("style name"),
+        "{error}"
+    );
+}
+
+#[test]
 fn compact_sidebar_reports_the_winning_source() {
     let dir = fresh_temp_dir("compact-sidebar");
     let path = dir.join("config.kdl");

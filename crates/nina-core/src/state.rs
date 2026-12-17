@@ -686,6 +686,9 @@ fn fully_visible() -> f32 {
 /// Unflushed redraw updates remain in pending workspace state and never leak here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresentedFrame {
+    /// Available role faces and sizes chosen on the recording host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_fonts: Arc<crate::typography::RoleFonts>,
     /// Original palette when overridden; otherwise the frame colors are already original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_palette: Option<SourcePalette>,
@@ -1357,6 +1360,11 @@ pub enum CoreInput {
         /// Effective layout inputs.
         layout: crate::presentation::scene::LayoutParams,
     },
+    /// Host font decisions for configured roles, independent of replay host fonts.
+    Typography {
+        /// Full replacement on native font or spacing changes.
+        fonts: Arc<crate::typography::RoleFonts>,
+    },
     /// Explicit host environment update.
     EnvironmentChange {
         /// Scale factor in thousandths (`1000` = 1.0x).
@@ -1787,6 +1795,7 @@ impl SessionCore {
         let buffer_metadata = Arc::new(BTreeMap::new());
         let presented = Arc::new(PresentedFrame {
             menu_alpha: 1.0,
+            role_fonts: Arc::default(),
             source_palette: None,
             high_contrast: false,
             tuning: crate::presentation::scene::Tuning::default(),
@@ -2224,6 +2233,9 @@ impl SessionCore {
                 self.environment.reduce_motion = reduce_motion;
                 Arc::make_mut(&mut self.presented).feedback.reduce_motion = reduce_motion;
                 self.refresh_motion();
+            }
+            CoreInput::Typography { fonts } => {
+                Arc::make_mut(&mut self.presented).role_fonts = fonts;
             }
             CoreInput::ResourceResolution { name, resolved } => {
                 self.resources.insert(name, resolved);
@@ -2965,6 +2977,7 @@ impl SessionCore {
                     scroll,
                     menu_alpha: self.menu_alpha(),
                     tuning: self.environment.tuning,
+                    role_fonts: Arc::clone(&self.presented.role_fonts),
                     source_palette: high_contrast.then(|| SourcePalette {
                         defaults: self.pending.default_colors,
                         attrs: Arc::clone(&self.pending.hl_attrs),
@@ -3796,6 +3809,7 @@ impl SessionCore {
         fresh.last_clipboard_read = self.last_clipboard_read.take();
         fresh.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
         let frame = Arc::make_mut(&mut fresh.presented);
+        frame.role_fonts = Arc::clone(&self.presented.role_fonts);
         frame.flush_index = self.presented.flush_index;
         frame.buffer_metadata_version = fresh.buffer_metadata_version;
         frame.tuning = self.environment.tuning;

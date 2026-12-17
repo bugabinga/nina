@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::presentation::scene::MotionMode;
+use crate::typography::Typography;
 
 /// Default initial UI width in columns.
 pub const DEFAULT_COLUMNS: u16 = 80;
@@ -125,6 +126,8 @@ pub enum LaunchMode {
 /// - Editing the configuration file on disk after resolution never changes this value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
+    /// Ordered typography declarations, resolved per property at launch.
+    pub typography: SourcedValue<Typography>,
     /// Path of the KDL v2 configuration file that was loaded, if any existed.
     pub loaded_config_file: Option<PathBuf>,
     /// Explicit Nvim executable path (`None` means resolve `nvim` on `PATH` in owned mode).
@@ -245,6 +248,12 @@ impl ResolvedConfig {
                 .map_or_else(|| "<stderr>".to_string(), |p| p.display().to_string()),
             self.log_file.source
         );
+        let _ = writeln!(
+            out,
+            "typography = {} [source: {}]",
+            serde_json::json!(self.typography.value),
+            self.typography.source
+        );
         out
     }
 }
@@ -274,6 +283,8 @@ pub struct ConfigError {
 /// All fields are optional so unset flags fall through to environment, KDL v2 file, or defaults.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CliConfigOverrides {
+    /// Ordered JSON declarations, replacing the lower-precedence list.
+    pub typography: Option<String>,
     /// Explicit KDL v2 config file path (`--config <path>`).
     pub config_path: Option<PathBuf>,
     /// Explicit Nvim executable (`--nvim <path>`).
@@ -305,6 +316,7 @@ pub struct CliConfigOverrides {
 /// Raw string values extracted from one input layer before validation.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Layer {
+    typography: Option<Typography>,
     nvim: Option<String>,
     nvim_args: Option<Vec<String>>,
     server: Option<String>,
@@ -430,6 +442,13 @@ pub fn resolve_launch_config_from_parts(
     );
 
     Ok(ResolvedConfig {
+        typography: pick_value(
+            cli_layer.typography,
+            env_layer.typography,
+            file_layer.typography,
+            file_source.as_ref(),
+            Typography::default(),
+        ),
         high_contrast: pick_value(
             cli_layer.high_contrast,
             env_layer.high_contrast,
@@ -727,6 +746,11 @@ fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
             .map(|v| parse_bool("compact-sidebar", v, &source))
             .transpose()?,
         nvim,
+        typography: cli
+            .typography
+            .as_deref()
+            .map(|raw| parse_typography(raw, &source))
+            .transpose()?,
         nvim_args: cli.nvim_args.clone(),
         server,
         columns,
@@ -734,6 +758,15 @@ fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
         log,
         log_format,
         log_file,
+    })
+}
+
+fn parse_typography(raw: &str, source: &ConfigSource) -> Result<Typography, ConfigError> {
+    Typography::parse(raw).map_err(|reason| ConfigError {
+        key: "typography".into(),
+        origin: source.clone(),
+        value: raw.into(),
+        reason,
     })
 }
 
@@ -803,6 +836,10 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
             .get("NINA_HIGH_CONTRAST")
             .map(|v| parse_bool("high-contrast", v, &source))
             .transpose()?,
+        typography: env
+            .get("NINA_TYPOGRAPHY")
+            .map(|raw| parse_typography(raw, &source))
+            .transpose()?,
         compact_sidebar: env
             .get("NINA_COMPACT_SIDEBAR")
             .map(|v| parse_bool("compact-sidebar", v, &source))
@@ -856,6 +893,15 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
                     return Err(duplicate_key_error(name, source, &node.to_string()));
                 }
                 layer.lines = Some(expect_single_positive_u16(name, node, source)?);
+            }
+            "typography" => {
+                if layer.typography.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                layer.typography = Some(parse_typography(
+                    expect_single_string_arg(name, node, source)?,
+                    source,
+                )?);
             }
             "nvim-args" => {
                 if layer.nvim_args.is_some() {

@@ -298,6 +298,13 @@ impl LiveSession {
         self.feed_core_input(CoreInput::Presentation { layout });
     }
 
+    /// Record host-selected typography when native font options change.
+    pub fn set_typography(&mut self, fonts: nina_core::typography::RoleFonts) {
+        self.feed_core_input(CoreInput::Typography {
+            fonts: Arc::new(fonts),
+        });
+    }
+
     /// Returns the layout inputs the host last reported.
     pub fn layout(&self) -> nina_core::presentation::scene::LayoutParams {
         self.core.layout()

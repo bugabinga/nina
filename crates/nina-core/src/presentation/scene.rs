@@ -238,6 +238,7 @@ struct SidebarCacheKey {
     viewport_height_bits: u32,
     scroll_offset_bits: u32,
     font_size_bits: u32,
+    sidebar_size_bits: Option<u32>,
     tuning: Tuning,
 }
 
@@ -2631,6 +2632,11 @@ fn resolve_cached_sidebar(
     let viewport_height_bits = params.viewport_height_px.to_bits();
     let scroll_offset_bits = params.sidebar_scroll_px.to_bits();
     let font_size_bits = params.font_size_px.to_bits();
+    let sidebar_size_bits = frame
+        .role_fonts
+        .get(&crate::typography::Role::Sidebar)
+        .filter(|font| font.explicit_size)
+        .map(|font| font.size_px.to_bits());
     let Some(tuning) = params.tuning else {
         // Callers resolve the frame's recorded values before layout; never guess here.
         return Arc::new(SidebarLayout::build(
@@ -2653,6 +2659,7 @@ fn resolve_cached_sidebar(
         && cached_key.viewport_height_bits == viewport_height_bits
         && cached_key.scroll_offset_bits == scroll_offset_bits
         && cached_key.font_size_bits == font_size_bits
+        && cached_key.sidebar_size_bits == sidebar_size_bits
         && cached_key.tuning == tuning
         && cached_key.title == frame.title
     {
@@ -2671,6 +2678,7 @@ fn resolve_cached_sidebar(
         viewport_height_bits,
         scroll_offset_bits,
         font_size_bits,
+        sidebar_size_bits,
         tuning,
     };
     let built = Arc::new(SidebarLayout::build_tuned(

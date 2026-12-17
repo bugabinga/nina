@@ -965,7 +965,13 @@ impl SidebarLayout {
         tuning: &Tuning,
     ) -> Self {
         let theme = SidebarTheme::resolve_with(frame, tuning);
-        let font_size_px = if tuning.compact_sidebar {
+        let font_size_px = if let Some(sidebar) = frame
+            .role_fonts
+            .get(&crate::typography::Role::Sidebar)
+            .filter(|font| font.explicit_size)
+        {
+            sidebar.size_px
+        } else if tuning.compact_sidebar {
             font_size_px.min(DEFAULT_FONT_SIZE_PX)
         } else {
             font_size_px
