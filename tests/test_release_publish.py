@@ -381,8 +381,59 @@ class PublicationTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "changed during verification"):
                 release.main()
             self.assertIsNone(self.gh.tag)
-            release.main()
+            with patch.object(release, "publish_manual", side_effect=ValueError("Pages unavailable")), \
+                    self.assertRaisesRegex(SystemExit, "Release is public, but manual refresh failed"):
+                release.main()
             self.assertEqual(set(self.gh.public), PUBLIC_FILES)
+            with patch.object(release, "publish_manual") as refresh:
+                release.main()
+                refresh.assert_called_once()
+            self.assertEqual(set(self.gh.public), PUBLIC_FILES)
+
+    def test_manual_refresh_updates_only_help_and_never_rolls_back_a_newer_release(self):
+        repo = self.directory / "local repository"
+        repo.mkdir()
+        original = release.command
+
+        def local(*args, **kwargs):
+            if args[0] == "git":
+                kwargs.setdefault("cwd", repo)
+                args = tuple(str(repo) if a == f"https://github.com/{REPO}.git" else a for a in args)
+            return original(*args, **kwargs)
+
+        local("git", "init", "-b", "main")
+        local("git", "config", "user.name", "Fixture")
+        local("git", "config", "user.email", "fixture@example.invalid")
+        for name in ("mise-tasks/manual.py", "assets/brand/docs/seal.svg"):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, repo / name)
+        shutil.copytree(ROOT / "docs/manual", repo / "docs/manual")
+        (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.1"\n')
+        local("git", "add", ".")
+        local("git", "commit", "-m", "Release")
+        proof = dict(self.proof, commit=local("git", "rev-parse", "HEAD").strip())
+        local("git", "switch", "--orphan", "gh-pages")
+        (repo / ".nojekyll").touch()
+        (repo / "index.html").write_text("landing")
+        local("git", "add", ".")
+        local("git", "commit", "-m", "Existing site")
+        local("git", "switch", "main")
+
+        def api(path):
+            return {"pages": {"build_type": "legacy", "source": {"branch": "gh-pages", "path": "/"}},
+                    "releases/latest": {"tag_name": TAG},
+                    "git/ref/heads/gh-pages": {"object": {"sha": local("git", "rev-parse", "gh-pages").strip()}}}[path]
+
+        with patch.object(release, "command", local), patch.object(self.gh, "api", api):
+            release.publish_manual(self.gh, self.directory, proof)
+            self.assertIn("Version 0.1.1", local("git", "show", "gh-pages:help/index.html"))
+            self.assertEqual(local("git", "show", "gh-pages:index.html"), "landing")
+            published = local("git", "rev-parse", "gh-pages")
+            release.publish_manual(self.gh, self.directory, proof)
+            with self.assertRaisesRegex(ValueError, "newer release"):
+                release.publish_manual(self.gh, self.directory, dict(proof, version="0.1.0"))
+            self.assertEqual(local("git", "rev-parse", "gh-pages"), published)
+            self.assertEqual(local("git", "status", "--porcelain"), "")
 
     def test_refuses_another_publishers_draft(self):
         self.prepare()

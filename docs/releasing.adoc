@@ -12,13 +12,18 @@ mise run release:publish
 ----
 
 This finds the unique build for the latest release squash, creates the tag and publishes without another prompt.
+Once the release is public, the same command regenerates `help/` from the verified squash and pushes it to `gh-pages` using your existing `gh` login.
+The landing page and other assets stay untouched.
 Check https://github.com/bugabinga/nina/releases/latest[the release] for three ZIPs, `SHA256SUMS`, `provenance.json` and the reviewed notes.
+After the Pages build finishes, check the version on the https://bugabinga.github.io/nina/help/[hosted manual].
 
 == If interrupted
 
 * Missing candidate checks: reopen the same PR to trigger CI.
 * Failed build: rerun only failed jobs in the original run.
-* Failed publication: repeat the command with the same account.
+* Failed publication or manual refresh: repeat the command with the same account.
+If the release is already public, the publisher verifies it without replacing binaries and retries the manual refresh.
+If only the Pages deployment failed after the push, rerun that deployment in Actions.
 Do not run two publishers, retag, edit a draft or replace uploaded files.
 * Conflicting bytes, expired artifacts or changed metadata: stop and investigate.
 After a https://docs.github.com/en/rest/releases/assets[502], remove only a confirmed zero-byte `starter` asset by ID from your stopped draft after verifying the tag and commit.

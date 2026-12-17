@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
@@ -46,7 +47,7 @@ def identifier(value):
 def command(*args, **kwargs):
     result = subprocess.run(args, capture_output=True, check=False, **kwargs)
     if result.returncode and args[0] == "mise":
-        raise ValueError(f"Candidate verification failed: {result.stderr.decode(errors='replace').strip()}")
+        raise ValueError(f"{args[3]} failed: {result.stderr.decode(errors='replace').strip()}")
     require(result.returncode == 0, f"{args[0]} {args[1]} failed (exit {result.returncode})")
     return result.stdout.decode("utf-8")
 
@@ -350,6 +351,39 @@ def checked_main(gh):
     return head
 
 
+@contextmanager
+def detached_checkout(path, revision):
+    command("git", "worktree", "add", "--detach", str(path), sha(revision))
+    try:
+        yield path
+    finally:
+        # Only the disposable checkout we created, never a maintainer's gh-pages worktree.
+        command("git", "worktree", "remove", "--force", str(path))
+
+
+def publish_manual(gh, directory, proof):
+    tag = f"v{proof['version']}"
+    require(gh.api("releases/latest")["tag_name"] == tag, "Refusing to replace help for a newer release")
+    pages = gh.api("pages")
+    require(pages["build_type"] == "legacy" and pages["source"]["branch"] == "gh-pages"
+            and pages["source"]["path"] == "/", "Expected Pages to serve gh-pages at /")
+    base = sha(gh.api("git/ref/heads/gh-pages")["object"]["sha"])
+    remote = f"https://github.com/{gh.repo}.git"
+    auth = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+    command("git", *auth, "fetch", "--no-tags", remote, "refs/heads/gh-pages")
+    with detached_checkout(directory / "release", proof["commit"]) as source, \
+            detached_checkout(directory / "site", base) as site:
+        command("mise", "run", "--skip-tools", "manual-pages", str(source), str(site))
+        command("git", "add", "-A", "--", "help/", cwd=site)
+        if not command("git", "diff", "--cached", "--name-only", cwd=site):
+            print(f"Hosted manual source already matches {tag}")
+            return
+        command("git", "commit", "-m", f"Publish Nina manual for {tag}", cwd=site)
+        require(gh.api("releases/latest")["tag_name"] == tag, "Latest release changed during staging")
+        command("git", *auth, "push", remote, "HEAD:refs/heads/gh-pages", cwd=site)
+        print(f"Pushed {tag} help to gh-pages; GitHub Pages builds it asynchronously")
+
+
 def publish_local(expected_run):
     require(not os.environ.get("GITHUB_ACTIONS"), "Publish locally, not from GitHub Actions")
     origin = command("git", "remote", "get-url", "origin").strip().removesuffix(".git")
@@ -383,6 +417,10 @@ def publish_local(expected_run):
         prepare_assets(directory, packages, proof, gh.repo, run_id)
         require(checked_main(gh) == head, "main changed during verification")
         publish(gh, directory, proof, run_id, publisher_id)
+        try:
+            publish_manual(gh, directory, proof)
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise SystemExit(f"Release is public, but manual refresh failed: {exc}. Retry release:publish.") from None
 
 
 def main():
