@@ -625,11 +625,10 @@ mod tests {
             overflow_rows: 2,
             scroll_row_start: 0,
             scroll_col_start: 0,
-            entrance: 0.0,
+            edge_emphasis: 0.0,
             dim_workspace: false,
             focused: false,
             background: scene.default_bg,
-            anchor_stem: None,
             zindex: 0,
         });
         assert_eq!(project(&frame, &scene, clip).omitted_cells, 5);

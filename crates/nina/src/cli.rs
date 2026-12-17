@@ -129,6 +129,8 @@ where
                 let val = next_value(&items, &mut i, "--log")?;
                 overrides.log = Some(val);
             }
+            "--motion" => overrides.motion = Some(next_value(&items, &mut i, "--motion")?),
+            "--interline" => overrides.interline = Some(next_value(&items, &mut i, "--interline")?),
             "--compact-sidebar" => {
                 overrides.compact_sidebar = Some(next_value(&items, &mut i, "--compact-sidebar")?);
             }
@@ -189,6 +191,16 @@ where
                         }
                         "--log" => {
                             overrides.log = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
+                        "--motion" => {
+                            overrides.motion = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
+                        "--interline" => {
+                            overrides.interline = Some(val.to_string());
                             i += 1;
                             continue;
                         }
@@ -330,6 +342,8 @@ Options:\n\
       --columns <N>        Initial UI width in columns (env: NINA_COLUMNS)\n\
       --lines <N>          Initial UI height in lines (env: NINA_LINES)\n\
       --log <FILTER>       Tracing filter directive (env: NINA_LOG / RUST_LOG)\n\
+      --motion <MODE>      auto, full, reduced, none (env: NINA_MOTION)\n\
+      --interline <BOOL>   Allow verified interline inspections (env: NINA_INTERLINE)\n\
       --compact-sidebar <BOOL>  Cap sidebar at default size (env: NINA_COMPACT_SIDEBAR)\n\
       --high-contrast <BOOL>  High-contrast palette: true or false (env: NINA_HIGH_CONTRAST)\n\
       --log-format <FMT>   Log format: compact or json (env: NINA_LOG_FORMAT)\n\

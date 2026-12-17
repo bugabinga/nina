@@ -232,11 +232,18 @@ impl LiveSession {
             hold_metadata_replies: false,
             held_metadata_replies: Vec::new(),
         };
-        if session.config.compact_sidebar.value {
-            session.set_tuning(nina_core::presentation::scene::Tuning {
-                compact_sidebar: true,
-                ..session.core.environment().tuning
-            });
+        let defaults = session.core.environment().tuning;
+        let tuning = nina_core::presentation::scene::Tuning {
+            compact_sidebar: session.config.compact_sidebar.value,
+            motion_mode: session.config.motion.value,
+            effects: nina_core::presentation::scene::EffectsConfig {
+                interline: session.config.interline.value,
+                ..defaults.effects
+            },
+            ..defaults
+        };
+        if tuning != defaults {
+            session.set_tuning(tuning);
         }
         if session.config.high_contrast.value {
             session.set_high_contrast(true);
@@ -714,6 +721,7 @@ impl LiveSession {
             .collect();
         if self.core.painted_frame().is_none_or(|frame| {
             frame.flush_index != self.presented_frame().flush_index
+                || frame.menu_alpha.to_bits() != self.presented_frame().menu_alpha.to_bits()
                 || frame.feedback.origins != origins
         }) {
             self.feed_core_input(if origins.is_empty() {
@@ -729,6 +737,7 @@ impl LiveSession {
         let current = self.presented_frame();
         if self.core.grid_paint(grid).is_none_or(|painted| {
             painted.flush_index != current.flush_index
+                || painted.menu_alpha.to_bits() != current.menu_alpha.to_bits()
                 || painted.scroll.get(&grid) != current.scroll.get(&grid)
         }) {
             self.feed_core_input(CoreInput::ExternalFramePainted { grid });
@@ -1799,7 +1808,31 @@ fn parse_split_buffers(value: &Value) -> Option<Vec<(i64, SplitBuffer)>> {
                 "lsp" => Some(WindowKind::LspPreview),
                 _ => None,
             };
-            Some((win, SplitBuffer { buffer, name, kind }))
+            let inspection = fields.get(4).and_then(|value| {
+                let [window, buffer, row, col, topline, text_rows, height] = value.as_array()?
+                else {
+                    return None;
+                };
+                let cell = |v: &Value| u32::try_from(v.as_i64()?).ok();
+                Some(nina_core::state::InspectionAnchor {
+                    window: window.as_nvim_handle()?,
+                    buffer: buffer.as_nvim_handle()?,
+                    row: cell(row)?,
+                    col: cell(col)?,
+                    topline: topline.as_u64()?,
+                    text_rows: cell(text_rows)?,
+                    height: cell(height)?,
+                })
+            });
+            Some((
+                win,
+                SplitBuffer {
+                    buffer,
+                    name,
+                    kind,
+                    inspection,
+                },
+            ))
         })
         .collect()
 }

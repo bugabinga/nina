@@ -20,6 +20,8 @@ use miette::Diagnostic;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::presentation::scene::MotionMode;
+
 /// Default initial UI width in columns.
 pub const DEFAULT_COLUMNS: u16 = 80;
 
@@ -145,6 +147,10 @@ pub struct ResolvedConfig {
     pub high_contrast: SourcedValue<bool>,
     /// Cap sidebar text and layout at their default size when enlarging the editor.
     pub compact_sidebar: SourcedValue<bool>,
+    /// User-selected motion policy, independent of Neovim options.
+    pub motion: SourcedValue<MotionMode>,
+    /// Allow verified inspection previews to use a gap in the source window.
+    pub interline: SourcedValue<bool>,
 }
 
 impl ResolvedConfig {
@@ -209,6 +215,16 @@ impl ResolvedConfig {
             out,
             "compact-sidebar = {} [source: {}]",
             self.compact_sidebar.value, self.compact_sidebar.source
+        );
+        let _ = writeln!(
+            out,
+            "motion = {} [source: {}]",
+            self.motion.value, self.motion.source
+        );
+        let _ = writeln!(
+            out,
+            "interline = {} [source: {}]",
+            self.interline.value, self.interline.source
         );
         let _ = writeln!(
             out,
@@ -280,6 +296,10 @@ pub struct CliConfigOverrides {
     pub high_contrast: Option<String>,
     /// Cap sidebar text and layout at their default size when enlarging the editor.
     pub compact_sidebar: Option<String>,
+    /// Motion override (`auto`, `full`, `reduced`, or `none`).
+    pub motion: Option<String>,
+    /// Allow verified interline inspection (`true` or `false`).
+    pub interline: Option<String>,
 }
 
 /// Raw string values extracted from one input layer before validation.
@@ -295,6 +315,8 @@ struct Layer {
     log_file: Option<PathBuf>,
     high_contrast: Option<bool>,
     compact_sidebar: Option<bool>,
+    motion: Option<MotionMode>,
+    interline: Option<bool>,
 }
 
 /// Resolves Nina's launch configuration once from CLI overrides, environment variables,
@@ -421,6 +443,20 @@ pub fn resolve_launch_config_from_parts(
             file_layer.compact_sidebar,
             file_source.as_ref(),
             false,
+        ),
+        motion: pick_value(
+            cli_layer.motion,
+            env_layer.motion,
+            file_layer.motion,
+            file_source.as_ref(),
+            MotionMode::Auto,
+        ),
+        interline: pick_value(
+            cli_layer.interline,
+            env_layer.interline,
+            file_layer.interline,
+            file_source.as_ref(),
+            true,
         ),
         loaded_config_file,
         nvim,
@@ -609,6 +645,21 @@ fn parse_bool(key: &str, raw: &str, source: &ConfigSource) -> Result<bool, Confi
     }
 }
 
+fn parse_motion(raw: &str, source: &ConfigSource) -> Result<MotionMode, ConfigError> {
+    match raw {
+        "auto" => Ok(MotionMode::Auto),
+        "full" => Ok(MotionMode::Full),
+        "reduced" => Ok(MotionMode::Reduced),
+        "none" => Ok(MotionMode::None),
+        _ => Err(ConfigError {
+            key: "motion".into(),
+            origin: source.clone(),
+            value: raw.into(),
+            reason: "expected auto, full, reduced, or none".into(),
+        }),
+    }
+}
+
 fn parse_log_format(raw: &str, source: &ConfigSource) -> Result<LogFormat, ConfigError> {
     match raw.trim() {
         "compact" => Ok(LogFormat::Compact),
@@ -655,6 +706,16 @@ fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
         None => None,
     };
     Ok(Layer {
+        motion: cli
+            .motion
+            .as_deref()
+            .map(|v| parse_motion(v, &source))
+            .transpose()?,
+        interline: cli
+            .interline
+            .as_deref()
+            .map(|v| parse_bool("interline", v, &source))
+            .transpose()?,
         high_contrast: cli
             .high_contrast
             .as_deref()
@@ -730,6 +791,14 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
         None => None,
     };
     Ok(Layer {
+        motion: env
+            .get("NINA_MOTION")
+            .map(|v| parse_motion(v, &source))
+            .transpose()?,
+        interline: env
+            .get("NINA_INTERLINE")
+            .map(|v| parse_bool("interline", v, &source))
+            .transpose()?,
         high_contrast: env
             .get("NINA_HIGH_CONTRAST")
             .map(|v| parse_bool("high-contrast", v, &source))
@@ -801,11 +870,20 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
                 let val = expect_single_string_arg(name, node, source)?;
                 layer.log = Some(parse_non_empty_string(name, val, source)?);
             }
-            "high-contrast" | "compact-sidebar" => {
-                let setting = if name == "compact-sidebar" {
-                    &mut layer.compact_sidebar
-                } else {
-                    &mut layer.high_contrast
+            "motion" => {
+                if layer.motion.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                layer.motion = Some(parse_motion(
+                    expect_single_string_arg(name, node, source)?,
+                    source,
+                )?);
+            }
+            "high-contrast" | "compact-sidebar" | "interline" => {
+                let setting = match name {
+                    "interline" => &mut layer.interline,
+                    "compact-sidebar" => &mut layer.compact_sidebar,
+                    _ => &mut layer.high_contrast,
                 };
                 if setting.is_some() {
                     return Err(duplicate_key_error(name, source, &node.to_string()));
@@ -1011,6 +1089,43 @@ fn parse_kdl_string_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_and_interline_use_normal_launch_precedence() {
+        let file = (
+            Path::new("config.kdl"),
+            "motion \"reduced\"\ninterline #false\n",
+        );
+        let env = BTreeMap::from([("NINA_MOTION".into(), "full".into())]);
+        let cli = CliConfigOverrides {
+            motion: Some("none".into()),
+            ..Default::default()
+        };
+        let resolved = resolve_launch_config_from_parts(&cli, &env, Some(file)).unwrap();
+        assert_eq!(
+            resolved.motion,
+            SourcedValue::new(MotionMode::None, ConfigSource::Cli)
+        );
+        assert_eq!(
+            resolved.interline,
+            SourcedValue::new(false, ConfigSource::ConfigFile(file.0.into()))
+        );
+        assert_eq!(
+            resolve_launch_config_from_parts(&CliConfigOverrides::default(), &env, Some(file))
+                .unwrap()
+                .motion
+                .value,
+            MotionMode::Full
+        );
+        assert!(
+            resolve_launch_config_from_parts(
+                &CliConfigOverrides::default(),
+                &BTreeMap::new(),
+                Some((file.0, "motion \"slow\""))
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn four_tier_precedence_cascade_and_removal() {

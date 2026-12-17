@@ -7,6 +7,38 @@ use nina_core::state::{CursorPosition, PresentedFrame};
 
 use crate::cell_painter::{rect_to_bounds, rgb_to_hsla};
 
+pub(crate) fn float_edge(
+    window: &mut Window,
+    scene: &PresentationScene,
+    frame: &PresentedFrame,
+    surface: &nina_core::presentation::scene::FloatingSurface,
+) {
+    use nina_core::presentation::scene::FloatRole;
+    let rim = frame
+        .hl_groups
+        .get("FloatBorder")
+        .and_then(|id| frame.hl_attrs.get(id))
+        .and_then(|style| style.foreground)
+        .map_or(scene.default_fg, Rgb);
+    let color = rgb_to_hsla(rim, 0.68 * surface.edge_emphasis);
+    let r = surface.rect;
+    match surface.role {
+        FloatRole::PluginFloat | FloatRole::UnknownFloat => window.paint_quad(outline(
+            rect_to_bounds(r),
+            color,
+            gpui::BorderStyle::default(),
+        )),
+        FloatRole::Pager => window.paint_quad(fill(
+            rect_to_bounds(Rect::new(r.x, r.y, 2.0, r.height)),
+            color,
+        )),
+        FloatRole::Dialog | FloatRole::Message | FloatRole::Command => window.paint_quad(fill(
+            rect_to_bounds(Rect::new(r.x, r.y, r.width, 2.0)),
+            color,
+        )),
+    }
+}
+
 pub(crate) fn busy(window: &mut Window, scene: &PresentationScene, frame: &PresentedFrame) {
     let state = scene.feedback.busy_indicator;
     if state == BusyIndicator::Hidden {
@@ -37,6 +69,48 @@ pub(crate) fn busy(window: &mut Window, scene: &PresentationScene, frame: &Prese
                 ));
             },
         );
+    }
+}
+
+pub(crate) fn tile_seam(window: &mut Window, scene: &PresentationScene, tile: &TiledWindowSurface) {
+    let Some((segments, intensity)) = tile.motion_seam() else {
+        return;
+    };
+    if let Some(cut) = tile.motion_incision() {
+        window.paint_quad(fill(
+            rect_to_bounds(cut),
+            rgb_to_hsla(scene.default_fg, intensity * 0.56),
+        ));
+    }
+    let dark = rgb_to_hsla(scene.default_bg.mix(Rgb(0), 0.6), intensity * 0.85);
+    let light = rgb_to_hsla(scene.default_fg, intensity * 0.34);
+    let mut previous: Option<Rect> = None;
+    for &segment in segments.iter().flatten() {
+        let vertical = segment.width < segment.height;
+        let paint = |window: &mut Window, r: Rect| {
+            window.paint_quad(fill(rect_to_bounds(r), dark));
+            window.paint_quad(fill(rect_to_bounds(r), light));
+        };
+        if let Some(prior) = previous {
+            let connector = if vertical {
+                Rect::new(
+                    prior.x.min(segment.x),
+                    segment.y,
+                    (prior.x - segment.x).abs() + 1.0,
+                    1.0,
+                )
+            } else {
+                Rect::new(
+                    segment.x,
+                    prior.y.min(segment.y),
+                    1.0,
+                    (prior.y - segment.y).abs() + 1.0,
+                )
+            };
+            paint(window, connector);
+        }
+        paint(window, segment);
+        previous = Some(segment);
     }
 }
 
@@ -94,6 +168,15 @@ pub(crate) fn tile(
             if !fx.decorative_motion {
                 return;
             }
+            if fx.focus_dim {
+                let strength = clock.focus_emphasis(tile.grid);
+                if strength > 0.0 {
+                    window.paint_quad(fill(
+                        rect_to_bounds(Rect::new(r.x, r.y + r.height - 2.0, r.width, 2.0)),
+                        rgb_to_hsla(scene.default_fg, strength),
+                    ));
+                }
+            }
             if fx.bell_ripple
                 && let Some(p) = clock.bell.filter(|p| p.origin.grid == tile.grid)
             {
@@ -132,7 +215,7 @@ pub(crate) fn tile(
                         );
                         let mut q = fill(
                             rect_to_bounds(dot),
-                            rgb_to_hsla(scene.default_fg, 0.18 * t * p.remaining(260)),
+                            rgb_to_hsla(scene.default_fg, 0.18 * t * p.remaining(144)),
                         );
                         q.corner_radii = px(radius).into();
                         window.paint_quad(q);

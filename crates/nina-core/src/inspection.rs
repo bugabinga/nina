@@ -226,7 +226,7 @@ impl Inspection {
                 grid: Some(float.grid),
                 win: Some(float.win),
                 anchor_cell,
-                anchor_point: float.anchor_stem.map(|(x, y, _)| (x, y)),
+                anchor_point: None,
                 panel_rect: None,
                 rect_source: Provenance::Layout,
                 cells_source: Some(Provenance::Reported),

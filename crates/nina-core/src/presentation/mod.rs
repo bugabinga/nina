@@ -6,6 +6,7 @@
 //! identical layout and hit-testing rules.
 
 pub mod feedback;
+mod motion;
 pub mod scene;
 pub mod scroll;
 pub mod sidebar;

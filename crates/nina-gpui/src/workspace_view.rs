@@ -18,7 +18,7 @@ use nina::session::LiveSession;
 use nina_core::font::{EffectiveFont, GuifontCandidate, pick_available_candidate};
 use nina_core::presentation::scene::{
     CellMetrics, FloatRole, PresentationMemory, PresentationScene, Rect, SceneHit, SceneParams,
-    Tuning,
+    TiledWindowSurface, Tuning,
 };
 use nina_core::presentation::sidebar::{DisambiguatedLabel, Rgb, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
@@ -1620,14 +1620,35 @@ impl Render for NinaWorkspaceView {
                         Self::completion_accessibility(node, &frame, None, cx.weak_entity())
                             .map(IntoElement::into_any_element)
                     } else {
-                        Some(
-                            crate::accessibility::surface(
-                                node,
-                                tree.active,
-                                frame.editable.then_some(&activate),
-                            )
-                            .into_any_element(),
-                        )
+                        let bounds = if let nina_core::accessibility::Id::Window(win) = node.id {
+                            self.scene.borrow().as_ref().and_then(|scene| {
+                                scene
+                                    .windows
+                                    .iter()
+                                    .find(|p| p.win == win)
+                                    .map(TiledWindowSurface::visible_bounds)
+                                    .or_else(|| {
+                                        scene.floats.iter().find(|p| p.win == win).map(|p| p.rect)
+                                    })
+                            })
+                        } else {
+                            None
+                        };
+                        let surface = crate::accessibility::surface(
+                            node,
+                            tree.active,
+                            frame.editable.then_some(&activate),
+                        );
+                        Some(if let Some(r) = bounds {
+                            surface
+                                .left(px(r.x))
+                                .top(px(r.y))
+                                .w(px(r.width))
+                                .h(px(r.height))
+                                .into_any_element()
+                        } else {
+                            surface.into_any_element()
+                        })
                     }
                 }),
             );
@@ -1792,7 +1813,13 @@ fn paint_scene(
 
     paint_preedit(window, cx, 1, scene.editor_rect, scene.default_bg);
 
-    // 3. Tiled editor windows.
+    // 3. Tiled editor windows. Replace grid 1 only inside the confirmed moving region.
+    if let Some(region) = scene.tile_motion_rect {
+        window.paint_quad(fill(
+            rect_to_bounds(region),
+            rgb_to_hsla(scene.default_bg, 1.0),
+        ));
+    }
     for win in &scene.windows {
         let (style, canvas) = if win.dimmed {
             (
@@ -1802,6 +1829,25 @@ fn paint_scene(
         } else {
             (GridPaint::Opacity(1.0), scene.default_bg)
         };
+        if let Some(pieces) = win.motion_pieces() {
+            if let Some(grid) = frame.grids.get(&win.grid) {
+                for piece in pieces.iter().flatten() {
+                    crate::cell_painter::paint_grid_piece(
+                        window,
+                        glyph_cache,
+                        grid,
+                        *piece,
+                        win.rect,
+                        scene.metrics,
+                        grid_font,
+                        (scene.default_fg, scene.default_bg, canvas),
+                        style,
+                        &frame.hl_attrs,
+                    );
+                }
+            }
+            continue;
+        }
         window.paint_quad(fill(rect_to_bounds(win.rect), rgb_to_hsla(canvas, 1.0)));
         if frame.grids.contains_key(&win.grid) {
             paint_scrolling_grid(
@@ -1836,28 +1882,8 @@ fn paint_scene(
         }
     }
 
-    // Retired grids are paint only, underneath all live floats.
-    if scene.feedback.decorative_motion && !scene.feedback.effects_shed && !frame.high_contrast {
-        for old in &frame.feedback.fading {
-            let rect = scene.plugin_rect(&old.placement);
-            let alpha = old.opacity();
-            let (ink, bg) = old.colors;
-            window.paint_quad(fill(rect_to_bounds(rect), rgb_to_hsla(bg, alpha)));
-            paint_grid(
-                window,
-                glyph_cache,
-                &old.cells,
-                rect,
-                old.start,
-                None,
-                scene.metrics,
-                grid_font,
-                ink,
-                bg,
-                GridPaint::Opacity(alpha),
-                &old.attrs,
-            );
-        }
+    for win in &scene.windows {
+        crate::feedback::tile_seam(window, scene, win);
     }
 
     // A tall modal dialog or its companion prompt can extend into the sidebar.
@@ -1889,25 +1915,9 @@ fn paint_scene(
         if scene.feedback.elevation
             && !(fl.role == FloatRole::Command && scene.command_area.cmdheight > 0)
         {
-            paint_shadow(window, fl.rect, 1.0 - fl.entrance);
+            paint_shadow(window, fl.rect, 1.0);
         }
-        // Neovim owns float borders, including borders drawn by plugins in grid cells.
-        if let Some((x, y, color)) = fl.anchor_stem {
-            let r = fl.rect;
-            let edge = point(
-                px(x.clamp(r.x, r.x + r.width)),
-                px(y.clamp(r.y, r.y + r.height)),
-            );
-            let mut stem = gpui::PathBuilder::stroke(px(2.0));
-            stem.move_to(point(px(x), px(y)));
-            stem.line_to(edge);
-            if let Ok(path) = stem.build() {
-                window.paint_path(path, rgb_to_hsla(color, 0.7));
-            }
-        }
-        let panel_alpha = if fl.role == FloatRole::Message {
-            1.0 - fl.entrance
-        } else if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
+        let panel_alpha = if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused {
             0.85
         } else {
             1.0
@@ -1989,6 +1999,9 @@ fn paint_scene(
                     rgb_to_hsla(scene.default_fg, alpha),
                 ));
             }
+        }
+        if fl.edge_emphasis > 0.0 {
+            crate::feedback::float_edge(window, scene, frame, fl);
         }
         if fl.role == FloatRole::Pager && fl.focused {
             let r = fl.rect;

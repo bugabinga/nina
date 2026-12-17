@@ -1064,6 +1064,46 @@ pub(crate) fn paint_scrolling_grid(
     );
 }
 
+/// Paint a disjoint live piece without drawing cells outside its mask.
+/// Source indices account for a wide glyph whose continuation is at the left clip edge.
+#[expect(clippy::too_many_arguments, reason = "explicit grid paint inputs")]
+pub fn paint_grid_piece(
+    window: &mut Window,
+    glyph_cache: &mut GlyphCache,
+    grid: &Grid,
+    piece: nina_core::presentation::scene::TilePiece,
+    settled: Rect,
+    metrics: CellMetrics,
+    font: GridFont<'_>,
+    (ink, background, canvas): (Rgb, Rgb, Rgb),
+    style: GridPaint,
+    attrs: &std::collections::BTreeMap<u64, HlAttr>,
+) {
+    let (origin, start) = piece.paint_region(settled, metrics);
+    window.with_content_mask(
+        Some(gpui::ContentMask {
+            bounds: rect_to_bounds(piece.clip),
+        }),
+        |window| {
+            window.paint_quad(fill(rect_to_bounds(piece.clip), rgb_to_hsla(canvas, 1.0)));
+            paint_grid(
+                window,
+                glyph_cache,
+                grid,
+                origin,
+                start,
+                None,
+                metrics,
+                font,
+                ink,
+                background,
+                style,
+                attrs,
+            );
+        },
+    );
+}
+
 /// Paints a grid from the first visible `(row, column)`, moving only rows inside the viewport.
 #[expect(
     clippy::too_many_arguments,

@@ -845,6 +845,404 @@ fn distinct_split_buffers_keep_names_through_focus_search_and_inactive_replaceme
 }
 
 #[test]
+fn builtin_hover_and_signature_displace_only_the_proven_source() {
+    use nina_core::presentation::scene::{
+        CellMetrics, PresentationMemory, PresentationScene, SceneHit, SceneParams,
+    };
+    use nina_core::state::WindowKind;
+
+    let _ = nina::test_logging::init_test_logging();
+    let dir = tempfile::tempdir().unwrap();
+    let init = write_ui2_init(dir.path(), "vim.o.splitright = true\n");
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let recorder = Recorder::new(
+        cfg.launch_mode(),
+        cfg.columns.value,
+        cfg.lines.value,
+        "clean+ui2",
+        "builtin inspection with two views of the same source buffer",
+    );
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(dir.path(), None), Some(recorder));
+    assert_eq!(
+        session.wait_for_eligibility(Duration::from_secs(5)),
+        SessionLifecycle::Active
+    );
+    let eval = |s: &LiveSession, code: &str| {
+        s.rpc_call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(code.into()), Value::Array(vec![])],
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    };
+    eval(
+        &session,
+        r"
+        local api = vim.api
+        api.nvim_buf_set_lines(0, 0, -1, false, vim.tbl_map(function(n)
+            return 'symbol' .. n
+        end, vim.fn.range(1, 10)))
+        vim.cmd.vsplit()
+        api.nvim_win_set_cursor(0, {4, 1})
+        _G.source = api.nvim_get_current_win()
+        _G.client = vim.lsp.start({name='nina-inspection-fixture', cmd=function(dispatchers)
+          local id = 0
+          return {
+            request=function(method, _, cb)
+              id = id + 1
+              local result
+              if method == 'initialize' then
+                result = {capabilities={hoverProvider=true, signatureHelpProvider={}}}
+              elseif method == 'textDocument/hover' then
+                result = {contents={kind='plaintext', value='Symbol documentation'}}
+              elseif method == 'textDocument/signatureHelp' then
+                result = {activeSignature=0, signatures={}}
+                for active = 0, 1 do
+                  table.insert(result.signatures, {label='f(apple, banana)', activeParameter=active,
+                    parameters={{label='apple'}, {label='banana'}}})
+                end
+              end
+              vim.schedule(function() cb(nil,result) end)
+              return true,id
+            end,
+            notify=function() return true end,
+            is_closing=function() return false end,
+            terminate=function() dispatchers.on_exit(0,15) end,
+          }
+        end})
+    ",
+    );
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        eval(s, "return vim.lsp.get_client_by_id(client).initialized").as_bool() == Some(true)
+            && s.presented_frame()
+                .placements
+                .values()
+                .filter(|p| !p.floating)
+                .count()
+                == 2
+    }));
+    let build = |s: &LiveSession| {
+        PresentationScene::build(
+            s.presented_frame(),
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(
+                1280.0,
+                720.0,
+                CellMetrics {
+                    cell_width: 10.0,
+                    line_height: 16.0,
+                },
+            ),
+        )
+    };
+    let preview = |s: &mut LiveSession, kind| {
+        s.mark_frame_painted(&[]);
+        assert!(
+            s.wait_until(Duration::from_secs(5), |s| {
+                s.presented_frame()
+                    .split_buffers
+                    .values()
+                    .any(|b| b.kind == Some(kind) && b.inspection.is_some())
+            }),
+            "expected verified {kind:?}"
+        );
+        let (&win, entry) = s
+            .presented_frame()
+            .split_buffers
+            .iter()
+            .find(|(_, b)| b.kind == Some(kind) && b.inspection.is_some())
+            .unwrap();
+        let info = (win, entry.inspection.unwrap());
+        s.mark_frame_painted(&[]);
+        info
+    };
+    eval(
+        &session,
+        "vim.lsp.buf.hover({border='none', close_events={}})",
+    );
+    let (hover, anchor) = preview(&mut session, WindowKind::LspHover);
+    // Both splits display the same buffer, but only the RPC-observed anchor window may move.
+    let source = eval(&session, "return source").as_i64().unwrap();
+    assert_eq!(anchor.window, source);
+    let hover_placement = session
+        .presented_frame()
+        .placements
+        .values()
+        .find(|p| p.win == hover)
+        .unwrap();
+    let source_grid = hover_placement.anchor_grid.unwrap();
+    assert_eq!(
+        session.presented_frame().placements[&source_grid].win,
+        source
+    );
+    assert_eq!(hover_placement.anchor_row, Some(anchor.row + 1));
+    session.frame_tick(36);
+    let mid = build(&session);
+    assert_eq!(
+        mid.windows
+            .iter()
+            .filter(|w| w.motion_pieces().is_some())
+            .map(|w| w.win)
+            .collect::<Vec<_>>(),
+        [source]
+    );
+    eval(&session, "vim.api.nvim_win_close(source, true)");
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        !s.presented_frame().placements.contains_key(&source_grid)
+    }));
+    let closed = build(&session);
+    assert!(closed.windows.iter().all(|w| w.motion_pieces().is_none()));
+    eval(
+        &session,
+        "vim.cmd.vsplit(); vim.api.nvim_win_set_cursor(0, {4, 1}); \
+         vim.lsp.buf.signature_help({border='none', title='args', close_events={}})",
+    );
+    let (signature, anchor) = preview(&mut session, WindowKind::LspSignature);
+    let signature_mark = |s: &LiveSession| {
+        eval(
+            s,
+            &format!(
+                "local b=vim.api.nvim_win_get_buf({signature}); \
+         local ns=vim.api.nvim_get_namespaces()['nvim.lsp.signature_help']; \
+         local m=vim.api.nvim_buf_get_extmarks(b, ns, 0, -1, {{}}); \
+         return m[1] and m[1][3] or -1"
+            ),
+        )
+        .as_i64()
+        .unwrap()
+    };
+    let first_param = signature_mark(&session);
+    assert!(first_param >= 0);
+    eval(
+        &session,
+        &format!("vim.api.nvim_set_current_win({signature})"),
+    );
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.presented_frame()
+            .cursor
+            .and_then(|c| s.presented_frame().placements.get(&c.grid))
+            .is_some_and(|p| p.win == signature)
+    }));
+    session.frame_tick(144);
+    let before = build(&session);
+    let tile = before
+        .windows
+        .iter()
+        .find(|w| w.win == anchor.window)
+        .unwrap();
+    let cell = tile.cell_rect(anchor.row + 1, 0, before.metrics);
+    assert!(
+        cell.y > tile.rect.y + 16.0 * f32::from(u16::try_from(anchor.row + 1).unwrap()),
+        "signature did not make space: anchor={anchor:?}, source={:?}, \
+         preview={:?}, region={:?}, cursor={:?}, viewport={:?}",
+        tile.rect,
+        before
+            .floats
+            .iter()
+            .find(|f| f.win == signature)
+            .map(|p| p.rect),
+        before.tile_motion_rect,
+        session.presented_frame().last_editor_cursor,
+        session.presented_frame().viewports.get(&tile.grid)
+    );
+    let target_at = |s: &LiveSession, scene: &PresentationScene| match scene.hit_test_px(
+        s.presented_frame(),
+        cell.x + 0.5,
+        cell.y + 0.5,
+    ) {
+        Some(SceneHit::EditorCell(t)) => (t.win, t.row, t.col),
+        other => panic!("expected a displaced editor cell, got {other:?}"),
+    };
+    assert_eq!(
+        target_at(&session, &before),
+        (Some(anchor.window), anchor.row + 1, 0)
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: "<C-s>".into(),
+    });
+    let prior_flush = before.flush_index;
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.presented_frame().flush_index > prior_flush && signature_mark(s) > first_param
+    }));
+    assert_eq!(
+        session.presented_frame().split_buffers[&signature].inspection,
+        Some(anchor)
+    );
+    let after = build(&session);
+    assert_eq!(after.tile_motion_rect, before.tile_motion_rect);
+    assert_eq!(
+        target_at(&session, &after),
+        (Some(anchor.window), anchor.row + 1, 0)
+    );
+    assert_eq!(
+        after
+            .floats
+            .iter()
+            .find(|p| p.win == signature)
+            .unwrap()
+            .rect,
+        before
+            .floats
+            .iter()
+            .find(|p| p.win == signature)
+            .unwrap()
+            .rect
+    );
+    let run =
+        verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
+    assert!(after.flush_index > prior_flush);
+    let updates = &run.published_frames[prior_flush..after.flush_index];
+    assert!(updates.iter().all(|frame| {
+        frame
+            .split_buffers
+            .get(&signature)
+            .and_then(|b| b.inspection)
+            == Some(anchor)
+    }));
+}
+
+#[test]
+fn completion_filtering_keeps_its_entrance_and_invalidates_old_clicks_in_live_capture() {
+    use nina_core::presentation::scene::{SceneHit, Tuning};
+    use nina_core::protocol::RedrawEvent;
+    use nina_core::replay::scenes_at_step;
+    use nina_core::state::CoreInput;
+
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("completion-motion");
+    let init = write_ui2_init(
+        &dir,
+        "vim.o.completeopt = 'menu,menuone,noselect'\nvim.o.complete = '.'\n\
+         vim.api.nvim_buf_set_lines(0, 0, -1, false, {'alpha alpine beta'})\n",
+    );
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let recorder = Recorder::new(
+        cfg.launch_mode(),
+        cfg.columns.value,
+        cfg.lines.value,
+        "clean+ui2",
+        "completion filter with explicit presentation ticks",
+    );
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), Some(recorder));
+    assert_eq!(
+        session.wait_for_eligibility(Duration::from_secs(5)),
+        SessionLifecycle::Active
+    );
+    session.mark_frame_painted(&[]);
+    session.set_tuning(Tuning {
+        motion_duration_ms: 120,
+        ..Tuning::default()
+    });
+    let keys = |session: &mut LiveSession, keys: &str| {
+        session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+    };
+    let words = |session: &mut LiveSession, expected: &[&str]| {
+        assert!(
+            session.wait_until(Duration::from_secs(5), |s| {
+                s.presented_frame().popupmenu.as_ref().is_some_and(|menu| {
+                    menu.items
+                        .iter()
+                        .map(|item| item.word.as_str())
+                        .eq(expected.iter().copied())
+                })
+            }),
+            "expected the live completion candidates {expected:?}"
+        );
+    };
+    keys(&mut session, "oal<C-n>");
+    words(&mut session, &["alpha", "alpine"]);
+    let opening_flush = session.presented_frame().flush_index;
+    session.frame_tick(60);
+    session.mark_frame_painted(&[]);
+    let click = |flush_index| UserAction::SelectCompletion {
+        item: 0,
+        flush_index,
+        external_grid: None,
+    };
+
+    keys(&mut session, "ph");
+    words(&mut session, &["alpha"]);
+    assert!(
+        !session
+            .send_user_action(click(opening_flush))
+            .iter()
+            .any(|effect| { matches!(effect, CoreEffect::SelectPopupmenuItem { .. }) })
+    );
+    let midway = session.snapshot_capture().unwrap().inputs.len();
+    session.mark_frame_painted(&[]);
+    let latest_flush = session.presented_frame().flush_index;
+    assert_eq!(
+        session.send_user_action(click(latest_flush)),
+        [CoreEffect::SelectPopupmenuItem {
+            item: 0,
+            accept: false,
+        }]
+    );
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.presented_frame()
+            .popupmenu
+            .as_ref()
+            .is_some_and(|menu| menu.selected == 0)
+    }));
+    session.frame_tick(60);
+    let settled = session.snapshot_capture().unwrap().inputs.len();
+    keys(&mut session, "<C-e>");
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.presented_frame().popupmenu.is_none()
+    }));
+    keys(&mut session, "<C-n>");
+    words(&mut session, &["alpha"]);
+    let capture = session.finish_capture().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+
+    assert!(
+        !capture.inputs[..midway].iter().any(|input| match input {
+            CoreInput::RedrawBatch { events } => events.contains(&RedrawEvent::PopupmenuHide),
+            _ => false,
+        }),
+        "built-in filtering should update the visible list without a hide"
+    );
+    let replay = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+    for (step, alpha) in [(midway, 0.5), (settled, 1.0)] {
+        let (frame, scene, _) = scenes_at_step(&replay, step).unwrap();
+        assert_eq!(frame.menu_alpha, alpha);
+        let menu = scene.popupmenu.unwrap();
+        // Sample the painted part of the only row, independently of the hit-test implementation.
+        let rect = menu.reveal(alpha);
+        assert_eq!(
+            menu.hit_test_px(frame, rect.x + 2.0, rect.y + rect.height * 0.5),
+            Some(SceneHit::Completion { item: Some(0) })
+        );
+        assert_eq!(frame.popupmenu.as_ref().unwrap().items[0].word, "alpha");
+    }
+    assert_eq!(replay.final_frame.menu_alpha, 0.0, "hide + show opens anew");
+}
+
+#[test]
 fn owned_live_edit_save_wide_split_click_and_capture_to_offline_replay() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("edit-replay");

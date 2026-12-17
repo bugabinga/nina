@@ -109,6 +109,17 @@ pub enum MotionMode {
     None,
 }
 
+impl std::fmt::Display for MotionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Full => "full",
+            Self::Reduced => "reduced",
+            Self::None => "none",
+        })
+    }
+}
+
 /// Independently toggleable visual feedback switches (`NINA-SPEC-RUIBTQWT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectsConfig {
@@ -120,6 +131,9 @@ pub struct EffectsConfig {
     pub mode_tint: bool,
     /// Elevation shadows distinguishing layered surfaces.
     pub elevation: bool,
+    /// Open a single verified inspection into available editor space.
+    #[serde(default = "default_interline")]
+    pub interline: bool,
     /// Fade top/bottom viewport edges only while scrolling.
     pub scroll_fade: bool,
     /// Busy shimmer animation (degrades to static bar without decorative motion).
@@ -132,6 +146,10 @@ pub struct EffectsConfig {
     pub typing_ghost: bool,
 }
 
+const fn default_interline() -> bool {
+    true
+}
+
 impl Default for EffectsConfig {
     fn default() -> Self {
         Self {
@@ -139,6 +157,7 @@ impl Default for EffectsConfig {
             focus_dim: true,
             mode_tint: true,
             elevation: true,
+            interline: true,
             scroll_fade: true,
             busy_shimmer: true,
             bell_ripple: true,
@@ -380,6 +399,31 @@ fn u64_px(lines: u64, step: f32) -> f32 {
     px
 }
 
+pub use super::motion::TilePiece;
+
+impl TilePiece {
+    /// Cell-aligned paint origin and source indices for this clip.
+    /// Includes one preceding column so an intersecting wide glyph keeps its leading cell.
+    /// Apply `clip` as a mask when painting the result.
+    pub fn paint_region(self, tile: Rect, metrics: CellMetrics) -> (Rect, (u32, u32)) {
+        let origin_x = tile.x + self.offset[0];
+        let origin_y = tile.y + self.offset[1];
+        let row = px_to_index(self.clip.y - origin_y, metrics.line_height);
+        let col = px_to_index(self.clip.x - origin_x, metrics.cell_width).saturating_sub(1);
+        let x = origin_x + col_px(col, metrics.cell_width);
+        let y = origin_y + row_px(row, metrics.line_height);
+        (
+            Rect::new(
+                x,
+                y,
+                (self.clip.x + self.clip.width - x).max(0.0),
+                (self.clip.y + self.clip.height - y).max(0.0),
+            ),
+            (row, col),
+        )
+    }
+}
+
 /// Positioned editor grid with a scrolling viewport, tiled or on its own native surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TiledWindowSurface {
@@ -397,6 +441,12 @@ pub struct TiledWindowSurface {
     pub scroll_rect: Rect,
     /// Fractional vertical scroll shift in pixels (0 when aligned).
     pub scroll_frac_px: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pieces: Option<[Option<TilePiece>; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seam: Option<([Option<Rect>; 3], f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incision: Option<Rect>,
 }
 
 impl TiledWindowSurface {
@@ -437,7 +487,77 @@ impl TiledWindowSurface {
             dimmed: false,
             scroll_rect,
             scroll_frac_px,
+            pieces: None,
+            seam: None,
+            incision: None,
         }
+    }
+
+    pub(crate) fn set_motion(
+        &mut self,
+        pieces: [Option<TilePiece>; 3],
+        seam: [Option<Rect>; 3],
+        intensity: f32,
+    ) {
+        self.pieces = Some(pieces);
+        self.seam = Some((seam, intensity));
+        self.scroll_frac_px = 0.0;
+    }
+
+    pub(crate) fn set_incision(&mut self, incision: Option<Rect>) {
+        self.incision = incision;
+    }
+
+    /// The growing separator itself, distinct from the moving contour of live cells.
+    pub fn motion_incision(&self) -> Option<Rect> {
+        self.incision
+    }
+
+    /// Motion clips with their live-cell translations. `None` means paint the settled rectangle.
+    pub fn motion_pieces(&self) -> Option<&[Option<TilePiece>; 3]> {
+        self.pieces.as_ref()
+    }
+
+    /// Stepped edge segments and their intensity, for paint only.
+    pub fn motion_seam(&self) -> Option<(&[Option<Rect>; 3], f32)> {
+        self.seam
+            .as_ref()
+            .map(|(segments, opacity)| (segments, *opacity))
+    }
+
+    /// Bounding box of visible live pieces, excluding light and retiring geometry.
+    pub fn visible_bounds(&self) -> Rect {
+        let Some(pieces) = self.motion_pieces() else {
+            return self.rect;
+        };
+        pieces
+            .iter()
+            .flatten()
+            .map(|piece| piece.clip)
+            .reduce(|a, b| {
+                let x = a.x.min(b.x);
+                let y = a.y.min(b.y);
+                Rect::new(
+                    x,
+                    y,
+                    (a.x + a.width).max(b.x + b.width) - x,
+                    (a.y + a.height).max(b.y + b.height) - y,
+                )
+            })
+            .unwrap_or(Rect::new(self.rect.x, self.rect.y, 0.0, 0.0))
+    }
+
+    /// Whether a pixel belongs to a painted piece, rather than a masked portion or edge.
+    pub fn contains_painted(&self, x: f32, y: f32) -> bool {
+        self.pieces.as_ref().map_or_else(
+            || self.rect.contains(x, y),
+            |pieces| {
+                pieces
+                    .iter()
+                    .flatten()
+                    .any(|piece| piece.clip.contains(x, y))
+            },
+        )
     }
 
     /// Positions an external editor grid at the native content bounds, excluding window chrome.
@@ -472,6 +592,16 @@ impl TiledWindowSurface {
         x: f32,
         y: f32,
     ) -> Option<HitTarget> {
+        let (x, y) = if let Some(pieces) = &self.pieces {
+            let [dx, dy] = pieces
+                .iter()
+                .flatten()
+                .find(|p| p.clip.contains(x, y))?
+                .offset;
+            (x - dx, y - dy)
+        } else {
+            (x, y)
+        };
         if !self.rect.contains(x, y) {
             return None;
         }
@@ -524,12 +654,31 @@ impl TiledWindowSurface {
         } else {
             0.0
         };
-        Rect::new(
+        let mut r = Rect::new(
             self.rect.x + col_px(col, metrics.cell_width),
             y - shift,
             metrics.cell_width,
             metrics.line_height,
-        )
+        );
+        if let Some([dx, dy]) = self.visible_cell_offset(r) {
+            r.x += dx;
+            r.y += dy;
+        }
+        r
+    }
+    fn visible_cell_offset(&self, cell: Rect) -> Option<[f32; 2]> {
+        let Some(pieces) = &self.pieces else {
+            return Some([0.0; 2]);
+        };
+        pieces.iter().flatten().find_map(|piece| {
+            let [dx, dy] = piece.offset;
+            (piece.clip.contains(cell.x + dx + 0.01, cell.y + dy + 0.01)
+                && piece.clip.contains(
+                    cell.x + dx + cell.width - 0.01,
+                    cell.y + dy + cell.height - 0.01,
+                ))
+            .then_some([dx, dy])
+        })
     }
 }
 
@@ -562,17 +711,15 @@ pub struct FloatingSurface {
     pub scroll_row_start: u32,
     /// First column visible after revealing the focused cell.
     pub scroll_col_start: u32,
-    /// Remaining entrance displacement (zero once settled).
+    /// Remaining edge emphasis (zero once settled); does not affect content opacity.
     #[serde(default)]
-    pub entrance: f32,
+    pub edge_emphasis: f32,
     /// Whether the workspace behind this surface should dim (true for Dialog).
     pub dim_workspace: bool,
     /// Whether this surface currently holds focus (relevant for Pager accent vs peek dim).
     pub focused: bool,
     /// Panel background RGB (`Pmenu` / `NormalFloat`).
     pub background: Rgb,
-    /// Visible window-relative anchor point `(x, y)` and stem color (`FloatBorder`).
-    pub anchor_stem: Option<(f32, f32, Rgb)>,
     /// Layering z-index.
     pub zindex: u32,
 }
@@ -1007,6 +1154,9 @@ pub struct PresentationScene {
     pub sidebar: Arc<SidebarLayout>,
     /// Tiled editor window surfaces.
     pub windows: Vec<TiledWindowSurface>,
+    /// Region in which moving tiles replace default-grid decoration and input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_motion_rect: Option<Rect>,
     /// Command area reservation (`cmdheight == 0` vs `N > 0`) and active box.
     pub command_area: CommandAreaSummary,
     /// Ordered floating and `ui2` surfaces (sorted back-to-front by z-index).
@@ -1058,6 +1208,7 @@ impl PresentationScene {
             default_bg: Rgb(DEFAULT_BG),
             sidebar,
             windows: Vec::with_capacity(frame.placements.len().max(4)),
+            tile_motion_rect: None,
             command_area: CommandAreaSummary {
                 cmdheight: 0,
                 reserved_bottom_px: 0.0,
@@ -1126,6 +1277,7 @@ impl PresentationScene {
 
         let active_grid = frame.cursor.map(|c| c.grid);
         out.windows.clear();
+        out.tile_motion_rect = None;
         out.floats.clear();
         let mut active_cmd_rect: Option<Rect> = None;
         let mut active_cmd_grid: Option<u64> = None;
@@ -1137,8 +1289,6 @@ impl PresentationScene {
         let panel_bg =
             group_bg(frame, "Pmenu").unwrap_or_else(|| default_ink.mix(default_canvas, 0.08));
         let float_bg = group_bg(frame, "NormalFloat").unwrap_or(panel_bg);
-        let float_border =
-            group_fg(frame, "FloatBorder").unwrap_or_else(|| default_ink.mix(float_bg, 0.25));
 
         // Scope bump-arena scratch slices so `memory` is free afterward for `layout_popupmenu`.
         {
@@ -1185,6 +1335,52 @@ impl PresentationScene {
                 }
                 out.windows.push(surface);
             }
+            if out.feedback.decorative_motion
+                && !out.feedback.effects_shed
+                && !params.font_resizing
+                && !frame.high_contrast
+                && frame.ime.preedit.is_none()
+                && let Some(motion) = frame.feedback.tiles
+            {
+                for window in &mut out.windows {
+                    motion.apply(window, editor_rect, params.metrics, frame);
+                }
+                // A shrinking clip must never mask the live caret. Keep the whole pair
+                // settled if it cannot currently show that cell at native size.
+                let covers_cursor = frame.cursor.is_none_or(|c| {
+                    out.windows
+                        .iter()
+                        .find(|window| window.grid == c.grid)
+                        .is_none_or(|window| {
+                            let cols = if frame
+                                .grids
+                                .get(&c.grid)
+                                .and_then(|grid| grid.cell(c.row, c.col.saturating_add(1)))
+                                .is_some_and(|cell| cell.text.is_empty())
+                            {
+                                2.0
+                            } else {
+                                1.0
+                            };
+                            let r = Rect::new(
+                                window.rect.x + col_px(c.col, params.metrics.cell_width),
+                                window.rect.y + row_px(c.row, params.metrics.line_height),
+                                cols * params.metrics.cell_width,
+                                params.metrics.line_height,
+                            );
+                            window.visible_cell_offset(r).is_some()
+                        })
+                });
+                if covers_cursor {
+                    out.tile_motion_rect = Some(motion.bounds(editor_rect, params.metrics));
+                } else {
+                    for window in &mut out.windows {
+                        window.pieces = None;
+                        window.seam = None;
+                        window.incision = None;
+                    }
+                }
+            }
 
             // Classify and position floats / ui2 windows using bump-allocated scratch slices.
             float_placements.sort_by_key(|p| (p.zindex, p.compindex, p.grid));
@@ -1226,7 +1422,7 @@ impl PresentationScene {
                 let mut dialog_extent = None;
                 let mut wrapped_rows = Vec::new();
                 let mut overflow_rows = 0;
-                let (rect, dim_workspace, bg, anchor_stem) = match role {
+                let (rect, dim_workspace, bg) = match role {
                     FloatRole::Pager => {
                         let r = pager_rect.unwrap_or(editor_rect);
                         let cols = px_to_index(
@@ -1238,7 +1434,7 @@ impl PresentationScene {
                         {
                             wrapped_rows = wrap_output(grid, cols, cursor);
                         }
-                        (r, false, panel_bg, None)
+                        (r, false, panel_bg)
                     }
                     FloatRole::Message => {
                         let right_edge = pager_rect.map_or(params.viewport_width_px, |pr| pr.x);
@@ -1250,7 +1446,7 @@ impl PresentationScene {
                             (params.viewport_height_px - 32.0).max(params.metrics.line_height),
                         );
                         let x = (right_edge - 16.0 - w).max(editor_x + 8.0);
-                        (Rect::new(x, 16.0, w, h), false, panel_bg, None)
+                        (Rect::new(x, 16.0, w, h), false, panel_bg)
                     }
                     FloatRole::Dialog => {
                         let metrics = params.metrics;
@@ -1283,7 +1479,7 @@ impl PresentationScene {
                         let h = (text_h + 28.0).min(bounds.height);
                         let x = bounds.x + (bounds.width - w) * 0.5;
                         let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
-                        (Rect::new(x, y, w, h), true, panel_bg, None)
+                        (Rect::new(x, y, w, h), true, panel_bg)
                     }
                     FloatRole::Command => {
                         let editing = frame.mode.starts_with("cmdline");
@@ -1389,18 +1585,13 @@ impl PresentationScene {
                         }
                         active_cmd_rect = Some(r);
                         active_cmd_grid = Some(p.grid);
-                        (r, false, panel_bg, None)
+                        (r, false, panel_bg)
                     }
-                    FloatRole::PluginFloat | FloatRole::UnknownFloat => {
-                        let bounds = plugin_bounds(p, editor_rect, params.metrics);
-                        let stem = if role == FloatRole::PluginFloat {
-                            anchor_stem_point(p, &out.windows, editor_rect, params.metrics)
-                                .map(|(x, y)| (x, y, float_border))
-                        } else {
-                            None
-                        };
-                        (bounds, false, float_bg, stem)
-                    }
+                    FloatRole::PluginFloat | FloatRole::UnknownFloat => (
+                        plugin_bounds(p, editor_rect, params.metrics),
+                        false,
+                        float_bg,
+                    ),
                 };
 
                 out.floats.push(FloatingSurface {
@@ -1410,7 +1601,7 @@ impl PresentationScene {
                     rect,
                     scroll_col_start: 0,
                     scroll_row_start: 0,
-                    entrance: 0.0,
+                    edge_emphasis: 0.0,
                     dialog_extent,
                     dialog_line_height: None,
                     wrapped_rows,
@@ -1418,7 +1609,6 @@ impl PresentationScene {
                     dim_workspace,
                     focused: active_grid == Some(p.grid),
                     background: bg,
-                    anchor_stem,
                     zindex: p.zindex,
                 });
             }
@@ -1499,85 +1689,24 @@ impl PresentationScene {
                 && !out.feedback.effects_shed
                 && !params.font_resizing
                 && !frame.high_contrast
-                && let Some(&(_, age)) = frame
-                    .feedback
-                    .opening
-                    .iter()
-                    .find(|(grid, _)| *grid == surface.grid)
             {
-                let elapsed = f32::from(age) / f32::from(super::feedback::FLOAT_OPEN_MS);
-                surface.entrance = (1.0 - elapsed).powi(3);
-                let r = &mut surface.rect;
-                match surface.role {
-                    FloatRole::Pager => {
-                        // Travel inside the gutter, never resize the accessible grid.
-                        r.x -= (r.x - editor_x).clamp(0.0, 12.0) * surface.entrance;
-                    }
-                    FloatRole::Message => r.y -= r.y * surface.entrance,
-                    FloatRole::Dialog => {
-                        // Scale the surround, never crop a question just to animate it.
-                        let (w, h) = surface.dialog_extent.unwrap_or_default();
-                        let dx =
-                            (r.width * 0.06).min((r.width - w).max(0.0) * 0.5) * surface.entrance;
-                        let dy =
-                            (r.height * 0.06).min((r.height - h).max(0.0) * 0.5) * surface.entrance;
-                        r.x += dx;
-                        r.y += dy;
-                        r.width -= 2.0 * dx;
-                        r.height -= 2.0 * dy;
-                    }
-                    FloatRole::PluginFloat => {
-                        if let Some((x, y, _)) = surface.anchor_stem {
-                            let travel = 0.14 * surface.entrance;
-                            r.x += (x.min(params.viewport_width_px - r.width).max(editor_x) - r.x)
-                                * travel;
-                            r.y += (y.min(params.viewport_height_px - r.height).max(0.0) - r.y)
-                                * travel;
-                        }
-                    }
-                    FloatRole::Command if cmdheight == 0 && wrapped_prompt_rect.is_none() => {
-                        if let Some(cursor) = frame.last_editor_cursor
-                            && out.windows.iter().any(|w| w.grid == cursor.grid)
-                        {
-                            let cell = compute_cursor_rect(
-                                cursor,
-                                &out.windows,
-                                &[],
-                                editor_x,
-                                params.metrics,
-                                0,
-                            );
-                            if editor_rect.contains(cell.x, cell.y) {
-                                let t = surface.entrance;
-                                let (start_x, start_y, start_width) =
-                                    if frame.mode.starts_with("cmdline") && !has_dialog {
-                                        // Begin with room for the prompt and caret. Anchor the
-                                        // text, not the padded panel, to the painted editor cell.
-                                        let width = r.width.min(
-                                            2.0 * (params.metrics.cell_width
-                                                + FLOAT_CONTENT_INSET_X_PX),
-                                        );
-                                        (
-                                            cell.x - FLOAT_CONTENT_INSET_X_PX,
-                                            cell.y - COMMAND_CONTENT_INSET_Y_PX,
-                                            width,
-                                        )
-                                    } else {
-                                        (cell.x, cell.y, r.width)
-                                    };
-                                let start_x = start_x
-                                    .min(params.viewport_width_px - start_width)
-                                    .max(editor_x);
-                                let start_y =
-                                    start_y.min(params.viewport_height_px - r.height).max(0.0);
-                                r.x += (start_x - r.x) * t;
-                                r.y += (start_y - r.y) * t;
-                                r.width += (start_width - r.width) * t;
-                                active_cmd_rect = Some(*r);
-                            }
-                        }
-                    }
-                    _ => {}
+                use super::feedback::{STRUCTURAL_MS, remaining};
+                if let Some(&age) = frame.feedback.float_edges.get(&surface.grid) {
+                    surface.edge_emphasis = remaining(age, STRUCTURAL_MS);
+                }
+                if matches!(
+                    surface.role,
+                    FloatRole::PluginFloat | FloatRole::UnknownFloat
+                ) && let Some(mv) = frame.feedback.float_moves.get(&surface.grid)
+                {
+                    let [x, y] = mv.offset();
+                    let r = &mut surface.rect;
+                    r.x = (r.x + x * params.metrics.cell_width)
+                        .clamp(editor_x, editor_x + (editor_rect.width - r.width).max(0.0));
+                    r.y = (r.y + y * params.metrics.line_height).clamp(
+                        editor_rect.y,
+                        editor_rect.y + (editor_rect.height - r.height).max(0.0),
+                    );
                 }
             }
             if let Some(cursor) = frame.cursor.filter(|c| c.grid == surface.grid) {
@@ -1606,6 +1735,59 @@ impl PresentationScene {
                     let height = u32::try_from(surface.wrapped_rows.len()).unwrap_or(u32::MAX);
                     surface.scroll_row_start = origin.row.min(height.saturating_sub(rows));
                 }
+            }
+        }
+
+        if out.tile_motion_rect.is_none()
+            && !params.font_resizing
+            && !out.feedback.effects_shed
+            && let Some((source, preview, row)) = super::motion::inspection(frame)
+            && let (Some(tile), Some(float)) = (
+                out.windows.iter_mut().find(|tile| tile.grid == source),
+                out.floats.iter_mut().find(|float| float.grid == preview),
+            )
+        {
+            let placement = &frame.placements[&preview];
+            let h = row_px(placement.height, params.metrics.line_height);
+            let r = tile.rect;
+            let cut = r.y + row_px(row.saturating_add(1), params.metrics.line_height);
+            let bottom = r.y + r.height;
+            if (float.rect.height - h).abs() < 0.01
+                && (float.rect.width - col_px(placement.width, params.metrics.cell_width)).abs()
+                    < 0.01
+                && float.rect.x >= r.x
+                && float.rect.x + float.rect.width <= r.x + r.width
+                && cut + h <= bottom
+            {
+                // Shift only live rows after the anchor. The clipped tail consists of
+                // viewport filler, proven by the source's measured text height.
+                let fraction = frame
+                    .feedback
+                    .inspection
+                    .filter(|(grid, _)| *grid == preview)
+                    .filter(|_| out.feedback.decorative_motion)
+                    .map_or(0.0, |(_, age)| {
+                        super::feedback::remaining(age, super::feedback::STRUCTURAL_MS)
+                    });
+                let shift = h * (1.0 - fraction);
+                float.rect.y = cut;
+                float.edge_emphasis = float.edge_emphasis.max(fraction);
+                tile.set_motion(
+                    [
+                        Some(TilePiece {
+                            clip: Rect::new(r.x, r.y, r.width, cut - r.y),
+                            offset: [0.0; 2],
+                        }),
+                        (cut + shift < bottom).then(|| TilePiece {
+                            clip: Rect::new(r.x, cut + shift, r.width, bottom - cut - shift),
+                            offset: [0.0, shift],
+                        }),
+                        None,
+                    ],
+                    [None; 3],
+                    0.0,
+                );
+                out.tile_motion_rect = Some(r);
             }
         }
 
@@ -1703,17 +1885,15 @@ impl PresentationScene {
         }
         out.cursor_rect = cursor_rect;
         if out.feedback.interactive_motion
+            && out.tile_motion_rect.is_none()
             && frame.ime.preedit.is_none()
-            && let Some(jump) = frame.feedback.jump
+            && let Some([dx, dy]) = frame
+                .feedback
+                .cursor_displacement(params.tuning.unwrap_or_default().cursor_glide_ms)
             && let Some(rect) = &mut out.cursor_rect
-            && let Some(from) = out.windows.iter().find(|w| w.grid == jump.origin.grid)
         {
-            let start_x = from.rect.x + col_px(jump.origin.col, params.metrics.cell_width);
-            let start_y = from.rect.y + row_px(jump.origin.row, params.metrics.line_height);
-            let duration = params.tuning.unwrap_or_default().cursor_glide_ms;
-            let remaining = jump.remaining(duration).powi(3);
-            rect.x += (start_x - rect.x) * remaining;
-            rect.y += (start_y - rect.y) * remaining;
+            rect.x += dx * params.metrics.cell_width;
+            rect.y += dy * params.metrics.line_height;
         }
         out.cursor_shape = frame.cursor_style.cursor_shape;
         out.grid_face = params.grid_face;
@@ -1741,6 +1921,16 @@ impl PresentationScene {
             if float_surf.rect.contains(x, y)
                 && let Some(grid) = frame.grids.get(&float_surf.grid)
             {
+                if matches!(
+                    float_surf.role,
+                    FloatRole::PluginFloat | FloatRole::UnknownFloat
+                ) && frame
+                    .placements
+                    .get(&float_surf.grid)
+                    .is_some_and(|p| !p.focusable)
+                {
+                    return None;
+                }
                 let metrics = float_surf.cell_metrics(self.metrics);
                 let content = float_surf.content_rect(self.command_area.cmdheight, metrics);
                 let col = px_to_index(x - content.x, metrics.cell_width)
@@ -1785,7 +1975,7 @@ impl PresentationScene {
 
         // Next check tiled editor windows (accounting for active fractional scroll offset).
         for win in &self.windows {
-            if win.rect.contains(x, y) && frame.grids.contains_key(&win.grid) {
+            if win.contains_painted(x, y) && frame.grids.contains_key(&win.grid) {
                 // A spring gap contains no editor cell. Never fall through to grid 1.
                 return win
                     .hit_test_px(frame, self.metrics, x, y)
@@ -1793,11 +1983,18 @@ impl PresentationScene {
             }
         }
 
-        // Fall back to default grid 1 coordinates.
+        if self
+            .tile_motion_rect
+            .is_some_and(|region| region.contains(x, y))
+        {
+            // This canvas belongs to the moving pair, not an invisible editor cell.
+            return None;
+        }
+        // Fall back to visible default grid 1 coordinates.
         let screen_col = px_to_index(x - self.editor_rect.x, self.metrics.cell_width);
         let screen_row = px_to_index(y - self.editor_rect.y, self.metrics.line_height);
         frame
-            .hit_test(screen_col, screen_row)
+            .grid_cell_target(1, screen_row, screen_col)
             .map(SceneHit::EditorCell)
     }
 }
@@ -2134,16 +2331,6 @@ fn layout_popupmenu(
     })
 }
 
-pub(crate) fn float_colors(frame: &PresentedFrame) -> (Rgb, Rgb) {
-    let (fg, bg, _) = frame.default_colors.unwrap_or((DEFAULT_FG, DEFAULT_BG, 0));
-    (
-        Rgb(fg),
-        group_bg(frame, "NormalFloat")
-            .or_else(|| group_bg(frame, "Pmenu"))
-            .unwrap_or_else(|| Rgb(fg).mix(Rgb(bg), 0.08)),
-    )
-}
-
 impl PresentationScene {
     /// Completion attached to this grid, excluding unrelated native surfaces.
     pub fn completion_word(&self, grid: u64) -> Option<CompletionWord> {
@@ -2153,11 +2340,6 @@ impl PresentationScene {
             .and_then(|m| m.word)
             .filter(|word| word.grid == grid)
     }
-
-    /// Clip reported plugin geometry to the editor without moving its cells into the sidebar.
-    pub fn plugin_rect(&self, placement: &GridPlacement) -> Rect {
-        plugin_bounds(placement, self.editor_rect, self.metrics)
-    }
 }
 
 fn plugin_bounds(p: &GridPlacement, editor: Rect, metrics: CellMetrics) -> Rect {
@@ -2166,43 +2348,6 @@ fn plugin_bounds(p: &GridPlacement, editor: Rect, metrics: CellMetrics) -> Rect 
     let x = editor.x + col_px(p.screen_col, metrics.cell_width).min(editor.width - width);
     let y = row_px(p.screen_row, metrics.line_height).min(editor.height - height);
     Rect::new(x, y, width, height)
-}
-
-// The corner is protocol data; choosing the adjacent visible cell for a stem
-// is a presentation convention. Never invent an anchor outside a visible grid.
-fn anchor_stem_point(
-    placement: &GridPlacement,
-    windows: &[TiledWindowSurface],
-    editor: Rect,
-    metrics: CellMetrics,
-) -> Option<(f32, f32)> {
-    // The global grid places editor-relative floats, not a particular window cell.
-    let grid = placement.anchor_grid.filter(|&grid| grid != 1)?;
-    let row = placement.anchor_row?;
-    let col = placement.anchor_col?;
-    let corner = placement.anchor.as_deref()?;
-    let row = if corner.starts_with('N') {
-        row.checked_sub(1)?
-    } else {
-        row
-    };
-    let col = if corner.ends_with('E') {
-        col.checked_sub(1)?
-    } else {
-        col
-    };
-    let bounds = windows.iter().find(|w| w.grid == grid)?.rect;
-    let cell = compute_cursor_rect(
-        CursorPosition { grid, row, col },
-        windows,
-        &[],
-        editor.x,
-        metrics,
-        0,
-    );
-    let x = cell.x + metrics.cell_width * 0.5;
-    let y = cell.y + metrics.line_height * 0.5;
-    (bounds.contains(x, y) && editor.contains(x, y)).then_some((x, y))
 }
 
 fn compute_cursor_rect(
@@ -2941,7 +3086,7 @@ mod tests {
     }
 
     #[test]
-    fn floating_command_grows_from_the_editor_cursor_without_shifting_its_baseline() {
+    fn command_entrance_lights_its_edge_without_moving_the_prompt() {
         let entry = |col| {
             let mut core = ui2_core(crate::state::Ui2Windows {
                 command: Some(2000),
@@ -2986,7 +3131,6 @@ mod tests {
                     default_params(),
                 )
             };
-            let before = build(&core).cursor_rect.unwrap();
             core.step(CoreInput::RedrawBatch {
                 events: vec![
                     RedrawEvent::GridResize {
@@ -3021,23 +3165,20 @@ mod tests {
             });
             let first = build(&core);
             let surface = &first.floats[0];
+            assert!(surface.edge_emphasis > 0.0);
             let start = surface.content_rect(0, first.metrics);
-            assert_eq!((start.x, start.y), (before.x, before.y));
-            assert_eq!(first.cursor_rect.unwrap().y, before.y);
             assert!(start.width >= 2.0 * first.metrics.cell_width);
             core.step(CoreInput::FrameTick { delta_ms: 60 });
             let middle = build(&core);
-            assert_eq!(middle.cursor_rect.unwrap().y, before.y);
+            assert_eq!(middle.cursor_rect, first.cursor_rect);
+            assert_eq!(middle.floats[0].rect, surface.rect);
+            assert!(middle.floats[0].edge_emphasis < surface.edge_emphasis);
             core.step(CoreInput::FrameTick { delta_ms: 200 });
             let last = build(&core);
             let settled = last.command_area.active_rect.unwrap();
-            assert_eq!(last.cursor_rect.unwrap().y, before.y);
-            assert!(surface.rect.width < middle.floats[0].rect.width);
-            assert!(middle.floats[0].rect.width < settled.width);
-            assert_eq!(
-                settled.x + settled.width / 2.0,
-                last.editor_rect.x + last.editor_rect.width / 2.0
-            );
+            assert_eq!(last.cursor_rect, first.cursor_rect);
+            assert_eq!(surface.rect, settled);
+            assert_eq!(last.floats[0].edge_emphasis, 0.0);
             settled
         };
         assert_eq!(entry(6), entry(72));
@@ -4922,6 +5063,7 @@ mod tests {
                 result: Some(vec![(
                     win,
                     crate::state::SplitBuffer {
+                        inspection: None,
                         buffer: win,
                         name: name.into(),
                         kind: None,
@@ -5044,7 +5186,6 @@ mod tests {
             let float = &scene.floats[0];
             let m = scene.metrics;
             assert_eq!(float.role, FloatRole::PluginFloat);
-            assert_eq!(float.anchor_stem, None);
             assert_eq!(
                 float.rect,
                 Rect::new(
@@ -5063,7 +5204,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_float_opens_from_a_visible_cell_and_settles_at_the_reported_position() {
+    fn floats_restack_retarget_and_restore_without_inheriting_old_paint() {
         let mut core = active_core();
         core.step(CoreInput::RedrawBatch {
             events: vec![
@@ -5116,62 +5257,89 @@ mod tests {
         let first = build(&core);
         let m = first.metrics;
         let x = first.editor_rect.x;
-        assert_eq!(
-            first.floats[0].anchor_stem.map(|(x, y, _)| (x, y)),
-            Some((x + 4.5 * m.cell_width, 4.5 * m.line_height))
-        );
+        let original = first.floats[0].rect;
+        assert_eq!(original.x, x + 8.0 * m.cell_width);
+        assert_eq!(original.y, 6.0 * m.line_height);
+        assert!(first.floats[0].edge_emphasis > 0.0);
         core.step(CoreInput::FrameTick { delta_ms: 200 });
-        let last = build(&core);
-        assert_eq!(first.floats[0].rect.width, last.floats[0].rect.width);
-        assert_eq!(first.floats[0].rect.height, last.floats[0].rect.height);
-        assert!(first.floats[0].rect.x < last.floats[0].rect.x);
-        assert_eq!(last.floats[0].rect.x, x + 8.0 * m.cell_width);
-        assert_eq!(last.floats[0].rect.y, 6.0 * m.line_height);
-
-        // Only content from a painted grid may linger, never an unseen update.
-        core.step(CoreInput::ScrolledFramePainted {
-            origins: vec![CursorPosition {
-                grid: 5,
-                row: 1,
-                col: 3,
-            }],
-        });
-        core.step(CoreInput::RedrawBatch {
-            events: vec![
-                RedrawEvent::GridLine {
-                    grid: 5,
-                    row: 0,
-                    col_start: 0,
-                    cells: vec![GridLineCell {
-                        text: "X".into(),
-                        hl_id: Some(0),
-                        repeat: 1,
-                    }],
-                    wrap: false,
+        let event = |grid, win, screen_col, compindex| RedrawEvent::WinFloatPos {
+            grid,
+            win,
+            anchor: "NW".into(),
+            anchor_grid: 3,
+            anchor_row: 5.0,
+            anchor_col: 4.0,
+            focusable: true,
+            zindex: 50,
+            compindex: Some(compindex),
+            screen_row: Some(6),
+            screen_col: Some(screen_col),
+        };
+        let publish = |core: &mut SessionCore, mut events: Vec<RedrawEvent>| {
+            events.push(RedrawEvent::Flush);
+            core.step(CoreInput::RedrawBatch { events });
+            core.step(CoreInput::FramePainted);
+            build(core)
+        };
+        let first = publish(
+            &mut core,
+            vec![
+                RedrawEvent::GridResize {
+                    grid: 6,
+                    width: 10,
+                    height: 3,
                 },
-                RedrawEvent::Flush,
-                RedrawEvent::WinClose { grid: 5 },
-                RedrawEvent::Flush,
+                event(5, 50, 8, 1),
+                event(6, 1003, 10, 2),
             ],
-        });
-        let closed = build(&core);
+        );
         assert_eq!(
-            core.presented_frame().feedback.fading[0]
-                .cells
-                .cell(0, 0)
-                .unwrap()
-                .text,
-            " "
+            first.floats.iter().map(|f| f.grid).collect::<Vec<_>>(),
+            [5, 6]
         );
-        assert_eq!(core.presented_frame().feedback.fading[0].start, (1, 3));
-        assert_eq!(closed.floats, []);
-        assert!(
-            matches!(closed.hit_test_px(core.presented_frame(),last.floats[0].rect.x+1.0,
-            last.floats[0].rect.y+1.0),Some(SceneHit::EditorCell(t)) if t.grid == 3)
-        );
-        assert!(core.motion_active());
         core.step(CoreInput::FrameTick { delta_ms: 200 });
+        let stacked = publish(&mut core, vec![event(5, 50, 8, 3)]);
+        assert_eq!(stacked.floats[1].rect, original);
+        assert_eq!(stacked.floats[1].grid, 5);
+        assert!(stacked.floats[1].edge_emphasis > 0.0);
+
+        let start = publish(&mut core, vec![event(5, 50, 15, 3)]);
+        assert_eq!(start.floats[1].rect, original);
+        core.step(CoreInput::FrameTick { delta_ms: 72 });
+        let mid = build(&core);
+        let midway = mid.floats[1].rect;
+        assert!(midway.x > original.x && midway.x < x + 15.0 * m.cell_width);
+        assert_eq!(midway.width, original.width);
+        assert_eq!(mid.floats[0].rect, stacked.floats[0].rect);
+        assert!(
+            matches!(mid.hit_test_px(core.presented_frame(), midway.x + 1.0, midway.y + 1.0),
+            Some(SceneHit::EditorCell(t)) if (t.grid, t.row, t.col) == (5, 0, 0))
+        );
+        let redirect = publish(&mut core, vec![event(5, 50, 8, 3)]);
+        assert!((redirect.floats[1].rect.x - midway.x).abs() < 0.001);
+        let closed = publish(&mut core, vec![RedrawEvent::WinHide { grid: 5 }]);
+        assert_eq!(closed.floats.len(), 1);
         assert!(!core.motion_active());
+        let restored = publish(&mut core, vec![event(5, 50, 8, 3)]);
+        assert_eq!(restored.floats[1].rect, original);
+        assert_eq!(restored.floats[1].edge_emphasis, 0.0);
+
+        let reused = publish(
+            &mut core,
+            vec![
+                RedrawEvent::WinClose { grid: 5 },
+                RedrawEvent::GridDestroy { grid: 5 },
+                RedrawEvent::GridResize {
+                    grid: 5,
+                    width: 20,
+                    height: 4,
+                },
+                event(5, 1004, 20, 3),
+            ],
+        );
+        assert_eq!(reused.floats[1].win, 1004);
+        assert_eq!(reused.floats[1].rect.x, x + 20.0 * m.cell_width);
+        assert!(reused.floats[1].edge_emphasis > 0.0);
     }
 
     #[test]
@@ -5313,8 +5481,18 @@ mod tests {
         core.step(CoreInput::FrameTick { delta_ms: 200 });
         let last = build(&core);
         assert_eq!(first.floats[0].rect.width, last.floats[0].rect.width);
-        assert!(first.floats[0].rect.x < mid.floats[0].rect.x);
-        assert!(mid.floats[0].rect.x < last.floats[0].rect.x);
+        assert_eq!(first.floats[0].rect, mid.floats[0].rect);
+        assert_eq!(mid.floats[0].rect, last.floats[0].rect);
+        assert!(first.floats[0].edge_emphasis > mid.floats[0].edge_emphasis);
+        assert_eq!(last.floats[0].edge_emphasis, 0.0);
+        core.step(redraw(vec![
+            RedrawEvent::GridCursorGoto {
+                grid: 21,
+                row: 2,
+                col: 5,
+            },
+            RedrawEvent::Flush,
+        ]));
         core.step(CoreInput::ScrolledFramePainted {
             origins: vec![CursorPosition {
                 grid: 21,
@@ -5342,7 +5520,7 @@ mod tests {
             ),
             (2, 5)
         );
-        assert!(!core.motion_active());
+        assert!(peek.floats[0].edge_emphasis > 0.0);
     }
 
     #[test]

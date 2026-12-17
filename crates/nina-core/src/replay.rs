@@ -2105,8 +2105,8 @@ mod tests {
         });
         assert_eq!(core.menu_alpha(), 0.0);
 
-        // An unflushed show must not change what is presented: the old menu keeps its opacity
-        // until the flush that publishes the new one.
+        // An unflushed refresh must not change the published menu; publishing the
+        // replacement list still must not restart its settled entrance.
         let mut pending = core_with(120);
         pending.step(CoreInput::FrameTick { delta_ms: 120 });
         assert_eq!(pending.menu_alpha(), 1.0);
@@ -2134,10 +2134,11 @@ mod tests {
             events: vec![RedrawEvent::Flush],
         });
         assert_eq!(
-            pending.menu_alpha(),
-            0.0,
-            "the published menu starts its fade"
+            pending.presented_frame().popupmenu.as_ref().unwrap().items[0].word,
+            "write"
         );
+        assert_eq!(pending.menu_alpha(), 1.0, "refresh keeps the settled pose");
+        assert!(!pending.motion_active());
 
         // Built-in values and reduced motion are instant.
         assert_eq!(core_with(0).menu_alpha(), 1.0);
@@ -3414,6 +3415,7 @@ mod tests {
                     (
                         1000,
                         SplitBuffer {
+                            inspection: None,
                             kind: None,
                             buffer: left_buffer,
                             name: left_name.into(),
@@ -3422,6 +3424,7 @@ mod tests {
                     (
                         1001,
                         SplitBuffer {
+                            inspection: None,
                             buffer: 1,
                             name: "right.txt".into(),
                             kind: None,

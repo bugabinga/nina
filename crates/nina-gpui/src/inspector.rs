@@ -33,7 +33,7 @@ const COMPLETION_FADE: Control =
 const CONTROLS: &[Control] = {
     use self::Contrast::{Base, Distinguishing, Remaining};
     use self::Effect::{
-        BellRipple, BusyShimmer, ChangeGlow, CursorTrail, Elevation, FocusDim, ModeTint,
+        BellRipple, BusyShimmer, ChangeGlow, CursorTrail, Elevation, FocusDim, Interline, ModeTint,
         ScrollFade, TypingGhost,
     };
     use self::Response::{CursorGlide, GlowLimit, ScrollHold, ScrollSettle};
@@ -68,6 +68,7 @@ const CONTROLS: &[Control] = {
         Control("focus-dim", "Focus dim", Effect(FocusDim)),
         Control("mode-tint", "Mode tint", Effect(ModeTint)),
         Control("elevation", "Elevation", Effect(Elevation)),
+        Control("interline", "Interline inspection", Effect(Interline)),
         Control("scroll-fade", "Scroll fade", Effect(ScrollFade)),
         Control("busy-shimmer", "Busy shimmer", Effect(BusyShimmer)),
         Control("bell-ripple", "Bell ripple", Effect(BellRipple)),
@@ -93,6 +94,7 @@ enum Effect {
     FocusDim,
     ModeTint,
     Elevation,
+    Interline,
     ScrollFade,
     BusyShimmer,
     BellRipple,
@@ -107,6 +109,7 @@ impl Effect {
             Self::FocusDim => &mut effects.focus_dim,
             Self::ModeTint => &mut effects.mode_tint,
             Self::Elevation => &mut effects.elevation,
+            Self::Interline => &mut effects.interline,
             Self::ScrollFade => &mut effects.scroll_fade,
             Self::BusyShimmer => &mut effects.busy_shimmer,
             Self::BellRipple => &mut effects.bell_ripple,
@@ -261,9 +264,12 @@ impl Value {
             }
             Self::Motion => {
                 tuning.motion_mode = match (delta, tuning.motion_mode) {
-                    (1 | 0, MotionMode::Auto) => MotionMode::Reduced,
+                    (1 | 0, MotionMode::Auto) => MotionMode::Full,
+                    (1 | 0, MotionMode::Full) => MotionMode::Reduced,
                     (1 | 0, MotionMode::Reduced) => MotionMode::None,
+                    (_, MotionMode::Auto) if delta < 0 => MotionMode::None,
                     (_, MotionMode::None) if delta < 0 => MotionMode::Reduced,
+                    (_, MotionMode::Reduced) if delta < 0 => MotionMode::Full,
                     _ => MotionMode::Auto,
                 };
             }

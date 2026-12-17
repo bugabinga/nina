@@ -1,0 +1,368 @@
+//! Scene-level checks for shared motion paint geometry, hit targets and caret placement.
+
+use nina_core::config::LaunchMode;
+use nina_core::presentation::scene::{
+    CellMetrics, MotionMode, PresentationMemory, PresentationScene, SceneHit, SceneParams, Tuning,
+};
+use nina_core::protocol::{GridLineCell, NvimVersion, RedrawEvent, Ui2ProbeStatus};
+use nina_core::state::{AsyncCompletion, CoreEffect, CoreInput, SessionCore, UserAction};
+
+#[derive(Clone, Copy)]
+enum Axis {
+    Across,
+    Down,
+}
+
+impl Axis {
+    fn pos(self, along: u32, cross: u32) -> (u32, u32) {
+        match self {
+            Self::Across => (cross, along),
+            Self::Down => (along, cross),
+        }
+    }
+
+    fn point(self, scene: &PresentationScene, along: f32, cross: f32) -> (f32, f32) {
+        let (col, row) = match self {
+            Self::Across => (along, cross),
+            Self::Down => (cross, along),
+        };
+        (
+            scene.editor_rect.x + col * 10.0,
+            scene.editor_rect.y + row * 10.0,
+        )
+    }
+
+    fn rect(self, grid: u64, along: u32, extent: u32, text: &str) -> Vec<RedrawEvent> {
+        let (row, col) = self.pos(along, 0);
+        let (height, width) = self.pos(extent, 4);
+        let mut events = vec![
+            RedrawEvent::GridResize {
+                grid,
+                width,
+                height,
+            },
+            RedrawEvent::WinPos {
+                grid,
+                win: if grid == 2 { 1000 } else { 1001 },
+                start_row: row,
+                start_col: col,
+                width,
+                height,
+            },
+        ];
+        events.extend((0..height).map(|row| RedrawEvent::GridLine {
+            grid,
+            row,
+            col_start: 0,
+            cells: vec![GridLineCell {
+                text: text.into(),
+                hl_id: Some(0),
+                repeat: width,
+            }],
+            wrap: false,
+        }));
+        events
+    }
+}
+
+fn publish(core: &mut SessionCore, mut events: Vec<RedrawEvent>) {
+    events.push(RedrawEvent::Flush);
+    core.step(CoreInput::RedrawBatch { events });
+    core.step(CoreInput::FramePainted);
+}
+
+fn workspace(axis: Axis, single: bool) -> SessionCore {
+    let mut core = SessionCore::new(
+        LaunchMode::Owned {
+            executable: None,
+            args: vec![],
+        },
+        80,
+        24,
+    );
+    for completion in [
+        AsyncCompletion::UiAttached,
+        AsyncCompletion::EligibilityChecked {
+            version: NvimVersion::new(0, 13, 0, false),
+            ui2: Ui2ProbeStatus::Active,
+        },
+    ] {
+        core.step(CoreInput::AsyncCompletion { completion });
+    }
+    let mut events = vec![RedrawEvent::GridResize {
+        grid: 1,
+        width: 80,
+        height: 24,
+    }];
+    events.extend(axis.rect(2, 0, if single { 9 } else { 4 }, "L"));
+    if !single {
+        events.extend(axis.rect(3, 5, 4, "R"));
+    }
+    events.push(RedrawEvent::GridCursorGoto {
+        grid: 2,
+        row: 1,
+        col: 1,
+    });
+    publish(&mut core, events);
+    core
+}
+
+fn scene(core: &SessionCore) -> PresentationScene {
+    PresentationScene::build(
+        core.presented_frame(),
+        &mut PresentationMemory::new(),
+        SceneParams::baseline(
+            900.0,
+            360.0,
+            CellMetrics {
+                cell_width: 10.0,
+                line_height: 10.0,
+            },
+        ),
+    )
+}
+
+fn hit(
+    core: &SessionCore,
+    scene: &PresentationScene,
+    (x, y): (f32, f32),
+) -> Option<(u64, u32, u32, String)> {
+    match scene.hit_test_px(core.presented_frame(), x, y) {
+        Some(SceneHit::EditorCell(t)) => Some((t.grid, t.row, t.col, t.cell_text)),
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "missing expected scene geometry fails the test"
+)]
+fn assert_cell(
+    core: &SessionCore,
+    scene: &PresentationScene,
+    axis: Axis,
+    along: f32,
+    source: u32,
+    grid: u64,
+    text: &str,
+) {
+    let (row, col) = axis.pos(source, 1);
+    let (x, y) = axis.point(scene, along, 1.5);
+    let tile = scene.windows.iter().find(|p| p.grid == grid).unwrap();
+    let piece = tile
+        .motion_pieces()
+        .unwrap()
+        .iter()
+        .flatten()
+        .find(|p| p.clip.contains(x, y))
+        .unwrap();
+    let [dx, dy] = piece.offset;
+    assert!(tile.rect.contains(x - dx, y - dy));
+    assert_eq!(
+        hit(core, scene, (x, y)),
+        Some((grid, row, col, text.into()))
+    );
+}
+
+#[test]
+fn both_joins_carry_the_retiring_boundary_without_invisible_grid_one_targets() {
+    for axis in [Axis::Across, Axis::Down] {
+        for (survivor, retired, text) in [(2, 3, "L"), (3, 2, "R")] {
+            let mut core = workspace(axis, false);
+            let mut events = axis.rect(survivor, 0, 9, text);
+            events.extend([
+                RedrawEvent::WinClose { grid: retired },
+                RedrawEvent::GridDestroy { grid: retired },
+                RedrawEvent::GridCursorGoto {
+                    grid: survivor,
+                    row: 1,
+                    col: 1,
+                },
+            ]);
+            publish(&mut core, events);
+            core.step(CoreInput::FrameTick { delta_ms: 72 });
+            let mid = scene(&core);
+            let along = if survivor == 3 { 0.625 } else { 0.0 };
+            assert_cell(&core, &mid, axis, along + 1.5, 1, survivor, text);
+            let caret = mid.cursor_rect.unwrap();
+            assert_eq!((caret.x, caret.y), axis.point(&mid, along + 1.0, 1.0));
+            let masked = if survivor == 3 { 0.25 } else { 8.75 };
+            assert_eq!(hit(&core, &mid, axis.point(&mid, masked, 1.5)), None);
+            assert_eq!(hit(&core, &mid, axis.point(&mid, 9.5, 1.5)).unwrap().0, 1);
+            let seam = mid.windows[0].motion_seam().unwrap().0[0].unwrap();
+            let edge = if survivor == 3 { 0.625 } else { 8.275 };
+            let (x, y) = axis.point(&mid, edge, 0.0);
+            assert!((seam.x - x).abs() < 0.001 && (seam.y - y).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
+fn exchange_has_one_caret_no_overlap_and_the_same_endpoint_as_motion_off() {
+    for axis in [Axis::Across, Axis::Down] {
+        let mut core = workspace(axis, false);
+        let mut events = axis.rect(2, 5, 4, "L");
+        events.extend(axis.rect(3, 0, 4, "R"));
+        publish(&mut core, events);
+        let mut skipped = core.clone();
+        core.step(CoreInput::FrameTick { delta_ms: 24 });
+        let _ = scene(&core);
+        core.step(CoreInput::FramePainted);
+        core.step(CoreInput::FrameTick { delta_ms: 48 });
+        skipped.step(CoreInput::FrameTick { delta_ms: 72 });
+        let mid = scene(&core);
+        assert_eq!(mid, scene(&skipped));
+        assert_cell(&core, &mid, axis, 1.5, 2, 3, "R");
+        assert_cell(&core, &mid, axis, 5.5, 1, 2, "L");
+        let caret = mid.cursor_rect.unwrap();
+        assert_eq!((caret.x, caret.y), axis.point(&mid, 5.0, 1.0));
+        assert_eq!(hit(&core, &mid, axis.point(&mid, 3.5, 1.5)), None);
+        assert_eq!(hit(&core, &mid, axis.point(&mid, 8.5, 1.5)), None);
+        assert_eq!(hit(&core, &mid, axis.point(&mid, 9.5, 1.5)).unwrap().0, 1);
+
+        let mut disabled = core.clone();
+        disabled.step(CoreInput::Tuning {
+            value: Tuning {
+                motion_mode: MotionMode::None,
+                ..Tuning::default()
+            },
+        });
+        core.step(CoreInput::FrameTick { delta_ms: 72 });
+        let end = scene(&core);
+        let off = scene(&disabled);
+        assert_eq!(end.windows, off.windows);
+        assert_eq!(end.cursor_rect, off.cursor_rect);
+        assert_eq!(
+            hit(&core, &end, axis.point(&end, 5.5, 1.5)),
+            hit(&disabled, &off, axis.point(&off, 5.5, 1.5))
+        );
+        assert!(end.tile_motion_rect.is_none());
+        assert!(!core.motion_active());
+    }
+}
+
+#[test]
+fn split_reveal_contains_the_new_caret_and_close_during_entry_removes_its_grid() {
+    for axis in [Axis::Across, Axis::Down] {
+        let mut core = workspace(axis, true);
+        let mut events = axis.rect(2, 0, 4, "L");
+        events.extend(axis.rect(3, 5, 4, "R"));
+        events.push(RedrawEvent::GridCursorGoto {
+            grid: 3,
+            row: 1,
+            col: 1,
+        });
+        publish(&mut core, events);
+        let before = scene(&core);
+        assert!(before.tile_motion_rect.is_some());
+        let caret = before.cursor_rect.unwrap();
+        assert_eq!(
+            hit(&core, &before, (caret.x + 5.0, caret.y + 5.0)),
+            Some((3, 1, 1, "R".into()))
+        );
+        assert_eq!(hit(&core, &before, axis.point(&before, 8.5, 3.5)), None);
+        core.step(CoreInput::FrameTick { delta_ms: 18 });
+        let mut events = axis.rect(2, 0, 9, "L");
+        events.extend([
+            RedrawEvent::WinClose { grid: 3 },
+            RedrawEvent::GridDestroy { grid: 3 },
+            RedrawEvent::GridCursorGoto {
+                grid: 2,
+                row: 1,
+                col: 1,
+            },
+        ]);
+        publish(&mut core, events);
+        let after = scene(&core);
+        assert_eq!(after.windows.len(), 1);
+        assert_eq!(hit(&core, &after, axis.point(&after, 6.5, 1.5)), None);
+    }
+}
+
+#[test]
+fn a_direct_drag_never_replays_the_acknowledged_resize() {
+    let axis = Axis::Across;
+    let mut core = workspace(axis, false);
+    let mut settled = core.clone();
+    let resize = || {
+        let mut events = axis.rect(2, 0, 6, "L");
+        events.extend(axis.rect(3, 7, 2, "R"));
+        events
+    };
+    publish(&mut core, resize());
+    let first = scene(&core);
+    assert_cell(&core, &first, axis, 5.5, 0, 3, "R");
+    core.step(CoreInput::FrameTick { delta_ms: 72 });
+    let mid = scene(&core);
+    assert_cell(&core, &mid, axis, 7.25, 0, 3, "R");
+
+    let mouse = |action: &str| CoreInput::UserAction {
+        action: UserAction::PointerCellClick {
+            button: "left".into(),
+            action: action.into(),
+            modifier: String::new(),
+            grid: 1,
+            row: 1,
+            col: 4,
+        },
+    };
+    for action in ["press", "drag", "release"] {
+        assert!(
+            settled
+                .step(mouse(action))
+                .iter()
+                .any(|e| matches!(e, CoreEffect::SendMouse { .. }))
+        );
+    }
+    // The last redraw may arrive after the host has delivered release.
+    publish(&mut settled, resize());
+    let dragged = scene(&settled);
+    assert!(dragged.tile_motion_rect.is_none());
+    assert_eq!(
+        hit(&settled, &dragged, axis.point(&dragged, 7.5, 1.5))
+            .unwrap()
+            .0,
+        3
+    );
+}
+
+#[test]
+fn focus_reversal_keeps_both_windows_still_and_respects_host_preferences() {
+    let axis = Axis::Across;
+    let mut core = workspace(axis, false);
+    let before = scene(&core);
+    let switch = |core: &mut SessionCore, grid| {
+        publish(
+            core,
+            vec![RedrawEvent::GridCursorGoto {
+                grid,
+                row: 1,
+                col: 1,
+            }],
+        );
+    };
+    switch(&mut core, 3);
+    core.step(CoreInput::FrameTick { delta_ms: 42 });
+    let mid = scene(&core);
+    assert_eq!(mid.windows[0].rect, before.windows[0].rect);
+    assert_eq!(mid.windows[1].rect, before.windows[1].rect);
+    assert!(mid.windows[1].focused && !mid.windows[0].focused);
+    let weights = [2, 3].map(|grid| core.presented_frame().feedback.focus_emphasis(grid));
+    assert!(weights[1] > weights[0]);
+    switch(&mut core, 2);
+    assert!(scene(&core).windows[0].focused);
+    assert_eq!(
+        [2, 3].map(|grid| core.presented_frame().feedback.focus_emphasis(grid)),
+        weights
+    );
+    core.step(CoreInput::EnvironmentChange {
+        scale_factor_milli: 1000,
+        focused: true,
+        reduce_motion: true,
+    });
+    assert_eq!(core.presented_frame().feedback.focus_emphasis(2), 0.0);
+    assert!(!core.motion_active());
+    switch(&mut core, 3);
+    assert!(scene(&core).windows[1].focused);
+    assert!(!core.motion_active());
+}

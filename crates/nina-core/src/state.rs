@@ -495,6 +495,25 @@ impl WindowKind {
     }
 }
 
+/// Verified source of a builtin cursor-relative inspection, sampled by the window metadata RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectionAnchor {
+    /// Nvim source window handle, distinct from other views of the same buffer.
+    pub window: i64,
+    /// Buffer observed in the source window.
+    pub buffer: i64,
+    /// Zero-based row within the source grid.
+    pub row: u32,
+    /// Zero-based column within the source grid.
+    pub col: u32,
+    /// Buffer topline when the anchor and text extent were checked.
+    pub topline: u64,
+    /// Rendered text rows from that topline, including wraps and virtual lines.
+    pub text_rows: u32,
+    /// Source window height at the time of the observation.
+    pub height: u32,
+}
+
 /// Buffer identity and name observed by reading a workspace window directly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitBuffer {
@@ -503,6 +522,9 @@ pub struct SplitBuffer {
     /// Additional semantic label when supported by window metadata.
     #[serde(default)]
     pub kind: Option<WindowKind>,
+    /// Independently observed source, absent for unverified and diagnostic surfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<InspectionAnchor>,
     /// Accessible name, empty if the buffer is unnamed.
     pub name: String,
 }
@@ -1591,6 +1613,10 @@ pub struct SessionCore {
     menu_opened_pending: bool,
     reported_popupmenu_rows: Option<u16>,
     popupmenu_generation: u64,
+    seen_floats: BTreeMap<u64, i64>,
+    interrupted_geometry: BTreeSet<u64>,
+    settle_next_geometry: bool,
+    left_button_held: bool,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
@@ -1691,6 +1717,10 @@ impl SessionCore {
             menu_opened_pending: false,
             reported_popupmenu_rows: None,
             popupmenu_generation: 0,
+            seen_floats: BTreeMap::new(),
+            interrupted_geometry: BTreeSet::new(),
+            settle_next_geometry: false,
+            left_button_held: false,
             resources: BTreeMap::new(),
             pending,
             presented,
@@ -1802,9 +1832,12 @@ impl SessionCore {
             && !f.high_contrast
             && motion.backlog < crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD;
         (f.busy && f.tuning.effects.busy_shimmer && decorative && self.lifecycle.accepts_input())
-            || !motion.opening.is_empty()
-            || !motion.fading.is_empty()
-            || motion.jump.is_some()
+            || motion.geometry_active()
+            || motion.jump.is_some_and(|jump| {
+                (decorative && f.tuning.effects.cursor_trail && jump.remaining(144) > 0.0)
+                    || (f.tuning.motion_mode != crate::presentation::scene::MotionMode::None
+                        && jump.remaining(f.tuning.cursor_glide_ms) > 0.0)
+            })
             || motion.bell.is_some()
             || !motion.cells.is_empty()
             || !self.presented.scroll.is_empty()
@@ -1844,7 +1877,17 @@ impl SessionCore {
         if self.menu_alpha() >= 1.0 {
             self.menu_shown_at_ms = None;
         }
-        Arc::make_mut(&mut self.presented).menu_alpha = self.menu_alpha();
+        let alpha = self.menu_alpha();
+        let frame = Arc::make_mut(&mut self.presented);
+        frame.menu_alpha = alpha;
+        if !frame.feedback.decorative(frame.tuning.motion_mode) {
+            frame.feedback.settle_geometry();
+            frame.feedback.bell = None;
+            frame.feedback.cells.clear();
+        }
+        if frame.tuning.motion_mode == crate::presentation::scene::MotionMode::None {
+            frame.feedback.jump = None;
+        }
     }
 
     /// Whether this positive height is valid for the current menu and has not been reported yet.
@@ -2020,6 +2063,10 @@ impl SessionCore {
                 // Presentation overrides change nothing Nvim owns, so they take effect on the
                 // retained frame at once instead of waiting for a redraw that may never come.
                 let frame = Arc::make_mut(&mut self.presented);
+                if frame.tuning.sidebar_scale.to_bits() != value.sidebar_scale.to_bits() {
+                    frame.feedback.settle_geometry();
+                    self.settle_next_geometry = true;
+                }
                 frame.tuning = value;
                 frame.scroll.retain(|_, motion| motion.active(value));
                 if frame.feedback.cells.len() > usize::from(value.glow_cell_limit) {
@@ -2032,6 +2079,12 @@ impl SessionCore {
                 focused,
                 reduce_motion,
             } => {
+                if self.environment.scale_factor_milli != scale_factor_milli {
+                    Arc::make_mut(&mut self.presented)
+                        .feedback
+                        .settle_geometry();
+                    self.settle_next_geometry = true;
+                }
                 self.environment.scale_factor_milli = scale_factor_milli;
                 self.set_focused(focused);
                 self.environment.reduce_motion = reduce_motion;
@@ -2129,10 +2182,29 @@ impl SessionCore {
     fn retained_window_buffers(&self) -> Arc<BTreeMap<i64, SplitBuffer>> {
         // A tabline update can replace the buffer of an existing window. A float opening
         // or closing alone cannot. Keep verified names for unchanged placements.
-        if !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline) {
-            return Arc::default();
-        }
-        let mut buffers = Arc::clone(&self.presented.split_buffers);
+        let mut buffers = if Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline) {
+            Arc::clone(&self.presented.split_buffers)
+        } else if self.pending.tabline.current_tab == self.presented.tabline.current_tab {
+            // Focusing a builtin preview emits tabline updates. Keep the separately
+            // observed source through focus changes, but never across a tab switch.
+            Arc::new(
+                self.presented
+                    .split_buffers
+                    .iter()
+                    .filter(|(win, entry)| {
+                        entry.inspection.is_some()
+                            && self.pending.placements.values().any(|p| {
+                                p.win == **win
+                                    && p.floating
+                                    && !self.interrupted_geometry.contains(&p.grid)
+                            })
+                    })
+                    .map(|(&win, entry)| (win, entry.clone()))
+                    .collect(),
+            )
+        } else {
+            Arc::default()
+        };
         if self.split_topology_dirty {
             for (grid, old) in self.presented.placements.iter() {
                 if buffers.contains_key(&old.win)
@@ -2212,6 +2284,8 @@ impl SessionCore {
                 }
             }
             RedrawEvent::GridDestroy { grid } => {
+                self.seen_floats.remove(&grid);
+                self.interrupted_geometry.insert(grid);
                 self.note_window_placement(grid, None);
                 self.pending.snapshot_dirty = true;
                 if let Some(removed) = Arc::make_mut(&mut self.pending.grids).remove(&grid)
@@ -2417,6 +2491,10 @@ impl SessionCore {
                 Arc::make_mut(&mut self.pending.external_windows).insert(grid, win);
             }
             RedrawEvent::WinHide { grid } | RedrawEvent::WinClose { grid } => {
+                if matches!(event, RedrawEvent::WinClose { .. }) {
+                    self.seen_floats.remove(&grid);
+                }
+                self.interrupted_geometry.insert(grid);
                 self.note_window_placement(grid, None);
                 if self.pending.placements.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.placements).remove(&grid);
@@ -2598,6 +2676,9 @@ impl SessionCore {
                 col,
                 grid,
             } => {
+                // A revised candidate list invalidates old indices, but only a show after
+                // absence opens a new entrance. Preserve hide/show order within a batch.
+                self.menu_opened_pending |= self.pending.popupmenu.is_none();
                 self.popupmenu_generation += 1;
                 self.pending.popupmenu = Some(Arc::new(PopupmenuState {
                     generation: self.popupmenu_generation,
@@ -2607,10 +2688,6 @@ impl SessionCore {
                     col,
                     grid,
                 }));
-                // Every show is an opening, so the fade starts when it is published, even when
-                // the previous menu was hidden in the same batch. Until then the presented
-                // menu keeps its opacity: an unflushed event must not change what is painted.
-                self.menu_opened_pending = true;
             }
             RedrawEvent::PopupmenuSelect { selected } => {
                 if let Some(pum) = &mut self.pending.popupmenu {
@@ -2619,6 +2696,7 @@ impl SessionCore {
             }
             RedrawEvent::PopupmenuHide => {
                 self.pending.popupmenu = None;
+                self.menu_opened_pending = false;
             }
             RedrawEvent::BusyStart => {
                 self.pending.busy = true;
@@ -2628,7 +2706,7 @@ impl SessionCore {
             }
             RedrawEvent::Flush => {
                 let next_flush = self.presented.flush_index + 1;
-                let splits_changed = self.split_metadata_invalidated();
+                let mut splits_changed = self.split_metadata_invalidated();
                 let split_buffers = self.retained_window_buffers();
                 if splits_changed {
                     self.split_buffers_epoch = next_flush;
@@ -2723,12 +2801,11 @@ impl SessionCore {
                     // End rather than pause the fade: recovery must not hide the menu again.
                     self.menu_shown_at_ms = None;
                 }
+                let mut feedback = FeedbackClock::default();
+                feedback.reduce_motion = self.environment.reduce_motion;
+                feedback.backlog = backlog;
                 let mut next_frame = PresentedFrame {
-                    feedback: FeedbackClock {
-                        reduce_motion: self.environment.reduce_motion,
-                        backlog,
-                        ..FeedbackClock::default()
-                    },
+                    feedback,
                     scroll,
                     menu_alpha: self.menu_alpha(),
                     tuning: self.environment.tuning,
@@ -2784,7 +2861,49 @@ impl SessionCore {
                     self.cursor_epoch_ms = self.virtual_time_ms;
                 }
                 next_frame.cursor_visible = self.cursor_visible(&next_frame);
-                FeedbackClock::publish(&self.presented, self.painted.as_deref(), &mut next_frame);
+                // Redrawing highlights alone does not invalidate a signature's source.
+                // Content edits and viewport replacement can change the available tail;
+                // discard stale evidence and put that preview back in the lookup set.
+                let invalid = |entry: &SplitBuffer| {
+                    entry.inspection.is_some_and(|anchor| {
+                        let source = next_frame
+                            .placements
+                            .values()
+                            .find(|p| p.win == anchor.window);
+                        source.is_none_or(|p| {
+                            self.interrupted_geometry.contains(&p.grid)
+                                || p.height != anchor.height
+                                || next_frame
+                                    .changed_cells
+                                    .iter()
+                                    .any(|&(grid, _, _)| grid == p.grid)
+                                || next_frame
+                                    .viewports
+                                    .get(&p.grid)
+                                    .is_none_or(|vp| vp.topline != anchor.topline)
+                        })
+                    })
+                };
+                if next_frame.split_buffers.values().any(invalid) {
+                    Arc::make_mut(&mut next_frame.split_buffers).retain(|_, entry| !invalid(entry));
+                    self.split_buffers_epoch = next_flush;
+                    splits_changed = true;
+                }
+                let root_size =
+                    |frame: &PresentedFrame| frame.grids.get(&1).map(|g| (g.width, g.height));
+                let settle_geometry = std::mem::take(&mut self.settle_next_geometry)
+                    || root_size(&self.presented) != root_size(&next_frame)
+                    || self.presented.options.get("guifont") != next_frame.options.get("guifont");
+                FeedbackClock::publish(
+                    &self.presented,
+                    self.painted.as_deref(),
+                    &mut next_frame,
+                    &mut self.seen_floats,
+                    &self.interrupted_geometry,
+                    settle_geometry,
+                    self.left_button_held,
+                );
+                self.interrupted_geometry.clear();
                 if let Some(request) = crate::presentation::scene::command_overflow(&next_frame)
                     && crate::presentation::scene::command_overflow(&self.presented).as_ref()
                         != Some(&request)
@@ -2851,6 +2970,11 @@ impl SessionCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         self.last_hit_target = hit;
+        if button == "left" && action == "release" && self.left_button_held {
+            self.left_button_held = false;
+            // A release can be processed before the redraw acknowledging the last drag.
+            self.settle_next_geometry = true;
+        }
         if !self.lifecycle.accepts_input() {
             if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
                 info.dropped_inputs += 1;
@@ -2885,6 +3009,10 @@ impl SessionCore {
                 "painted pointer target no longer addressable"
             );
             return;
+        }
+        if button == "left" && matches!(action.as_str(), "press" | "drag") {
+            self.left_button_held = true;
+            Arc::make_mut(&mut self.presented).feedback.tiles = None;
         }
         tracing::debug!(flush, grid, row, col, "pointer click resolved");
         effects.push(CoreEffect::SendMouse {
@@ -3087,6 +3215,10 @@ impl SessionCore {
                 }
             }
             UserAction::Resize { columns, lines } => {
+                Arc::make_mut(&mut self.presented)
+                    .feedback
+                    .settle_geometry();
+                self.settle_next_geometry = true;
                 self.environment.columns = columns;
                 self.environment.lines = lines;
                 if self.lifecycle.accepts_input() {
@@ -3185,6 +3317,9 @@ impl SessionCore {
                 }
             }
             UserAction::EditorFocusChanged { focused } => {
+                if !focused && std::mem::take(&mut self.left_button_held) {
+                    self.settle_next_geometry = true;
+                }
                 if std::mem::replace(&mut self.editor_focused, focused) != focused
                     && matches!(
                         self.lifecycle,
@@ -3563,8 +3698,20 @@ impl SessionCore {
                             entry.name.clone_from(name);
                         }
                     }
-                    Arc::make_mut(&mut Arc::make_mut(&mut self.presented).split_buffers)
-                        .extend(buffers);
+                    let starts_inspection = buffers.iter().any(|(win, entry)| {
+                        entry.inspection.is_some()
+                            && self
+                                .presented
+                                .split_buffers
+                                .get(win)
+                                .and_then(|old| old.inspection)
+                                != entry.inspection
+                    });
+                    let frame = Arc::make_mut(&mut self.presented);
+                    Arc::make_mut(&mut frame.split_buffers).extend(buffers);
+                    if starts_inspection {
+                        FeedbackClock::refresh_inspection(None, frame);
+                    }
                 }
             }
             AsyncCompletion::InheritedGuifont { value } => {
@@ -3659,6 +3806,7 @@ impl SessionCore {
                 let presented = Arc::make_mut(&mut self.presented);
                 presented.disconnected = Some(info);
                 presented.editable = false;
+                presented.feedback.settle_geometry();
             }
         }
     }

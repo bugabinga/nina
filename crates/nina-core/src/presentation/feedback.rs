@@ -1,13 +1,11 @@
 //! Transient feedback uses only published editor observations and recorded elapsed time.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::sidebar::Rgb;
-use crate::protocol::HlAttr;
-use crate::state::{Grid, GridPlacement};
+use crate::state::GridPlacement;
 
+use super::motion::TileMotion;
 use super::scene::MotionMode;
 use crate::state::{CursorPosition, PresentedFrame};
 
@@ -41,34 +39,39 @@ impl Pulse {
     }
 }
 
-/// Virtual time from publishing a new floating window to its settled bounds.
-pub(crate) const FLOAT_OPEN_MS: u16 = 160;
+/// Time from the latest structural change to its settled pose.
+pub(crate) const STRUCTURAL_MS: u16 = 144;
 
-/// Visual remnant of a dismissed plugin float. Never a source of input or accessible controls.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FadingFloat {
-    /// Last painted geometry in protocol cells.
-    pub placement: GridPlacement,
-    /// First painted row and column of this grid.
-    pub start: (u32, u32),
-    /// Only this grid survives dismissal, never a chain of complete frames.
-    pub cells: Arc<Grid>,
-    /// Original highlight definitions, unaffected by later theme changes.
-    pub attrs: Arc<BTreeMap<u64, HlAttr>>,
-    /// Fallback foreground and panel background at the last paint.
-    pub colors: (Rgb, Rgb),
+pub(crate) fn remaining(age: u16, duration: u16) -> f32 {
+    (1.0 - f32::from(age.min(duration)) / f32::from(duration)).powi(3)
+}
+
+/// A float translation in cell units, relative to its latest reported placement.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloatTranslation {
+    offset: [f32; 2],
     age_ms: u16,
 }
 
-impl FadingFloat {
-    /// Remaining opacity on the virtual clock.
-    pub fn opacity(&self) -> f32 {
-        1.0 - f32::from(self.age_ms) / f32::from(FLOAT_OPEN_MS)
+impl FloatTranslation {
+    /// Visible displacement `(column, row)` without changing dimensions or order.
+    pub fn offset(self) -> [f32; 2] {
+        self.offset
+            .map(|d| d * remaining(self.age_ms, STRUCTURAL_MS))
     }
 }
 
+/// Signed cell difference for the presentation coordinate space.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "grid positions fit logical pixel precision"
+)]
+pub(crate) fn cell_delta(a: u32, b: u32) -> f32 {
+    (i64::from(a) - i64::from(b)) as f32
+}
+
 /// A bounded set of presentation-only transients. Never changes the input cursor.
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FeedbackClock {
     /// Host preference recorded alongside the frame for Auto motion.
     pub reduce_motion: bool,
@@ -82,18 +85,124 @@ pub struct FeedbackClock {
     pub sweep_ms: u16,
     /// Localized changed cells or typed cells, in publication order.
     pub cells: Vec<Pulse>,
-    /// Grid and elapsed milliseconds for each newly published floating window.
-    #[serde(default)]
-    pub opening: Vec<(u64, u16)>,
-    /// Retired cells that still need a paint, ordered back to front.
-    #[serde(default)]
-    pub fading: Vec<FadingFloat>,
+    /// Floating grid edge accents and their elapsed times. No retained pixels.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub float_edges: BTreeMap<u64, u16>,
+    /// Ongoing same-window translations, keyed by live grid.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub float_moves: BTreeMap<u64, FloatTranslation>,
     /// Nonzero origins of floating grids from the last paint, keyed by grid.
     #[serde(default)]
     pub origins: Vec<CursorPosition>,
+    /// Current tiled transition; never retains cell contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tiles: Option<TileMotion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    glide: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inspection: Option<(u64, u16)>,
+    /// Per-grid handoff accent. Focus itself is always the published cursor grid.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    focus: BTreeMap<u64, FocusPulse>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct FocusPulse {
+    start: f32,
+    peak: f32,
+    age: u16,
+}
+
+const FOCUS_MS: u16 = 84;
+const TRAIL_MS: u16 = 144;
+
+impl FocusPulse {
+    fn opacity(self) -> f32 {
+        let t = f32::from(self.age) / f32::from(FOCUS_MS);
+        self.start * (1.0 - t) + self.peak * (4.0 * t * (1.0 - t))
+    }
 }
 
 impl FeedbackClock {
+    /// Accent intensity for a live tiled grid, independent of the current focus cue.
+    pub fn focus_emphasis(&self, grid: u64) -> f32 {
+        self.focus.get(&grid).map_or(0.0, |p| p.opacity())
+    }
+
+    pub(crate) fn cursor_displacement(&self, duration_ms: u16) -> Option<[f32; 2]> {
+        let progress = self.jump?.remaining(duration_ms).powi(3);
+        Some(self.glide?.map(|distance| distance * progress))
+    }
+
+    pub(crate) fn geometry_active(&self) -> bool {
+        self.tiles.is_some()
+            || self.inspection.is_some()
+            || !self.focus.is_empty()
+            || !self.float_edges.is_empty()
+            || !self.float_moves.is_empty()
+    }
+
+    fn publish_focus(
+        &mut self,
+        previous: &PresentedFrame,
+        frame_cursor: Option<CursorPosition>,
+        placements: &BTreeMap<u64, GridPlacement>,
+        interrupted: &BTreeSet<u64>,
+        tab_changed: bool,
+    ) {
+        let Some(next) = frame_cursor
+            .and_then(|c| placements.get(&c.grid))
+            .filter(|p| !p.floating)
+        else {
+            return;
+        };
+        let prior = previous
+            .cursor
+            .and_then(|c| previous.placements.get(&c.grid))
+            .filter(|p| !p.floating);
+        let same_identity = |p: &GridPlacement| {
+            !interrupted.contains(&p.grid)
+                && placements
+                    .get(&p.grid)
+                    .is_some_and(|q| !q.floating && p.win == q.win)
+        };
+        if !tab_changed && prior.is_some_and(|p| p.grid == next.grid && same_identity(p)) {
+            self.focus.extend(
+                previous
+                    .feedback
+                    .focus
+                    .iter()
+                    .filter(|(grid, _)| previous.placements.get(grid).is_some_and(same_identity))
+                    .map(|(&grid, &pulse)| (grid, pulse)),
+            );
+        } else if previous.flush_index != 0 && (tab_changed || prior.is_some_and(same_identity)) {
+            let start = |grid| {
+                if tab_changed {
+                    0.0
+                } else {
+                    previous.feedback.focus_emphasis(grid)
+                }
+            };
+            if let Some(prior) = prior.filter(|p| !tab_changed && same_identity(p)) {
+                self.focus.insert(
+                    prior.grid,
+                    FocusPulse {
+                        start: start(prior.grid).max(0.16),
+                        peak: 0.0,
+                        age: 0,
+                    },
+                );
+            }
+            self.focus.insert(
+                next.grid,
+                FocusPulse {
+                    start: start(next.grid),
+                    peak: 0.65,
+                    age: 0,
+                },
+            );
+        }
+    }
     /// True when the current policy permits decorative motion.
     pub fn decorative(&self, mode: MotionMode) -> bool {
         match mode {
@@ -103,11 +212,103 @@ impl FeedbackClock {
         }
     }
 
+    pub(crate) fn settle_geometry(&mut self) {
+        self.float_edges.clear();
+        self.float_moves.clear();
+        self.tiles = None;
+        self.inspection = None;
+        self.focus.clear();
+    }
+
+    fn publish_floats(
+        previous: &PresentedFrame,
+        frame: &mut PresentedFrame,
+        seen: &mut BTreeMap<u64, i64>,
+        interrupted: &BTreeSet<u64>,
+        settle: bool,
+    ) {
+        let clock = &mut frame.feedback;
+        let permitted = !settle
+            && !frame.high_contrast
+            && clock.decorative(frame.tuning.motion_mode)
+            && clock.backlog < super::scene::LOAD_SHED_BACKLOG_THRESHOLD
+            && previous.flush_index != 0
+            && previous.tabline.current_tab == frame.tabline.current_tab;
+        let floats = frame.placements.values().filter(|p| p.floating);
+        let order = |p: &GridPlacement| (p.zindex, p.compindex, p.grid);
+        let same = |p: &GridPlacement| {
+            previous
+                .placements
+                .get(&p.grid)
+                .filter(|old| old.floating && old.win == p.win && !interrupted.contains(&p.grid))
+        };
+        for p in floats.clone() {
+            let known = seen.insert(p.grid, p.win) == Some(p.win);
+            if !permitted {
+                continue;
+            }
+            let role = frame.ui2_windows.role(p.win);
+            let Some(old) = same(p) else {
+                if !known || role.is_some() {
+                    clock.float_edges.insert(p.grid, 0);
+                }
+                continue;
+            };
+            let changes_depth = order(old) != order(p)
+                && floats.clone().any(|other| {
+                    p.grid != other.grid
+                        && order(p) > order(other)
+                        && same(other).is_some_and(|prior| order(old) < order(prior))
+                        && p.screen_col < other.screen_col.saturating_add(other.width)
+                        && other.screen_col < p.screen_col.saturating_add(p.width)
+                        && p.screen_row < other.screen_row.saturating_add(other.height)
+                        && other.screen_row < p.screen_row.saturating_add(p.height)
+                });
+            let changes_role_geometry =
+                role.is_some() && (old.width, old.height) != (p.width, p.height);
+            let pager_focus = role == Some(super::scene::FloatRole::Pager)
+                && previous.cursor.is_some_and(|c| c.grid == p.grid)
+                    != frame.cursor.is_some_and(|c| c.grid == p.grid);
+            if changes_depth || changes_role_geometry || pager_focus {
+                clock.float_edges.insert(p.grid, 0);
+            } else if let Some(&age) = previous.feedback.float_edges.get(&p.grid) {
+                clock.float_edges.insert(p.grid, age);
+            }
+            if role.is_none() && (old.width, old.height) == (p.width, p.height) {
+                let prior = previous.feedback.float_moves.get(&p.grid).copied();
+                let delta = [
+                    cell_delta(old.screen_col, p.screen_col),
+                    cell_delta(old.screen_row, p.screen_row),
+                ];
+                if (old.screen_col, old.screen_row) != (p.screen_col, p.screen_row) {
+                    let [x, y] = prior.map_or([0.0; 2], FloatTranslation::offset);
+                    clock.float_moves.insert(
+                        p.grid,
+                        FloatTranslation {
+                            offset: [x + delta[0], y + delta[1]],
+                            age_ms: 0,
+                        },
+                    );
+                } else if let Some(prior) = prior {
+                    clock.float_moves.insert(p.grid, prior);
+                }
+            }
+        }
+    }
+
     pub(crate) fn publish(
         previous: &PresentedFrame,
         painted: Option<&PresentedFrame>,
         frame: &mut PresentedFrame,
+        seen_floats: &mut BTreeMap<u64, i64>,
+        interrupted: &BTreeSet<u64>,
+        settle_geometry: bool,
+        dragging: bool,
     ) {
+        Self::publish_floats(previous, frame, seen_floats, interrupted, settle_geometry);
+        if !settle_geometry {
+            Self::refresh_inspection(Some(previous), frame);
+        }
         let clock = &mut frame.feedback;
         if let Some(painted) = painted {
             clock
@@ -135,10 +336,21 @@ impl FeedbackClock {
         let moved = before
             .zip(frame.cursor)
             .filter(|(a, b)| a.grid == b.grid && a != b);
-        if mode != MotionMode::None && !frame.busy && !previous.busy {
-            clock.jump = if let Some((a, _)) = moved {
+        if mode != MotionMode::None
+            && !frame.busy
+            && !previous.busy
+            && !frame.mode.starts_with("insert")
+            && !frame.mode.starts_with("visual")
+        {
+            clock.jump = if let Some((a, b)) = moved {
+                let [x, y] = previous
+                    .feedback
+                    .cursor_displacement(frame.tuning.cursor_glide_ms)
+                    .unwrap_or([0.0; 2]);
+                clock.glide = Some([x + cell_delta(a.col, b.col), y + cell_delta(a.row, b.row)]);
                 Some(Pulse::new(a))
             } else if before.is_some() && before == frame.cursor {
+                clock.glide = previous.feedback.glide;
                 previous.feedback.jump
             } else {
                 None
@@ -150,67 +362,19 @@ impl FeedbackClock {
         {
             return;
         }
-        let absent = |grid: &u64| {
-            !frame.placements.contains_key(grid) && !frame.external_windows.contains_key(grid)
-        };
-        clock.fading.extend(
-            previous
-                .feedback
-                .fading
-                .iter()
-                .filter(|f| absent(&f.placement.grid))
-                .cloned(),
-        );
-        if let Some(painted) = painted.filter(|p| !p.high_contrast) {
-            for p in painted.placements.values().filter(|p| p.floating) {
-                if p.anchor_grid.is_some()
-                    && painted.ui2_windows.role(p.win).is_none()
-                    && absent(&p.grid)
-                    && previous
-                        .placements
-                        .get(&p.grid)
-                        .is_some_and(|last| last.win == p.win)
-                    && let Some(cells) = painted.grids.get(&p.grid)
-                {
-                    clock.fading.push(FadingFloat {
-                        placement: p.clone(),
-                        start: painted
-                            .feedback
-                            .origins
-                            .iter()
-                            .find(|c| c.grid == p.grid)
-                            .map_or((0, 0), |c| (c.row, c.col)),
-                        cells: Arc::clone(cells),
-                        attrs: Arc::clone(&painted.hl_attrs),
-                        colors: super::scene::float_colors(painted),
-                        age_ms: 0,
-                    });
-                }
-            }
-            clock
-                .fading
-                .sort_by_key(|f| (f.placement.zindex, f.placement.compindex));
-        }
-        if previous.flush_index != 0 {
-            for p in frame.placements.values().filter(|p| p.floating) {
-                if previous
-                    .placements
-                    .get(&p.grid)
-                    .is_some_and(|old| old.floating && old.win == p.win)
-                {
-                    if let Some(age) = previous
-                        .feedback
-                        .opening
-                        .iter()
-                        .find(|(grid, _)| *grid == p.grid)
-                    {
-                        clock.opening.push(*age);
-                    }
-                } else {
-                    clock.opening.push((p.grid, 0));
-                }
+        if !settle_geometry {
+            frame.feedback.tiles = TileMotion::observe(previous, frame, interrupted, dragging);
+            if effects.focus_dim {
+                frame.feedback.publish_focus(
+                    previous,
+                    frame.cursor,
+                    &frame.placements,
+                    interrupted,
+                    previous.tabline.current_tab != frame.tabline.current_tab,
+                );
             }
         }
+        let clock = &mut frame.feedback;
         if frame.busy && effects.busy_shimmer {
             clock.sweep_ms = previous.feedback.sweep_ms;
         }
@@ -277,16 +441,47 @@ impl FeedbackClock {
         }
     }
 
+    pub(crate) fn refresh_inspection(
+        previous: Option<&PresentedFrame>,
+        frame: &mut PresentedFrame,
+    ) {
+        let next = super::motion::inspection(frame);
+        let old = previous.and_then(super::motion::inspection);
+        frame.feedback.inspection = next.and_then(|(_, float, _)| {
+            if !frame.feedback.decorative(frame.tuning.motion_mode)
+                || frame.feedback.backlog >= super::scene::LOAD_SHED_BACKLOG_THRESHOLD
+            {
+                None
+            } else if next == old {
+                previous.and_then(|f| f.feedback.inspection)
+            } else {
+                Some((float, 0))
+            }
+        });
+    }
+
     pub(crate) fn tick(&mut self, delta_ms: u64, busy: bool, insert: bool, cursor_glide_ms: u16) {
         let delta = u16::try_from(delta_ms).unwrap_or(u16::MAX);
-        self.fading.retain_mut(|f| {
-            f.age_ms = f.age_ms.saturating_add(delta);
-            f.age_ms < FLOAT_OPEN_MS
-        });
-        self.opening.retain_mut(|(_, age)| {
+        let advance_age = |age: &mut u16| {
             *age = age.saturating_add(delta);
-            *age < FLOAT_OPEN_MS
+            *age < STRUCTURAL_MS
+        };
+        if self
+            .inspection
+            .as_mut()
+            .is_some_and(|(_, age)| !advance_age(age))
+        {
+            self.inspection = None;
+        }
+        self.float_edges.retain(|_, age| advance_age(age));
+        self.float_moves.retain(|_, mv| advance_age(&mut mv.age_ms));
+        self.focus.retain(|_, p| {
+            p.age = p.age.saturating_add(delta);
+            p.age < FOCUS_MS
         });
+        if self.tiles.as_mut().is_some_and(|tiles| !tiles.tick(delta)) {
+            self.tiles = None;
+        }
         let advance = |p: &mut Pulse, duration| {
             let hold = p.delay_ms.min(delta);
             p.delay_ms -= hold;
@@ -296,13 +491,14 @@ impl FeedbackClock {
         if busy {
             self.sweep_ms = (self.sweep_ms + delta % 1200) % 1200;
         }
-        // The same pulse drives the 260 ms decorative trail and the independent glide.
+        // The same pulse drives the bounded decorative trail and independent glide.
         if self
             .jump
             .as_mut()
-            .is_some_and(|p| !advance(p, cursor_glide_ms.max(260)))
+            .is_some_and(|p| !advance(p, cursor_glide_ms.max(TRAIL_MS)))
         {
             self.jump = None;
+            self.glide = None;
         }
         if self.bell.as_mut().is_some_and(|p| !advance(p, 700)) {
             self.bell = None;
