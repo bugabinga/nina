@@ -1,23 +1,101 @@
 {
 	"schemaVersion": 0,
 	"items": {
+		"NINA-ISSUE-0BWYE4WE": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "GitHub #101 closed as completed; inactive buffer markers shipped in 6cadfad."
+		},
+		"NINA-ISSUE-1G5QMYYB": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "GitHub #110 closed as completed; verify:ui-driver confirms parent selection vs item activation."
+		},
+		"NINA-ISSUE-BALIMKKM": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "GitHub #107 closed as completed; verify:ui-driver reads native buffer descriptions."
+		},
+		"NINA-ISSUE-CRWWMRJL": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "GitHub #14 closed as completed; dialog handling shipped in 681a03c."
+		},
+		"NINA-ISSUE-GBQR4UMC": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "GitHub #108 closed as completed; manual warns that terminal commands rerun on restart. test:manual passed."
+		},
+		"NINA-ISSUE-LAUORNVN": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "GitHub #100 closed as completed; offline reference documents Ctrl+Shift+Tab. test:manual passed."
+		},
+		"NINA-ISSUE-ZLSJAXUS": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "GitHub #102 closed as completed; distinguishing path segments shipped in 6cadfad."
+		},
+		"NINA-PLAN-KS5FMOOE": {
+			"state": "todo",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "7f5d8b5: record, preview and 12 publication fixtures pass. GitHub nina-release environment lacks App config and v* creation rule excludes App. Hosted retry unverified."
+		},
+		"NINA-SPEC-JUFOGQCC": {
+			"state": "todo",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "cfbd0bd: motion and live inspection tests passed. Only verified spare space below source supported; diagnostic trial and 60/144 Hz latency comparison outstanding."
+		},
 		"NINA-SPEC-LJZHA2XM": {
 			"state": "done",
 			"updatedAt": "2026-12-13T04:59:35.974Z",
 			"source": "agent",
 			"note": "AT-SPI + core tests verify role scale and motion constant (menu fade) with per-value and full reset, pick, overlay, replay with recorded layout, retained tuning"
 		},
+		"NINA-SPEC-NCVDP_IC": {
+			"state": "todo",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "1a971b8: Linux restart, disconnect, scale and resource replay checks pass. Install/update and native cross-platform coverage outstanding."
+		},
 		"NINA-SPEC-RUIBTQWT": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-13T23:41:57.123Z",
+			"source": "agent",
 			"note": "Linux f8d8184: 94 tests, 14 tabs/60+ buffers, Weston + AT-SPI at two sizes and cmdheights, native Wayland IME commit/cancel saved bytes, scroll/focus, redraw-load replay. macOS/Windows deferred."
+		},
+		"NINA-SPEC-W_9__STT": {
+			"state": "todo",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "Publication implementation verified locally; deployment and verification of protected App publication remain blocked per NINA-PLAN-KS5FMOOE."
+		},
+		"NINA-SPEC-WNSVOUWH": {
+			"state": "todo",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "Linux installed manual and HTML/man propagation passed. Hosted files match v0.2.0 exactly, not v0.2.1; Windows/macOS offline acceptance outstanding."
 		},
 		"NINA-SPEC-XA8JNXMP": {
 			"state": "done",
 			"updatedAt": "2026-12-13T02:01:18.706Z",
 			"source": "agent",
 			"note": "Native AT-SPI (mise qa:ui) verifies tab/buffer activation, cursor, visible text, style ranges across a wide glyph, high contrast, and Frame lab live+replay; 56 tests green"
+		},
+		"NINA-SPEC-XDZTGSKY": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"note": "bd7d669: Linux live test verified terminal status, activation, saved bytes under load and replay. Weston frames show mixed and high-contrast rows; native checks passed."
 		}
 	}
 }
