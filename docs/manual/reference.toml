@@ -128,7 +128,9 @@ end
 [[section]]
 title = "Editor fonts"
 text = [
-  "Nina bundles Nugu Code, used when guifont is unset, empty, or names no available family.",
+  "Nina bundles all 15 Nugu families, including Nugu Code, Mono, Sans, Sans Condensed, Serif, Math and the script-specific Sans families.",
+  "An installed family takes precedence over its bundled copy.",
+  "Nina uses Nugu Code when guifont is unset, empty, or names no available family.",
   "Set Neovim's guifont to choose the editor family and size; the first available family sets the grid metrics and the base size for native chrome.",
   "Later available guifont families are offered to the graphics backend for missing grid glyphs, at the selected grid size, before bundled and platform fallback.",
   "Exact glyph coverage and fallback of symbols-only families depend on the platform backend.",

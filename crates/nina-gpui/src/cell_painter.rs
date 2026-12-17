@@ -347,19 +347,16 @@ pub fn rect_to_bounds(rect: Rect) -> Bounds<Pixels> {
 
 const ICON_FAMILY: &str = "Symbols Nerd Font Mono";
 
-/// Register the bundled `Nugu Code` and `Symbols Nerd Font Mono` faces before opening a window.
+/// Register all bundled static Nugu families and `Symbols Nerd Font Mono` faces before opening a window.
 /// Installed families take precedence. A platform rejection leaves system fallback available.
 pub fn install_fonts(system: &gpui::TextSystem) {
     use std::borrow::Cow;
     let installed = system.all_font_names();
     let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
-    if !installed.iter().any(|name| name == DEFAULT_FONT_FAMILY) {
-        fonts.extend([
-            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-Regular.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-Bold.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-Italic.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-BoldItalic.ttf").as_slice()),
-        ]);
+    for face in crate::nugu::FACES {
+        if !face.variable && !installed.iter().any(|name| name == face.family) {
+            fonts.push(Cow::Borrowed(face.bytes()));
+        }
     }
     if !installed.iter().any(|name| name == ICON_FAMILY) {
         fonts.push(Cow::Borrowed(include_bytes!(
@@ -1535,7 +1532,17 @@ mod tests {
         };
         let from = utf16(DEFAULT_FONT_FAMILY);
         let to = utf16(wide_family);
-        let mut bytes = include_bytes!("../fonts/nugu/NuguCode-Regular.ttf").to_vec();
+        let mut bytes = crate::nugu::FACES
+            .iter()
+            .find(|face| {
+                face.family == DEFAULT_FONT_FAMILY
+                    && face.weight == 400
+                    && !face.italic
+                    && !face.variable
+            })
+            .unwrap()
+            .bytes()
+            .to_vec();
         let names = bytes
             .windows(from.len())
             .enumerate()
