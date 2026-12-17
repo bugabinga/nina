@@ -1,0 +1,233 @@
+# Read fresh runner evidence only. Never copy subprocess diagnostics into reports:
+# a failing assertion may include editor content, a secret or a personal path.
+const contracts = {
+    correctness: ['Repository checks' 'Failed checks' checks]
+    configured: ['Configured editor' 'Configured failures' tests]
+    replay: ['Replay checks' 'Replay failures' cases]
+    release: ['Release safeguards' 'Release fixture failures' tests]
+}
+const profile = 'nina::profiles$bugabinga_profile_opt_in_verifies_real_config_without_mutating_it'
+const replay_cases = [
+    frame_lab_requires_dev_mode_but_headless_replay_does_not
+    cli_replay_verifies_canonical_fixture_with_rebatch_and_reports_first_divergence
+]
+const packages = [test_extractable_layout test_incomplete_manual_cannot_be_packaged]
+const publication = [
+    test_disabled_or_untrusted_event_cannot_reach_github
+    test_partial_rerun_uses_latest_result_per_platform
+    test_ordinary_pr_cannot_publish_with_label
+    test_rejects_bad_live_pr_or_target_evidence
+    test_real_candidate_verifier_binds_reviewed_pr_to_squash
+    test_local_command_requires_owner_and_successful_protected_build_before_writing
+    test_manual_refresh_updates_only_help_and_never_rolls_back_a_newer_release
+    test_refuses_another_publishers_draft
+    test_artifacts_cannot_come_from_another_run_commit_or_repository
+    test_rejects_missing_duplicate_or_tampered_packages_before_any_mutation
+    test_retries_after_lost_upload_response_without_exposing_partial_draft
+    test_starter_blocks_publication_until_maintainer_removes_the_empty_placeholder
+    test_rejects_draft_edited_while_uploading
+    test_conflicts_never_retag_replace_assets_or_publish
+]
+
+def progress [activity: string, current: int, total: int] {
+    if ($env.PI_LOOP_GATE_PROGRESS? | is-not-empty) {
+        {activity: $activity current: $current total: $total} | to json -r | save -fr $env.PI_LOOP_GATE_PROGRESS
+    }
+}
+
+# Drain beyond the cap, preserving the original process exit status even on failure.
+def run-task [args: list<string>] {
+    let file = (mktemp)
+    let code = try {
+        ^mise run --force --output prefix ...$args out+err>| tee {
+            bytes at 0..2097152 | save -fr $file
+        } | save -fr /dev/null
+        0
+    } catch {|err| $err.exit_code? | default 1 }
+    let raw = (open -r $file)
+    rm $file
+    if ($raw | into binary | bytes length) > 2097152 { error make {msg: 'runner output exceeded 2 MiB'} }
+    let output = ($raw | lines | ansi strip)
+    let bad_tasks = ($output | parse -r '\[test:(?P<name>[a-z-]+)\] ERROR task failed$' | each {|row| $row.name })
+    let lines = ($output | str replace -r '^(?:\[[a-z:-]*\] )+' '')
+    {code: $code lines: $lines bad_tasks: $bad_tasks}
+}
+
+def group [name: string, count: int, complete: bool, failures: list<string>] {
+    {name: $name count: $count complete: $complete failures: $failures}
+}
+
+def cases [name: string, expected: list<string>, observed: list, summarized: bool] {
+    let names = ($observed | each {|row| $row.case })
+    let full = ($summarized and ($expected | all {|id| $id in $names }) and (($names | uniq | length) == ($names | length)))
+    let failed = ($observed | where status != 'ok' | each {|row| $row.case } | uniq)
+    group $name ($names | length) $full $failed
+}
+
+def nextest [lines: list<string>, configured: bool] {
+    let events = ($lines | where {|line| $line | str starts-with '{"type":' } | each {|line| $line | from json --strict })
+    let tests = ($events | where type == 'test')
+    let started = ($tests | where event == 'started' | each {|row| $row.name })
+    let expected = (open -r ($env.FILE_PWD | path join checks-nextest.txt) | lines)
+    let observed = ($tests | where event not-in ['ignored' 'started'] | each {|row| {case: $row.name status: $row.event} })
+    let n = ($observed | length)
+    let failed = ($observed | where status != 'ok' | length)
+    let skipped = (($started | length) - $n)
+    let summary = ($lines | parse -r '^\s*Summary \[.+\] (?P<n>\d+) tests? run: (?P<passed>\d+) passed(?:, (?P<failed>\d+) failed)?, (?P<skipped>\d+) skipped$')
+    let full = (
+        ($summary | length) == 1 and ($summary.0.n | into int) == $n
+        and ($summary.0.passed | into int) == ($n - $failed)
+        and ($summary.0.failed | default -e '0' | into int) == $failed
+        and ($summary.0.skipped | into int) == $skipped
+        and ($expected | all {|id| $id in $started })
+        and ($started | uniq | length) == ($started | length)
+        and ($observed | all {|row| $row.case in $started })
+    )
+    if $configured {
+        # The named test verifies real colorscheme, active ui2, default colors and live split.
+        cases 'Bugabinga profile' [$profile] $observed $full
+    } else {
+        cases 'Nextest' ($started | where {|id| $id != $profile }) $observed ($full and $skipped == 1)
+    }
+}
+
+def libtest [lines: list<string>, replay: bool] {
+    let rows = ($lines | parse -r '^test (?P<case>[\w:/ .<>-]+?) (?:\(line \d+\) )?\.\.\. (?P<status>ok|FAILED|ignored)$')
+    let summaries = ($lines | parse -r '^test result: (?:ok|FAILED)\. (?P<passed>\d+) passed; (?P<failed>\d+) failed; 0 ignored; 0 measured; 0 filtered out; finished in ')
+    let full = (
+        ($summaries | is-not-empty)
+        and ($summaries | get passed | into int | math sum) == ($rows | where status == 'ok' | length)
+        and ($summaries | get failed | into int | math sum) == ($rows | where status == 'FAILED' | length)
+    )
+    if $replay {
+        cases 'split-wide-grid.json' $replay_cases $rows ($full and ($summaries | length) == 1)
+    } else {
+        let docs = ($lines | parse -r '^\s*Doc-tests (?P<crate>\w+)$' | each {|row| $row.crate })
+        cases 'Doctests' [
+            'crates/nina-core/src/config.rs - config::resolve_launch_config_from_parts'
+            'crates/nina-core/src/font.rs - font::parse_guifont'
+            'crates/nina-core/src/font.rs - font::pick_available_candidate'
+        ] $rows ($full and ($docs | length) == ($summaries | length) and ([nina nina_core nina_gpui] | all {|id| $id in $docs }))
+    }
+}
+
+def repository [lines: list<string>] {
+    # These are observed runner milestones, not pass counts inferred from `check`'s exit.
+    let markers = {
+        Format: 'taplo:format_files:collect_files:'
+        Lint: 'taplo:lint_files:collect_files:'
+        Rustdoc: 'Generated .+/doc/nina/index.html'
+        Brand: '^Brand: deterministic outputs;'
+        Scope: '^Only project metadata or prose changed\.'
+        Manual: '^Manual: links and examples verified; Pages replaces only help/'
+        Preview: '^release preview integration tests passed$'
+        Record: '^release-record tests passed$'
+        Replay: '^Replay checker tests passed:'
+        Workshop: '/mise-tasks/test/workshop.nu$'
+        Audit: 'Scanning Cargo.lock|Scanning .+ for vulnerabilities'
+        Deny: '^advisories ok, bans ok, licenses ok, sources ok$'
+        Machete: '^cargo-machete didn.t find any unused dependencies'
+    }
+    let milestones = ($markers | transpose name pattern | each {|item|
+        let found = ($lines | any {|line| $line =~ $item.pattern })
+        group $item.name (if $found { 1 } else { 0 }) $found []
+    })
+    let warnings = ($lines | where {|line| $line =~ '^\s*warning(?:\[.+?\])?:' and $line !~ 'tests were not run due to test failure' })
+    let diagnostics = ($warnings | each {|line|
+        if $line =~ '^warning: \d+ allowed warnings found$' {
+            $lines | parse -r '^ID:\s+(?P<id>RUSTSEC-\d{4}-\d+)$' | each {|row| $row.id }
+        } else {
+            $'compiler or tooling warning #($line | hash sha256 | str substring 0..15)'
+        }
+    } | flatten | uniq)
+    let identified = (($warnings | is-empty) or ($diagnostics | is-not-empty))
+    $milestones | append (nextest $lines false) | append (libtest $lines false) | append (group 'Warnings' ($diagnostics | length) $identified $diagnostics)
+}
+
+def release [suite: string, expected: list<string>] {
+    let result = (run-task [--skip-tools $'./tests/test_($suite).py' -- -v])
+    let rows = ($result.lines | parse -r '^(?P<case>test_\w+) \(__main__\.\w+\.\w+\) \.\.\. (?P<status>ok|FAIL|ERROR)$')
+    let n = ($rows | length)
+    let failed = ($rows | any {|row| $row.status != 'ok' })
+    let complete = (($result.lines | any {|line| $line =~ $'^Ran ($n) tests in ' }) and (if $failed { $result.lines | any {|line| $line =~ '^FAILED \(' } } else { 'OK' in $result.lines }))
+    {code: $result.code group: (cases $suite $expected $rows $complete)}
+}
+
+def collect-results [gate: string] {
+    if $gate == 'release' {
+        progress 'Checking native package fixtures' 0 2
+        let package = (release package $packages)
+        progress 'Checking local publisher safeguards' 1 2
+        let publish = (release release_publish $publication)
+        return {code: ([$package.code $publish.code] | math max) groups: [$package.group $publish.group]}
+    }
+    let args = match $gate {
+        correctness => [check --all]
+        configured => [test:rust --ignored --no-doc]
+        replay => [replay:ci]
+    }
+    progress ($args | str join ' ') 0 1
+    let result = (run-task $args)
+    let groups = match $gate {
+        correctness => {
+            let groups = (repository $result.lines)
+            let failures = ($result.bad_tasks | where {|task| $task != 'rust' })
+            $groups | append (group 'Task failures' ($failures | length) true $failures)
+        }
+        configured => [(nextest $result.lines true)]
+        replay => {
+            let fixture = 'tests/fixtures/split-wide-grid.json'
+            let valid = (($result.lines | any {|line| $line == $'Replay fixture: ($fixture)' }) and (open -r $fixture | hash sha256) == '386c162c87034e89d49c8f212ff9cf5782fd7412c8f0c2154ce08df9da132572')
+            let divergence = ($result.lines | parse -r 'first divergence at flush (?P<flush>\d+)' | each {|row| $row.flush })
+            let first = if ($divergence | is-empty) { [] } else { [$'flush ($divergence.0)'] }
+            [(group 'Fixture identity' 1 $valid $first) (libtest $result.lines true)]
+        }
+    }
+    {code: $result.code groups: $groups}
+}
+
+def report [gate: string, result: record] {
+    let spec = ($contracts | get $gate)
+    let rows = ($result.groups | each {|g| [$g.name $g.count $g.complete ($g.failures | length)] })
+    let missing = ($result.groups | where complete == false | get name)
+    let errors = ($result.groups | each {|g| $g.failures | each {|id|
+        let key = ($'($g.name)/($id)' | hash sha256 | str substring 0..15)
+        {id: $'($gate).($key)' severity: error message: $'($g.name): ($id)'}
+    }} | flatten)
+    let count = ($errors | length)
+    let passed = ($result.code == 0 and ($missing | is-empty) and $count == 0)
+    let complete = (($missing | is-empty) and ($result.code == 0 or $count > 0) and $count <= 32)
+    let summary = if $count > 32 { $'($count) failures exceed report capacity; full inventory required' } else if ($missing | is-not-empty) {
+        $'Incomplete evidence: ($missing | str join ", "); runner exit ($result.code)'
+    } else if $result.code != 0 and $count == 0 { $'Runner failed with exit ($result.code) before complete evidence' } else {
+        $'($spec.0): ($count) failures'
+    }
+    let data = {
+        version: 2 summary: $summary confidence: deterministic
+        verdict: (if $passed { 'passed' } else if $complete { 'failed' } else { 'blocked' })
+        metrics: (if $complete { [{name: $spec.1 unit: $spec.2 value: $count target: 0 direction: lower}] } else { [] })
+        tables: [{title: $spec.0 columns: ['Check' 'Observed' 'Complete' 'Failures'] rows: $rows}]
+    }
+    if $complete or ($count > 0 and $count <= 32) { $data | insert findings $errors } else { $data }
+}
+
+def main [gate: string] {
+    $env.NO_COLOR = '1'
+    $env.CARGO_TERM_COLOR = 'never'
+    $env.MISE_JOBS = '1'
+    # Prefix only the outer process; nested release verification consumes JSON stdout.
+    hide-env --ignore-errors MISE_TASK_OUTPUT
+    $env.NEXTEST_EXPERIMENTAL_LIBTEST_JSON = '1'
+    $env.NEXTEST_MESSAGE_FORMAT = 'libtest-json-plus'
+    $env.NEXTEST_MESSAGE_FORMAT_VERSION = '0.1'
+    let data = try {
+        let value = (report $gate (collect-results $gate))
+        if ($value | to json -r | into binary | bytes length) > 16384 { error make {msg: 'report too large'} }
+        $value
+    } catch {
+        let title = ($contracts | get $gate | first)
+        {version: 2 verdict: blocked confidence: deterministic metrics: [] summary: $'($title): malformed, oversized or unavailable runner evidence' tables: [{title: $title columns: ['Check' 'Complete'] rows: [[$gate false]]}]}
+    }
+    $data | to json -r | save -fr $env.PI_LOOP_GATE_REPORT
+    if $data.verdict != 'passed' { exit 1 }
+}
