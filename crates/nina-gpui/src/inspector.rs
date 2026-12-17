@@ -17,7 +17,9 @@ use nina_core::replay::{
 };
 use nina_core::state::{CursorPosition, HitTarget, PresentedFrame};
 
-use crate::cell_painter::{CellEvidence, FontEvidence, GridFont, resolve_cell_colors};
+use crate::cell_painter::{
+    CellEvidence, ChromeSample, FontEvidence, GridFont, resolve_cell_colors,
+};
 use crate::workspace_view::NinaWorkspaceView;
 
 const LIME: u32 = 0x00c8_f487;
@@ -377,7 +379,12 @@ pub(crate) fn sample_cell(
     frame: &PresentedFrame,
     picked: Option<PickedCell>,
 ) -> Option<CursorPosition> {
-    picked.map(|pick| pick.position).or(frame.cursor)
+    let Some(pick) = picked else {
+        return frame.cursor;
+    };
+    let position = pick.position;
+    let owner = frame.placements.get(&position.grid).map(|p| p.win);
+    (owner == pick.win).then_some(position)
 }
 
 #[derive(PartialEq)]
@@ -387,6 +394,7 @@ struct Sample {
     target: Option<CursorPosition>,
     picked: Option<PickedCell>,
     runs: Vec<Run>,
+    chrome: Option<ChromeSample>,
     substitutions: usize,
 }
 
@@ -404,6 +412,7 @@ impl Sample {
             target: None,
             picked,
             runs: Vec::new(),
+            chrome: None,
             substitutions: scene.sidebar.theme.substitutions.len(),
         };
         let Some(target) = sample_cell(frame, picked) else {
@@ -707,12 +716,24 @@ pub(crate) fn publish(
     frame: &PresentedFrame,
     scene: &PresentationScene,
     baseline: &PresentationScene,
-    (font, evidence): (GridFont<'_>, &[CellEvidence]),
+    (font, evidence, chrome): (GridFont<'_>, &[CellEvidence], Option<ChromeSample>),
     picked: Option<PickedCell>,
     cx: &mut App,
 ) {
     let Some(view) = view.upgrade() else { return };
-    let sample = Sample::painted(frame, scene, font, evidence, picked);
+    let sample = if chrome.is_some() {
+        Sample {
+            flush: frame.flush_index,
+            high_contrast: frame.high_contrast,
+            target: None,
+            picked: None,
+            runs: Vec::new(),
+            chrome,
+            substitutions: scene.sidebar.theme.substitutions.len(),
+        }
+    } else {
+        Sample::painted(frame, scene, font, evidence, picked)
+    };
     let objects = Inspection::build(frame, scene);
     let baseline_objects = Inspection::build(frame, baseline);
     cx.defer(move |cx| {
@@ -890,6 +911,13 @@ impl Inspector {
         let sample = self.sample.as_ref()?;
         sample.picked?;
         Some((sample.target?, sample.runs.get(self.index)?.highlight))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn label_sample(&self) -> Option<&ChromeSample> {
+        let sample = self.sample.as_ref()?;
+        assert!(sample.runs.is_empty() && sample.target.is_none());
+        sample.chrome.as_ref()
     }
 
     /// Whether the lab still waits for a click in the editor.
@@ -1604,7 +1632,39 @@ impl Inspector {
                 format!("Input · frame {flush} · grid {grid}{window} · row {row} · col {col}"),
             ));
         }
-        if let (Some(CursorPosition { grid, row, col }), Some(run)) =
+        if let Some(chrome) = &sample.chrome {
+            let target = match chrome.id {
+                ObjectId::Tab { tab } => format!("Tab {tab}"),
+                ObjectId::Buffer { buffer } => format!("Buffer {buffer}"),
+                ObjectId::Popupmenu { occurrence } => match chrome.choice {
+                    Some(index) => format!("Completion {occurrence} · item {index}"),
+                    None => format!("Completion {occurrence} · no item selected for inspection"),
+                },
+                _ => unreachable!("only chrome objects request a label sample"),
+            };
+            panel = panel.child(label(
+                "chrome-target",
+                format!("Input · frame {} · {target}", sample.flush),
+            ));
+            if let Some(ink) = &chrome.ink {
+                let highlight = match (chrome.id, ink.active) {
+                    (ObjectId::Popupmenu { .. }, true) => "PmenuSel",
+                    (ObjectId::Popupmenu { .. }, false) => "Pmenu",
+                    (_, true) => "TabLineSel",
+                    (_, false) => "TabLine",
+                };
+                panel = panel
+                    .child(label("chrome-highlight", format!("Label · {highlight}")))
+                    .child(label(
+                        "font-request",
+                        format!("Submitted font · {} · {:.1} px", ink.submitted, ink.size),
+                    ))
+                    .child(label("font", font_evidence_text(&ink.font)))
+                    .child(colors("Label palette · before blending", Some(ink.colors)));
+            } else {
+                panel = panel.child("No label observed for this target in this frame");
+            }
+        } else if let (Some(CursorPosition { grid, row, col }), Some(run)) =
             (sample.target, sample.runs.get(self.index))
         {
             if sample.picked.is_none() {

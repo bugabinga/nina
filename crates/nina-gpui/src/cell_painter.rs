@@ -97,6 +97,23 @@ pub(crate) struct CellEvidence {
     pub(crate) colors: Option<(Rgb, Rgb)>,
 }
 
+/// A single inspector-selected chrome label. Never retain the shaped text.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ChromeSample {
+    pub id: nina_core::inspection::ObjectId,
+    pub choice: Option<usize>,
+    pub ink: Option<ChromeInk>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct ChromeInk {
+    pub submitted: SharedString,
+    pub size: f32,
+    pub font: FontEvidence,
+    pub active: bool,
+    pub colors: (Rgb, Rgb),
+}
+
 #[derive(Debug)]
 struct RowSample {
     grid: Arc<Grid>,
@@ -110,6 +127,7 @@ pub struct GlyphCache {
     entries: HashMap<GlyphKey, CachedGlyph>,
     installed: Option<Vec<String>>,
     row_sample: Option<RowSample>,
+    pub(crate) chrome_sample: Option<ChromeSample>,
     rasterizer: Option<Arc<dyn gpui::PlatformTextSystem>>,
 }
 
@@ -1182,9 +1200,40 @@ pub fn paint_text_line(
     font_size_px: f32,
     color: Hsla,
 ) -> f32 {
+    paint_label_line(
+        window,
+        cx,
+        text,
+        origin_x,
+        origin_y,
+        line_height,
+        font,
+        font_size_px,
+        color,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chrome line with optional inspector observation"
+)]
+pub(crate) fn paint_label_line(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    origin_x: f32,
+    origin_y: f32,
+    line_height: f32,
+    font: Font,
+    font_size_px: f32,
+    color: Hsla,
+    sample: Option<(&mut ChromeSample, bool, Rgb, Rgb)>,
+) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
+    let submitted = sample.as_ref().map(|_| font.family.clone());
     let run = TextRun {
         len: text.len(),
         font,
@@ -1199,6 +1248,27 @@ pub fn paint_text_line(
         &[run],
         None,
     );
+    if let (Some((sample, active, fg, bg)), Some(submitted)) = (sample, submitted) {
+        let mut faces = Vec::new();
+        for run in shaped.runs.iter().filter(|r| !r.glyphs.is_empty()) {
+            let id = run.font_id;
+            if !faces.iter().any(|(face, _, _, _)| *face == id) {
+                let family = window.text_system().get_font_for_id(id).map(|f| f.family);
+                faces.push((id, family, shaped.font_size, 100));
+            }
+        }
+        sample.ink = Some(ChromeInk {
+            submitted,
+            size: font_size_px,
+            font: if faces.is_empty() {
+                FontEvidence::Unknown
+            } else {
+                FontEvidence::Shaped { faces }
+            },
+            active,
+            colors: (fg, bg),
+        });
+    }
     let width = f32::from(shaped.width);
     let _ = shaped.paint(
         point(px(origin_x), px(origin_y)),

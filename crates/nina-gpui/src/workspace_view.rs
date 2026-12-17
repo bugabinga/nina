@@ -27,9 +27,9 @@ use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot,
 use nina_core::typography::Role;
 
 use crate::cell_painter::{
-    DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridFont, GridPaint, make_font,
-    measure_cell_metrics, measure_text_width, paint_grid, paint_scrolling_grid, paint_text_line,
-    rect_to_bounds, rgb_to_hsla,
+    ChromeSample, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridFont, GridPaint,
+    make_font, measure_cell_metrics, measure_text_width, paint_grid, paint_label_line,
+    paint_scrolling_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
 };
 
 mod appearance;
@@ -56,6 +56,7 @@ pub struct NinaWorkspaceView {
     pick_armed: bool,
     selected: Option<nina_core::inspection::ObjectId>,
     picked_cell: Option<crate::inspector::PickedCell>,
+    picked_choice: Option<usize>,
     last_grid_size: (u16, u16),
     native_title: String,
     font_changed_this_frame: bool,
@@ -165,6 +166,7 @@ impl NinaWorkspaceView {
     ) {
         self.selected = id;
         self.picked_cell = None;
+        self.picked_choice = None;
         cx.notify();
     }
 
@@ -275,6 +277,7 @@ impl NinaWorkspaceView {
             pick_armed: false,
             selected: None,
             picked_cell: None,
+            picked_choice: None,
             last_grid_size: initial_size,
             native_title: String::new(),
             font_changed_this_frame: false,
@@ -766,7 +769,7 @@ impl NinaWorkspaceView {
         if self.pick_armed {
             use nina_core::inspection::{Inspection, ObjectId};
 
-            let (picked, cell) = {
+            let (picked, cell, choice) = {
                 let painted = self.scene.borrow();
                 let Some(scene) = painted
                     .as_ref()
@@ -779,7 +782,12 @@ impl NinaWorkspaceView {
                 let inspection = Inspection::build(frame, scene);
                 let object = inspection.pick(x, y);
                 let picked = object.map(|object| object.id);
+                let mut choice = None;
                 let hit = match scene.hit_test_px(frame, x, y) {
+                    Some(SceneHit::Completion { item }) => {
+                        choice = item;
+                        None
+                    }
                     Some(SceneHit::EditorCell(hit))
                         if match picked {
                             Some(ObjectId::Window { grid, .. } | ObjectId::Float { grid, .. }) => {
@@ -796,12 +804,13 @@ impl NinaWorkspaceView {
                     }
                     _ => None,
                 };
-                (picked, hit)
+                (picked, hit, choice)
             };
             tracing::debug!(?picked, x, y, "inspector pick");
             self.pick_armed = false;
             self.selected = picked;
             self.picked_cell = cell;
+            self.picked_choice = choice;
             // The lab owns the controls that armed this pick, so it must see the result too.
             if let Some(inspector) = self.inspector.as_ref().and_then(WeakEntity::upgrade) {
                 inspector.update(cx, |inspector, cx| inspector.adopt_pick(picked, cx));
@@ -1621,6 +1630,7 @@ impl Render for NinaWorkspaceView {
         let inspector = self.inspector.clone();
         let selected = self.selected;
         let picked_cell = self.picked_cell;
+        let picked_choice = self.picked_choice;
         // Baseline geometry of the selected object, for the development overlay only.
         let baseline_scene = inspector.is_some().then(|| {
             self.baseline_scene(
@@ -1812,11 +1822,28 @@ impl Render for NinaWorkspaceView {
                                 fallbacks: font_fallbacks.as_ref(),
                                 wide: wide_font.as_deref(),
                             };
-                            if inspector.is_some()
-                                && let Some(cell) =
-                                    crate::inspector::sample_cell(&frame, picked_cell)
-                            {
-                                cache.sample_row(&frame, cell);
+                            if inspector.is_some() {
+                                use nina_core::inspection::ObjectId;
+                                match selected {
+                                    Some(
+                                        id @ (ObjectId::Tab { .. }
+                                        | ObjectId::Buffer { .. }
+                                        | ObjectId::Popupmenu { .. }),
+                                    ) => {
+                                        cache.chrome_sample = Some(ChromeSample {
+                                            id,
+                                            choice: picked_choice,
+                                            ink: None,
+                                        });
+                                    }
+                                    _ => {
+                                        if let Some(cell) =
+                                            crate::inspector::sample_cell(&frame, picked_cell)
+                                        {
+                                            cache.sample_row(&frame, cell);
+                                        }
+                                    }
+                                }
                             }
                             paint_scene(
                                 window,
@@ -1838,7 +1865,7 @@ impl Render for NinaWorkspaceView {
                                     &frame,
                                     scene,
                                     baseline,
-                                    (font, &evidence),
+                                    (font, &evidence, cache.chrome_sample.take()),
                                     picked_cell,
                                     cx,
                                 );
@@ -2030,6 +2057,7 @@ fn paint_scene(
     if float_over_sidebar {
         paint_sidebar(
             window,
+            glyph_cache.chrome_sample.as_mut(),
             cx,
             scene,
             frame.sidebar_focus.focused.as_ref(),
@@ -2233,6 +2261,7 @@ fn paint_scene(
     if !float_over_sidebar {
         paint_sidebar(
             window,
+            glyph_cache.chrome_sample.as_mut(),
             cx,
             scene,
             frame.sidebar_focus.focused.as_ref(),
@@ -2698,7 +2727,15 @@ fn paint_completion_rows(
                     bounds: rect_to_bounds(rect),
                 };
                 window.with_content_mask(Some(mask), |window| {
-                    let _ = paint_text_line(
+                    let probe = glyph_cache.chrome_sample.as_mut().filter(|s| {
+                        rect == word
+                            && s.choice == Some(idx)
+                            && s.id
+                                == nina_core::inspection::ObjectId::Popupmenu {
+                                    occurrence: pum_data.generation,
+                                }
+                    });
+                    let _ = paint_label_line(
                         window,
                         cx,
                         text,
@@ -2708,6 +2745,18 @@ fn paint_completion_rows(
                         item_font.clone(),
                         pum_text_px,
                         fade(rgb_to_hsla(fg, opacity)),
+                        probe.map(|s| {
+                            (
+                                s,
+                                is_selected,
+                                fg,
+                                if is_selected {
+                                    pum_surf.selected_background
+                                } else {
+                                    pum_surf.background
+                                },
+                            )
+                        }),
                     );
                 });
             }
@@ -2791,6 +2840,7 @@ fn pixels_to_grid_u16(pixels: f32, step: f32) -> u16 {
 
 fn paint_sidebar(
     window: &mut Window,
+    mut sample: Option<&mut ChromeSample>,
     cx: &mut App,
     scene: &PresentationScene,
     focus: Option<&SidebarTarget>,
@@ -2900,6 +2950,9 @@ fn paint_sidebar(
                 window,
                 cx,
                 &card.label,
+                sample
+                    .as_deref_mut()
+                    .filter(|s| s.id == nina_core::inspection::ObjectId::Tab { tab: card.tab }),
                 padding + idx_w + 8.0 * s,
                 label_y,
                 pal,
@@ -2945,6 +2998,9 @@ fn paint_sidebar(
             if y + row.height < 0.0 || y > sb.viewport_height_px {
                 continue;
             }
+            let probe = sample
+                .as_deref_mut()
+                .filter(|s| s.id == nina_core::inspection::ObjectId::Buffer { buffer: row.buffer });
             let pal = if row.active {
                 sb.theme.active
             } else {
@@ -3018,7 +3074,7 @@ fn paint_sidebar(
                     } else {
                         row.height
                     };
-                    let _ = paint_text_line(
+                    let _ = paint_label_line(
                         window,
                         cx,
                         &row.label.basename,
@@ -3028,6 +3084,7 @@ fn paint_sidebar(
                         chrome_font(font, row.active),
                         label_px.min(height),
                         rgb_to_hsla(pal.base, 1.0),
+                        probe.map(|s| (s, row.active, pal.base, pal.background)),
                     );
                     if let Some(context) = &terminal.context {
                         let _ = paint_text_line(
@@ -3067,6 +3124,7 @@ fn paint_sidebar(
                     window,
                     cx,
                     &row.label,
+                    probe,
                     x,
                     y + 2.0 * s,
                     pal,
@@ -3169,6 +3227,7 @@ fn paint_disambiguated_label(
     window: &mut Window,
     cx: &mut App,
     label: &DisambiguatedLabel,
+    sample: Option<&mut ChromeSample>,
     x: f32,
     y: f32,
     pal: RowPalette,
@@ -3181,7 +3240,7 @@ fn paint_disambiguated_label(
 ) {
     let label_px = type_scale.size_px(font_size_px, ChromeRole::Label);
     let label_line_h = label_px * 4.0 / 3.0;
-    let base_w = paint_text_line(
+    let base_w = paint_label_line(
         window,
         cx,
         &label.basename,
@@ -3191,6 +3250,7 @@ fn paint_disambiguated_label(
         chrome_font(font, bold),
         label_px,
         rgb_to_hsla(pal.base, 1.0),
+        sample.map(|s| (s, bold, pal.base, pal.background)),
     );
     let mut dx = if dir_on_new_line {
         x
@@ -5471,6 +5531,26 @@ mod tests {
                 view.session.presented_frame_arc(),
                 view.scene.borrow().clone().expect("painted scene"),
             )
+        });
+        let row = scene.sidebar.buffers.first().unwrap();
+        let click = point(
+            px(scene.sidebar.width_px * 0.5),
+            px(row.y - scene.sidebar.scroll_offset_px + row.height * 0.5),
+        );
+        inspector.update(cx, crate::inspector::Inspector::toggle_pick);
+        cx.run_until_parked();
+        cx.simulate_mouse_down(click, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(click, MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+        inspector.update(cx, |lab, _| {
+            let sample = lab
+                .label_sample()
+                .expect("sidebar pick must not sample editor cursor");
+            assert_eq!(sample.id, ObjectId::Buffer { buffer: row.buffer });
+            let ink = sample.ink.as_ref().expect("painted buffer label");
+            assert!(ink.active);
+            let palette = scene.sidebar.theme.active;
+            assert_eq!(ink.colors, (palette.base, palette.background));
         });
         assert!(frame.tuning.compact_sidebar);
         assert!(!frame.tuning.effects.interline);
