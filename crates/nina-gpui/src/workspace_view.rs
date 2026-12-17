@@ -1703,7 +1703,12 @@ impl Render for NinaWorkspaceView {
             let sb = &guard.as_ref()?.sidebar;
             let ring = sb.focus_ring(target)?;
             let (label, _) = sb.focused_item(target)?;
-            if !label.truncated && label.segments.is_empty() && label.basename.is_ascii() {
+            let terminal = match target {
+                SidebarTarget::Buffer(buffer) => frame.terminals.contains_key(buffer),
+                SidebarTarget::Tab(_) => false,
+            };
+            let simple = label.segments.is_empty() && label.basename.is_ascii();
+            if simple && !label.truncated && !terminal {
                 return None;
             }
             let panel = div()
@@ -2899,6 +2904,23 @@ fn pixels_to_grid_u16(pixels: f32, step: f32) -> u16 {
     out
 }
 
+// The protocol-column budget cannot account for the configured sidebar face.
+// Keep both ends of a terminal name visible before the fixed status column.
+fn fit_terminal_label<'a>(
+    system: &Arc<gpui::TextSystem>,
+    text: &'a str,
+    face: &gpui::Font,
+    size: f32,
+    width: f32,
+) -> std::borrow::Cow<'a, str> {
+    let mut wrapper = system.line_wrapper(face.clone(), px(size));
+    let Some(cut) = wrapper.truncation_range(text, px(width), "…", gpui::TruncateFrom::Middle)
+    else {
+        return text.into();
+    };
+    format!("{}…{}", &text[..cut.start], &text[cut.end..]).into()
+}
+
 fn paint_sidebar(
     window: &mut Window,
     mut sample: Option<&mut ChromeSample>,
@@ -3136,13 +3158,9 @@ fn paint_sidebar(
             let x = padding + idx_w + 8.0 * s;
             if let Some(terminal) = &row.terminal {
                 let status_x = sb.width_px - padding - 82.0 * s;
+                let available = (status_x - x - 5.0 * s).max(0.0);
                 let label_mask = gpui::ContentMask {
-                    bounds: rect_to_bounds(Rect::new(
-                        x,
-                        y,
-                        (status_x - x - 5.0 * s).max(0.0),
-                        row.height,
-                    )),
+                    bounds: rect_to_bounds(Rect::new(x, y, available, row.height)),
                 };
                 let header_px = role_px(ChromeRole::Header);
                 let half = row.height / 2.0;
@@ -3152,28 +3170,41 @@ fn paint_sidebar(
                     } else {
                         row.height
                     };
+                    let face = chrome_font(font, row.active);
+                    let size = label_px.min(height);
+                    let title = fit_terminal_label(
+                        cx.text_system(),
+                        &row.label.basename,
+                        &face,
+                        size,
+                        available,
+                    );
                     let _ = paint_label_line(
                         window,
                         cx,
-                        &row.label.basename,
+                        &title,
                         x,
                         y,
                         height,
-                        chrome_font(font, row.active),
-                        label_px.min(height),
+                        face,
+                        size,
                         rgb_to_hsla(pal.base, 1.0),
                         probe.map(|s| (s, row.active, pal.base, pal.background)),
                     );
                     if let Some(context) = &terminal.context {
+                        let face = chrome_font(font, false);
+                        let size = header_px.min(half);
+                        let directory =
+                            fit_terminal_label(cx.text_system(), context, &face, size, available);
                         let _ = paint_text_line(
                             window,
                             cx,
-                            context,
+                            &directory,
                             x,
                             y + half,
                             half,
-                            chrome_font(font, false),
-                            header_px.min(half),
+                            face,
+                            size,
                             rgb_to_hsla(pal.distinguishing, 1.0),
                         );
                     }
@@ -3948,6 +3979,23 @@ mod tests {
         assert_eq!(
             cursor_colors(&frame, 1, defaults),
             (Rgb(0x00ff_ff00), Rgb(0x0000_6600), 0.5)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_label_keeps_the_identifying_suffix_before_the_status_column() {
+        let platform =
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(platform)));
+        crate::cell_painter::install_fonts(&system);
+        let face = make_font(DEFAULT_FONT_FAMILY, false, false);
+        let title = "workspace build";
+        let narrow = fit_terminal_label(&system, title, &face, 13.8, 107.0);
+        assert!(narrow.starts_with("work") && narrow.contains('…') && narrow.ends_with("ild"));
+        assert_eq!(
+            fit_terminal_label(&system, title, &face, 13.8, 160.0),
+            title
         );
     }
 
