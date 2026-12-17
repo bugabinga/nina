@@ -3003,7 +3003,7 @@ fn paint_sidebar(
                     rgb_to_hsla(fg, 1.0),
                 );
             }
-            let label_y = y + sb.tab_card_mini_height_px() + 6.0 * s;
+            let label_y = y + sb.tab_card_mini_height_px() + 4.0 * s;
             let idx_w = paint_text_line(
                 window,
                 cx,
@@ -3214,8 +3214,18 @@ fn paint_sidebar(
         && let Some(ring) = sb.focus_ring(target)
         && let Some((_, palette)) = sb.focused_item(target)
     {
-        let (x0, y0) = (ring.x + 2.0, ring.y + 2.0);
-        let (x1, y1) = (ring.x + ring.width - 2.0, ring.y + ring.height - 2.0);
+        // The second caption line uses the full card height. Put the stroke in
+        // the card's painted gutter, not across the distinguishing directory.
+        let gutter = if matches!(target, SidebarTarget::Tab(_)) {
+            4.0 * s
+        } else {
+            0.0
+        };
+        let (x0, y0) = (ring.x + 2.0, (ring.y - gutter).max(0.0));
+        let (x1, y1) = (
+            ring.x + ring.width - 2.0,
+            (ring.y + ring.height + gutter).min(sb.viewport_height_px),
+        );
         let stroke = 2.0;
         let color = rgb_to_hsla(palette.base, 1.0);
         for (origin, sz) in [
