@@ -90,11 +90,18 @@ pub(crate) enum FontEvidence {
     },
 }
 
+/// Palette and shaping observed at the grid layer, before cursor and effect overlays.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CellEvidence {
+    pub(crate) font: FontEvidence,
+    pub(crate) colors: Option<(Rgb, Rgb)>,
+}
+
 #[derive(Debug)]
-struct RowFontSample {
+struct RowSample {
     grid: Arc<Grid>,
     row: u32,
-    evidence: Vec<FontEvidence>,
+    evidence: Vec<CellEvidence>,
 }
 
 /// Bounded per-cell shaped-glyph cache eliminating redundant `shape_line` calls on steady frames.
@@ -102,7 +109,7 @@ struct RowFontSample {
 pub struct GlyphCache {
     entries: HashMap<GlyphKey, CachedGlyph>,
     installed: Option<Vec<String>>,
-    row_sample: Option<RowFontSample>,
+    row_sample: Option<RowSample>,
     rasterizer: Option<Arc<dyn gpui::PlatformTextSystem>>,
 }
 
@@ -119,16 +126,16 @@ impl GlyphCache {
     pub(crate) fn sample_row(&mut self, frame: &PresentedFrame, target: CursorPosition) {
         self.row_sample = frame.grids.get(&target.grid).and_then(|grid| {
             let row = grid.row_slice(target.row)?;
-            Some(RowFontSample {
+            Some(RowSample {
                 grid: Arc::clone(grid),
                 row: target.row,
-                evidence: vec![FontEvidence::Unknown; row.len()],
+                evidence: vec![CellEvidence::default(); row.len()],
             })
         });
     }
 
     /// Ends the current observation, leaving skipped cells unknown.
-    pub(crate) fn take_font_sample(&mut self) -> Vec<FontEvidence> {
+    pub(crate) fn take_row_sample(&mut self) -> Vec<CellEvidence> {
         self.row_sample
             .take()
             .map_or_else(Vec::new, |sample| sample.evidence)
@@ -727,12 +734,19 @@ pub enum GridPaint<'a> {
 }
 
 impl GridPaint<'_> {
-    fn color(self, rgb: Rgb) -> Hsla {
+    fn palette(self, rgb: Rgb) -> Rgb {
         match self {
-            Self::Completing(_) | Self::Float { .. } => rgb_to_hsla(rgb, 1.0),
-            Self::Opacity(alpha) | Self::Cursor { alpha, .. } => rgb_to_hsla(rgb, alpha),
-            Self::Inactive(canvas) => rgb_to_hsla(rgb.inactive(canvas), 1.0),
+            Self::Inactive(canvas) => rgb.inactive(canvas),
+            _ => rgb,
         }
+    }
+
+    fn color(self, rgb: Rgb) -> Hsla {
+        let alpha = match self {
+            Self::Opacity(alpha) | Self::Cursor { alpha, .. } => alpha,
+            _ => 1.0,
+        };
+        rgb_to_hsla(self.palette(rgb), alpha)
     }
 }
 
@@ -840,10 +854,11 @@ pub fn paint_grid_row(
     let dpi = window.scale_factor();
     // Match the exact grid row, not similar text in another panel or an outgoing scroll row.
     let mut sample = glyph_cache.row_sample.take_if(|sample| {
-        sample
-            .grid
-            .row_slice(sample.row)
-            .is_some_and(|target| std::ptr::eq(row, target))
+        !matches!(paint, GridPaint::Cursor { .. })
+            && sample
+                .grid
+                .row_slice(sample.row)
+                .is_some_and(|target| std::ptr::eq(row, target))
     });
 
     let mut transmitted_tail = false;
@@ -914,6 +929,17 @@ pub fn paint_grid_row(
             }
             _ => bg_opt,
         };
+        if let Some(sample) = &mut sample {
+            let colors = (
+                paint.palette(fg_rgb),
+                paint.palette(background.unwrap_or(default_canvas)),
+            );
+            let col = start_idx + rel_idx;
+            sample.evidence[col].colors = Some(colors);
+            if is_wide {
+                sample.evidence[col + 1].colors = Some(colors);
+            }
+        }
         if let Some(bg_rgb) = background {
             window.paint_quad(fill(
                 Bounds {
@@ -1106,12 +1132,12 @@ pub fn paint_grid_row(
     }
 }
 
-impl RowFontSample {
+impl RowSample {
     fn record(&mut self, col: usize, is_wide: bool, evidence: FontEvidence) {
         if is_wide {
-            self.evidence[col + 1] = evidence.clone();
+            self.evidence[col + 1].font = evidence.clone();
         }
-        self.evidence[col] = evidence;
+        self.evidence[col].font = evidence;
     }
 }
 

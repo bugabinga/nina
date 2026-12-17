@@ -17,7 +17,7 @@ use nina_core::replay::{
 };
 use nina_core::state::{CursorPosition, HitTarget, PresentedFrame};
 
-use crate::cell_painter::{FontEvidence, GridFont, resolve_cell_colors};
+use crate::cell_painter::{CellEvidence, FontEvidence, GridFont, resolve_cell_colors};
 use crate::workspace_view::NinaWorkspaceView;
 
 const LIME: u32 = 0x00c8_f487;
@@ -348,7 +348,7 @@ struct Run {
     last: usize,
     highlight: u64,
     requested: Option<(Rgb, Rgb)>,
-    resolved: (Rgb, Rgb),
+    resolved: Option<(Rgb, Rgb)>,
     font_request: String,
     font_evidence: FontEvidence,
     styles: String,
@@ -398,7 +398,7 @@ impl Sample {
         frame: &PresentedFrame,
         scene: &PresentationScene,
         font: GridFont<'_>,
-        evidence: &[FontEvidence],
+        evidence: &[CellEvidence],
         picked: Option<PickedCell>,
     ) -> Self {
         let mut sample = Self {
@@ -461,7 +461,8 @@ impl Sample {
                 });
             (requested.map_or(family, String::as_str), size, face)
         };
-        let evidence_at = |col| evidence.get(col).unwrap_or(&FontEvidence::Unknown);
+        let unknown = CellEvidence::default();
+        let evidence_at = |col| evidence.get(col).unwrap_or(&unknown);
         let mut first = 0;
         while first < row.len() {
             let highlight = row[first].hl_id;
@@ -514,9 +515,9 @@ impl Sample {
                 last: end - 1,
                 highlight,
                 requested,
-                resolved,
+                resolved: seen.colors,
                 font_request: format!("{font} · {size:.1} px"),
-                font_evidence: seen.clone(),
+                font_evidence: seen.font.clone(),
                 styles: if styles.is_empty() {
                     "Regular".into()
                 } else {
@@ -703,7 +704,7 @@ pub(crate) fn publish(
     frame: &PresentedFrame,
     scene: &PresentationScene,
     baseline: &PresentationScene,
-    (font, evidence): (GridFont<'_>, &[FontEvidence]),
+    (font, evidence): (GridFont<'_>, &[CellEvidence]),
     picked: Option<PickedCell>,
     cx: &mut App,
 ) {
@@ -1605,7 +1606,7 @@ impl Inspector {
                         .child("Cell ink / paper · before overlays"),
                 )
                 .child(colors("Requested", run.requested))
-                .child(colors("Displayed", Some(run.resolved)));
+                .child(colors("Grid palette", run.resolved));
             panel = panel.child(
                 div()
                     .flex()
@@ -1764,7 +1765,7 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
                         &frame.hl_attrs,
                     );
                     let sample =
-                        Sample::painted(&frame, &scene, font, &cache.take_font_sample(), None);
+                        Sample::painted(&frame, &scene, font, &cache.take_row_sample(), None);
                     assert_eq!(
                         sample
                             .runs
@@ -1807,6 +1808,28 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
                     assert_ne!(line.runs[0].font_id, line.runs[1].font_id);
                     assert_eq!(sample.runs[2].font_evidence, FontEvidence::Unknown);
                     assert_eq!(sample.runs[3].font_evidence, FontEvidence::MissingGlyph);
+                    let off_white = Rgb(0xf0_f0_f0);
+                    let black = Rgb(0);
+                    cache.sample_row(&frame, frame.cursor.unwrap());
+                    paint_grid(
+                        window,
+                        &mut cache,
+                        &frame.grids[&1],
+                        scene.editor_rect,
+                        (0, 0),
+                        None,
+                        metrics,
+                        font,
+                        off_white,
+                        black,
+                        GridPaint::Inactive(black),
+                        &frame.hl_attrs,
+                    );
+                    let inactive =
+                        Sample::painted(&frame, &scene, font, &cache.take_row_sample(), None);
+                    // Inactive gray on black retains (1 + 0.65)/2 of 240 = 198.
+                    assert_eq!(inactive.runs[0].resolved, Some((Rgb(0xc6_c6_c6), black)));
+                    assert_eq!(inactive.runs[2].resolved, inactive.runs[0].resolved);
                     checked.set(true);
                 },
             )

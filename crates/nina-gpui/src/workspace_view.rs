@@ -1840,7 +1840,7 @@ impl Render for NinaWorkspaceView {
                             if let (Some(inspector), Some(baseline)) =
                                 (&inspector, baseline_scene.as_ref())
                             {
-                                let evidence = cache.take_font_sample();
+                                let evidence = cache.take_row_sample();
                                 crate::inspector::publish(
                                     inspector,
                                     &frame,
