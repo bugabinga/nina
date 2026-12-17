@@ -653,6 +653,9 @@ pub struct PresentedFrame {
     pub cursor_visible: bool,
     /// Latest external tabline state (shared via `Arc` across unchanged flushes).
     pub tabline: Arc<TablineState>,
+    /// Handles whose buffer-local `buftype` is confirmed terminal.
+    #[serde(default)]
+    pub terminals: Arc<BTreeMap<i64, crate::terminal::TerminalState>>,
     /// Verified optional metadata keyed by listed buffer handle.
     pub buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
     /// Monotonic revision bumped whenever `buffer_metadata` changes.
@@ -731,6 +734,16 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    /// Listed ordinary buffers followed by listed terminal buffers, each in Nvim order.
+    pub fn listed_buffers_in_sidebar_order(&self) -> impl Iterator<Item = &BufferEntry> {
+        [false, true].into_iter().flat_map(move |terminal| {
+            self.tabline
+                .buffers
+                .iter()
+                .filter(move |b| self.terminals.contains_key(&b.buffer) == terminal)
+        })
+    }
+
     /// Optional label from the most recent valid window lookup, never from cell text.
     pub fn window_label(&self, win: i64) -> Option<&'static str> {
         self.split_buffers.get(&win)?.kind.map(WindowKind::label)
@@ -1063,6 +1076,13 @@ pub enum AsyncCompletion {
         /// Verified window handles for this session.
         windows: Ui2Windows,
     },
+    /// Nvim reported terminal classification independently of grid redraws.
+    Terminal {
+        /// Nvim buffer handle.
+        buffer: i64,
+        /// Metadata from the current terminal instance.
+        update: crate::terminal::TerminalUpdate,
+    },
     /// Non-blocking metadata query finished (succeeded or failed).
     Metadata {
         /// Request ID originally emitted by [`CoreEffect::QueryMetadata`].
@@ -1230,7 +1250,7 @@ pub enum CoreEffect {
         options: UiAttachOptions,
     },
     /// Read ui2 identities and effective command options without delaying presentation.
-    /// Subscribing also starts per-attachment sidebar focus history in Nvim.
+    /// Subscribing also starts per-attachment sidebar focus history and terminal observations.
     ObserveUi2 {
         /// Install session-scoped change notifications on the initial read only.
         subscribe: bool,
@@ -1616,6 +1636,7 @@ impl SessionCore {
             cursor_style: CursorStyle::default(),
             cursor_visible: true,
             tabline: Arc::clone(&pending.tabline),
+            terminals: Arc::default(),
             buffer_metadata: Arc::clone(&buffer_metadata),
             buffer_metadata_version: 0,
             ui2_windows: Ui2Windows::default(),
@@ -1712,21 +1733,16 @@ impl SessionCore {
         Arc::clone(&self.presented)
     }
 
-    /// Every sidebar item in visual order (tabs, then listed buffers), keyed by handle.
-    ///
-    /// Pure protocol data from `tabline_update`; needs no pixel layout, so it is identical in
-    /// live sessions and replay.
+    /// Every sidebar item in visual order, keyed by handle, without consulting pixel layout.
     fn sidebar_items(&self) -> Vec<SidebarTarget> {
-        self.pending
+        self.presented
             .tabline
             .tabs
             .iter()
             .map(|t| SidebarTarget::Tab(t.tab))
             .chain(
-                self.pending
-                    .tabline
-                    .buffers
-                    .iter()
+                self.presented
+                    .listed_buffers_in_sidebar_order()
                     .map(|b| SidebarTarget::Buffer(b.buffer)),
             )
             .collect()
@@ -2717,6 +2733,7 @@ impl SessionCore {
                     cursor_style: self.pending.resolved_cursor_style(),
                     cursor_visible: true,
                     tabline: Arc::clone(&self.pending.tabline),
+                    terminals: Arc::clone(&self.presented.terminals),
                     buffer_metadata: Arc::clone(&self.buffer_metadata),
                     buffer_metadata_version: self.buffer_metadata_version,
                     ui2_windows: self.presented.ui2_windows,
@@ -3158,9 +3175,9 @@ impl SessionCore {
                         .or_else(|| tabline.tabs.first())
                         .map(|tab| SidebarTarget::Tab(tab.tab))
                         .or_else(|| {
-                            tabline
-                                .buffers
-                                .first()
+                            self.presented
+                                .listed_buffers_in_sidebar_order()
+                                .next()
                                 .map(|buffer| SidebarTarget::Buffer(buffer.buffer))
                         });
                     tracing::debug!(focus = ?target, "sidebar keyboard focus entered");
@@ -3444,6 +3461,33 @@ impl SessionCore {
                     {
                         effects.push(request);
                     }
+                }
+            }
+            AsyncCompletion::Terminal { buffer, update } => {
+                use crate::terminal::{TerminalState, TerminalUpdate};
+                if !self.lifecycle.accepts_input() {
+                    return;
+                }
+                let mut terminal = match update {
+                    TerminalUpdate::Opened(_) => TerminalState::default(),
+                    TerminalUpdate::Removed => {
+                        if self.presented.terminals.contains_key(&buffer) {
+                            Arc::make_mut(&mut Arc::make_mut(&mut self.presented).terminals)
+                                .remove(&buffer);
+                        }
+                        return;
+                    }
+                    _ => {
+                        let Some(terminal) = self.presented.terminals.get(&buffer) else {
+                            return;
+                        };
+                        terminal.clone()
+                    }
+                };
+                terminal.apply(update);
+                if self.presented.terminals.get(&buffer) != Some(&terminal) {
+                    Arc::make_mut(&mut Arc::make_mut(&mut self.presented).terminals)
+                        .insert(buffer, terminal);
                 }
             }
             AsyncCompletion::SplitBuffers { epoch, result } => {

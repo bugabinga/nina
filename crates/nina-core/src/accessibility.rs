@@ -452,7 +452,17 @@ pub fn tree(frame: &PresentedFrame, scene: &PresentationScene, banner: Option<&s
         tabs.children.push(tab);
     }
     for b in &scene.sidebar.buffers {
-        let mut buffer = Node::new(Id::Buffer(b.buffer), Role::Option, &b.label.full_name);
+        let name = if let Some(terminal) = &b.terminal {
+            let mut name = format!("Terminal {} · {}", b.buffer, b.label.full_name);
+            if !terminal.accessible_status.is_empty() {
+                name.push_str(" · ");
+                name.push_str(&terminal.accessible_status);
+            }
+            name
+        } else {
+            b.label.full_name.clone()
+        };
+        let mut buffer = Node::new(Id::Buffer(b.buffer), Role::Option, name);
         buffer.selected = Some(b.active);
         buffer.modified = b.modified;
         if frame.sidebar_focus.focused == Some(SidebarTarget::Buffer(b.buffer)) {

@@ -2648,14 +2648,24 @@ fn paint_sidebar(
             );
         }
 
-        if let Some(first_buf) = sb.buffers.first() {
+        for (section, first_buf) in [
+            (
+                "buffers",
+                sb.buffers.first().filter(|row| row.terminal.is_none()),
+            ),
+            (
+                "terminals",
+                sb.buffers.iter().find(|row| row.terminal.is_some()),
+            ),
+        ] {
+            let Some(first_buf) = first_buf else { continue };
             let header_px = role_px(ChromeRole::Header);
             let header_y = first_buf.y - 20.0 * s - sb.scroll_offset_px;
             if header_y + line_h(header_px) >= 0.0 && header_y <= sb.viewport_height_px {
                 let _ = paint_text_line(
                     window,
                     cx,
-                    "buffers",
+                    section,
                     padding + 2.0 * s,
                     header_y,
                     line_h(header_px),
@@ -2697,8 +2707,24 @@ fn paint_sidebar(
                 label_px,
                 rgb_to_hsla(pal.remaining, 1.0),
             );
-            // Use the existing gap after the number, so saving never reflows the label.
-            if row.modified == Some(true) {
+            // Use the existing gap after the number, so activity never reflows the label.
+            if row
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.unread)
+            {
+                let _ = paint_text_line(
+                    window,
+                    cx,
+                    "◆",
+                    padding + idx_w + s,
+                    y,
+                    row.height,
+                    make_font(font_family, false, false),
+                    8.0 * s,
+                    rgb_to_hsla(pal.base, 1.0),
+                );
+            } else if row.modified == Some(true) {
                 let dot = Rect::new(
                     padding + idx_w + 2.0 * s,
                     y + row.height / 2.0 - 2.0 * s,
@@ -2709,20 +2735,85 @@ fn paint_sidebar(
                     fill(rect_to_bounds(dot), rgb_to_hsla(pal.base, 1.0)).corner_radii(px(2.0 * s)),
                 );
             }
-            paint_disambiguated_label(
-                window,
-                cx,
-                &row.label,
-                padding + idx_w + 8.0 * s,
-                y + 2.0 * s,
-                pal,
-                row.active,
-                font_family,
-                type_scale,
-                font_size_px,
-                s,
-                false,
-            );
+            let x = padding + idx_w + 8.0 * s;
+            if let Some(terminal) = &row.terminal {
+                let status_x = sb.width_px - padding - 82.0 * s;
+                let label_mask = gpui::ContentMask {
+                    bounds: rect_to_bounds(Rect::new(
+                        x,
+                        y,
+                        (status_x - x - 5.0 * s).max(0.0),
+                        row.height,
+                    )),
+                };
+                let header_px = role_px(ChromeRole::Header);
+                let half = row.height / 2.0;
+                window.with_content_mask(Some(label_mask), |window| {
+                    let height = if terminal.context.is_some() {
+                        half
+                    } else {
+                        row.height
+                    };
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        &row.label.basename,
+                        x,
+                        y,
+                        height,
+                        make_font(font_family, row.active, false),
+                        label_px.min(height),
+                        rgb_to_hsla(pal.base, 1.0),
+                    );
+                    if let Some(context) = &terminal.context {
+                        let _ = paint_text_line(
+                            window,
+                            cx,
+                            context,
+                            x,
+                            y + half,
+                            half,
+                            make_font(font_family, false, false),
+                            header_px.min(half),
+                            rgb_to_hsla(pal.distinguishing, 1.0),
+                        );
+                    }
+                });
+                let stacked = !terminal.status.is_empty() && !terminal.progress.is_empty();
+                let status_height = if stacked { half } else { row.height };
+                for (line, text) in [&terminal.status, &terminal.progress]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let baseline = if stacked && line != 0 { y + half } else { y };
+                    let _ = paint_text_line(
+                        window,
+                        cx,
+                        text,
+                        status_x,
+                        baseline,
+                        status_height,
+                        make_font(font_family, false, false),
+                        header_px.min(status_height),
+                        rgb_to_hsla(pal.base, 1.0),
+                    );
+                }
+            } else {
+                paint_disambiguated_label(
+                    window,
+                    cx,
+                    &row.label,
+                    x,
+                    y + 2.0 * s,
+                    pal,
+                    row.active,
+                    font_family,
+                    type_scale,
+                    font_size_px,
+                    s,
+                    false,
+                );
+            }
         }
     });
 

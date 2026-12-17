@@ -835,6 +835,15 @@ impl LiveSession {
                                 Value::Array(vec![Value::Uint(channel)]),
                             ],
                         ));
+                        if subscribe {
+                            staged.push(encode_notification(
+                                "nvim_exec_lua",
+                                vec![
+                                    Value::Str(include_str!("observe_terminals.lua").into()),
+                                    Value::Array(vec![Value::Uint(channel)]),
+                                ],
+                            ));
+                        }
                     }
                 }
                 CoreEffect::CheckEligibility => {
@@ -1099,6 +1108,11 @@ impl LiveSession {
                         completion: AsyncCompletion::Ui2Windows { windows },
                     });
                 }
+            }
+            RpcEvent::Terminal { buffer, update } => {
+                self.feed_core_input(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::Terminal { buffer, update },
+                });
             }
             RpcEvent::Restart { args } => {
                 if cfg!(target_os = "linux") && self.is_owned() {

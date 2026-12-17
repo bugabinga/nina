@@ -73,6 +73,13 @@ pub enum RpcEvent {
         /// Effective message presentation policy.
         messagesopt: String,
     },
+    /// Ordered terminal metadata from the attachment's Nvim subscription.
+    Terminal {
+        /// Nvim buffer handle.
+        buffer: i64,
+        /// Observed metadata change.
+        update: nina_core::terminal::TerminalUpdate,
+    },
     /// Nvim announced a restart in the UI stream, before attempting to quit.
     Restart {
         /// Wire arguments `[listen_addr, chan_config]`, validated by the owned session host.
@@ -390,6 +397,68 @@ fn parse_ui2(params: &[Value]) -> Option<RpcEvent> {
     })
 }
 
+fn parse_terminal(params: &[Value]) -> Option<RpcEvent> {
+    use nina_core::terminal::{Job, Progress, TerminalUpdate as Update};
+    let [buffer, event, args @ ..] = params else {
+        return None;
+    };
+    let buffer = buffer.as_i64().filter(|id| *id > 0)?;
+    let update = match (event.as_str()?, args) {
+        ("opened", []) => Update::Opened(Job::Unknown),
+        ("opened-live", []) => Update::Opened(Job::Live),
+        ("live", []) => Update::Live,
+        ("removed", []) => Update::Removed,
+        ("exit", [status]) => {
+            Update::Exited(i32::try_from(status.as_i64()?).ok().filter(|n| *n >= 0)?)
+        }
+        ("title", [title]) => Update::Title(terminal_label(&title.as_string_lossy()?)),
+        ("directory", [directory]) => {
+            Update::Directory(terminal_label(&directory.as_string_lossy()?))
+        }
+        ("prompt", []) => Update::Prompt,
+        ("command-start", []) => Update::CommandStarted,
+        ("command-finish", []) => Update::CommandFinished(None),
+        ("command-finish", [status]) => {
+            Update::CommandFinished(Some(u8::try_from(status.as_i64()?).ok()?))
+        }
+        ("progress", [state, percent]) => {
+            let percent = if matches!(percent, Value::Nil) {
+                None
+            } else {
+                Some(u8::try_from(percent.as_i64()?).ok().filter(|n| *n <= 100)?)
+            };
+            Update::Progress(match state.as_i64()? {
+                0 => None,
+                1 => Some(Progress::Percent(percent?)),
+                2 => Some(Progress::Error(percent)),
+                3 => Some(Progress::Indeterminate),
+                4 => Some(Progress::Paused(percent)),
+                _ => return None,
+            })
+        }
+        ("attention", []) => Update::Attention,
+        ("visited", []) => Update::Visited,
+        _ => return None,
+    };
+    Some(RpcEvent::Terminal { buffer, update })
+}
+
+// Terminal-provided text is inert, single-line chrome. Drop controls, line separators and
+// explicit bidi overrides; do not put notification bodies or raw escape sequences in captures.
+fn terminal_label(text: &str) -> Option<String> {
+    let text: String = text
+        .chars()
+        .take(256)
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}')
+                && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 #[test]
 fn invalid_ui2_observations_cannot_steal_a_role_or_clear_the_registry() {
     let mut fields = [
@@ -460,6 +529,9 @@ fn dispatch_frame(
                     return false;
                 };
                 events_tx.send(event).is_ok()
+            }
+            (Some("nina_terminal"), Some(params)) => {
+                parse_terminal(params).is_some_and(|event| events_tx.send(event).is_ok())
             }
             (Some("nina_nvim_leaving"), Some([status, reason])) => {
                 let _ = events_tx.send(RpcEvent::NvimLeaving {

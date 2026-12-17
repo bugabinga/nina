@@ -210,6 +210,7 @@ struct SidebarCacheKey {
     high_contrast: bool,
     tabline_epoch: u64,
     buffer_metadata_version: u64,
+    terminals: Arc<BTreeMap<i64, crate::terminal::TerminalState>>,
     snapshot_flush_max: usize,
     default_colors: Option<(u32, u32, u32)>,
     hl_groups: Arc<BTreeMap<String, u64>>,
@@ -2315,6 +2316,7 @@ fn resolve_cached_sidebar(
         && cached_key.high_contrast == frame.high_contrast
         && cached_key.tabline_epoch == frame.tabline.epoch
         && cached_key.buffer_metadata_version == frame.buffer_metadata_version
+        && Arc::ptr_eq(&cached_key.terminals, &frame.terminals)
         && cached_key.snapshot_flush_max == snapshot_flush_max
         && cached_key.default_colors == frame.default_colors
         && Arc::ptr_eq(&cached_key.hl_groups, &frame.hl_groups)
@@ -2331,6 +2333,7 @@ fn resolve_cached_sidebar(
         high_contrast: frame.high_contrast,
         tabline_epoch: frame.tabline.epoch,
         buffer_metadata_version: frame.buffer_metadata_version,
+        terminals: Arc::clone(&frame.terminals),
         snapshot_flush_max,
         default_colors: frame.default_colors,
         hl_groups: Arc::clone(&frame.hl_groups),

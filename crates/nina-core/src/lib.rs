@@ -18,6 +18,7 @@ pub mod presentation;
 pub mod protocol;
 pub mod replay;
 pub mod state;
+pub mod terminal;
 
 /// Package version of `nina-core`, matching the Nina CLI version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

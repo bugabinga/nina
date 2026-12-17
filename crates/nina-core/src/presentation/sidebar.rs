@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::font::DEFAULT_FONT_SIZE_PX;
 use crate::presentation::scene::{Rect, Tuning};
@@ -731,6 +732,47 @@ fn middle_ellipsize(
     (format!("{left}…{right}{ext}"), true)
 }
 
+// The terminal status slot leaves roughly sixteen monospace columns at reference size.
+// Count wide text twice so the context does not disappear behind that slot.
+fn terminal_ellipsize(text: &str) -> (String, bool) {
+    const COLUMNS: usize = 16;
+    if text.width() <= COLUMNS {
+        return (text.to_owned(), false);
+    }
+    let mut budget = 8_usize;
+    let head: String = text
+        .chars()
+        .take_while(|c| {
+            if let Some(left) = budget.checked_sub(c.width().unwrap_or_default()) {
+                budget = left;
+                true
+            } else {
+                false
+            }
+        })
+        .collect();
+    let mut budget = COLUMNS - 9;
+    let tail: Vec<_> = text
+        .chars()
+        .rev()
+        .take_while(|c| {
+            if let Some(left) = budget.checked_sub(c.width().unwrap_or_default()) {
+                budget = left;
+                true
+            } else {
+                false
+            }
+        })
+        .collect();
+    (
+        head.chars()
+            .chain(std::iter::once('…'))
+            .chain(tail.into_iter().rev())
+            .collect(),
+        true,
+    )
+}
+
 /// Interactive target hit inside the sidebar (always handle-keyed, never label-keyed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SidebarTarget {
@@ -781,10 +823,84 @@ pub struct BufferRowItem {
     pub active: bool,
     /// Non-blocking modified flag when known (`None` while metadata is pending or unavailable).
     pub modified: Option<bool>,
+    /// Terminal presentation, present only for confirmed terminals.
+    #[serde(default)]
+    pub terminal: Option<TerminalRow>,
     /// Unscrolled vertical origin in pixels.
     pub y: f32,
     /// Fixed row height in pixels (`BUFFER_ROW_HEIGHT_PX`).
     pub height: f32,
+}
+
+/// Text and attention marker for a terminal row. None of these fields affects row geometry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRow {
+    /// Best available command or job status, or empty when neither is known.
+    pub status: String,
+    /// Concise progress text, independent from status and attention.
+    pub progress: String,
+    /// Display-sized reported directory context, separate from the title.
+    pub context: Option<String>,
+    /// Whether to paint the unread notification marker.
+    pub unread: bool,
+    /// Full status for the accessible option, including live job and command independently.
+    pub accessible_status: String,
+}
+
+impl TerminalRow {
+    fn build(state: &crate::terminal::TerminalState, label: &mut DisambiguatedLabel) -> Self {
+        use crate::terminal::{Command, Job, Progress};
+        let job = match state.job {
+            Job::Unknown => String::new(),
+            Job::Live => "Job live".into(),
+            Job::Exited(code) => format!("Exit {code}"),
+        };
+        let status = match state.command {
+            Command::Unknown => job.clone(),
+            Command::Running => "Running".into(),
+            Command::Finished(None) => "Done".into(),
+            Command::Finished(Some(code)) => format!("Done {code}"),
+        };
+        let progress = match state.progress {
+            None => String::new(),
+            Some(Progress::Percent(percent)) => format!("{percent}%"),
+            Some(Progress::Indeterminate) => "Working…".into(),
+            Some(Progress::Error(None)) => "Error".into(),
+            Some(Progress::Error(Some(percent))) => format!("Err {percent}%"),
+            Some(Progress::Paused(None)) => "Paused".into(),
+            Some(Progress::Paused(Some(percent))) => format!("Pause {percent}%"),
+        };
+        let command = match state.command {
+            Command::Unknown => String::new(),
+            Command::Running => "Command running".into(),
+            Command::Finished(None) => "Command finished".into(),
+            Command::Finished(Some(code)) => format!("Command finished: {code}"),
+        };
+        let accessible_status = [
+            job.as_str(),
+            command.as_str(),
+            progress.as_str(),
+            if state.unread { "Unread attention" } else { "" },
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let context = state.directory.as_ref().map(|directory| {
+            label.full_name.push_str(" · ");
+            label.full_name.push_str(directory);
+            let (context, truncated) = terminal_ellipsize(directory);
+            label.truncated |= truncated;
+            context
+        });
+        Self {
+            status,
+            progress,
+            context,
+            unread: state.unread,
+            accessible_status,
+        }
+    }
 }
 
 /// Complete fixed-width scrollable sidebar layout derived from a [`PresentedFrame`].
@@ -804,7 +920,7 @@ pub struct SidebarLayout {
     pub theme: SidebarTheme,
     /// Fixed-size tab cards in Neovim's reported order.
     pub tabs: Vec<TabCardItem>,
-    /// Global listed buffer rows in Neovim's reported order.
+    /// Global listed buffers in visual order (ordinary, then terminal).
     pub buffers: Vec<BufferRowItem>,
     /// Scale applied to every reference geometry constant: the resolved `'guifont'` size
     /// divided by the default font size. Neovim owns the font, so a larger editor font
@@ -890,9 +1006,15 @@ impl SidebarLayout {
             y += card_height + card_gap;
         }
 
-        y += 24.0 * font_scale; // "buffers" section header
         let mut buffers = Vec::with_capacity(frame.tabline.buffers.len());
-        for entry in &frame.tabline.buffers {
+        let mut section = None;
+        for entry in frame.listed_buffers_in_sidebar_order() {
+            let terminal = frame.terminals.get(&entry.buffer);
+            let is_terminal = terminal.is_some();
+            if section != Some(is_terminal) {
+                y += 24.0 * font_scale;
+                section = Some(is_terminal);
+            }
             // Buffer names share one line with their directory; reserve space
             // for the number and gap before spending the rest on path segments.
             let basename = entry
@@ -904,7 +1026,19 @@ impl SidebarLayout {
             let dir_budget = BUFFER_LABEL_COLUMNS
                 .saturating_sub(basename.chars().take(16).count())
                 .min(18);
-            let label = format_path_label(&entry.name, &all_names, 16, dir_budget, true);
+            let mut label = if let Some(title) = terminal.and_then(|t| t.title.as_ref()) {
+                let (basename, truncated) = terminal_ellipsize(title);
+                DisambiguatedLabel {
+                    full_name: title.clone(),
+                    basename,
+                    segments: Vec::new(),
+                    is_uri: false,
+                    truncated,
+                }
+            } else {
+                format_path_label(&entry.name, &all_names, 16, dir_budget, true)
+            };
+            let terminal = terminal.map(|state| TerminalRow::build(state, &mut label));
             let modified = frame.buffer_metadata.get(&entry.buffer).map(|m| m.modified);
             buffers.push(BufferRowItem {
                 buffer: entry.buffer,
@@ -912,6 +1046,7 @@ impl SidebarLayout {
                 label,
                 active: entry.buffer == frame.tabline.current_buffer,
                 modified,
+                terminal,
                 y,
                 height: row_height,
             });
@@ -1056,6 +1191,76 @@ mod tests {
         BufferEntry, GridLineCell, OptionValue, RedrawEvent, TabEntry, Ui2ProbeStatus,
     };
     use crate::state::{AsyncCompletion, CoreEffect, CoreInput, SessionCore, UserAction};
+
+    #[test]
+    fn terminal_only_sidebar_uses_the_same_height_as_an_ordinary_only_sidebar() {
+        use crate::presentation::scene::{
+            CellMetrics, PresentationMemory, PresentationScene, SceneParams,
+        };
+        use crate::terminal::{Job, TerminalState};
+
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: vec![TabEntry {
+                        tab: 1,
+                        name: "review".into(),
+                    }],
+                    current_buffer: 7,
+                    buffers: vec![BufferEntry {
+                        buffer: 7,
+                        name: "review".into(),
+                    }],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let mut frame = core.presented_frame().clone();
+        let viewport =
+            SidebarLayout::build(&frame, 600.0, 0.0, DEFAULT_FONT_SIZE_PX).content_height_px;
+        let mut memory = PresentationMemory::new();
+        let params = SceneParams::baseline(800.0, viewport, CellMetrics::default());
+        let ordinary = PresentationScene::build(&frame, &mut memory, params).sidebar;
+
+        // The tabline and theme stay unchanged: an asynchronous observation alone
+        // must invalidate the warmed sidebar and update its visible status.
+        Arc::make_mut(&mut frame.terminals).insert(7, TerminalState::default());
+        let terminal = PresentationScene::build(&frame, &mut memory, params).sidebar;
+        assert_eq!(
+            terminal.buffers[0].y.to_bits(),
+            ordinary.buffers[0].y.to_bits()
+        );
+        assert_eq!(terminal.content_height_px.to_bits(), viewport.to_bits());
+        assert!(!terminal.overflows());
+        assert!(terminal.buffers[0].terminal.is_some());
+        Arc::make_mut(&mut frame.terminals).insert(
+            7,
+            TerminalState {
+                title: Some("Renamed".into()),
+                job: Job::Live,
+                ..Default::default()
+            },
+        );
+        let updated = PresentationScene::build(&frame, &mut memory, params).sidebar;
+        assert_eq!(updated.buffers[0].label.basename, "Renamed");
+        assert_eq!(
+            updated.buffers[0].terminal.as_ref().unwrap().status,
+            "Job live"
+        );
+        assert_eq!(
+            updated.buffers[0].y.to_bits(),
+            terminal.buffers[0].y.to_bits()
+        );
+    }
 
     #[test]
     fn path_disambiguation_handles_duplicates_root_peer_uris_unicode_and_truncation() {
