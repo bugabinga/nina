@@ -4037,6 +4037,9 @@ impl SessionCore {
                     );
                     return;
                 };
+                if self.buffer_metadata.get(&buffer) == Some(&metadata) {
+                    return;
+                }
                 tracing::debug!(
                     request_id,
                     buffer,
@@ -4046,9 +4049,13 @@ impl SessionCore {
                 );
                 Arc::make_mut(&mut self.buffer_metadata).insert(buffer, metadata);
                 self.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
-                let presented = Arc::make_mut(&mut self.presented);
-                presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
-                presented.buffer_metadata_version = self.buffer_metadata_version;
+                // A tabline_update can precede its flush by several RPC deliveries. Publish
+                // early replies with that tabline, never against the previous row identities.
+                if self.presented.tabline.epoch == epoch {
+                    let presented = Arc::make_mut(&mut self.presented);
+                    presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
+                    presented.buffer_metadata_version = self.buffer_metadata_version;
+                }
             }
             AsyncCompletion::LanguageMap { active } => {
                 if self.lifecycle.accepts_input() && self.presented.language_map != active {

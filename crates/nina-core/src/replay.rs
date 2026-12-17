@@ -4078,11 +4078,35 @@ mod tests {
             );
         }
         assert_eq!(core.presented_frame().buffer_metadata, last_good);
-        assert_eq!(
-            queries(core.step(redraw(10))).len(),
-            3,
-            "a failure must release its slot"
-        );
+        let retry = queries(core.step(redraw(10)));
+        assert_eq!(retry.len(), 3, "a failure must release its slot");
+        let version = core.presented_frame().buffer_metadata_version;
+        for (buffer, request, _) in retry {
+            core.step(reply(request, Ok(last_good[&buffer].clone())));
+        }
+        assert_eq!(core.presented_frame().buffer_metadata_version, version);
+        assert!(Arc::ptr_eq(
+            &core.presented_frame().buffer_metadata,
+            &last_good
+        ));
+
+        // A reply for an unflushed rename must not change the old row's modified marker.
+        let CoreInput::RedrawBatch { mut events } = redraw(11) else {
+            unreachable!()
+        };
+        let flush = events.pop().unwrap();
+        let requests = queries(core.step(CoreInput::RedrawBatch { events }));
+        let (buffer, request, _) = requests[0];
+        let mut changed = last_good[&buffer].clone();
+        changed.modified = !changed.modified;
+        changed.full_name = "/work/revision-11-1.rs".into();
+        core.step(reply(request, Ok(changed.clone())));
+        assert_eq!(core.presented_frame().buffer_metadata, last_good);
+        core.step(CoreInput::RedrawBatch {
+            events: vec![flush],
+        });
+        assert_eq!(core.presented_frame().buffer_metadata[&buffer], changed);
+        assert_eq!(core.presented_frame().buffer_metadata_version, version + 1);
 
         let log = log.0.lock().unwrap();
         let log = String::from_utf8_lossy(&log);
