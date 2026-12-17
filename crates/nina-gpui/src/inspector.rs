@@ -1181,9 +1181,8 @@ fn provenance_text(source: Provenance) -> &'static str {
     }
 }
 
-fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) -> AnyElement {
-    let id = object.id;
-    let name = format!(
+fn object_name(object: &Object) -> String {
+    format!(
         "{} · {}",
         object.role,
         match object.id {
@@ -1193,7 +1192,12 @@ fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) 
             ObjectId::Popupmenu { occurrence } => format!("popupmenu {occurrence}"),
             ObjectId::Cursor => "cursor".into(),
         }
-    );
+    )
+}
+
+fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) -> AnyElement {
+    let id = object.id;
+    let name = object_name(object);
     let weak = cx.entity().downgrade();
     div()
         .id(SharedString::from(format!("object-{name}")))
@@ -1213,6 +1217,153 @@ fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) 
         })
         .child(name)
         .into_any_element()
+}
+
+/// Uniform transform for the replay layout diagram and its inverse pointer mapping.
+#[derive(Clone, Copy)]
+struct SceneMap {
+    left: f32,
+    top: f32,
+    scale: f32,
+}
+
+impl SceneMap {
+    fn fit(bounds: Bounds<gpui::Pixels>, scene: &Inspection) -> Option<Self> {
+        let viewport = scene.viewport;
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        if viewport.width <= 0.0 || viewport.height <= 0.0 {
+            return None;
+        }
+        let scale = (width / viewport.width).min(height / viewport.height);
+        (scale.is_finite() && scale > 0.0).then_some(Self {
+            left: f32::from(bounds.origin.x) + (width - viewport.width * scale) / 2.0
+                - viewport.x * scale,
+            top: f32::from(bounds.origin.y) + (height - viewport.height * scale) / 2.0
+                - viewport.y * scale,
+            scale,
+        })
+    }
+
+    fn bounds(self, rect: nina_core::presentation::scene::Rect) -> Bounds<gpui::Pixels> {
+        Bounds::new(
+            gpui::point(
+                px(self.left + self.scale * rect.x),
+                px(self.top + self.scale * rect.y),
+            ),
+            size(px(self.scale * rect.width), px(self.scale * rect.height)),
+        )
+    }
+
+    fn pick(self, scene: &Inspection, point: gpui::Point<gpui::Pixels>) -> Option<ObjectId> {
+        scene
+            .pick(
+                (f32::from(point.x) - self.left) / self.scale,
+                (f32::from(point.y) - self.top) / self.scale,
+            )
+            .map(|object| object.id)
+    }
+    fn paint(
+        self,
+        window: &mut Window,
+        scene: &Inspection,
+        selected: Option<ObjectId>,
+        baseline: Option<nina_core::presentation::scene::Rect>,
+    ) {
+        let viewport = self.bounds(scene.viewport);
+        window.with_content_mask(Some(gpui::ContentMask { bounds: viewport }), |window| {
+            window.paint_quad(gpui::fill(viewport, rgb(0x0010_1312)));
+            for object in &scene.objects {
+                let color = match object.id {
+                    ObjectId::Window { .. } => 0x0027_3335,
+                    ObjectId::Float { .. } => 0x0052_506e,
+                    ObjectId::Popupmenu { .. } => 0x0045_6382,
+                    ObjectId::Cursor => 0x00ff_ffff,
+                    ObjectId::Buffer { .. } | ObjectId::Tab { .. } => 0x0040_4942,
+                };
+                let clips = object.motion_clips.unwrap_or([object.rect, None, None]);
+                for rect in clips.into_iter().chain([object.panel_rect]).flatten() {
+                    let b = self.bounds(rect);
+                    let active = Some(object.id) == selected;
+                    window.paint_quad(gpui::fill(b, rgb(if active { 0x0045_7259 } else { color })));
+                    window.paint_quad(gpui::outline(
+                        b,
+                        rgb(if active { 0x00b5_f694 } else { 0x0080_948b }),
+                        gpui::BorderStyle::default(),
+                    ));
+                }
+            }
+            if let Some(before) = baseline
+                && selected
+                    .and_then(|id| scene.get(id)?.rect)
+                    .is_some_and(|now| now != before)
+            {
+                window.paint_quad(gpui::outline(
+                    self.bounds(before),
+                    rgb(0x00ff_c675),
+                    gpui::BorderStyle::default(),
+                ));
+            }
+        });
+    }
+}
+
+fn replay_map(
+    lab: &Inspector,
+    objects: &Inspection,
+    cx: &mut Context<'_, Inspector>,
+) -> impl IntoElement {
+    let transform = std::rc::Rc::new(std::cell::Cell::new(None::<SceneMap>));
+    let painted = transform.clone();
+    let selected = lab.selected;
+    let baseline = selected.and_then(|id| lab.baseline_objects.as_ref()?.get(id)?.rect);
+    let scene = objects.clone();
+    let step = lab.flush;
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .bg(rgb(PANEL))
+        .child(label(
+            "layout-key",
+            match selected.and_then(|id| objects.get(id)) {
+                Some(object) => {
+                    format!("{} · green selection · amber baseline", object_name(object))
+                }
+                None => "Pick recorded geometry · green selection · amber baseline".into(),
+            },
+        ))
+        .child(
+            div()
+                .id("scene-map")
+                .w_full()
+                .h(px(208.))
+                .cursor_crosshair()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |lab, event: &gpui::MouseDownEvent, _, cx| {
+                        if lab.flush == step
+                            && let (Some(map), Some(objects)) = (transform.get(), &lab.objects)
+                        {
+                            lab.select_object(map.pick(objects, event.position), cx);
+                        }
+                    }),
+                )
+                .child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            let map = SceneMap::fit(bounds, &scene);
+                            painted.set(map);
+                            let Some(map) = map else { return };
+                            map.paint(window, &scene, selected, baseline);
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
 }
 
 fn rect_text(rect: Option<nina_core::presentation::scene::Rect>) -> String {
@@ -1539,22 +1690,23 @@ impl Inspector {
         };
         let shown = &replay.run.published_frames[objects.flush_index - 1];
         let tuning = self.unpublished_tuning.unwrap_or(shown.tuning);
-        root.child(label(
-            "state",
-            format!(
-                "Frame {} · tuning sidebar {} · motion {:?}{}",
-                objects.flush_index,
-                tuning.sidebar_scale,
-                tuning.motion_mode,
-                if self.unpublished_tuning.is_some() {
-                    " · not yet published"
-                } else {
-                    ""
-                }
-            ),
-        ))
-        .child(objects_panel(self, cx))
-        .into_any_element()
+        root.child(replay_map(self, objects, cx))
+            .child(label(
+                "state",
+                format!(
+                    "Frame {} · tuning sidebar {} · motion {:?}{}",
+                    objects.flush_index,
+                    tuning.sidebar_scale,
+                    tuning.motion_mode,
+                    if self.unpublished_tuning.is_some() {
+                        " · not yet published"
+                    } else {
+                        ""
+                    }
+                ),
+            ))
+            .child(objects_panel(self, cx))
+            .into_any_element()
     }
 
     fn render_live(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement {
@@ -2155,7 +2307,14 @@ mod replay_tests {
                 .find(|obj| matches!(obj.id, ObjectId::Popupmenu { .. }))
                 .unwrap()
                 .id;
-            lab.select_object(Some(id), cx);
+            let objects = lab.objects.as_ref().unwrap();
+            let menu = objects.get(id).unwrap().rect.unwrap();
+            let host = Bounds::new(gpui::point(px(20.), px(130.)), size(px(740.), px(200.)));
+            let map = SceneMap::fit(host, objects).unwrap();
+            assert_eq!(map.pick(objects, host.origin), None, "letterbox margin");
+            let hit = map.pick(objects, map.bounds(menu).center());
+            assert_eq!(hit, Some(id));
+            lab.select_object(hit, cx);
             for step in [2, 1, 0, 3, 4, 5, 6, 4] {
                 lab.scrub(step, cx);
                 match (step, lab.selection_detail()) {
