@@ -3273,6 +3273,28 @@ mod tests {
             click.clone(),
             redraw(vec![RedrawEvent::Flush]),
             click,
+            redraw(vec![
+                RedrawEvent::PopupmenuSelect { selected: 0 },
+                RedrawEvent::Flush,
+            ]),
+            CoreInput::FramePainted,
+            // Same label, position and selection, but the first press was on opening 1.
+            CoreInput::UserAction {
+                action: UserAction::AcceptCompletion {
+                    item: 0,
+                    flush_index: 3,
+                    generation: 1,
+                    external_grid: None,
+                },
+            },
+            CoreInput::UserAction {
+                action: UserAction::AcceptCompletion {
+                    item: 0,
+                    flush_index: 3,
+                    generation: 2,
+                    external_grid: None,
+                },
+            },
         ]);
         for input in inputs {
             recorder.record(input);
@@ -3287,6 +3309,14 @@ mod tests {
         );
         assert_eq!(run.steps[6].effects, []);
         assert_eq!(run.steps[8].effects, []);
+        assert_eq!(run.steps[11].effects, []);
+        assert_eq!(
+            run.steps[12].effects,
+            [CoreEffect::SelectPopupmenuItem {
+                item: 0,
+                accept: true
+            }]
+        );
     }
 
     #[test]

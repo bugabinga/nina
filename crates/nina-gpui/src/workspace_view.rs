@@ -69,6 +69,7 @@ pub struct NinaWorkspaceView {
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
+    completion_press: Option<(Option<u64>, usize, u64)>,
     hovered_split: Option<i64>,
     #[cfg(target_os = "linux")]
     warp: pointer_warp::PointerWarp,
@@ -288,6 +289,7 @@ impl NinaWorkspaceView {
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
+            completion_press: None,
             hovered_split: None,
             #[cfg(target_os = "linux")]
             warp: pointer_warp::PointerWarp::default(),
@@ -359,6 +361,7 @@ impl NinaWorkspaceView {
             self.memory = PresentationMemory::new();
             // Drop native gestures without sending their release to the new editor.
             self.pointer_gesture = None;
+            self.completion_press = None;
             self.pointer_hover = None;
             self.wheel = WheelAccumulator::default();
         }
@@ -829,17 +832,35 @@ impl NinaWorkspaceView {
         external_grid: Option<u64>,
         cx: &mut Context<'_, Self>,
     ) {
+        let first = self.completion_press.take();
         if let Some(item) = item
             && event.button == MouseButton::Left
             && self.pointer_gesture.is_none()
         {
             // Keep the painted index, but let queued replacement or hide events veto it.
             self.poll_session();
-            self.session.send_user_action(UserAction::SelectCompletion {
-                item,
-                flush_index,
-                external_grid,
-            });
+            if event.click_count == 1 {
+                let effects = self.session.send_user_action(UserAction::SelectCompletion {
+                    item,
+                    flush_index,
+                    external_grid,
+                });
+                if !effects.is_empty()
+                    && let Some(menu) = &self.session.presented_frame().popupmenu
+                {
+                    self.completion_press = Some((external_grid, item, menu.generation));
+                }
+            } else if event.click_count == 2
+                && let Some((grid, index, generation)) = first
+                && (grid, index) == (external_grid, item)
+            {
+                self.session.send_user_action(UserAction::AcceptCompletion {
+                    item,
+                    flush_index,
+                    generation,
+                    external_grid,
+                });
+            }
             cx.notify();
         }
     }
@@ -4845,6 +4866,49 @@ mod tests {
                     .count(),
                 1,
                 "queued replacement must veto the old click"
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // In the replacement menu the same screen point is now the third item, not the seventh.
+        target.simulate_mouse_down(pos, MouseButton::Left, mods);
+        target.simulate_mouse_up(pos, MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .popupmenu
+                    .as_ref()
+                    .is_some_and(|m| m.selected == 2)
+            }));
+        });
+        target.simulate_event(MouseDownEvent {
+            position: pos,
+            button: MouseButton::Left,
+            modifiers: mods,
+            click_count: 2,
+            first_mouse: false,
+        });
+        target.simulate_mouse_up(pos, MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().popupmenu.is_none())
+            );
+            let line = view
+                .session
+                .rpc_call_sync("nvim_get_current_line", vec![], timeout)
+                .unwrap();
+            assert_eq!(line.as_str(), Some("c"));
+            let run = replay::verify_determinism_and_rebatch_invariance(
+                &view.session.snapshot_capture().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                run.all_effects
+                    .iter()
+                    .filter(|e| matches!(e, CoreEffect::SelectPopupmenuItem { accept: true, .. }))
+                    .count(),
+                1
             );
         });
     }

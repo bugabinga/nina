@@ -1108,6 +1108,17 @@ pub enum UserAction {
         /// External surface's grid, or `None` for the main workspace.
         external_grid: Option<u64>,
     },
+    /// Finish a double-click on the same completion row, if Nvim selected it.
+    AcceptCompletion {
+        /// Full menu index from both presses.
+        item: usize,
+        /// Flush under the second press.
+        flush_index: usize,
+        /// Menu opening under the first press.
+        generation: u64,
+        /// External grid, or `None` for the main workspace.
+        external_grid: Option<u64>,
+    },
     /// Operate a completion option exposed by the accessibility tree.
     AccessibleCompletion {
         /// Zero-based index in the full menu, independent of scrolling.
@@ -3313,6 +3324,7 @@ impl SessionCore {
         item: usize,
         flush_index: usize,
         external_grid: Option<u64>,
+        accept_generation: Option<u64>,
     ) -> bool {
         let painted = if let Some(grid) = external_grid {
             self.external_paints.get(&grid).map(AsRef::as_ref)
@@ -3326,7 +3338,13 @@ impl SessionCore {
             return false;
         };
         Self::completion_surface(painted, menu) == external_grid
-            && self.completion_target(item, menu.generation, external_grid, false)
+            && accept_generation.is_none_or(|generation| generation == menu.generation)
+            && self.completion_target(
+                item,
+                menu.generation,
+                external_grid,
+                accept_generation.is_some(),
+            )
     }
 
     fn completion_surface(frame: &PresentedFrame, menu: &PopupmenuState) -> Option<u64> {
@@ -3548,14 +3566,24 @@ impl SessionCore {
                 item,
                 flush_index,
                 external_grid,
+            }
+            | UserAction::AcceptCompletion {
+                item,
+                flush_index,
+                external_grid,
+                ..
             } => {
+                let accept = match action {
+                    UserAction::AcceptCompletion { generation, .. } => Some(generation),
+                    _ => None,
+                };
                 if self.lifecycle.accepts_input()
-                    && self.completion_is_current(item, flush_index, external_grid)
+                    && self.completion_is_current(item, flush_index, external_grid, accept)
                 {
                     self.set_sidebar_focus(None);
                     effects.push(CoreEffect::SelectPopupmenuItem {
                         item,
-                        accept: false,
+                        accept: accept.is_some(),
                     });
                 }
             }

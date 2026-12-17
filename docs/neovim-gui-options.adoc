@@ -82,6 +82,8 @@ Right-to-left truncation and exact agreement with Nvim's cell-based truncation a
 * `'pumborder'`: Nina draws single, bold, double, rounded, solid, shadow and eight-entry custom borders around external completion.
 Empty and `none` leave the menu unbordered.
 Border cells consume clicks but never count as candidates; Nina drops the border if it would leave less than one row or column.
+Click a candidate to select it; double-click to accept it with `nvim_select_popupmenu_item`.
+The second press must hit the same item in the same menu opening, with Nvim reporting that item selected.
 As in the https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L608-L643[internal painter], `PmenuBorder` supplies the ordinary border highlight.
 For `shadow` only, Nina requests the effective global `PmenuShadow` and `PmenuShadowThrough` highlights with `nvim_get_hl` and records their backgrounds and blend levels as `AsyncCompletion::PopupShadow`.
 Nina refreshes the shadow highlights on `ColorScheme`, on switching to `shadow` and on reopening.
