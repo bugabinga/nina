@@ -131,6 +131,15 @@ impl Node {
         let cols = visible_cells(clip.rect.width, scene.metrics.cell_width)
             .min(cells.width.saturating_sub(clip.start));
         let float = scene.floats.iter().find(|f| f.grid == grid);
+        let role = crate::typography::Role::window(
+            frame.split_buffers.get(&win).and_then(|buffer| buffer.kind),
+            float.map(|surface| surface.role),
+        );
+        let base_face = frame
+            .role_fonts
+            .get(&role)
+            .filter(|font| !font.families.is_empty())
+            .map_or(scene.grid_face, |font| font.face);
         let metrics = float.map_or(scene.metrics, |f| f.cell_metrics(scene.metrics));
         let wrapped = float.filter(|f| !f.wrapped_rows.is_empty());
         let height = wrapped.map_or(cells.height, |f| {
@@ -179,7 +188,7 @@ impl Node {
                 } else {
                     let mut attributes =
                         frame.hl_attrs.get(&cell.hl_id).cloned().unwrap_or_default();
-                    let face = scene.grid_face.highlighted(Some(&attributes));
+                    let face = base_face.highlighted(Some(&attributes));
                     attributes.bold = face.bold;
                     attributes.italic = face.italic;
                     attributes.foreground.get_or_insert(scene.default_fg.0);
@@ -600,6 +609,63 @@ mod tests {
         CellMetrics, FloatingSurface, PresentationMemory, SceneParams,
     };
     use crate::state::{Grid, SessionCore};
+
+    #[test]
+    fn external_text_tracks_role_emphasis_and_cell_highlights_across_buffer_changes() {
+        use crate::state::{SplitBuffer, WindowKind};
+        use std::sync::Arc;
+
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        let mut grid = Grid::new(2, 1);
+        grid.row_slice_mut(0).unwrap()[1].hl_id = 1;
+        Arc::make_mut(&mut frame.grids).insert(42, grid.into());
+        Arc::make_mut(&mut frame.external_windows).insert(42, 1002);
+        Arc::make_mut(&mut frame.hl_attrs)
+            .entry(1)
+            .or_default()
+            .bold = true;
+        frame.role_fonts =
+            crate::typography::Typography::parse(r#"[{"role":"terminal","italic":true}]"#)
+                .unwrap()
+                .resolve(&crate::font::EffectiveFont::default_with_scale(1.0), &[])
+                .into();
+        let metrics = CellMetrics {
+            cell_width: 10.0,
+            line_height: 20.0,
+        };
+        let scene = PresentationScene::build(
+            &frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(1200.0, 700.0, metrics),
+        );
+        for (buffer, kind, italic) in [(7, Some(WindowKind::Terminal), true), (8, None, false)] {
+            Arc::make_mut(&mut frame.split_buffers).insert(
+                1002,
+                SplitBuffer {
+                    buffer,
+                    kind,
+                    name: String::new(),
+                    inspection: None,
+                },
+            );
+            let node =
+                external_window(&frame, &scene, 42, Rect::new(0.0, 0.0, 20.0, 20.0)).unwrap();
+            let styles: Vec<_> = node
+                .styles
+                .iter()
+                .map(|s| (s.attributes.bold, s.attributes.italic))
+                .collect();
+            assert_eq!(styles, [(false, italic), (true, italic)]);
+        }
+    }
 
     #[test]
     fn omitted_cells_exclude_padding_but_count_clipped_content() {
