@@ -1,0 +1,110 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nina • Incision</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#dbe5ed;background:#0d1016;font:15px/1.5 system-ui;color-scheme:dark}main{max-width:1480px;padding:24px 3.5vw;margin:auto}header,nav,footer,.track,.group{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,footer{justify-content:space-between}h1{font-size:26px;font-weight:550;letter-spacing:-.04em;margin:0}small,output,kbd,.tag{font:13px ui-monospace,monospace;color:#93dccf}.tag{letter-spacing:.13em;font-size:12px}nav{margin:20px 0 12px;gap:14px}button,select{font:inherit;font-size:14px;padding:8px 13px;border:1px solid #354050;background:#181e29;color:#dbe5ed;border-radius:4px;cursor:pointer}button:hover,select:hover{border-color:#85cabf}button[aria-pressed=true],#run{color:#102522;background:#95e4d1;border-color:#95e4d1}button:focus-visible,canvas:focus-visible{outline:2px solid #f3bb76;outline-offset:3px}#run{min-width:94px}.group:last-child{margin-left:auto}#stage{position:relative;background:#161b24;outline:1px solid #353f51;isolation:isolate}canvas{display:block;width:100%;height:auto}#fx{position:absolute;inset:0;pointer-events:none}.track{padding:15px 0 12px;gap:12px}input[type=range]{accent-color:#91decf;min-width:80px;flex:1}output{min-width:5ch;text-align:right}footer{color:#abb9c9;font-size:14px;gap:14px}kbd{color:#d2dfef;border:1px solid #3a434d;padding:2px 6px;border-radius:3px}p{margin:0}#note{max-width:82ch}.foot{margin-top:22px;border-top:1px solid #252e3c;padding-top:12px;color:#8596aa;font-size:13px}label{cursor:pointer}label input{accent-color:#91decf} @media(max-width:850px){.group:last-child{margin:0}main{padding:14px}nav{margin:12px 0}button,select{padding:6px 9px}#stage{overflow-x:auto}canvas{min-width:790px}}
+</style>
+<main><header><h1>Interline inspection <span class="tag"> / NINA</span></h1><small id="engine"></small></header>
+<nav><div class="group" id="locations"><button id="top">Near top</button><button id="mid">Center</button><button id="bottom">Near bottom</button></div><div class="group"><label><input id="light" type="checkbox" checked> Light field</label><select aria-label="Playback speed" id="speed"><option value="1">1× · 160 ms</option><option value="3" selected>⅓ speed</option><option value="8">⅛ speed</option><option value="0">No motion</option></select></div></nav>
+<div id="stage"><canvas id="scene" width="2400" height="1168" tabindex="0" aria-label="Simulated Rust buffer. Hover underlined symbols or use the position buttons. Escape closes."></canvas><canvas id="fx" width="2400" height="1168" aria-hidden="true"></canvas></div>
+<div class="track"><button id="run">Close</button><button id="replay">Replay</button><input id="seek" type="range" min="0" max="1000" value="1000" aria-label="Motion progress"><output id="percent">100%</output><label><input type="checkbox" id="loop"> Loop</label></div>
+<footer><p id="note"></p><p><kbd>Space</kbd> reverse　<kbd>Esc</kbd> close</p></footer>
+<p class="foot">Interaction study · synthetic editor data · no Neovim session. The interline gap changes presentation only. Try reversing midway, moving between marked functions and comparing with the light field off.</p></main>
+<script>
+const $=id=>document.getElementById(id),canvas=$('scene'),c=canvas.getContext('2d'),W=1200,H=584,topY=42,endY=552,L=25,first=59,seam=600,mono='16px ui-monospace, "DejaVu Sans Mono", monospace';c.scale(2,2);c.font=mono;const cw=c.measureText('M').width;
+const fg='#d6e0ed',dim='#73839a',green='#91ead2',gold='#ffd08a',sky='#92caff',bg='#181e29',rightBg='#19232f';
+const left=[
+'pub fn render(view: &View, frame: &mut Frame) {',
+'    let bounds = view.viewport();',
+'    let scale = frame.scale_factor();',
+'    let theme = view.theme();',
+'',
+'    // Reuse the visible rows across frames.',
+'    let range = bounds.visible_rows(scale);',
+'    let mut surface = frame.surface(bounds);',
+'',
+'    for row in range {',
+'        let line = view.line_at(row);',
+'        let layout = shape_line(line, scale);',
+'        let origin = bounds.row_origin(row);',
+'',
+'        surface.draw_text(origin, layout, theme.fg);',
+'        surface.draw_marks(origin, line.diagnostics());',
+'    }',
+'',
+'    frame.present(surface);',
+'}'];
+const docs=[ [1,'viewport','fn viewport(&self) → Bounds','Visible portion of this view, in logical pixels.','Excludes the tab strip and status line.','view.rs:68'],[6,'visible_rows','fn visible_rows(&self, scale: f32) → Rows','Return rows intersecting the current viewport.','Includes partially visible boundary rows.','bounds.rs:92'],[10,'line_at','fn line_at(&self, row: usize) → &Line','Borrow the line at a visible row.','The row index is relative to the viewport.','view.rs:117'],[11,'shape_line','fn shape_line(line: &Line, scale: f32) → GlyphRun','Shape a single line without changing cell advances.','Fallback glyphs inherit the original cell width.','shape.rs:24'],[14,'draw_text','fn draw_text(origin: Point, run: GlyphRun, color: Rgb)','Paint a shaped run at the supplied origin.','Glyphs are clipped to the current view.','surface.rs:136'],[18,'present','fn present(&mut self, surface: Surface)','Submit this surface for presentation.','Returns before the display refreshes.','frame.rs:211']].map(([row,word,sig,one,two,ref])=>({row,word,sig,one,two,ref,x:72+cw*left[row].indexOf(word),w:cw*word.length}));
+let pin=0,oldOffsets=null,active=docs[3],mode='hover',p=1,goal=1,raf=0,then=0,waiting=0,over=null,delay=0,transient=false,targets=[],gapBox=null;
+const clamp=x=>Math.max(0,Math.min(1,x)),smooth=x=>clamp(x)**2*(3-2*clamp(x)),ease=(a,b,x)=>smooth((x-a)/(b-a)),mix=(a,b,t)=>a+(b-a)*t;
+function rect(x,y,w,h,color){c.fillStyle=color;c.fillRect(x,y,w,h)}
+function text(s,x,y,col=fg,font=mono){c.font=font;c.fillStyle=col;c.fillText(s,x,y)}
+function clip(x,y,w,h,fn){c.save();c.beginPath();c.rect(x,y,w,h);c.clip();fn();c.restore()}
+function path(d,fill,stroke,width=1){let a=new Path2D(d);if(fill){c.fillStyle=fill;c.fill(a)}if(stroke){c.lineWidth=width;c.strokeStyle=stroke;c.stroke(a)}return a}
+function syntax(s,x,y){if(s.trim().startsWith('//')){text(s,x,y,'#8195a6');return}for(let part of s.match(/\w+|[^\w]/g)||[]){let col=/^(pub|fn|let|mut|for|in|mod)$/.test(part)?'#d8a4ff':/^[A-Z]/.test(part)?gold:/^[a-z_]+$/.test(part)&&s.includes(part+'(')?sky:/^[{}();.,:&]$/.test(part)?'#91a2ba':fg;text(part,x,y,col);x+=cw*part.length}}
+function row(lines,i,x,y,selected,side=false){if(y<topY-18||y>endY+18)return;const s=lines[i];if(selected)rect(x,y-17,side?600:W,L,'#222e3d');text(String(i+(side?24:83)).padStart(3),x+13,y,selected?green:dim);syntax(s,x+72,y);if(!side&&mode==='hover'){const d=docs.find(a=>a.row===i);if(d){targets.push({d,y});const on=d===active&&p>0;if(on||over===d){rect(d.x-1,y-16,d.w+2,21,'#7ff0d51c');text(d.word,d.x,y,green)}rect(d.x,y+4,d.w,1,on?green:'#537d8a')}}}
+function bar(x,w,file,focus){rect(x,0,w,topY,'#202834');rect(x,topY-1,w,1,'#374455');text('src  /',x+18,26,'#8397ad');text(file,x+92,26,focus?green:fg);if(focus)rect(x,0,w,2,green)}
+function status(){rect(0,endY,W,H-endY,'#232e3c');rect(0,endY,97,H-endY,green);text('NORMAL',18,H-10,'#142527');text('src/render.rs',119,H-10);text('rust    UTF-8    '+(83+active.row)+':'+(1+Math.round((active.x-72)/cw)),W-243,H-10,'#afc4d9')}
+
+const gl=$('fx').getContext('webgl2',{alpha:true,premultipliedAlpha:false,preserveDrawingBuffer:true});let prog,loc,ready=false;
+if(gl){try{
+const shader=(type,src)=>{let sh=gl.createShader(type);gl.shaderSource(sh,src);gl.compileShader(sh);if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(sh));return sh};
+prog=gl.createProgram();gl.attachShader(prog,shader(gl.VERTEX_SHADER,`#version 300 es
+void main(){vec2 a=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(a*2.-1.,0.,1.);}`));
+gl.attachShader(prog,shader(gl.FRAGMENT_SHADER,`#version 300 es
+precision highp float;
+uniform vec4 field; uniform vec4 state; out vec4 pixel;
+float hash(float n){return fract(sin(n*43.37+3.1)*3571.41);}
+void main(){
+ vec2 uv=vec2(gl_FragCoord.x*.5,584.-gl_FragCoord.y*.5);if(uv.y<42.||uv.y>552.)discard;
+ vec2 v=uv-field.xy;bool split=state.y>.5;float t=state.x, pulse=sin(3.14159265*t);float a=split?v.y:v.x,b=split?v.x:v.y;
+ float extent=a<0.?field.z:field.w;float head=abs(a)-extent;
+ float tail=max(0.,-head),k=exp(-abs(head)/27.);float d=abs(b);float grain=hash(floor(a*1.7));
+ float filament=exp(-d*1.1)*(.35+grain*.25)*smoothstep(-2.,4.,-head);
+ float wake=exp(-d*.135)*exp(-tail/130.)*step(head,1.)*.32;
+ float lens=k*exp(-d*.45)+exp(-length(vec2(head,b)*.105))*.54;
+ float sparks=0.;float bin=floor(a/8.);float seed=hash(bin);float offset=(seed-.5)*min(80.,tail)*.74;
+ float particle=length(vec2(mod(a,8.)-seed*8.,b-offset));sparks=step(.49,seed)*exp(-particle*1.35)*exp(-tail/53.)*step(head,0.);
+ float roll=0.;
+ float energy=(filament+wake+lens+sparks)*pulse;
+ vec3 tint=mix(vec3(.15,.83,.80),vec3(.94,1.,.91),clamp(lens+sparks,0.,1.));pixel=vec4(tint,min(.89,energy));
+}`));gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));gl.useProgram(prog);loc=['field','state'].map(n=>gl.getUniformLocation(prog,n));ready=true
+}catch(e){console.error(e)}}
+$('engine').textContent=ready?'WebGL 2  /  procedural light':'Canvas  /  geometry only';$('light').disabled=!ready;
+function field(x,y,lo,hi,front=0){if(!ready)return;const enabled=$('light').checked&&p>0&&p<1;$('fx').hidden=!enabled;$('fx').style.display=enabled?'block':'none';if(!enabled)return;gl.uniform4f(loc[0],x,y,lo,hi);gl.uniform4f(loc[1],p,+(mode==='split'),front,0);gl.drawArrays(gl.TRIANGLES,0,3)}
+function hover(){bar(0,W,'render.rs',true);const a=active,shift=pin*(goal?1:ease(0,.94,p)),ay=first+a.row*L+shift,above=first+a.row*L+pin-topY>=157,sign=above?-1:1,edge=ay+(above?-18:7),anchor=a.x+a.w/2;
+ const t=ease(.03,.94,p),dist=125*t,far=edge+sign*dist,reach=1-Math.pow(1-clamp(p/.78),3),start=anchor*(1-reach),finish=anchor+(W-anchor)*reach;
+ const A=Math.min(edge,far),B=Math.max(edge,far);gapBox=dist>1?{A,B}:null;
+ clip(0,topY,W,endY-topY,()=>{
+ rect(0,topY,W,endY-topY,bg);rect(55,topY,1,endY-topY,'#2c3643');
+ for(let i=0;i<left.length;i++){const moved=above?i<a.row:i>a.row;const offset=oldOffsets&&goal?mix(oldOffsets[i],pin+(moved?sign*125:0),t):shift+(moved?sign*dist:0);row(left,i,0,first+i*L+offset,i===a.row)}
+ if(p>0){rect(0,A,W,B-A,'#101722');clip(0,A,W,B-A,()=>{
+ const grad=c.createLinearGradient(0,A,0,B);grad.addColorStop(0,'#080e16');grad.addColorStop(.14,'#14242f');grad.addColorStop(.85,'#14232e');grad.addColorStop(1,'#0c1821');rect(0,A,W,B-A,grad);
+ const glow=c.createRadialGradient(anchor,edge,0,anchor,edge,310);glow.addColorStop(0,'#57d6c624');glow.addColorStop(1,'#57d6c600');rect(0,A,W,B-A,glow);
+ const x=Math.max(72,a.x-25),base=above?B-125:A;
+ rect(x-15,base+23,2,94,'#457c7e');text(a.sig,x,base+39,green);text(a.one,x,base+73,fg);text(a.two,x,base+99,'#a4b8cb');text(a.ref,1010,base+39,'#87a5b5');
+ });
+ rect(0,far,W,1,'#425c65');rect(start,edge,finish-start,1,'#548c8f');
+ rect(a.x,ay-16,a.w,21,'#254c50');text(a.word,a.x,ay,green);rect(a.x,edge-1,a.w,2,green);
+ }
+ rect(a.x,ay-15,2,19,green);
+ });field(anchor,edge,anchor-start,finish-anchor);
+ $('note').textContent='Hover an underlined function or click to hold. '+(above?'Earlier rows lift; the symbol stays put.':'Not enough room above: following rows move down.');
+}
+function draw(){targets=[];rect(0,0,W,H,bg);hover();status();$('seek').value=Math.round(p*1000);$('percent').value=Math.round(p*100)+'%';$('run').textContent=raf?'Reverse':p===1?'Close':p===0?'Open':'Continue'}
+function stop(){cancelAnimationFrame(raf);raf=0;waiting=0}
+function step(now){if(now<waiting){raf=requestAnimationFrame(step);return}const dt=Math.max(0,now-then);then=now;p=clamp(p+(goal?1:-1)*dt/(160*+$('speed').value));if(p===goal){if($('loop').checked){waiting=then=now+480;goal=1-goal}else{stop();oldOffsets=null;if(!p)pin=0}}if(raf)raf=requestAnimationFrame(step);draw()}
+function to(g){stop();goal=g;if(!+$('speed').value){p=g;draw();return}then=performance.now();raf=requestAnimationFrame(step);draw()}
+function replay(){pin=0;oldOffsets=null;p=0;to(1)}
+function choose(d){clearTimeout(delay);if(d!==active){const idx=targets.find(t=>t.d===d);const offset=idx?idx.y-first-d.row*L:0;const top=first+active.row*L+pin-topY>=157;const t=ease(.03,.94,p);oldOffsets=left.map((_,i)=>{const moving=top?i<active.row:i>active.row;const end=pin+(moving?(top?-125:125):0);return oldOffsets&&goal?mix(oldOffsets[i],end,t):pin*(goal?1:t)+(moving?(top?-125:125)*t:0)});pin=offset;active=d;p=0}to(1)}
+$('run').onclick=()=>to(raf?1-goal:p===1?0:1);$('replay').onclick=replay;
+for(const [id,d]of [['top',docs[0]],['mid',docs[3]],['bottom',docs[5]]])$(id).onclick=()=>{transient=false;active=d;replay()};
+$('seek').oninput=e=>{stop();p=e.target.value/1000;goal=+(p>0);draw()};$('loop').onchange=()=>{if($('loop').checked&&!raf)to(p===1?0:1)};$('light').onchange=draw;
+function point(e){const r=canvas.getBoundingClientRect();return [(e.clientX-r.left)*W/r.width,(e.clientY-r.top)*H/r.height]}
+function hit(x,y){return targets.find(({d,y:base})=>x>=d.x-3&&x<=d.x+d.w+3&&y>=base-17&&y<base+7)?.d}
+canvas.onpointermove=e=>{if(mode!=='hover'||e.pointerType==='touch')return;const [x,y]=point(e),d=hit(x,y);canvas.style.cursor=d?'pointer':'default';const inside=!!gapBox&&y>=gapBox.A&&y<=gapBox.B;if(over===d&&inside===canvas.inGap)return;canvas.inGap=inside;over=d;clearTimeout(delay);if(d){delay=setTimeout(()=>{transient=true;choose(d)},130)}else if(transient&&!(gapBox&&y>=gapBox.A&&y<=gapBox.B))delay=setTimeout(()=>{transient=false;to(0)},160);draw()};
+canvas.onpointerleave=()=>{clearTimeout(delay);over=null;if(transient){transient=false;to(0)}};
+canvas.onclick=e=>{const [x,y]=point(e);clearTimeout(delay);transient=false;const d=hit(x,y);if(d)choose(d);else if(!gapBox||y<gapBox.A||y>gapBox.B)to(0)};
+if(matchMedia('(prefers-reduced-motion: reduce)').matches)$('speed').value='0';
+$('speed').onchange=()=>{if(!+$('speed').value)to(goal)};
+window.onkeydown=e=>{if(e.key==='Escape'){clearTimeout(delay);$('loop').checked=false;transient=false;to(0)}else if(e.key===' '&&!e.target.matches('input,select,button')){e.preventDefault();$('run').click()}};
+draw();
+</script></html>

@@ -48,17 +48,34 @@ Match ui2 roles by window identity, including after recreation or reattach.
 Preserve configured message targets, visibility, content and input behavior.
 Render unrecognized floats at their reported positions even when they share a ui2 z-index.</p>
 <h2>Completion and floats</h2>
+<p>Nvim owns triggers, candidates, selection, acceptance, mappings and dismissal.
+Present the reported menu or grid; do not substitute inline suggestions or create an inspection on Nina’s own initiative.</p>
 <p>Join command completion to the active command area with a shared background; keep it on-screen, including at the bottom edge.
 Use the reported anchor grid, row and column; do not assume every command completion uses grid −1.
 Insert completion grows from the completed word, which takes the menu background; flip above when needed.
 Keep the widest width seen while open; show ≤10 rows with a scrollbar.
 Emphasize word over kind over menu; attach a fixed-size info panel only if any item has info.
 Use Pmenu and PmenuSel.</p>
-<p>Plugin and LSP floats grow from a visible anchor cell, joined by a stem, then settle at the reported screen position.
-Use NormalFloat and FloatBorder; fade the last visible content on dismissal.
+<p>Ordinary floats, including unknown plugin windows and unclassified LSP previews, keep their reported position, cell dimensions, borders and composition order.
+Use NormalFloat and FloatBorder where applicable.
+Use <a href="../NINA-SPEC-JUFOGQCC-animations-morphs-and-transitions/assets/motion.html">Grid Motion</a> for split and float transitions.
 Margins alone do not prove a border or justify stripping cells.
 Forward editor-area right-clicks according to Nvim mouse state; render Nvim’s menu without reconstructing actions.</p>
+<h3 id="interline">Interline LSP trial</h3>
+<p>Allow a return to ordinary float presentation without changing Nvim configuration or behavior.
+Only displace rows for a verified surface with an unambiguous visible source window and anchor.
+Never infer a symbol range, role or user request from rendered text, proximity or stacking.</p>
+<ul><li>Hover: show the existing documentation between rows as in the <a href="../NINA-SPEC-JUFOGQCC-animations-morphs-and-transitions/assets/interline.html">interline study</a>.</li>
+<li>Signature help: keep the opening stable across argument changes; preserve Nvim’s emphasis and content.</li>
+<li>Diagnostics: require evidence of an explicit inspection and its diagnostic target.
+Signs, virtual text, underlines and ordinary diagnostic updates never open gaps.</li></ul>
+<p>Allow at most one gap at a time.
+If role, source, request evidence where required, space or safe interaction is uncertain, use ordinary float geometry.
+Do not crop, reflow or resize a grid to make it fit.
+Keep displaced cells and the inspection addressable at their visible locations for pointer, IME and accessibility.
+Respect mouse eligibility and window focus; the gap itself is not a new input target.</p>
 <h2>Windows, motion and input</h2>
+<p>Follow <a href="../NINA-SPEC-JUFOGQCC-animations-morphs-and-transitions/index.html">Animations, morphs and transitions</a> for spatial stability, interruption and reduced motion.</p>
 <p>Draw statuslines, separators and winbars as reported cells.
 Honor reported cursor shape; glide between positions and hide while busy.
 Font changes resize affected grids without animation.
@@ -91,6 +108,9 @@ Support macOS and Windows on a best-effort basis; their runtime verification is 
 <ul><li>With ≥14 tabs and ≥60 listed buffers, visit empty and remembered cards and switch between duplicate basenames, Unicode names and URIs without losing selection, distinguishing segments or stable geometry.</li>
 <li>With cmdheight=0 and then 2, compare idle, entry and dismissal. Only the latter reserves two bottom rows; completion stays attached to the active area and reachable at either screen edge.</li>
 <li>At constrained and wide sizes, enter long input, complete near an edge, open a dialog and inspect history; text, selection and focused target stay reachable without parsing cells.</li>
+<li>Compare the trial on and off near both viewport edges and with duplicate source views.
+Check the stationary source, visible pointer targets, signature refresh, diagnostic density and fallback on missing evidence, competing surfaces or insufficient space.
+Scroll during inspection and dismiss without reverting the scroll.</li>
 <li>Change theme and font; check contrast, wide-cell alignment and cursor hit targets. On Linux, commit and cancel composed text, paste, click during scrolling and change focus mid-chord.</li>
 <li>Disable decorative motion: no busy shimmer, bell ripple or typing ghost. Under redraw load shed nonessential effects first; skipped presentations must not lose input, protocol updates or final grid state.</li></ul>
 

@@ -50,7 +50,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#000}
 <script>
 {
 // ================= PROTOCOL STATE (Nvim 0.13: linegrid + multigrid + ext_tabline + ext_popupmenu; ui2 owns msg/cmdline) =================
-const UI={extraAsked:{},vp:{},margins:{},ext:{},scrollA:{},prevRows:{},ghosts:{},opts:{},mouse:true,busy:false,title:'',groups:{},attrs:{0:{}},defFg:0xd4d4d4,defBg:0x16181d,tab:null,pum:null,grids:{},wins:{},floats:{},cursor:null,modes:[],modeIdx:0,
+const UI={extraAsked:{},vp:{},margins:{},ext:{},scrollA:{},prevRows:{},opts:{},mouse:true,busy:false,title:'',groups:{},attrs:{0:{}},defFg:0xd4d4d4,defBg:0x16181d,tab:null,pum:null,grids:{},wins:{},floats:{},cursor:null,modes:[],modeIdx:0,
   tabGrids:{},batch:null}; // tabGrids: tab -> Set(grid), INFERRED (protocol has no window->tab mapping)
 const G=id=>UI.grids[id]??=({w:0,h:0,rows:[]});
 const blank=()=>[' ',0];
@@ -85,7 +85,7 @@ const H={
   mouse_on(){UI.mouse=true},mouse_off(){UI.mouse=false},
   option_set(name,val){UI.opts[name]=val;if(name==='guifont'){const m=String(val).match(/:h(\d+(?:\.\d+)?)/);if(m){GUI_PX=+m[1];queueResize()}}else if(name==='linespace'){LS=+val||0;queueResize()}},
   win_hide(g){if(UI.wins[g])UI.wins[g].hidden=true;if(UI.floats[g])UI.floats[g].hidden=true;UI.batch.hidden.add(+g)},
-  win_close(g){const f=UI.floats[g];if(f&&!ui2Roles.get(f.win)&&UI.grids[g]){UI.ghosts[g]={rows:UI.grids[g].rows.map(r=>r.slice()),f:{...f},m:UI.margins[g]};animTo('f'+g,0)}delete UI.ext[g];delete UI.floats[g];delete UI.wins[g];for(const s of Object.values(UI.tabGrids))s.delete(+g)},
+  win_close(g){delete A['f'+g];delete UI.ext[g];delete UI.floats[g];delete UI.wins[g];for(const s of Object.values(UI.tabGrids))s.delete(+g)},
   popupmenu_show(items,selected,row,col,grid){UI.pum={items,selected,row,col,grid}},
   popupmenu_select(s){if(UI.pum)UI.pum.selected=s},
   popupmenu_hide(){UI.pum=null},
@@ -340,25 +340,27 @@ function drawCursor(shape){const c=UI.cursor;if(!c||UI.busy)return;const o=winOr
   ctx.fillStyle=hex(UI.defFg);
   if(shape==='vertical')ctx.fillRect(CUR.x,CUR.y+2,2,LH-4);
   else{ctx.fillRect(CUR.x,CUR.y,CW,LH);if(t>=1){const cell=UI.grids[c.g]?.rows[c.row]?.[c.col];if(cell&&cell[0]&&cell[0]!==' '){ctx.font=FONT;ctx.textBaseline='middle';ctx.fillStyle=hex(UI.defBg);ctx.fillText(cell[0],CUR.x,CUR.y+LH/2+1)}}}}
-// non-ui2 floats (LSP hover, diagnostics, signature help…): own panel instead of border cells, grows out of the anchor cell and stays attached to it
-function floatBorderHeuristic(m){return m&&(m.l>0||m.r>0)} // winbar only ever adds a top margin; left/right margins mean a border
-function syncFloats(){for(const [g,f] of Object.entries(UI.floats))if(!ui2Roles.get(f.win))animTo('f'+g,f.hidden?0:1)}
-function drawFloat(g,f,rows,m,a){if(a<.01)return;const grid={w:rows[0]?.length||0,h:rows.length},bd=floatBorderHeuristic(m)?m:{t:0,b:0,l:0,r:0};
-  const fg=grp('NormalFloat'),bgc=fg.background??(grp('Pmenu').background??mix(UI.defFg,UI.defBg,.08)),bc=grp('FloatBorder').foreground??mix(UI.defFg,bgc,.25);
-  const ix=GX+(f.scol+bd.l)*CW,iy=(f.srow+bd.t)*LH,iw=(grid.w-bd.l-bd.r)*CW,ih=(grid.h-bd.t-bd.b)*LH,px=ix-8,py=iy-6,pw=iw+16,ph=ih+12;
-  const aw=winOrigin(f.ag),trow=f.anchor[0]==='N'?f.ar-1:f.ar,tcol=f.ac;let tr=null;
-  if(aw&&trow>=0){tr={x:aw.x+tcol*CW,y:aw.y+trow*LH}}
-  const ax=tr?tr.x+CW/2:px,ay=tr?(f.anchor[0]==='N'?tr.y+LH:tr.y):py,s=.86+.14*a;
-  ctx.save();ctx.globalAlpha=a;ctx.translate(ax,ay);ctx.scale(s,s);ctx.translate(-ax,-ay);
-  shadow(px,py,pw,ph,9,.3);ctx.fillStyle=hex(bgc);
-  if(tr){const sx=tr.x-3,sw=CW+6;rr(ctx,sx,tr.y,sw,LH,5);ctx.fill();const top=f.anchor[0]==='N'?tr.y+LH/2:py+ph-4,bot=f.anchor[0]==='N'?py+4:tr.y+LH/2;ctx.fillRect(sx,Math.min(top,bot),sw,Math.abs(bot-top))}
-  rr(ctx,px,py,pw,ph,9);ctx.fill();ctx.strokeStyle=hex(mix(bc,bgc,.6));ctx.lineWidth=1;rr(ctx,px+.5,py+.5,pw-1,ph-1,9);ctx.stroke();
-  if(tr){const cell=UI.grids[f.ag]?.rows[trow]?.[tcol];if(cell&&cell[0]&&cell[0]!==' '){const at=UI.attrs[cell[1]]||{};ctx.font=(at.bold?'700 ':'')+FONT;ctx.textBaseline='middle';ctx.fillStyle=hex(fgOf(at));ctx.fillText(cell[0],tr.x,tr.y+LH/2+1)}}
-  for(let r=bd.t;r<grid.h-bd.b;r++)drawCells(ix,iy+(r-bd.t)*LH,rows[r].slice(bd.l,grid.w-bd.r),-1);
-  ctx.restore();lastRects['float '+g]={x:px,y:py,w:pw,h:ph,g:+g}}
-function drawFloats(){for(const k of Object.keys(lastRects))if(k.startsWith('float '))delete lastRects[k];
-  for(const [g,f] of Object.entries(UI.floats).sort((a,b)=>a[1].compindex-b[1].compindex)){if(ui2Roles.get(f.win)||!UI.grids[g])continue;drawFloat(g,f,UI.grids[g].rows,UI.margins[g],animVal('f'+g))}
-  for(const [g,gh] of Object.entries(UI.ghosts)){const a=animVal('f'+g);if(a<.01){delete UI.ghosts[g];continue}drawFloat(g,gh.f,gh.rows,gh.m,a)}}
+// Ordinary placement, including when the interline trial has no verified source.
+function syncFloats(){
+  for(const [g,f] of Object.entries(UI.floats))if(!ui2Roles.has(f.win))animTo('f'+g,f.hidden?0:1)
+}
+function drawFloats(){
+  for(const k of Object.keys(lastRects))if(k.startsWith('float '))delete lastRects[k];
+  for(const [g,f] of Object.entries(UI.floats).sort((a,b)=>a[1].compindex-b[1].compindex)){
+    const grid=UI.grids[g];
+    if(f.hidden||ui2Roles.has(f.win)||!grid)continue;
+    const x=GX+f.scol*CW,y=f.srow*LH,w=grid.w*CW,h=grid.h*LH;
+    ctx.save();
+    ctx.fillStyle=hex(grp('NormalFloat').background??UI.defBg);
+    ctx.fillRect(x,y,w,h);
+    drawBoxCells(+g,x,y,0,grid.w,UI.modes[UI.modeIdx]);
+    ctx.globalAlpha=1-animVal('f'+g);
+    ctx.strokeStyle=hex(grp('FloatBorder').foreground??UI.defFg);
+    ctx.strokeRect(x+.5,y+.5,w-1,h-1);
+    ctx.restore();
+    lastRects['float '+g]={x,y,w,h,g:+g}
+  }
+}
 // external windows (win_external_pos): renderer-owned frame, draggable; closing asks Nvim (nvim_win_close)
 function drawExternal(){for(const [g,e] of Object.entries(UI.ext)){const grid=UI.grids[g];if(!grid)continue;
   const pos=EXTPOS[g]??=({x:Math.max(GX+20,W-grid.w*CW-40),y:40});e.x=pos.x;e.y=pos.y;const w=grid.w*CW,h=grid.h*LH+EXT_BAR;
