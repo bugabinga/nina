@@ -1,0 +1,40 @@
+#!/usr/bin/env -S nu --no-config-file
+#MISE description="Collect fresh evidence for one Nina acceptance gate"
+
+use ../../scripts/tasks.nu [repo-root]
+
+def main [gate: string] {
+    cd (repo-root $env.FILE_PWD)
+    let report = $env.PI_LOOP_GATE_REPORT
+    let fallback = {
+        version: 2, verdict: blocked, confidence: deterministic,
+        summary: $"($gate): adapter did not complete; inspect runner diagnostics."
+    }
+    $fallback | to json -r | save -f $report
+    let route = match $gate {
+        'core-performance' => [core]
+        'presentation-performance' => [latency]
+        'workspace' => [native]
+        'specs' => [specs]
+        'correctness' | 'configured' | 'replay' | 'release' => [checks $gate]
+        _ => { error make {msg: 'Unknown gate'} }
+    }
+    let script = $"scripts/loop/($route.0).nu"
+    let args = ($route | skip 1)
+    let pending = (mktemp)
+    let status = (with-env {PI_LOOP_GATE_REPORT: $pending} {
+        try {
+            ^nu --no-config-file $script ...$args o> /dev/null
+            0
+        } catch {|err| $err.exit_code? | default 1 }
+    })
+    let result = try {
+        if (ls $pending | first | get size) <= 16kib { open --raw $pending | from json }
+    }
+    rm -f $pending
+    if $result.version? != 2 or ($result.verdict? == 'passed') != ($status == 0) {
+        error make {msg: 'Missing, excessive or inconsistent gate evidence'}
+    }
+    $result | to json -r | save -f $report
+    exit $status
+}
