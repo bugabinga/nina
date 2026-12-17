@@ -212,6 +212,29 @@ fn exchange_has_one_caret_no_overlap_and_the_same_endpoint_as_motion_off() {
         skipped.step(CoreInput::FrameTick { delta_ms: 72 });
         let mid = scene(&core);
         assert_eq!(mid, scene(&skipped));
+        // Both pieces of the wrapping strip remain readable, including the
+        // parts crossing their final window bounds. Each row is four ASCII cells.
+        let mut cells = nina_core::accessibility::TextCells::new();
+        nina_core::accessibility::tree_with_cells(
+            core.presented_frame(),
+            &mid,
+            None,
+            Some(&mut cells),
+        );
+        for along in 0..9_u8 {
+            let (x, y) = axis.point(&mid, f32::from(along) + 0.5, 1.5);
+            let Some((grid, row, col, _)) = hit(&core, &mid, (x, y)) else {
+                continue;
+            };
+            let win = if grid == 2 { 1000 } else { 1001 };
+            let byte = (row * 5 + col) as usize;
+            assert!(
+                cells[&win]
+                    .iter()
+                    .any(|cell| cell.bytes.start == byte && cell.bounds.contains(x, y)),
+                "missing accessible cell at {x},{y} in window {win}"
+            );
+        }
         assert_cell(&core, &mid, axis, 1.5, 2, 3, "R");
         assert_cell(&core, &mid, axis, 5.5, 1, 2, "L");
         let caret = mid.cursor_rect.unwrap();

@@ -4,7 +4,7 @@ use gpui::{
     accesskit, div, px,
 };
 use nina_core::accessibility::{Id, Node, Role, TextCell};
-use nina_core::presentation::scene::PresentationScene;
+use nina_core::presentation::scene::{PresentationScene, Rect};
 use nina_core::presentation::sidebar::SidebarTarget;
 
 pub(crate) fn announcements(speech: String) -> impl IntoElement {
@@ -88,7 +88,8 @@ fn text_runs(
     let mut spans = node.styles.iter().peekable();
     let mut start = 0;
     while start < node.value.len() {
-        let style = spans.next_if(|s| s.bytes.start == start);
+        while spans.next_if(|s| s.bytes.end <= start).is_some() {}
+        let style = spans.peek().copied().filter(|s| s.bytes.contains(&start));
         let mut end = style.map_or(start, |s| s.bytes.end);
         if node.value.as_bytes().get(end) == Some(&b'\n') {
             end += 1;
@@ -99,24 +100,34 @@ fn text_runs(
         let text = &node.value[start..end];
         let id = builder.synthetic_node_id(("text", start));
         let mut run = accesskit::Node::new(accesskit::Role::TextRun);
-        run.set_value(text);
         let mut lengths = Vec::with_capacity(text.len());
         // AccessKit offsets are Unicode scalars, but Nvim owns the grid advance.
         // Combining scalars share a box and wide cells include their continuation.
         let mut origin = None;
-        let mut current = None;
+        let mut current: Option<Rect> = None;
         let mut positions = Vec::with_capacity(text.len());
         let mut widths = Vec::with_capacity(text.len());
         for (byte, ch) in text.char_indices() {
-            lengths.push(u8::try_from(ch.len_utf8()).unwrap_or_default());
             let offset = start + byte;
             while cells.next_if(|cell| cell.bytes.end <= offset).is_some() {}
             if ch != '\n' {
-                current = cells
+                let next = cells
                     .peek()
                     .filter(|cell| cell.bytes.contains(&offset))
                     .map(|cell| cell.bounds);
+                // A wrapping exchange can put the tail of a line left of its
+                // head. AccessKit positions must increase within a run. Keep
+                // clipped spans separate so they cannot erase visible bounds.
+                if byte > 0
+                    && (current.is_some() != next.is_some()
+                        || current.zip(next).is_some_and(|(a, b)| b.x < a.x))
+                {
+                    end = offset;
+                    break;
+                }
+                current = next;
             }
+            lengths.push(u8::try_from(ch.len_utf8()).unwrap_or_default());
             if let Some(rect) = current {
                 let left = *origin.get_or_insert(rect);
                 let newline = ch == '\n';
@@ -124,6 +135,8 @@ fn text_runs(
                 widths.push(if newline { 0.0 } else { rect.width * scale });
             }
         }
+        let text = &node.value[start..end];
+        run.set_value(text);
         run.set_character_lengths(lengths);
         if let (Some(first), Some(last)) = (origin, current)
             && positions.len() == run.character_lengths().len()

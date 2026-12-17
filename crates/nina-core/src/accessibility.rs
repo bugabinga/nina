@@ -143,10 +143,14 @@ impl Node {
             .map_or(scene.grid_face, |font| font.face);
         let metrics = float.map_or(scene.metrics, |f| f.cell_metrics(scene.metrics));
         let tile = scene.windows.iter().find(|tile| tile.grid == grid);
-        let viewport = float.map_or(
-            clip.rect,
-            crate::presentation::scene::FloatingSurface::visible_rect,
-        );
+        let viewport = if let Some(tile) = tile {
+            tile.visible_bounds()
+        } else {
+            float.map_or(
+                clip.rect,
+                crate::presentation::scene::FloatingSurface::visible_rect,
+            )
+        };
         let wrapped = float.filter(|f| !f.wrapped_rows.is_empty());
         let height = wrapped.map_or(cells.height, |f| {
             u32::try_from(f.wrapped_rows.len()).unwrap_or(u32::MAX)
