@@ -25,12 +25,25 @@ nina --version
 [[section]]
 title = "Navigate the sidebar with the keyboard"
 text = [
-  "Press Ctrl+Shift+Tab to move focus from the editor to the sidebar.",
-  "Use Up and Down or Tab and Shift+Tab to move between tabs and buffers; Home and End jump to the first and last item.",
-  "Press Enter to activate a tab or buffer without leaving the sidebar.",
-  "Press Esc or Ctrl+Shift+Tab to return focus to the editor, then continue editing.",
-  "While the sidebar has focus, other keys do not reach Neovim.",
+  "Run :NinaSidebar from Normal mode to focus the current buffer, or the current tab if the buffer is not listed.",
+  "The outline moves with you; the fill stays on the current selection until you press Enter.",
+  "Use j and k or Down and Up to move, with a count if you like: 2j moves down two items.",
+  "Use gg or Home for the first item and G or End for the last.",
+  "Press Enter to open the focused item and return to editing.",
+  "Press q or Esc to cancel, even halfway through a count or gg.",
+  "Nina leaves Ctrl+Shift+Tab to Neovim and installs no mapping.",
+  "For a shortcut of your own, add a mapping like the one below to your init.lua.",
+  "If several Nina windows are attached to the same server, Nina refuses to guess which sidebar you meant.",
+  "Use :set showtabline=0 to hide tab cards, 1 to show them only with multiple tabs, or 2 to keep them visible.",
+  "The buffer list stays available in all three cases.",
 ]
+example = '''
+if vim.g.nina then
+  vim.keymap.set('n', '<leader>b', function()
+    require('nina').sidebar.focus()
+  end, { desc = 'Focus Nina sidebar' })
+end
+'''
 
 [[section]]
 title = "Which window opens when I choose a buffer?"

@@ -1357,7 +1357,7 @@ pub enum CoreEffect {
         options: UiAttachOptions,
     },
     /// Read ui2 identities and effective command options without delaying presentation.
-    /// Subscribing also starts per-attachment sidebar focus history and terminal observations.
+    /// Subscribing also installs sidebar entry points, tracks focus history and observes terminals.
     ObserveUi2 {
         /// Install session-scoped change notifications on the initial read only.
         subscribe: bool,
@@ -3539,6 +3539,13 @@ impl SessionCore {
                 }
             }
             UserAction::SidebarFocusRequest => {
+                tracing::debug!(
+                    mode = %self.presented.mode,
+                    pending_mode = %self.pending.mode,
+                    prompt = self.presented.has_prompt(),
+                    focused = self.presented.sidebar_focus.focused.is_some(),
+                    "checking sidebar focus request"
+                );
                 if self.lifecycle != SessionLifecycle::Active
                     || self.presented.sidebar_focus.focused.is_some()
                     || self.presented.has_prompt()

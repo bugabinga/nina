@@ -20,7 +20,7 @@ if type(bridge) ~= 'table' or bridge.version ~= 1 then
     return found
   end
 
-  function bridge.focus()
+  local function target()
     -- A prompt waiting for an answer keeps the keyboard. So does the command line.
     local mode = api.nvim_get_mode()
     if mode.blocking or mode.mode:find('^[rc]') then return false end
@@ -31,11 +31,23 @@ if type(bridge) ~= 'table' or bridge.version ~= 1 then
         vim.log.levels.WARN)
       return false
     end
-    vim.rpcnotify(found[1], 'nina_sidebar_focus')
+    return found[1]
+  end
+
+  function bridge.focus()
+    local channel = target()
+    if not channel then return false end
+    -- Ex runs before the UI receives the command-line dismissal. Wait for Nvim to
+    -- finish the command, but never redirect a pending request to a replacement UI.
+    vim.schedule(function()
+      if package.loaded[KEY] == bridge and target() == channel then
+        vim.rpcnotify(channel, 'nina_sidebar_focus')
+      end
+    end)
     return true
   end
 
-  bridge.module = { sidebar = { focus = function() return bridge.focus() end } }
+  bridge.module = { sidebar = { focus = bridge.focus } }
   bridge.command = function() bridge.focus() end
   package.loaded[KEY] = bridge
 end

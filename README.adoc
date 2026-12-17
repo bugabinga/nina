@@ -11,8 +11,9 @@ Those are the kinds of UI choices I’m trying out in Nina.
 
 The target is Neovim 0.13 or later with ui2 enabled, on Linux, macOS and Windows.
 
-Press `Ctrl+Shift+Tab` to focus the sidebar, use the arrow keys to choose a tab or buffer, and press `Enter` to open it.
-Press `Esc` to return to editing.
+Run `:NinaSidebar` to pick a tab or buffer with `j` and `k` or the arrow keys.
+Press `Enter` to open it or `Esc` to go back without switching.
+Nina leaves `Ctrl+Shift+Tab` to your mappings.
 
 Read the https://bugabinga.github.io/nina/help/[User manual] for setup and usage.
 When an installable release is published, its downloads will be on the https://github.com/bugabinga/nina/releases/latest[latest release page].

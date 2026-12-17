@@ -125,6 +125,7 @@ fn owned_config(init: &Path) -> ResolvedConfig {
 }
 
 fn start_owned(root: &Path, init: &str) -> LiveSession {
+    let _ = nina::test_logging::init_test_logging();
     let path = root.join("init.lua");
     std::fs::write(&path, format!("{UI2}{init}")).unwrap();
     let mut session = LiveSession::start(owned_config(&path), isolated_spawn_env(root, None), None);
