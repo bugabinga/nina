@@ -1,0 +1,347 @@
+//! Live checks for the Nvim entry points to Nina's sidebar focus (`NINA-SPEC-YFWXLKEE`):
+//! `:NinaSidebar` and `require('nina').sidebar.focus()` from user mappings.
+#![cfg(unix)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "live fixture failures should stop the integration test"
+)]
+
+use std::collections::BTreeMap;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nina::msgpack::Value;
+use nina::rpc::RpcClient;
+use nina::session::LiveSession;
+use nina_core::config::{CliConfigOverrides, ResolvedConfig, resolve_launch_config_from_parts};
+use nina_core::replay::{Recorder, replay_capture};
+use nina_core::state::{CoreInput, SessionLifecycle, UserAction};
+
+#[path = "../../../tests/support/nvim.rs"]
+mod test_nvim;
+use test_nvim::{isolated_spawn_env, resolve_real_nvim_path};
+
+const WAIT: Duration = Duration::from_secs(5);
+/// Long enough for a stray notification to round-trip through Nvim and the reader thread.
+const SETTLE: Duration = Duration::from_millis(300);
+const UI2: &str = "vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+  require('vim._core.ui2').enable({})
+end })
+";
+const BRIDGE_READY: &str = "return package.loaded['nina.sidebar.bridge'] ~= nil";
+const TARGETS: &str = "local b = package.loaded['nina.sidebar.bridge']
+return b and #b.targets() or 0";
+// ui2 creates its own hidden buffers and floats lazily, so compare the user's layout only.
+const LAYOUT: &str = "local api = vim.api
+local bufs = vim.tbl_filter(function(b) return vim.bo[b].buflisted end, api.nvim_list_bufs())
+local wins = vim.tbl_filter(function(w)
+  return api.nvim_win_get_config(w).relative == ''
+end, api.nvim_list_wins())
+return { bufs, wins, api.nvim_list_tabpages() }";
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(label: &str) -> TempDir {
+    let dir = std::env::temp_dir().join(format!(
+        "nina-bridge-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    TempDir(dir)
+}
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn lua(session: &LiveSession, code: &str) -> Value {
+    session
+        .rpc_call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(code.into()), Value::Array(vec![])],
+            WAIT,
+        )
+        .unwrap()
+}
+
+fn raw_lua(rpc: &RpcClient, code: &str) -> Value {
+    rpc.call_sync(
+        "nvim_exec_lua",
+        vec![Value::Str(code.into()), Value::Array(vec![])],
+        WAIT,
+    )
+    .unwrap()
+}
+
+fn focused(session: &LiveSession) -> bool {
+    session.presented_frame().sidebar_focus.focused.is_some()
+}
+
+/// Pumps events for a short while and reports whether the sidebar ever took focus.
+fn stays_unfocused(session: &mut LiveSession) -> bool {
+    !session.wait_until(SETTLE, focused)
+}
+
+fn wait_for_lua(session: &mut LiveSession, code: &str, expected: &Value) -> bool {
+    session.wait_until(WAIT, |s| &lua(s, code) == expected)
+}
+
+/// Nvim encodes non-negative integers as msgpack unsigned values.
+fn wait_for_count(session: &mut LiveSession, code: &str, expected: u64) -> bool {
+    session.wait_until(WAIT, |s| lua(s, code).as_u64() == Some(expected))
+}
+
+fn owned_config(init: &Path) -> ResolvedConfig {
+    resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap()
+}
+
+fn start_owned(root: &Path, init: &str) -> LiveSession {
+    let path = root.join("init.lua");
+    std::fs::write(&path, format!("{UI2}{init}")).unwrap();
+    let mut session = LiveSession::start(owned_config(&path), isolated_spawn_env(root, None), None);
+    assert_eq!(session.wait_for_eligibility(WAIT), SessionLifecycle::Active);
+    assert!(wait_for_lua(&mut session, BRIDGE_READY, &Value::Bool(true)));
+    session
+}
+
+fn attach(socket: &Path, root: &Path, record: bool) -> LiveSession {
+    let config = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(socket.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let recorder =
+        record.then(|| Recorder::new(config.launch_mode(), 80, 24, "clean+ui2", "sidebar bridge"));
+    let mut session = LiveSession::start(config, isolated_spawn_env(root, None), recorder);
+    assert_eq!(session.wait_for_eligibility(WAIT), SessionLifecycle::Active);
+    assert!(wait_for_lua(&mut session, BRIDGE_READY, &Value::Bool(true)));
+    session
+}
+
+#[test]
+fn clean_and_configured_owned_sessions_focus_by_command_and_user_mapping() {
+    let dir = temp_dir("owned");
+    let mut clean = start_owned(&dir.0, "");
+    assert_eq!(lua(&clean, "return vim.g.nina ~= nil"), Value::Bool(true));
+    let layout = lua(&clean, LAYOUT);
+    clean.send_user_action(UserAction::KeyInput {
+        keys: ":NinaSidebar<CR>".into(),
+    });
+    assert!(clean.wait_until(WAIT, focused));
+    assert_eq!(lua(&clean, LAYOUT), layout, "no scratch buffers or windows");
+    drop(clean);
+
+    // The example from the spec: a user mapping, opt-in through vim.g.nina.
+    let mut configured = start_owned(
+        &dir.0,
+        "vim.g.mapleader = ' '
+if vim.g.nina then
+  vim.keymap.set('n', '<leader>b', function()
+    require('nina').sidebar.focus()
+  end, { desc = 'Focus Nina sidebar' })
+end
+",
+    );
+    assert_eq!(
+        lua(&configured, "return vim.fn.maparg('<Space>b', 'n') ~= ''"),
+        Value::Bool(true)
+    );
+    configured.send_user_action(UserAction::KeyInput {
+        keys: "<Space>b".into(),
+    });
+    assert!(configured.wait_until(WAIT, focused));
+}
+
+#[test]
+fn active_prompt_keeps_the_keyboard() {
+    let dir = temp_dir("prompt");
+    let mut session = start_owned(&dir.0, "");
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":let g:answer = confirm('Keep?', \"&Yes\\n&No\")<CR>".into(),
+    });
+    // A confirm() prompt reports `r?` without `blocking`.
+    let prompting = |s: &LiveSession| {
+        s.rpc_call_sync("nvim_get_mode", vec![], WAIT)
+            .unwrap()
+            .map_get("mode")
+            .and_then(Value::as_str)
+            == Some("r?")
+    };
+    assert!(session.wait_until(WAIT, prompting));
+    // Nvim runs RPC requests while the prompt waits, as it would a timer or autocmd.
+    assert_eq!(
+        lua(&session, "return require('nina').sidebar.focus()"),
+        Value::Bool(false)
+    );
+    assert!(stays_unfocused(&mut session));
+    session.send_user_action(UserAction::KeyInput { keys: "n".into() });
+    assert!(wait_for_count(&mut session, "return vim.g.answer", 2));
+    assert!(stays_unfocused(&mut session));
+    assert_eq!(
+        lua(&session, "return require('nina').sidebar.focus()"),
+        Value::Bool(true)
+    );
+    assert!(session.wait_until(WAIT, focused));
+}
+
+#[test]
+fn existing_command_and_module_are_preserved() {
+    let dir = temp_dir("preserve");
+    let mut mine = start_owned(
+        &dir.0,
+        "vim.api.nvim_create_user_command('NinaSidebar', 'let g:mine = 1', {})\n",
+    );
+    let definition = "return vim.api.nvim_get_commands({ builtin = false }).NinaSidebar.definition";
+    assert_eq!(lua(&mine, definition).as_str(), Some("let g:mine = 1"));
+    mine.send_user_action(UserAction::KeyInput {
+        keys: ":NinaSidebar<CR>".into(),
+    });
+    assert!(wait_for_count(&mut mine, "return vim.g.mine", 1));
+    assert!(stays_unfocused(&mut mine));
+    lua(&mine, "require('nina').sidebar.focus()");
+    assert!(mine.wait_until(WAIT, focused));
+    drop(mine);
+
+    let plugin = dir.0.join("plugin");
+    std::fs::create_dir_all(plugin.join("lua")).unwrap();
+    std::fs::write(plugin.join("lua/nina.lua"), "return { mine = true }\n").unwrap();
+    let mut module = start_owned(
+        &dir.0,
+        &format!("vim.opt.rtp:prepend({:?})\n", plugin.display().to_string()),
+    );
+    assert_eq!(
+        lua(&module, "return require('nina').mine"),
+        Value::Bool(true)
+    );
+    module.send_user_action(UserAction::KeyInput {
+        keys: ":NinaSidebar<CR>".into(),
+    });
+    assert!(module.wait_until(WAIT, focused));
+}
+
+#[test]
+fn attached_sessions_focus_only_a_unique_nina_and_clean_up_on_detach() {
+    let dir = temp_dir("attach");
+    let socket = dir.0.join("server.sock");
+    let init = dir.0.join("init.lua");
+    std::fs::write(&init, UI2).unwrap();
+    let env = isolated_spawn_env(&dir.0, None);
+    let mut command = Command::new(resolve_real_nvim_path());
+    command
+        .args(["--clean", "--headless", "--listen"])
+        .arg(&socket)
+        .arg("-u")
+        .arg(&init)
+        .current_dir(&dir.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_clear()
+        .envs(&env.vars);
+    let _server = Server(command.spawn().unwrap());
+    let deadline = Instant::now() + WAIT;
+    while !socket.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A plain RPC client is not a UI and must never become a focus target.
+    let stream = UnixStream::connect(&socket).unwrap();
+    let observer = RpcClient::start(stream.try_clone().unwrap(), stream);
+    let layout = raw_lua(&observer, LAYOUT);
+    let installed = "return vim.api.nvim_get_commands({ builtin = false }).NinaSidebar ~= nil";
+    assert_eq!(raw_lua(&observer, installed), Value::Bool(false));
+
+    let mut first = attach(&socket, &dir.0, true);
+    assert_eq!(raw_lua(&observer, installed), Value::Bool(true));
+    raw_lua(&observer, "vim.cmd.NinaSidebar()");
+    assert!(first.wait_until(WAIT, focused));
+    first.send_user_action(UserAction::SidebarFocusToggle);
+    assert!(!focused(&first));
+
+    let mut second = attach(&socket, &dir.0, false);
+    assert!(wait_for_count(&mut first, TARGETS, 2));
+    let focus = "return require('nina').sidebar.focus()";
+    assert_eq!(raw_lua(&observer, focus), Value::Bool(false));
+    raw_lua(&observer, "vim.cmd.NinaSidebar()");
+    assert!(stays_unfocused(&mut first));
+    assert!(stays_unfocused(&mut second));
+
+    drop(second);
+    assert!(wait_for_count(&mut first, TARGETS, 1));
+    assert_eq!(raw_lua(&observer, focus), Value::Bool(true));
+    assert!(first.wait_until(WAIT, focused));
+
+    let capture = first.snapshot_capture().unwrap();
+    assert!(capture.inputs.iter().any(|input| matches!(
+        input,
+        CoreInput::UserAction {
+            action: UserAction::SidebarFocusRequest
+        }
+    )));
+    let replay = replay_capture(&capture);
+    assert_eq!(
+        replay.final_frame.sidebar_focus,
+        first.presented_frame().sidebar_focus
+    );
+    assert_eq!(replay, replay_capture(&capture));
+    drop(first);
+
+    let leftovers = "return {
+  vim.api.nvim_get_commands({ builtin = false }).NinaSidebar ~= nil,
+  package.loaded.nina ~= nil,
+  package.loaded['nina.sidebar.bridge'] ~= nil,
+  #vim.api.nvim_list_uis(),
+}";
+    let clean = Value::Array(vec![
+        Value::Bool(false),
+        Value::Bool(false),
+        Value::Bool(false),
+        Value::Uint(0),
+    ]);
+    let deadline = Instant::now() + WAIT;
+    while raw_lua(&observer, leftovers) != clean && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(raw_lua(&observer, leftovers), clean);
+    assert_eq!(
+        raw_lua(&observer, LAYOUT),
+        layout,
+        "no buffers or windows left behind"
+    );
+
+    let mut again = attach(&socket, &dir.0, false);
+    assert_eq!(raw_lua(&observer, focus), Value::Bool(true));
+    assert!(again.wait_until(WAIT, focused));
+}

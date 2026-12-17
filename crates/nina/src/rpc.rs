@@ -85,6 +85,9 @@ pub enum RpcEvent {
         /// Wire arguments `[listen_addr, chan_config]`, validated by the owned session host.
         args: Vec<Value>,
     },
+    /// A user mapping or `:NinaSidebar` asked this UI, as the unique attached Nina, to focus
+    /// its sidebar.
+    SidebarFocusRequest,
     /// Owned Nvim reached `VimLeave`; EOF is still needed to complete the handoff or quit.
     NvimLeaving {
         /// Nvim reported an exit status of zero.
@@ -460,6 +463,29 @@ fn terminal_label(text: &str) -> Option<String> {
 }
 
 #[test]
+fn only_an_argumentless_sidebar_focus_notification_requests_focus() {
+    let mut bytes = Vec::new();
+    for params in [vec![Value::Int(1)], vec![Value::Nil], vec![]] {
+        let notification = Value::Array(vec![
+            Value::Uint(2),
+            Value::Str("nina_sidebar_focus".into()),
+            Value::Array(params),
+        ]);
+        encode(&notification, &mut bytes);
+    }
+    let rpc = RpcClient::start(io::Cursor::new(bytes), io::sink());
+    let timeout = Duration::from_secs(5);
+    assert!(matches!(
+        rpc.recv_event_timeout(timeout),
+        Some(RpcEvent::SidebarFocusRequest)
+    ));
+    assert!(matches!(
+        rpc.recv_event_timeout(timeout),
+        Some(RpcEvent::TransportClosed { eof: true, .. })
+    ));
+}
+
+#[test]
 fn invalid_ui2_observations_cannot_steal_a_role_or_clear_the_registry() {
     let mut fields = [
         Value::Uint(1001),
@@ -532,6 +558,9 @@ fn dispatch_frame(
             }
             (Some("nina_terminal"), Some(params)) => {
                 parse_terminal(params).is_some_and(|event| events_tx.send(event).is_ok())
+            }
+            (Some("nina_sidebar_focus"), Some([])) => {
+                events_tx.send(RpcEvent::SidebarFocusRequest).is_ok()
             }
             (Some("nina_nvim_leaving"), Some([status, reason])) => {
                 let _ = events_tx.send(RpcEvent::NvimLeaving {

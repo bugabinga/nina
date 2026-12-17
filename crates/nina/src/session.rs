@@ -112,6 +112,7 @@ const OBSERVE_UI2_LUA: &str = concat!(
     include_str!("observe_ui2.lua")
 );
 const SNAPSHOT_UI2_LUA: &str = concat!(include_str!("ui2_snapshot.lua"), "publish()");
+const SIDEBAR_BRIDGE_LUA: &str = include_str!("sidebar_bridge.lua");
 
 // Use VimL via nvim_call_function so the option setter retains our RPC script context.
 // Neovim's SID_API_CLIENT (-9) and last_set_chan distinguish our writes from local scripts,
@@ -164,6 +165,7 @@ enum PendingRpc {
     SyncBackground {
         requested: &'static str,
     },
+    SidebarBridge,
     Quit,
 }
 
@@ -852,6 +854,18 @@ impl LiveSession {
                                     Value::Array(vec![Value::Uint(channel)]),
                                 ],
                             ));
+                            if let Some(rpc) = self.transport.rpc() {
+                                let msgid = rpc.alloc_msgid();
+                                self.pending_rpcs.insert(msgid, PendingRpc::SidebarBridge);
+                                staged.push(encode_request(
+                                    msgid,
+                                    "nvim_exec_lua",
+                                    vec![
+                                        Value::Str(SIDEBAR_BRIDGE_LUA.into()),
+                                        Value::Array(vec![Value::Uint(channel)]),
+                                    ],
+                                ));
+                            }
                         }
                     }
                 }
@@ -1129,6 +1143,10 @@ impl LiveSession {
                     self.restart_args = Some(args);
                 }
             }
+            RpcEvent::SidebarFocusRequest => {
+                tracing::debug!("Neovim requested sidebar focus");
+                self.send_user_action(UserAction::SidebarFocusRequest);
+            }
             RpcEvent::NvimLeaving {
                 success,
                 restarting,
@@ -1342,6 +1360,7 @@ impl LiveSession {
                             });
                         }
                     }
+                    PendingRpc::SidebarBridge => log_sidebar_bridge(result.as_ref().ok()),
                     PendingRpc::Quit => {
                         // A returned :qall can mean the user canceled confirmation without
                         // an Ex error. Finalize a successful quit only when transport closes.
@@ -1565,6 +1584,24 @@ fn encode_request(msgid: u64, method: &str, params: Vec<Value>) -> Value {
         Value::Str(method.to_string()),
         Value::Array(params),
     ])
+}
+
+/// Logs whether Nina's entry points yielded to a user's own `:NinaSidebar` or `nina` module.
+fn log_sidebar_bridge(status: Option<&Value>) {
+    let field = |name| status.and_then(|s| s.map_get(name)).and_then(Value::as_str);
+    match (field("command"), field("module")) {
+        (Some(command), Some(module)) if command == "preserved" || module == "preserved" => {
+            tracing::warn!(
+                command,
+                module,
+                "kept an existing NinaSidebar command or nina module"
+            );
+        }
+        (Some(command), Some(module)) => {
+            tracing::debug!(command, module, "installed sidebar entry points");
+        }
+        _ => tracing::warn!("could not install sidebar entry points"),
+    }
 }
 
 fn encode_notification(method: &str, params: Vec<Value>) -> Value {
