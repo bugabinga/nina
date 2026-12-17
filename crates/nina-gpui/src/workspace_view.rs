@@ -1510,6 +1510,7 @@ impl Render for NinaWorkspaceView {
         self.session
             .set_window_environment(display_scale, cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
+        tracing::trace!(flush = frame.flush_index, "starting workspace render");
         let title = if frame.title.is_empty() {
             "Nina"
         } else {
@@ -1855,6 +1856,10 @@ impl Render for NinaWorkspaceView {
                                 font,
                                 &role_fallbacks,
                                 overlay,
+                            );
+                            tracing::trace!(
+                                flush = frame.flush_index,
+                                "workspace paint commands recorded"
                             );
                             if let (Some(inspector), Some(baseline)) =
                                 (&inspector, baseline_scene.as_ref())
