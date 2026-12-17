@@ -1824,6 +1824,7 @@ pub struct SessionCore {
     in_flight_metadata: BTreeMap<u64, PendingMetadataRequest>,
     split_buffers_epoch: usize,
     in_flight_split_buffers: Option<usize>,
+    split_query_edited_grids: BTreeSet<u64>,
     split_topology_dirty: bool,
     in_flight_clipboard: BTreeMap<u64, ClipboardPurpose>,
     last_clipboard_read: Option<Result<String, String>>,
@@ -1935,6 +1936,7 @@ impl SessionCore {
             in_flight_metadata: BTreeMap::new(),
             split_buffers_epoch: 0,
             in_flight_split_buffers: None,
+            split_query_edited_grids: BTreeSet::new(),
             split_topology_dirty: false,
             in_flight_clipboard: BTreeMap::new(),
             last_clipboard_read: None,
@@ -2964,6 +2966,10 @@ impl SessionCore {
                     self.pending.snapshot_dirty = false;
                 }
                 let changed_cells = std::mem::take(&mut self.pending.changed_cells);
+                if self.in_flight_split_buffers.is_some() {
+                    self.split_query_edited_grids
+                        .extend(changed_cells.iter().map(|&(grid, _, _)| grid));
+                }
                 self.pending.scrolled_rows.clear();
                 let changed_count = changed_cells.len();
                 let high_contrast = self.environment.high_contrast;
@@ -4097,6 +4103,7 @@ impl SessionCore {
                     return;
                 }
                 self.in_flight_split_buffers = None;
+                let edited_grids = std::mem::take(&mut self.split_query_edited_grids);
                 if self.split_metadata_invalidated() {
                     // The next flush will publish the changed workspace and request fresh metadata.
                     return;
@@ -4104,6 +4111,19 @@ impl SessionCore {
                 if self.split_buffers_epoch != epoch {
                     self.query_split_buffers(effects);
                 } else if let Some(mut buffers) = result {
+                    // A first reply can contain a source we didn't know to invalidate at flush.
+                    // Keep unrelated metadata, but resample an inspection before lending its rows.
+                    let count = buffers.len();
+                    buffers.retain(|(_, entry)| {
+                        entry.inspection.is_none_or(|anchor| {
+                            !self
+                                .presented
+                                .placements
+                                .values()
+                                .any(|p| p.win == anchor.window && edited_grids.contains(&p.grid))
+                        })
+                    });
+                    let resample = buffers.len() != count;
                     let listed_names: BTreeMap<_, _> = self
                         .presented
                         .tabline
@@ -4120,6 +4140,10 @@ impl SessionCore {
                     let inspection = frame.feedback.inspection;
                     Arc::make_mut(&mut frame.split_buffers).extend(buffers);
                     FeedbackClock::update_inspection(inspection, frame, true);
+                    if resample {
+                        self.split_buffers_epoch = frame.flush_index;
+                        self.query_split_buffers(effects);
+                    }
                 }
             }
             AsyncCompletion::InheritedGuifont { value } => {

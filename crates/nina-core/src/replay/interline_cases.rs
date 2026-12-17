@@ -1,0 +1,373 @@
+use super::tests::active_owned_prefix;
+use super::*;
+use crate::presentation::scene::{
+    LayoutParams, MotionMode, PresentationScene, Rect, SceneHit, Tuning,
+};
+use crate::state::{AsyncCompletion, InspectionAnchor, SplitBuffer, UserAction, WindowKind};
+
+const SOURCE: u64 = 2;
+const PREVIEW: u64 = 3;
+const SOURCE_WIN: i64 = 41;
+const PREVIEW_WIN: i64 = 42;
+
+fn redraw(events: Vec<RedrawEvent>) -> CoreInput {
+    CoreInput::RedrawBatch { events }
+}
+
+fn line(grid: u64, row: u32, text: &str) -> RedrawEvent {
+    cells(grid, row, text, 1, false)
+}
+
+fn cells(grid: u64, row: u32, text: &str, repeat: u32, wrap: bool) -> RedrawEvent {
+    RedrawEvent::GridLine {
+        grid,
+        row,
+        col_start: 0,
+        cells: vec![GridLineCell {
+            text: text.into(),
+            hl_id: Some(0),
+            repeat,
+        }],
+        wrap,
+    }
+}
+
+fn source_position(win: i64, start_col: u32) -> RedrawEvent {
+    RedrawEvent::WinPos {
+        grid: SOURCE,
+        win,
+        start_row: 0,
+        start_col,
+        width: 10,
+        height: 6,
+    }
+}
+
+fn viewport(win: i64, topline: u64, scroll_delta: i64) -> RedrawEvent {
+    RedrawEvent::WinViewport {
+        grid: SOURCE,
+        win,
+        topline,
+        botline: 4,
+        curline: 1 + topline,
+        curcol: 2,
+        line_count: Some(3),
+        scroll_delta: Some(scroll_delta),
+    }
+}
+
+fn preview_position(win: i64, start_col: u32) -> RedrawEvent {
+    RedrawEvent::WinFloatPos {
+        grid: PREVIEW,
+        win,
+        anchor: "SW".into(),
+        anchor_grid: SOURCE,
+        anchor_row: 1.0,
+        anchor_col: 2.0,
+        focusable: true,
+        zindex: 50,
+        compindex: Some(1),
+        screen_row: Some(0),
+        screen_col: Some(start_col + 2),
+    }
+}
+
+fn fixture() -> Recorder {
+    let mut recorder = Recorder::new(
+        LaunchMode::Owned {
+            executable: None,
+            args: vec![],
+        },
+        20,
+        8,
+        "clean+ui2",
+        "unit:interline-inspection",
+    );
+    for input in active_owned_prefix().into_iter().chain([
+        CoreInput::Tuning {
+            value: Tuning {
+                motion_mode: MotionMode::Full,
+                ..Tuning::default()
+            },
+        },
+        CoreInput::Presentation {
+            layout: LayoutParams::default(),
+        },
+        redraw(vec![
+            RedrawEvent::GridResize {
+                grid: SOURCE,
+                width: 10,
+                height: 6,
+            },
+            source_position(SOURCE_WIN, 0),
+            RedrawEvent::GridCursorGoto {
+                grid: SOURCE,
+                row: 1,
+                col: 2,
+            },
+            line(SOURCE, 0, "A"),
+            cells(SOURCE, 1, "B", 3, false),
+            line(SOURCE, 2, "C"),
+            viewport(SOURCE_WIN, 0, 0),
+            RedrawEvent::GridResize {
+                grid: PREVIEW,
+                width: 4,
+                height: 2,
+            },
+            preview_position(PREVIEW_WIN, 0),
+            line(PREVIEW, 0, "?"),
+            RedrawEvent::MouseOn,
+            RedrawEvent::Flush,
+        ]),
+    ]) {
+        recorder.record(input);
+    }
+    recorder
+}
+
+fn metadata(epoch: usize, text_rows: u32) -> CoreInput {
+    let buffer = |buffer, kind, inspection| SplitBuffer {
+        buffer,
+        name: String::new(),
+        kind,
+        inspection,
+    };
+    CoreInput::AsyncCompletion {
+        completion: AsyncCompletion::SplitBuffers {
+            epoch,
+            result: Some(vec![
+                (SOURCE_WIN, buffer(11, None, None)),
+                (
+                    PREVIEW_WIN,
+                    buffer(
+                        12,
+                        Some(WindowKind::LspHover),
+                        Some(InspectionAnchor {
+                            window: SOURCE_WIN,
+                            buffer: 11,
+                            row: 1,
+                            col: 2,
+                            topline: 0,
+                            text_rows,
+                            height: 6,
+                            leading_fill: 0,
+                            fixed_col: None,
+                        }),
+                    ),
+                ),
+            ]),
+        },
+    }
+}
+
+fn tail_edit() -> CoreInput {
+    redraw(vec![
+        cells(SOURCE, 2, "C", 10, true),
+        cells(SOURCE, 3, "D", 10, true),
+        line(SOURCE, 4, "E"),
+        // Same cursor, topline, buffer line count and EOF sentinel: the last line wrapped.
+        viewport(SOURCE_WIN, 0, 0),
+        RedrawEvent::Flush,
+    ])
+}
+
+fn advance(recorder: &mut Recorder, delta_ms: u64) -> usize {
+    recorder.record(CoreInput::FrameTick { delta_ms });
+    recorder.capture().inputs.len()
+}
+
+fn settle(recorder: &mut Recorder) -> usize {
+    advance(recorder, 180)
+}
+
+fn close_preview() -> CoreInput {
+    redraw(vec![
+        RedrawEvent::WinClose { grid: PREVIEW },
+        RedrawEvent::GridDestroy { grid: PREVIEW },
+        RedrawEvent::Flush,
+    ])
+}
+
+fn replay_fixture(recorder: Recorder) -> ReplayRun {
+    let capture = serde_json::from_slice(&serde_json::to_vec(&recorder.finish()).unwrap()).unwrap();
+    verify_determinism_and_rebatch_invariance(&capture).unwrap()
+}
+
+fn assert_source_hit(
+    frame: &PresentedFrame,
+    scene: &PresentationScene,
+    row: u32,
+    visual_row: u32,
+    text: &str,
+) {
+    let x = scene.editor_rect.x + 1.0;
+    let y = scene.editor_rect.y + 22.0 * f32::from(u16::try_from(visual_row).unwrap()) + 1.0;
+    assert!(
+        matches!(scene.hit_test_px(frame, x, y), Some(SceneHit::EditorCell(hit))
+        if (hit.grid, hit.win, hit.row, hit.col, hit.cell_text.as_str())
+            == (SOURCE, Some(SOURCE_WIN), row, 0, text))
+    );
+}
+
+#[test]
+fn moving_source_reanchors_and_reused_preview_grid_does_not_inherit_the_cut() {
+    let mut recorder = fixture();
+    recorder.record(metadata(1, 3));
+    let opened = settle(&mut recorder);
+    recorder.record(CoreInput::FramePainted);
+    recorder.record(redraw(vec![
+        source_position(SOURCE_WIN, 4),
+        preview_position(PREVIEW_WIN, 4),
+        RedrawEvent::Flush,
+    ]));
+    let moved = settle(&mut recorder);
+    recorder.record(CoreInput::FramePainted);
+    recorder.record(close_preview());
+    let dismissing = advance(&mut recorder, 36);
+    recorder.record(redraw(vec![
+        RedrawEvent::GridResize {
+            grid: PREVIEW,
+            width: 4,
+            height: 2,
+        },
+        preview_position(43, 4),
+        line(PREVIEW, 0, "!"),
+        RedrawEvent::Flush,
+    ]));
+    let reused = settle(&mut recorder);
+    let run = replay_fixture(recorder);
+
+    let (_, scene, _) = scenes_at_step(&run, opened).unwrap();
+    let x = scene.editor_rect.x;
+    assert_eq!(scene.inspection_gap, Some(Rect::new(x, 44.0, 90.0, 44.0)));
+    let (_, scene, _) = scenes_at_step(&run, moved).unwrap();
+    assert_eq!(
+        scene.inspection_gap,
+        Some(Rect::new(x + 36.0, 44.0, 90.0, 44.0))
+    );
+    assert_eq!(scene.floats[0].rect.x, x + 54.0);
+    let (frame, scene, _) = scenes_at_step(&run, dismissing).unwrap();
+    let gap = scene.inspection_gap.unwrap();
+    assert!(gap.height > 0.0 && gap.height < 44.0);
+    assert_eq!(scene.floats, []);
+    assert!(scene.hit_test_px(frame, x + 55.0, gap.y + 1.0).is_none());
+    let (frame, scene, _) = scenes_at_step(&run, reused).unwrap();
+    assert_eq!(scene.inspection_gap, None);
+    assert!(
+        matches!(scene.hit_test_px(frame, x + 55.0, 1.0), Some(SceneHit::EditorCell(hit))
+        if (hit.grid, hit.win, hit.cell_text.as_str()) == (PREVIEW, Some(43), "!"))
+    );
+}
+
+#[test]
+fn source_edit_interrupts_an_opening_without_displacing_the_new_text() {
+    let mut recorder = fixture();
+    recorder.record(metadata(1, 3));
+    let opening = advance(&mut recorder, 36);
+    recorder.record(CoreInput::FramePainted);
+    recorder.record(tail_edit());
+    let edited = advance(&mut recorder, 0);
+    let run = replay_fixture(recorder);
+
+    let (frame, scene, _) = scenes_at_step(&run, opening).unwrap();
+    let gap = scene.inspection_gap.unwrap();
+    assert!(gap.height > 0.0 && gap.height < 44.0);
+    assert_source_hit(frame, &scene, 1, 1, "B");
+    let (frame, scene, _) = scenes_at_step(&run, edited).unwrap();
+    assert_eq!(scene.inspection_gap, None);
+    assert_eq!(scene.floats[0].rect.y, 0.0);
+    assert_source_hit(frame, &scene, 4, 4, "E");
+}
+
+#[test]
+fn first_interline_lookup_cannot_lend_tail_rows_occupied_by_an_intervening_edit() {
+    for (edit, paint_before_reply) in [(false, true), (true, true), (true, false)] {
+        let mut recorder = fixture();
+        if edit {
+            recorder.record(CoreInput::UserAction {
+                action: UserAction::KeyInput { keys: "x".into() },
+            });
+            recorder.record(tail_edit());
+        } else {
+            recorder.record(redraw(vec![RedrawEvent::Flush]));
+        }
+        if paint_before_reply {
+            recorder.record(CoreInput::FramePainted);
+        }
+        let reply = recorder.capture().inputs.len();
+        recorder.record(metadata(1, 3));
+        let shown = settle(&mut recorder);
+        if edit {
+            recorder.record(metadata(2, 5));
+            settle(&mut recorder);
+        }
+        let run = replay_fixture(recorder);
+        let lookups: Vec<_> = run.steps[..reply]
+            .iter()
+            .flat_map(|step| {
+                step.effects
+                    .iter()
+                    .map(move |effect| (step.flush_index, effect))
+            })
+            .filter(|(_, effect)| matches!(effect, CoreEffect::QuerySplitBuffers { .. }))
+            .collect();
+        assert_eq!(
+            lookups,
+            [(
+                1,
+                &CoreEffect::QuerySplitBuffers {
+                    epoch: 1,
+                    windows: vec![SOURCE_WIN, PREVIEW_WIN]
+                }
+            )]
+        );
+        let (frame, scene, _) = scenes_at_step(&run, shown).unwrap();
+        assert_eq!(frame.flush_index, 2);
+        assert_eq!(frame.viewports[&SOURCE].topline, 0);
+        assert_eq!(frame.cursor.unwrap().row, 1);
+        assert_source_hit(frame, &scene, 1, 1, "B");
+        if edit {
+            assert_eq!(frame.cell_text(SOURCE, 4, 0), Some("E"));
+            assert_eq!(
+                scene.inspection_gap, None,
+                "stale reply opened a gap after an edit (paint={paint_before_reply})"
+            );
+            assert_source_hit(frame, &scene, 4, 4, "E");
+            assert!(
+                run.steps[reply]
+                    .effects
+                    .contains(&CoreEffect::QuerySplitBuffers {
+                        epoch: 2,
+                        windows: vec![PREVIEW_WIN],
+                    })
+            );
+            let (fresh, scene, _) = scenes_at_step(&run, run.steps.len()).unwrap();
+            assert_eq!(
+                fresh.split_buffers[&PREVIEW_WIN]
+                    .inspection
+                    .unwrap()
+                    .text_rows,
+                5
+            );
+            assert_eq!(scene.inspection_gap, None);
+            assert_source_hit(fresh, &scene, 4, 4, "E");
+            assert_eq!(
+                run.all_effects
+                    .iter()
+                    .filter(|effect| matches!(effect, CoreEffect::SendInput { .. }))
+                    .collect::<Vec<_>>(),
+                [&CoreEffect::SendInput { keys: "x".into() }]
+            );
+        } else {
+            let x = scene.editor_rect.x;
+            assert_eq!(scene.inspection_gap, Some(Rect::new(x, 44.0, 90.0, 44.0)));
+            assert_source_hit(frame, &scene, 2, 4, "C");
+            assert!(
+                matches!(scene.hit_test_px(frame, x + 19.0, 45.0), Some(SceneHit::EditorCell(hit))
+                if (hit.grid, hit.win, hit.row, hit.col, hit.cell_text.as_str())
+                    == (PREVIEW, Some(PREVIEW_WIN), 0, 0, "?"))
+            );
+            assert!(scene.hit_test_px(frame, x + 1.0, 45.0).is_none());
+        }
+    }
+}

@@ -1440,6 +1440,8 @@ fn req_u32(arr: &[serde_json::Value], idx: usize, event: &str) -> Result<u32, Ca
 }
 
 #[cfg(test)]
+mod interline_cases;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{BufferEntry, TabEntry};
@@ -1448,7 +1450,7 @@ mod tests {
         SystemBackground, UserAction,
     };
 
-    fn active_owned_prefix() -> Vec<CoreInput> {
+    pub(super) fn active_owned_prefix() -> Vec<CoreInput> {
         vec![
             CoreInput::AsyncCompletion {
                 completion: AsyncCompletion::UiAttached,
