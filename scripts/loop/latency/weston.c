@@ -252,7 +252,8 @@ static int drive(int fd, uint32_t mask, void *data)
         if (output != refresh->output || !output->msc)
             fail("refresh-source");
         struct weston_mode *mode = output->current_mode;
-        dprintf(channel, "focus %d %d %d %u\n", pid, mode->width, mode->height, mode->refresh);
+        dprintf(channel, "focus %d %d %d %u %ld\n", pid, mode->width, mode->height, mode->refresh,
+                refresh->interval_ns);
         weston_surface_get_content_size(surface, &width, &height);
         if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
             fail("surface-size");

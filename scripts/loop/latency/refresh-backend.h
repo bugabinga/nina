@@ -61,6 +61,10 @@ static void start_scanout(struct scanout *scan, struct weston_output *output,
     scan->fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     if (scan->fd < 0 || timerfd_settime(scan->fd, 0, &timing, NULL) < 0)
         _exit(1);
+    if (timerfd_gettime(scan->fd, &timing) < 0 || timing.it_interval.tv_sec != 0 ||
+        timing.it_interval.tv_nsec != period)
+        _exit(1);
+    scan->api.interval_ns = timing.it_interval.tv_nsec;
     scan->source = wl_event_loop_add_fd(loop, scan->fd, WL_EVENT_READABLE, refresh_event, scan);
     if (!scan->source || weston_plugin_api_register(output->compositor, NINA_REFRESH_API,
                                                     &scan->api, sizeof scan->api) < 0)

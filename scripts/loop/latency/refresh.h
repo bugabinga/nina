@@ -7,6 +7,7 @@
 struct nina_refresh {
     struct weston_output *output;
     struct wl_signal *tick;
+    long interval_ns;
     uint64_t idle;
     uint64_t during_paint;
 };

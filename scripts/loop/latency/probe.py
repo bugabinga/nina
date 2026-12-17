@@ -81,7 +81,7 @@ def stop(p):
         p.wait()
 
 
-def exercise(channel, stream, applied, nina, hz):
+def exercise(channel, stream, applied, nina, hz, controls):
     def receive():
         row = stream.readline().split()
         if not row or row[0] == "error":
@@ -111,7 +111,8 @@ def exercise(channel, stream, applied, nina, hz):
     # Do not use any startup or calibration interval as a latency observation.
     time.sleep(2)
     check_edit(0)
-    if control(b"F", "focus") != [nina.pid, 1200, 760, hz * 1000]:
+    *focus, period = control(b"F", "focus")
+    if focus != [nina.pid, 1200, 760, hz * 1000] or period != 1_000_000_000 // hz:
         raise RuntimeError("unexpected focus or mode")
     idle = 0
     for seq in (1, 2):
@@ -133,9 +134,10 @@ def exercise(channel, stream, applied, nina, hz):
 
     # Repeat both transitions as controls before reporting any observation.
     # Each new action starts only after the opposite state was presented.
+    events = []
     for seq in (3, 4, 5, 6, 7):
         deadline = time.monotonic() + 4
-        stalled = seq == 6
+        stalled = controls and seq == 6
         input_id, start, target, tick, idle, painting = control(
             b"S" if stalled else b"I", "input"
         )
@@ -160,31 +162,30 @@ def exercise(channel, stream, applied, nina, hz):
             if stalled and (painted - painting < 2 or msc <= target):
                 raise RuntimeError("paint stall did not miss real refreshes")
             check_edit(seq)
-            if seq <= 4:
+            if seq <= 4 or not controls:
                 break
-            print(
-                json.dumps(
-                    {
-                        "probe_hz": hz,
-                        "input_id": seq,
-                        "applied_input_id": outcome,
-                        "input_ns": start,
-                        "commit_ns": commit,
-                        "presented_ns": presented,
-                        "feedback_refresh_ns": refresh,
-                        "msc": msc,
-                        "target_refresh": target,
-                        "input_refresh": tick,
-                        "idle_ticks": idle,
-                        "ticks_in_paint": painted - painting,
-                        "stalled": stalled,
-                        "source_sha256": SOURCE_SHA256,
-                    }
-                ),
-                flush=True,
+            events.append(
+                {
+                    "probe_hz": hz,
+                    "input_id": seq,
+                    "applied_input_id": outcome,
+                    "input_ns": start,
+                    "commit_ns": commit,
+                    "presented_ns": presented,
+                    "feedback_refresh_ns": refresh,
+                    "msc": msc,
+                    "target_refresh": target,
+                    "input_refresh": tick,
+                    "idle_ticks": idle,
+                    "ticks_in_paint": painted - painting,
+                    "stalled": stalled,
+                    "source_sha256": SOURCE_SHA256,
+                }
             )
             break
 
+    if controls:
+        return {"hz": hz, "available": True, "refresh_ns": period, "controls": events}
     for seq in range(8, 18):
         if control(b"I", "input")[0] != seq:
             raise RuntimeError("mask input")
@@ -200,18 +201,7 @@ def exercise(channel, stream, applied, nina, hz):
             raise RuntimeError("mask calibration order")
     samples = editing(channel, receive, hz)
     check_edit(317)
-    print(
-        json.dumps(
-            {
-                "probe_hz": hz,
-                "profile": "clean+fixture",
-                "motion": "none",
-                "source_sha256": SOURCE_SHA256,
-                "samples": samples,
-            }
-        ),
-        flush=True,
-    )
+    return {"refresh_ns": period, "samples": samples}
 
 
 def editing(channel, receive, hz):
@@ -266,7 +256,19 @@ def editing(channel, receive, hz):
     return rows
 
 
-def probe(root, nina, hz, weston_build):
+def probe(
+    root,
+    nina,
+    hz,
+    weston_build,
+    *,
+    controls=False,
+    work="editing",
+    profile="clean",
+    motion="off",
+):
+    if (work, profile, motion) != ("editing", "clean", "off"):
+        raise RuntimeError(f"unverified workload: {work}.{profile}.{motion}")
     # No inherited display, bus, activation services, user config or editor endpoint.
     env = {
         "PATH": "/usr/bin",
@@ -356,7 +358,10 @@ def probe(root, nina, hz, weston_build):
                 stdout=sp.DEVNULL,
                 stderr=sp.DEVNULL,
             )
-            exercise(parent, stream, applied, nina_proc, hz)
+            result = exercise(parent, stream, applied, nina_proc, hz, controls)
+            if any(p.poll() is not None for p in (nina_proc, weston, bus)):
+                raise RuntimeError("private session exited during capture")
+            return result
     finally:
         parent.close()
         child.close()
@@ -387,6 +392,13 @@ if __name__ == "__main__":
                         }
                     )
                 )
-            private = root / str(int(rate))
-            private.mkdir(mode=0o700)
-            probe(private, Path(sys.argv[1]).resolve(), int(rate), weston_build)
+            for controls in (True, False):
+                with tempfile.TemporaryDirectory(dir=root) as run:
+                    result = probe(
+                        Path(run),
+                        Path(sys.argv[1]).resolve(),
+                        int(rate),
+                        weston_build,
+                        controls=controls,
+                    )
+                    print(json.dumps(result), flush=True)
