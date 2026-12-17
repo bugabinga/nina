@@ -1649,6 +1649,12 @@ impl PresentationScene {
                 cmdheight,
             )
         });
+        let anchor_pane = frame.popupmenu.as_ref().and_then(|menu| {
+            out.windows
+                .iter()
+                .find(|pane| pane.focused && u64::try_from(menu.grid) == Ok(pane.grid))
+                .map(|pane| pane.rect)
+        });
         let popupmenu = layout_popupmenu(
             frame,
             memory,
@@ -1656,6 +1662,7 @@ impl PresentationScene {
             PopupGeometry {
                 editor_rect: menu_bounds,
                 anchor_cell,
+                anchor_pane,
                 metrics: params.metrics,
                 popup_scale: popup_scale(params.tuning),
             },
@@ -1903,6 +1910,7 @@ fn layout_command_box(
 struct PopupGeometry {
     editor_rect: Rect,
     anchor_cell: Option<Rect>,
+    anchor_pane: Option<Rect>,
     metrics: CellMetrics,
     popup_scale: f32,
 }
@@ -1933,6 +1941,7 @@ fn layout_popupmenu(
     let PopupGeometry {
         editor_rect,
         anchor_cell,
+        anchor_pane,
         metrics,
         popup_scale,
     } = geometry;
@@ -2007,17 +2016,34 @@ fn layout_popupmenu(
         (row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + padding).min(available);
 
     let joined_to_command = command.is_some();
-    let ax = cell.x.clamp(
-        editor_rect.x,
-        (editor_rect.x + editor_rect.width - pw).max(editor_rect.x),
-    );
     let flipped_above = below + ph > editor_rect.height;
     let ay = if flipped_above {
         (above - ph).max(0.0)
     } else {
         below
     };
-    let rect = Rect::new(ax, ay, pw, ph);
+    let editor_right = editor_rect.x + editor_rect.width;
+    let mut left = editor_rect.x;
+    let mut right = editor_right;
+    // Move the entire choice list only if it fits beside the same word without
+    // shrinking or changing rows. Keep floats, external windows and commands on
+    // their existing paths; an attached documentation panel uses viewport space.
+    if !joined_to_command
+        && frame.mode.starts_with("insert")
+        && let Some(pane) = anchor_pane
+        && pane.contains(cell.x, cell.y)
+        && editor_rect.contains(cell.x, cell.y)
+        && ay >= pane.y
+        && ay + ph <= pane.y + pane.height
+    {
+        let pane_left = pane.x.max(left);
+        let pane_right = (pane.x + pane.width).min(right);
+        if pw <= pane_right - pane_left {
+            left = pane_left;
+            right = pane_right;
+        }
+    }
+    let rect = Rect::new(cell.x.clamp(left, (right - pw).max(left)), ay, pw, ph);
 
     // Attach to one side without covering any choices. Prefer the right when the
     // full panel fits; otherwise use whichever side can show more documentation.
@@ -4577,6 +4603,99 @@ mod tests {
             if col == 20 {
                 assert!(info.width < 36.0 * menu.cell_width_px);
             }
+        }
+    }
+
+    #[test]
+    fn insert_completion_shifts_inside_its_split_only_when_choices_fit() {
+        let mut core = active_core();
+        let popup = |word: &str| RedrawEvent::PopupmenuShow {
+            items: vec![
+                PopupmenuItem {
+                    word: word.into(),
+                    kind: "F".into(),
+                    menu: "source".into(),
+                    info: String::new(),
+                };
+                12
+            ],
+            selected: 11,
+            row: 2,
+            col: 27,
+            grid: 3,
+        };
+        let mode = |mode: &str| RedrawEvent::ModeChange {
+            mode: mode.into(),
+            mode_idx: 0,
+        };
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 30,
+                    height: 24,
+                },
+                RedrawEvent::WinPos {
+                    grid: 3,
+                    win: 1003,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 30,
+                    height: 24,
+                },
+                RedrawEvent::GridResize {
+                    grid: 4,
+                    width: 30,
+                    height: 24,
+                },
+                RedrawEvent::WinPos {
+                    grid: 4,
+                    win: 1004,
+                    start_row: 0,
+                    start_col: 31,
+                    width: 30,
+                    height: 24,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 3,
+                    row: 2,
+                    col: 29,
+                },
+                mode("insert"),
+                popup("twin"),
+                RedrawEvent::Flush,
+            ],
+        });
+        let scene = |frame: &PresentedFrame| {
+            PresentationScene::build(frame, &mut PresentationMemory::new(), default_params())
+        };
+        // Sample the settled presentation, independently of entrance animation.
+        let mut frame = core.presented_frame().clone();
+        frame.menu_alpha = 1.0;
+        let placed = scene(&frame);
+        let pane = placed.windows.iter().find(|pane| pane.grid == 3).unwrap();
+        let split_edge = pane.rect.x + pane.rect.width;
+        let anchor = pane.rect.x + 27.0 * placed.metrics.cell_width;
+        let menu = placed.popupmenu.as_ref().unwrap();
+        assert_eq!(menu.rect.x + menu.rect.width, split_edge);
+        assert!(menu.rect.x < anchor && anchor < split_edge);
+        let word = menu.word.unwrap();
+        assert_eq!((word.grid, word.row, word.start, word.end), (3, 2, 27, 29));
+        assert_eq!(menu.scroll_top, 2);
+        let x = menu.rect.x + 2.0;
+        let y = menu.first_row_y() + 9.5 * menu.row_height_px;
+        assert_eq!(
+            placed.hit_test_px(&frame, x, y),
+            Some(SceneHit::Completion { item: Some(11) })
+        );
+
+        for (next_mode, word) in [("cmdline_normal", "twin"), ("insert", &"w".repeat(32))] {
+            core.step(CoreInput::RedrawBatch {
+                events: vec![mode(next_mode), popup(word), RedrawEvent::Flush],
+            });
+            let fallback = scene(core.presented_frame()).popupmenu.unwrap();
+            assert_eq!(fallback.rect.x, anchor);
+            assert!(fallback.rect.x + fallback.rect.width > split_edge);
         }
     }
 

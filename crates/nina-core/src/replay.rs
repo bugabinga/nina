@@ -3149,10 +3149,115 @@ mod tests {
         let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
         assert_eq!(
             run.steps[4].effects,
-            [CoreEffect::SelectPopupmenuItem { item: 0 }]
+            [CoreEffect::SelectPopupmenuItem {
+                item: 0,
+                accept: false,
+            }]
         );
         assert_eq!(run.steps[6].effects, []);
         assert_eq!(run.steps[8].effects, []);
+    }
+
+    #[test]
+    fn accessible_completion_keeps_selection_acceptance_and_menu_identity_distinct() {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "accessible completion actions",
+        );
+        let menu = RedrawEvent::PopupmenuShow {
+            items: vec![
+                crate::protocol::PopupmenuItem {
+                    word: "same".into(),
+                    kind: "F".into(),
+                    menu: "same source".into(),
+                    info: String::new(),
+                };
+                2
+            ],
+            selected: -1,
+            row: 1,
+            col: 0,
+            grid: 3,
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let action = |generation, external_grid, accept| CoreInput::UserAction {
+            action: UserAction::AccessibleCompletion {
+                item: 1,
+                generation,
+                external_grid,
+                accept,
+            },
+        };
+        let no = vec![];
+        let select = vec![CoreEffect::SelectPopupmenuItem {
+            item: 1,
+            accept: false,
+        }];
+        let accept = vec![CoreEffect::SelectPopupmenuItem {
+            item: 1,
+            accept: true,
+        }];
+        let cases = [
+            (redraw(vec![menu.clone(), RedrawEvent::Flush]), None),
+            (action(1, None, false), Some(select.clone())),
+            (action(1, None, true), Some(no.clone())),
+            (
+                redraw(vec![
+                    RedrawEvent::PopupmenuSelect { selected: 1 },
+                    RedrawEvent::Flush,
+                ]),
+                None,
+            ),
+            (action(1, None, true), Some(accept.clone())),
+            // Even before flush, a new show with identical items invalidates the old handles.
+            (redraw(vec![menu]), None),
+            (action(1, None, false), Some(no.clone())),
+            (
+                redraw(vec![
+                    RedrawEvent::WinExternalPos { grid: 3, win: 1003 },
+                    RedrawEvent::Flush,
+                ]),
+                None,
+            ),
+            (action(1, Some(3), false), Some(no.clone())),
+            (action(2, None, false), Some(no.clone())),
+            (action(2, Some(3), false), Some(select)),
+            (
+                redraw(vec![
+                    RedrawEvent::PopupmenuSelect { selected: 1 },
+                    RedrawEvent::Flush,
+                ]),
+                None,
+            ),
+            (action(2, Some(3), true), Some(accept)),
+            (
+                redraw(vec![RedrawEvent::PopupmenuSelect { selected: 0 }]),
+                None,
+            ),
+            (action(2, Some(3), true), Some(no.clone())),
+            (redraw(vec![RedrawEvent::PopupmenuHide]), None),
+            (action(2, Some(3), false), Some(no)),
+        ];
+        let prefix = active_owned_prefix();
+        let start = prefix.len();
+        for input in prefix
+            .into_iter()
+            .chain(cases.iter().map(|(input, _)| input.clone()))
+        {
+            recorder.record(input);
+        }
+        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        for (index, (_, expected)) in cases.into_iter().enumerate() {
+            if let Some(expected) = expected {
+                assert_eq!(run.steps[start + index].effects, expected, "case {index}");
+            }
+        }
     }
 
     #[test]

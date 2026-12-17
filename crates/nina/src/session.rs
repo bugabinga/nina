@@ -911,13 +911,13 @@ impl LiveSession {
                         ],
                     ));
                 }
-                CoreEffect::SelectPopupmenuItem { item } => {
+                CoreEffect::SelectPopupmenuItem { item, accept } => {
                     staged.push(encode_notification(
                         "nvim_select_popupmenu_item",
                         vec![
                             Value::Uint(item as u64),
-                            Value::Bool(false),
-                            Value::Bool(false),
+                            Value::Bool(accept),
+                            Value::Bool(accept),
                             Value::Map(vec![]),
                         ],
                     ));

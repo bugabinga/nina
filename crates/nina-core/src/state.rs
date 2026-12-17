@@ -944,6 +944,17 @@ pub enum UserAction {
         /// External surface's grid, or `None` for the main workspace.
         external_grid: Option<u64>,
     },
+    /// Operate a completion option exposed by the accessibility tree.
+    AccessibleCompletion {
+        /// Zero-based index in the full menu, independent of scrolling.
+        item: usize,
+        /// `popupmenu_show` that supplied the option.
+        generation: u64,
+        /// External surface's grid, or `None` for the main workspace.
+        external_grid: Option<u64>,
+        /// Accept the selected entry instead of just moving selection.
+        accept: bool,
+    },
     /// User resized the host window.
     Resize {
         /// New width in columns.
@@ -1292,10 +1303,13 @@ pub enum CoreEffect {
         /// Zero-based grid-local column.
         col: u32,
     },
-    /// Highlight a completion via `nvim_select_popupmenu_item` without inserting or finishing.
+    /// Select a completion via `nvim_select_popupmenu_item`.
     SelectPopupmenuItem {
         /// Zero-based item index in the current menu.
         item: usize,
+        /// Also insert the selected item and finish completion.
+        #[serde(default)]
+        accept: bool,
     },
     /// Request UI resize via `nvim_ui_try_resize`.
     ResizeUi {
@@ -2900,20 +2914,38 @@ impl SessionCore {
         let Some(menu) = &painted.popupmenu else {
             return false;
         };
-        let anchor = u64::try_from(menu.grid).ok();
-        let external_anchor = |frame: &PresentedFrame| {
-            anchor.filter(|grid| frame.external_windows.contains_key(grid))
-        };
-        // A selection update may scroll the same item list, but a new show or hide
-        // invalidates its indices even before the next flush.
-        item < menu.items.len()
-            && external_anchor(painted) == external_grid
-            && external_anchor(&self.presented) == external_grid
-            && self
-                .pending
-                .popupmenu
-                .as_ref()
-                .is_some_and(|current| current.generation == menu.generation)
+        Self::completion_surface(painted, menu) == external_grid
+            && self.completion_target(item, menu.generation, external_grid, false)
+    }
+
+    fn completion_surface(frame: &PresentedFrame, menu: &PopupmenuState) -> Option<u64> {
+        u64::try_from(menu.grid)
+            .ok()
+            .filter(|grid| frame.external_windows.contains_key(grid))
+    }
+
+    fn completion_target(
+        &self,
+        item: usize,
+        generation: u64,
+        external_grid: Option<u64>,
+        accept: bool,
+    ) -> bool {
+        // Selection updates can scroll the same list. A new show or hide invalidates
+        // its indices even before flush; accept must also still name the selected row.
+        self.presented.popupmenu.as_ref().is_some_and(|menu| {
+            let anchor = u64::try_from(menu.grid).ok();
+            menu.generation == generation
+                && Self::completion_surface(&self.presented, menu) == external_grid
+                && anchor.is_none_or(|grid| {
+                    self.presented.external_windows.get(&grid)
+                        == self.pending.external_windows.get(&grid)
+                })
+        }) && self.pending.popupmenu.as_ref().is_some_and(|menu| {
+            menu.generation == generation
+                && item < menu.items.len()
+                && (!accept || usize::try_from(menu.selected) == Ok(item))
+        })
     }
 
     fn cancel_wheel(&mut self) {
@@ -3035,7 +3067,23 @@ impl SessionCore {
                     && self.completion_is_current(item, flush_index, external_grid)
                 {
                     self.set_sidebar_focus(None);
-                    effects.push(CoreEffect::SelectPopupmenuItem { item });
+                    effects.push(CoreEffect::SelectPopupmenuItem {
+                        item,
+                        accept: false,
+                    });
+                }
+            }
+            UserAction::AccessibleCompletion {
+                item,
+                generation,
+                external_grid,
+                accept,
+            } => {
+                if self.lifecycle.accepts_input()
+                    && self.completion_target(item, generation, external_grid, accept)
+                {
+                    self.set_sidebar_focus(None);
+                    effects.push(CoreEffect::SelectPopupmenuItem { item, accept });
                 }
             }
             UserAction::Resize { columns, lines } => {
@@ -3299,6 +3347,7 @@ impl SessionCore {
         fresh.virtual_time_ms = self.virtual_time_ms;
         fresh.resources = std::mem::take(&mut self.resources);
         fresh.next_request_id = self.next_request_id;
+        fresh.popupmenu_generation = self.popupmenu_generation;
         fresh.last_clipboard_read = self.last_clipboard_read.take();
         fresh.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
         let frame = Arc::make_mut(&mut fresh.presented);

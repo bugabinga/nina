@@ -328,9 +328,12 @@ impl Render for External {
             .is_a11y_active()
             .then(|| nina_core::accessibility::completion(&frame, menu.as_ref()))
             .flatten()
-            .map(|node| {
-                crate::accessibility::surface::<fn(SidebarTarget, accesskit::Action, &mut App)>(
-                    node, None, None,
+            .and_then(|node| {
+                NinaWorkspaceView::completion_accessibility(
+                    node,
+                    &frame,
+                    Some(grid),
+                    self.owner.clone(),
                 )
             });
         if let Some(layout) = &mut menu {

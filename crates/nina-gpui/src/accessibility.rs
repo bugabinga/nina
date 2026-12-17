@@ -104,11 +104,74 @@ fn text_runs(builder: &mut gpui::A11ySubtreeBuilder<'_>, node: &Node) {
     }
 }
 
+pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
+    node: Node,
+    generation: u64,
+    invoke: Option<&F>,
+) -> impl IntoElement + use<F> {
+    let active_row = node
+        .children
+        .iter()
+        .position(|child| Some(child.id) == node.active);
+    let mut list = div()
+        .absolute()
+        .id(gpui::SharedString::from(format!("completion-{generation}")))
+        .role(role(node.role))
+        .aria_label(node.name)
+        .a11y_synthetic_children(move |builder| {
+            // GPUI calls this after prepainting the real children. Set the relation
+            // on the list, without claiming native focus from the editor cursor.
+            let list = builder.parent_node();
+            if let Some(count) = node.count.and_then(|n| usize::try_from(n).ok()) {
+                list.set_size_of_set(count);
+            }
+            if let Some(id) = active_row.and_then(|row| list.children().get(row).copied()) {
+                list.set_active_descendant(id);
+            }
+        });
+    let mut accept = None;
+    for child in node.children {
+        let Id::Item(index) = child.id else { continue };
+        let selected = node.active == Some(child.id);
+        let mut option = div()
+            .absolute()
+            .id(index)
+            .role(role(child.role))
+            .aria_label(child.name.clone())
+            .aria_selected(selected);
+        if let Some(invoke) = invoke.cloned() {
+            // AT-SPI Selection.SelectChild and the option's Action both map to Click.
+            // A separate control is required to accept without making selection commit.
+            let select = invoke.clone();
+            option = option.on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                select(index, false, cx);
+            });
+            if selected {
+                accept = Some(
+                    div()
+                        .absolute()
+                        .id(gpui::SharedString::from(format!(
+                            "accept-{generation}-{index}"
+                        )))
+                        .role(accesskit::Role::Button)
+                        .aria_label(format!("Accept {}", child.name))
+                        .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                            invoke(index, true, cx);
+                        }),
+                );
+            }
+        }
+        list = list.child(option);
+    }
+    // Keep the command outside the list's Selection child indices.
+    div().absolute().child(list).children(accept)
+}
+
 pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone + 'static>(
     mut node: Node,
     active: Option<Id>,
     activate: Option<&F>,
-) -> impl IntoElement + use<F> {
+) -> impl IntoElement + Styled + use<F> {
     let text_label = (matches!(node.role, Role::Dialog | Role::Alert | Role::Log)
         && !node.value.is_empty())
     .then(|| format!("{} contents", node.name));
@@ -117,8 +180,7 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
         .id(gpui::SharedString::from(format!("{:?}", node.id)))
         .role(role(node.role))
         .aria_label(std::mem::take(&mut node.name));
-    // Synthetic leaves cannot register GPUI action handlers. Only sidebar entries
-    // are Nina-owned controls; editor cells and completion rows remain read-only.
+    // Sidebar controls need real elements to register GPUI actions.
     if matches!(node.id, Id::Tabs | Id::Buffers) {
         for child in node.children.drain(..) {
             let target = match child.id {
@@ -183,11 +245,7 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
             }
         }
         if let Some(count) = node.count.and_then(|n| usize::try_from(n).ok()) {
-            if node.id == Id::Completion {
-                parent.set_size_of_set(count);
-            } else {
-                parent.set_row_count(count);
-            }
+            parent.set_row_count(count);
         }
         for child in node.children {
             let id = builder.synthetic_node_id(child.id);

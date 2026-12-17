@@ -848,6 +848,34 @@ impl NinaWorkspaceView {
         }
     }
 
+    fn completion_accessibility(
+        node: nina_core::accessibility::Node,
+        frame: &PresentedFrame,
+        external_grid: Option<u64>,
+        owner: WeakEntity<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let generation = frame.popupmenu.as_ref()?.generation;
+        let invoke = move |item, accept, cx: &mut App| {
+            let _ = owner.update(cx, |view, cx| {
+                // Reject already-received replacement redraws before dispatching the index.
+                view.poll_session();
+                view.session
+                    .send_user_action(UserAction::AccessibleCompletion {
+                        item,
+                        generation,
+                        external_grid,
+                        accept,
+                    });
+                cx.notify();
+            });
+        };
+        Some(crate::accessibility::completion(
+            node,
+            generation,
+            frame.editable.then_some(&invoke),
+        ))
+    }
+
     fn press_cell(
         &mut self,
         event: &MouseDownEvent,
@@ -1587,12 +1615,20 @@ impl Render for NinaWorkspaceView {
                     });
                 };
             workspace = workspace.child(live).aria_label(tree.name).children(
-                tree.children.into_iter().map(|node| {
-                    crate::accessibility::surface(
-                        node,
-                        tree.active,
-                        frame.editable.then_some(&activate),
-                    )
+                tree.children.into_iter().filter_map(|node| {
+                    if node.id == nina_core::accessibility::Id::Completion {
+                        Self::completion_accessibility(node, &frame, None, cx.weak_entity())
+                            .map(IntoElement::into_any_element)
+                    } else {
+                        Some(
+                            crate::accessibility::surface(
+                                node,
+                                tree.active,
+                                frame.editable.then_some(&activate),
+                            )
+                            .into_any_element(),
+                        )
+                    }
                 }),
             );
         }
@@ -4198,7 +4234,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 pointer_effects,
-                [CoreEffect::SelectPopupmenuItem { item: 6 }]
+                [CoreEffect::SelectPopupmenuItem {
+                    item: 6,
+                    accept: false,
+                }]
             );
         });
     }
