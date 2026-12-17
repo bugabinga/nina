@@ -54,7 +54,9 @@ def build_weston(root):
     for header in ["refresh.h", "refresh-backend.h"]:
         shutil.copyfile(HERE / header, backend / header)
     sp.run(
-        ["patch", "--batch", "--fuzz=0", "-i", HERE / "headless.patch", "headless.c"],
+        ["patch", "--batch", "--fuzz=0", "headless.c"],
+        # Keep upstream indentation byte-exact without literal tabs in the fixture.
+        input=(HERE / "headless.patch").read_bytes().replace(b"\\t", b"\t"),
         cwd=backend,
         check=True,
         stdout=sp.DEVNULL,
