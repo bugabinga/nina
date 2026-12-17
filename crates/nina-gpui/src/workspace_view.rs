@@ -1314,6 +1314,12 @@ impl NinaWorkspaceView {
     fn grid_font(&self) -> GridFont<'_> {
         GridFont {
             family: &self.font_family,
+            ink: self
+                .session
+                .presented_frame()
+                .role_fonts
+                .get(&Role::Editor)
+                .map(|f| &f.ink),
             size_px: self.font_size_px,
             face: self.grid_face,
             fallbacks: self.font_fallbacks.as_ref(),
@@ -1426,6 +1432,8 @@ impl NinaWorkspaceView {
                 tracing::info!(
                     ?role,
                     families = ?font.families,
+                    ink = ?font.ink,
+                    submitted_weight = ?font.ink.weight(font.face),
                     size_px = font.size_px,
                     face = ?font.face,
                     "resolved typography"
@@ -1812,6 +1820,7 @@ impl Render for NinaWorkspaceView {
                         if let Some(scene) = scene_guard.as_ref() {
                             let mut cache = glyph_cache.borrow_mut();
                             let font = GridFont {
+                                ink: frame.role_fonts.get(&Role::Editor).map(|f| &f.ink),
                                 family: &font_family,
                                 size_px: font_size_px,
                                 face: scene.grid_face,
@@ -2501,7 +2510,7 @@ fn paint_ime_preedit(
 }
 
 fn chrome_font(font: GridFont<'_>, bold: bool) -> gpui::Font {
-    let mut paint = make_font(font.family, bold || font.face.bold, font.face.italic);
+    let mut paint = font.styled(bold);
     if let Some(extra) = font.fallbacks {
         let mut families = extra.fallback_list().to_vec();
         if let Some(defaults) = paint.fallbacks {

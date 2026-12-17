@@ -450,7 +450,16 @@ impl Sample {
             } else {
                 row.get(col + 1).is_some_and(|next| next.text.is_empty())
             };
-            font.for_span(is_wide)
+            let (family, size, face) = font.for_span(is_wide, frame.hl_attrs.get(&row[col].hl_id));
+            let requested = font
+                .ink
+                .filter(|_| !is_wide || font.wide.is_none())
+                .and_then(|ink| {
+                    ink.requested_faces
+                        .get(&face.into())
+                        .or_else(|| ink.requested_families.first())
+                });
+            (requested.map_or(family, String::as_str), size, face)
         };
         let evidence_at = |col| evidence.get(col).unwrap_or(&FontEvidence::Unknown);
         let mut first = 0;
@@ -478,7 +487,7 @@ impl Sample {
                 Some(resolved)
             };
             let mut styles = Vec::new();
-            let face = base_face.highlighted(attr);
+            let face = base_face;
             if face.bold {
                 styles.push("Bold");
             }
@@ -748,16 +757,20 @@ fn font_evidence_text(evidence: &FontEvidence) -> String {
     match evidence {
         FontEvidence::Unknown => "Resolved font · unknown (no shaped glyph observed)".into(),
         FontEvidence::MissingGlyph => "Resolved font · none (missing-glyph marker)".into(),
-        FontEvidence::Shaped { faces, size } => {
+        FontEvidence::Shaped { faces } => {
             let faces = faces
                 .iter()
-                .map(|(id, family)| {
+                .map(|(id, family, size, percent)| {
                     let family = family.as_deref().unwrap_or("unknown family");
-                    format!("{family} (face #{})", id.0)
+                    format!(
+                        "{family} (face #{}) · {percent}% → {:.1} px",
+                        id.0,
+                        f32::from(*size)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(" + ");
-            format!("Resolved font · {faces} · {:.1} px", f32::from(*size))
+            format!("Resolved font · {faces}")
         }
     }
 }
@@ -1718,6 +1731,7 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
                 |_, _, _| {},
                 move |_, (), window, _| {
                     let font = GridFont {
+                        ink: None,
                         fallbacks: None,
                         family: DEFAULT_FONT_FAMILY,
                         size_px: 15.0,

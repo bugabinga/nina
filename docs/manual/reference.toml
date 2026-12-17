@@ -135,7 +135,7 @@ text = [
   "Later available guifont families are offered to the graphics backend for missing grid glyphs, at the selected grid size, before bundled and platform fallback.",
   "Exact glyph coverage and fallback of symbols-only families depend on the platform backend.",
   "If Arabic looks smaller than the surrounding text, the fallback font may be too tall for the row.",
-  "Nina scales it down to fit, even when the letter is narrower than one cell.",
+  "Give that family a fallback scale to fit its actual ink instead of relying on the font’s line height.",
   "On Linux, try :set guifont=DejaVu\\ Sans\\ Mono:h22 if that family is installed.",
   "This changes the whole editor font, not just Arabic.",
   "Guifontwide applies only to Neovim's two-cell spans and never sets grid metrics; choose a wide face with matching height and twice the advance.",
@@ -167,6 +167,34 @@ typography #"""
       {"role":"sidebar","use":"small"},
       {"role":"completion","use":"small"},
       {"role":"terminal","families":["Nugu Mono"],"scale":80}
+    ]
+    """#
+'''
+
+[[section]]
+title = "Faces and fallback ink"
+text = [
+  "Use faces to choose a family for regular, bold, italic or bold-italic text.",
+  "An unavailable face falls back to the role’s ordinary family list.",
+  "Later rules override individual face names, feature tags, axis tags and fallback scales.",
+  "Add a fallback to families before setting its percentage in fallback-scales (1 to 400).",
+  "Only grid runs identified as that fallback receive the scale.",
+  "Nina fits the ink inside the original cells, so 150% is a ceiling, not a promise.",
+  "Use four-character OpenType tags in features.",
+  "Try ss01 on a lowercase a in Nugu Code.",
+  "Grid shaping stays within each cell, so enabling liga cannot join adjacent cells.",
+  "The axes key accepts integer coordinates.",
+  "Nina passes wght from 1 to 1000 to the host weight matcher unless the text is bold.",
+  "Bundled Nugu uses static faces, not interpolation.",
+  "Other axis requests survive capture but do not change the rendering.",
+]
+example = '''
+typography #"""
+    [
+      {"role":"editor","families":["Nugu Code","Nugu Sans Arabic"],
+       "fallback-scales":{"Nugu Sans Arabic":150},
+       "faces":{"bold":"Nugu Serif","italic":"Nugu Mono","bold-italic":"Nugu Sans"},
+       "features":{"ss01":true},"axes":{"wght":500}}
     ]
     """#
 '''

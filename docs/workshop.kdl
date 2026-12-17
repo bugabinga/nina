@@ -3,11 +3,13 @@
 // Replace the entire list with [] to return to native settings.
 typography #"""
     [
-      {"role":"editor", "families":["Nugu Code"], "scale":160},
+      {"role":"editor", "families":["Nugu Code","Nugu Sans Arabic"], "scale":160,
+       "fallback-scales":{"Nugu Sans Arabic":150}},
       {"name":"compact", "families":["Nugu Sans"], "size":15},
       {"role":"sidebar", "use":"compact"},
       {"role":"completion", "use":"compact"},
-      {"role":"terminal", "families":["Nugu Mono"], "scale":80},
+      {"role":"terminal", "families":["Nugu Mono","Nugu Sans Arabic"], "scale":80,
+       "features":{"liga":false}, "faces":{"bold-italic":"Nugu Sans"}},
       {"name":"inspect", "families":["Nugu Sans Condensed"], "scale":90},
       {"role":"hover", "use":"inspect"},
       {"role":"diagnostic", "use":"inspect"},

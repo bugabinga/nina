@@ -433,6 +433,7 @@ impl Render for External {
                             bounds.size.height.into(),
                         );
                         let grid_font = super::GridFont {
+                            ink: frame.role_fonts.get(&super::Role::Editor).map(|f| &f.ink),
                             family: &family,
                             size_px: font_size,
                             face,
