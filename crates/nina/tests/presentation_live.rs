@@ -461,7 +461,7 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
         end })
         vim.keymap.set('i', '<F2>', function()
             local items = {}
-            for i = 1, 18 do items[i] = string.format('candidate%02d', i) end
+            for i = 1, 25 do items[i] = string.format('candidate%02d', i) end
             vim.fn.complete(vim.fn.col('.'), items)
         end)
     ",
@@ -477,25 +477,31 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
         )
         .popupmenu
     };
-    for (keys, limit, columns, blend, selected_blend, paged_selection) in [
-        ("i<F2>", 3, 32.0, 35, 0, 10),
+    for (keys, configured, limit, columns, blend, selected_blend, paged_selection) in [
+        ("i<F2>", 3, 3, 32.0, 35, 0, 10),
         (
             concat!(
                 "<Esc>:set pumheight=6 pummaxwidth=12 pumblend=65<CR>",
                 ":hi PmenuSel blend=25<CR>i<F2>"
             ),
             6,
+            6,
             12.0,
             65,
             25,
             11,
         ),
+        // pumheight sets a maximum, not a minimum. The workspace provides ten slots.
+        ("<Esc>:set pumheight=15<CR>i<F2>", 15, 10, 12.0, 65, 25, 15),
+        ("<Esc>:set pumheight=0<CR>i<F2>", 0, 10, 12.0, 65, 25, 15),
     ] {
         session.send_user_action(UserAction::KeyInput { keys: keys.into() });
         assert!(
             session.wait_until(timeout, |s| {
                 menu(s).is_some_and(|m| {
-                    m.visible_rows == limit
+                    s.presented_frame().options.get("pumheight")
+                        == Some(&OptionValue::Int(configured))
+                        && m.visible_rows == limit
                         && (m.rect.width - columns * m.cell_width_px).abs() < 0.01
                 })
             }),
@@ -510,7 +516,7 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
                 .unwrap()
                 .items
                 .len(),
-            18
+            25
         );
         assert!(menu(&session).unwrap().has_scrollbar);
         session.send_user_action(UserAction::KeyInput {
@@ -524,7 +530,7 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
         }));
         let shown = menu(&session).unwrap();
         assert_eq!(shown.visible_rows, limit);
-        assert_eq!(shown.scroll_top, 8 - limit);
+        assert_eq!(shown.scroll_top, 8_usize.saturating_sub(limit));
         assert_eq!(
             (shown.background_blend, shown.selected_blend),
             (blend, selected_blend)
@@ -543,7 +549,7 @@ fn external_completion_honors_startup_and_live_size_and_blend() {
         session.send_user_action(UserAction::KeyInput {
             keys: "<PageDown>".into(),
         });
-        // A three-row page advances three entries; a six-row page keeps two rows of context.
+        // A three-row page advances three entries; the larger pages keep two rows of context.
         assert!(session.wait_until(timeout, |s| {
             s.presented_frame()
                 .popupmenu
