@@ -26,6 +26,20 @@ vim.api.nvim_create_autocmd('UIEnter', {
 '''
 
 [[section]]
+title = "Keep save messages off a comparison"
+text = [
+  "With the default ui2 targets, use :set cmdheight=1 to reserve a row below both splits for short messages.",
+  "If you prefer cmdheight=0, replace the enable call above with this one to send write confirmations to the smaller message window.",
+  "That window can still cover the right split, and long names may span both sides.",
+  "The example leaves error messages on their usual target.",
+]
+example = '''
+require('vim._core.ui2').enable({
+  msg = { targets = { bufwrite = 'msg' } },
+})
+'''
+
+[[section]]
 title = "Start a local editor"
 text = [
   "Run nina from the directory you want Neovim to start in.",
