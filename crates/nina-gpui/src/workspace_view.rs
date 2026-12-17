@@ -52,7 +52,7 @@ pub struct NinaWorkspaceView {
     font_size_px: f32,
     linespace_px: f32,
     sidebar_scroll_px: f32,
-    last_sidebar_tab: Option<(i64, f32, f32, f32)>,
+    sidebar_reveal: SidebarReveal,
     pick_armed: bool,
     selected: Option<nina_core::inspection::ObjectId>,
     picked_cell: Option<crate::inspector::PickedCell>,
@@ -273,7 +273,7 @@ impl NinaWorkspaceView {
             font_size_px: DEFAULT_FONT_SIZE_PX,
             linespace_px: 0.0,
             sidebar_scroll_px: 0.0,
-            last_sidebar_tab: None,
+            sidebar_reveal: SidebarReveal::default(),
             pick_armed: false,
             selected: None,
             picked_cell: None,
@@ -348,11 +348,7 @@ impl NinaWorkspaceView {
             self.advance_motion_clock(now);
         }
         let before = self.session.restart_count();
-        let focused = self.session.presented_frame().sidebar_focus.focused;
         let events = self.session.poll();
-        if self.session.presented_frame().sidebar_focus.focused != focused {
-            self.sync_sidebar_scroll_to_focus();
-        }
         if self.session.motion_active() {
             self.motion_clock.get_or_insert(now);
         } else {
@@ -722,36 +718,7 @@ impl NinaWorkspaceView {
 
     fn after_sidebar_action(&mut self, cx: &mut Context<'_, Self>) {
         self.poll_session();
-        // Reveal the newly focused item and keep the sidebar layout in sync with focus.
-        self.sync_sidebar_scroll_to_focus();
         cx.notify();
-    }
-
-    /// Scrolls the sidebar so the keyboard-focused item is fully visible.
-    fn sync_sidebar_scroll_to_focus(&mut self) {
-        let frame = self.session.presented_frame_arc();
-        let Some(target) = frame.sidebar_focus.focused else {
-            return;
-        };
-        let (content_height, viewport_height, scroll) = {
-            let guard = self.scene.borrow();
-            let Some(scene) = guard.as_ref() else {
-                return;
-            };
-            let sidebar = &scene.sidebar;
-            let Some(index) = sidebar.index_of(&target) else {
-                return;
-            };
-            (
-                sidebar.content_height_px,
-                sidebar.viewport_height_px,
-                sidebar.scroll_to_reveal(index),
-            )
-        };
-        // Clamp to the scrollable range, not to the viewport: with more than two viewports of
-        // content, revealing the last items needs an offset larger than one viewport.
-        self.sidebar_scroll_px =
-            scroll.clamp(0.0, max_sidebar_scroll(content_height, viewport_height));
     }
 
     fn handle_mouse_down(
@@ -1568,9 +1535,11 @@ impl Render for NinaWorkspaceView {
             size: bounds,
         };
         let (editor_w, editor_h) = self.rebuild_scene_in_place(&frame, viewport_bounds, metrics);
-        let reveal = self.scene.borrow().as_ref().and_then(|scene| {
-            reveal_changed_tab(&mut self.last_sidebar_tab, &frame, &scene.sidebar)
-        });
+        let reveal = self
+            .scene
+            .borrow()
+            .as_ref()
+            .and_then(|scene| self.sidebar_reveal.update(&frame, &scene.sidebar));
         if let Some(scroll) = reveal
             && (scroll - self.sidebar_scroll_px).abs() > f32::EPSILON
         {
@@ -3565,32 +3534,49 @@ enum ScrollOutcome {
     },
 }
 
-// Only react to a new valid selection; repeated paints must not undo manual scrolling.
-fn reveal_changed_tab(
-    last_tab: &mut Option<(i64, f32, f32, f32)>,
-    frame: &PresentedFrame,
-    sidebar: &nina_core::presentation::sidebar::SidebarLayout,
-) -> Option<f32> {
-    let tab = frame.tabline.current_tab;
-    // Key by content geometry, not scroll offset, to respect manual scrolling.
-    let selection = sidebar
-        .tabs
-        .iter()
-        .find(|card| card.tab == tab)
-        .map(|card| (tab, card.y, card.height, sidebar.viewport_height_px));
-    let previous = std::mem::replace(last_tab, selection);
-    if previous == selection {
-        return None;
-    }
-    let target = match frame.sidebar_focus.focused {
-        // Showing or hiding cards moves every buffer, including the keyboard target.
-        Some(buffer @ SidebarTarget::Buffer(_)) if previous.is_some() != selection.is_some() => {
-            buffer
+/// Follow selection and picker geometry independently. Ignore scroll offsets so a
+/// repaint or status change alone cannot pull the list away from a manual scroll.
+#[derive(Default)]
+struct SidebarReveal {
+    tab: Option<(i64, f32, f32, f32)>,
+    focus: Option<(SidebarTarget, f32, f32, f32)>,
+}
+
+impl SidebarReveal {
+    fn update(
+        &mut self,
+        frame: &PresentedFrame,
+        sidebar: &nina_core::presentation::sidebar::SidebarLayout,
+    ) -> Option<f32> {
+        let tab = frame.tabline.current_tab;
+        let height = sidebar.viewport_height_px;
+        let selection = sidebar
+            .tabs
+            .iter()
+            .find(|card| card.tab == tab)
+            .map(|card| (tab, card.y, card.height, height));
+        let previous = std::mem::replace(&mut self.tab, selection);
+        if let Some(target) = frame.sidebar_focus.focused {
+            let (index, (_, y, h)) = sidebar
+                .items()
+                .enumerate()
+                .find(|(_, (item, _, _))| *item == target)?;
+            let focus = (target, y, h, height);
+            if self.focus.replace(focus) == Some(focus) {
+                return None;
+            }
+            let scroll = sidebar.scroll_to_reveal(index);
+            // Hiding cards can clamp the layout without changing the host's stored offset.
+            let cards_changed = previous.is_some() != selection.is_some();
+            return (cards_changed || (scroll - sidebar.scroll_offset_px).abs() > f32::EPSILON)
+                .then_some(scroll);
         }
-        Some(_) => return None,
-        None => SidebarTarget::Tab(tab),
-    };
-    Some(sidebar.scroll_to_reveal(sidebar.index_of(&target)?))
+        self.focus = None;
+        if previous == selection {
+            return None;
+        }
+        Some(sidebar.scroll_to_reveal(sidebar.index_of(&SidebarTarget::Tab(tab))?))
+    }
 }
 
 /// Largest sidebar scroll offset that still shows content; anything past it is blank space.
@@ -4016,32 +4002,32 @@ mod tests {
             })
             .collect();
         tabline.current_tab = 14;
-        let mut last = None;
+        let mut last = SidebarReveal::default();
         let initial = SidebarLayout::build(&frame, 800.0, 0.0, DEFAULT_FONT_SIZE_PX);
-        let prior = reveal_changed_tab(&mut last, &frame, &initial).unwrap();
+        let prior = last.update(&frame, &initial).unwrap();
         let layout = SidebarLayout::build(&frame, 500.0, prior, DEFAULT_FONT_SIZE_PX);
-        let scroll = reveal_changed_tab(&mut last, &frame, &layout).unwrap();
+        let scroll = last.update(&frame, &layout).unwrap();
         let card = &layout.tabs[13];
         assert!(card.y >= scroll && card.y + card.height <= scroll + 500.0);
         assert!(scroll > 500.0);
 
         // A later repaint must not reverse the user's scroll back to the top.
-        assert_eq!(reveal_changed_tab(&mut last, &frame, &layout), None);
+        assert_eq!(last.update(&frame, &layout), None);
         Arc::make_mut(&mut frame.tabline).current_tab = 13;
         let layout = SidebarLayout::build(&frame, 500.0, 0.0, DEFAULT_FONT_SIZE_PX);
-        let scroll = reveal_changed_tab(&mut last, &frame, &layout).unwrap();
+        let scroll = last.update(&frame, &layout).unwrap();
         let card = &layout.tabs[12];
         assert!(card.y >= scroll && card.y + card.height <= scroll + 500.0);
 
         frame.sidebar_focus.focused = Some(SidebarTarget::Tab(1));
         Arc::make_mut(&mut frame.tabline).current_tab = 12;
-        assert_eq!(reveal_changed_tab(&mut last, &frame, &layout), None);
+        assert_eq!(last.update(&frame, &layout), None);
         frame.sidebar_focus.focused = None;
-        assert_eq!(reveal_changed_tab(&mut last, &frame, &layout), None);
+        assert_eq!(last.update(&frame, &layout), None);
         Arc::make_mut(&mut frame.tabline).current_tab = 999;
-        assert_eq!(reveal_changed_tab(&mut last, &frame, &layout), None);
+        assert_eq!(last.update(&frame, &layout), None);
         Arc::make_mut(&mut frame.tabline).current_tab = 11;
-        assert!(reveal_changed_tab(&mut last, &frame, &layout).is_some());
+        assert!(last.update(&frame, &layout).is_some());
 
         Arc::make_mut(&mut frame.tabline)
             .buffers
@@ -4052,12 +4038,27 @@ mod tests {
         frame.sidebar_focus.focused = Some(SidebarTarget::Buffer(7));
         Arc::make_mut(&mut frame.options).insert("showtabline".into(), OptionValue::Int(0));
         let hidden = SidebarLayout::build(&frame, 500.0, scroll, DEFAULT_FONT_SIZE_PX);
-        assert_eq!(reveal_changed_tab(&mut last, &frame, &hidden), Some(0.0));
+        assert_eq!(last.update(&frame, &hidden), Some(0.0));
         Arc::make_mut(&mut frame.options).remove("showtabline");
         let shown = SidebarLayout::build(&frame, 500.0, 0.0, DEFAULT_FONT_SIZE_PX);
-        let scroll = reveal_changed_tab(&mut last, &frame, &shown).unwrap();
+        let scroll = last.update(&frame, &shown).unwrap();
         let row = &shown.buffers[0];
         assert!(row.y >= scroll && row.y + row.height <= scroll + 500.0);
+
+        // The current tab stays put, but a reorder moves the focused buffer offscreen.
+        let buffers = &mut Arc::make_mut(&mut frame.tabline).buffers;
+        buffers.extend((8..68).map(|buffer| nina_core::protocol::BufferEntry {
+            buffer,
+            name: format!("item{buffer}"),
+        }));
+        buffers.rotate_left(1);
+        let moved = SidebarLayout::build(&frame, 500.0, scroll, DEFAULT_FONT_SIZE_PX);
+        let row = moved.buffers.last().unwrap();
+        assert_eq!(row.buffer, 7);
+        assert!(row.y > scroll + 500.0);
+        let revealed = last.update(&frame, &moved).expect("follow focused handle");
+        assert!(row.y >= revealed && row.y + row.height <= revealed + 500.0);
+        assert_eq!(last.update(&frame, &moved), None);
     }
 
     #[test]
