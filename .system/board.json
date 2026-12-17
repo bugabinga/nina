@@ -3,57 +3,57 @@
 	"items": {
 		"NINA-ISSUE-0BWYE4WE": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
 			"note": "GitHub #101 closed as completed; inactive buffer markers shipped in 6cadfad."
 		},
 		"NINA-ISSUE-1G5QMYYB": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
 			"note": "GitHub #110 closed as completed; verify:ui-driver confirms parent selection vs item activation."
 		},
 		"NINA-ISSUE-BALIMKKM": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
 			"note": "GitHub #107 closed as completed; verify:ui-driver reads native buffer descriptions."
 		},
 		"NINA-ISSUE-CRWWMRJL": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
 			"note": "GitHub #14 closed as completed; dialog handling shipped in 681a03c."
 		},
 		"NINA-ISSUE-GBQR4UMC": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
 			"note": "GitHub #108 closed as completed; manual warns that terminal commands rerun on restart. test:manual passed."
 		},
 		"NINA-ISSUE-LAUORNVN": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
 			"note": "GitHub #100 closed as completed; offline reference documents Ctrl+Shift+Tab. test:manual passed."
 		},
 		"NINA-ISSUE-ZLSJAXUS": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
 			"note": "GitHub #102 closed as completed; distinguishing path segments shipped in 6cadfad."
 		},
 		"NINA-PLAN-KS5FMOOE": {
 			"state": "todo",
 			"source": "agent",
-			"updatedAt": "2026-12-17T05:05:46.020Z",
-			"note": "7f5d8b5: record, preview and 12 publication fixtures pass. GitHub nina-release environment lacks App config and v* creation rule excludes App. Hosted retry unverified."
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"note": "7a48ca9 + 11a6a42: read-only CI builds, local gh publication, admin-only tags. 14 publisher fixtures and preview pass. Hosted publication and retry not exercised."
 		},
 		"NINA-SPEC-JUFOGQCC": {
 			"state": "todo",
 			"source": "agent",
-			"updatedAt": "2026-12-17T05:05:46.020Z",
-			"note": "cfbd0bd: motion and live inspection tests passed. Only verified spare space below source supported; diagnostic trial and 60/144 Hz latency comparison outstanding."
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"note": "d17cf41 + 6de8598: Weston frames, interruption, interline above/below, diagnostics, pointer and AT-SPI verified. 60/144 Hz repaint proxies measured; 144 Hz cadence uneven, physical latency unverified."
 		},
 		"NINA-SPEC-LJZHA2XM": {
 			"state": "done",
@@ -64,8 +64,8 @@
 		"NINA-SPEC-NCVDP_IC": {
 			"state": "todo",
 			"source": "agent",
-			"updatedAt": "2026-12-17T05:05:46.020Z",
-			"note": "1a971b8: Linux restart, disconnect, scale and resource replay checks pass. Install/update and native cross-platform coverage outstanding."
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"note": "Linux profile, restart, replay, package and update checks passed. 39a5e17 adds native macOS and Windows acceptance to CI; hosted runs pending."
 		},
 		"NINA-SPEC-RUIBTQWT": {
 			"state": "done",
@@ -76,14 +76,14 @@
 		"NINA-SPEC-W_9__STT": {
 			"state": "todo",
 			"source": "agent",
-			"updatedAt": "2026-12-17T05:05:46.020Z",
-			"note": "Publication implementation verified locally; deployment and verification of protected App publication remain blocked per NINA-PLAN-KS5FMOOE."
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"note": "Local publisher and retry verified with fixtures. No GitHub App required. Hosted release proof remains outstanding under NINA-PLAN-KS5FMOOE."
 		},
 		"NINA-SPEC-WNSVOUWH": {
 			"state": "todo",
 			"source": "agent",
-			"updatedAt": "2026-12-17T05:05:46.020Z",
-			"note": "Linux installed manual and HTML/man propagation passed. Hosted files match v0.2.0 exactly, not v0.2.1; Windows/macOS offline acceptance outstanding."
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"note": "11a6a42: publisher refreshes only help/ from verified release; local Git retry and manual fixtures pass. Live help still v0.2.0 vs v0.2.1; deployment and native CI unverified."
 		},
 		"NINA-SPEC-XA8JNXMP": {
 			"state": "done",
@@ -93,8 +93,8 @@
 		},
 		"NINA-SPEC-XDZTGSKY": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
 			"note": "bd7d669: Linux live test verified terminal status, activation, saved bytes under load and replay. Weston frames show mixed and high-contrast rows; native checks passed."
 		}
 	}
