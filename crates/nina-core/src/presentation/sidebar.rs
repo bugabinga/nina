@@ -1082,6 +1082,25 @@ impl SidebarLayout {
         self.content_height_px > self.viewport_height_px
     }
 
+    /// Passive overflow indicator in the outer gutter. It adds no input target.
+    pub fn scroll_thumb(&self) -> Option<Rect> {
+        let height = self.viewport_height_px;
+        if !self.overflows() || height <= 4.0 {
+            return None;
+        }
+        let extent = (height * height / self.content_height_px)
+            .max(24.0)
+            .min(height);
+        let travel = height - extent;
+        let progress = self.scroll_offset_px / (self.content_height_px - height);
+        Some(Rect::new(
+            self.width_px - 6.0,
+            2.0 + progress * travel,
+            3.0,
+            extent - 4.0,
+        ))
+    }
+
     /// Inner padding in pixels, scaled with the editor font.
     pub fn padding_px(&self) -> f32 {
         SIDEBAR_PADDING_PX * self.font_scale
@@ -1608,6 +1627,12 @@ mod tests {
             tabs[0].name
         );
         let mut scrolled = layout.clone();
+        let top = layout.scroll_thumb().unwrap();
+        assert_eq!(top.y, 2.0);
+        scrolled.scroll_offset_px = layout.content_height_px - layout.viewport_height_px;
+        let bottom = scrolled.scroll_thumb().unwrap();
+        assert_eq!(bottom.height, top.height);
+        assert!((bottom.y + bottom.height - (layout.viewport_height_px - 2.0)).abs() < 0.001);
         scrolled.scroll_offset_px = layout.tabs[0].y + TAB_CARD_HEIGHT_PX - 10.0;
         assert_eq!(
             scrolled.focus_ring(&first),

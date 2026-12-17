@@ -2959,24 +2959,30 @@ fn paint_sidebar(
                 sb.theme.inactive
             };
             if pal.background != sb.theme.fill_bg {
-                window.paint_quad(fill(
-                    Bounds {
-                        origin: point(px(padding - 4.0 * s), px(y - 4.0 * s)),
-                        size: size(px(card_w + 8.0 * s), px(card.height + 8.0 * s)),
-                    },
-                    rgb_to_hsla(pal.background, 1.0),
-                ));
+                window.paint_quad(
+                    fill(
+                        Bounds {
+                            origin: point(px(padding - 4.0 * s), px(y - 4.0 * s)),
+                            size: size(px(card_w + 8.0 * s), px(card.height + 8.0 * s)),
+                        },
+                        rgb_to_hsla(pal.background, 1.0),
+                    )
+                    .corner_radii(px(10.0 * s)),
+                );
             }
             let mini_rect = Rect::new(padding, y, card_w, sb.tab_card_mini_height_px());
-            window.paint_quad(fill(
-                rect_to_bounds(mini_rect),
-                rgb_to_hsla(
-                    card.snapshot
-                        .as_ref()
-                        .map_or(scene.default_bg, |snap| Rgb(snap.bg_rgb)),
-                    1.0,
-                ),
-            ));
+            window.paint_quad(
+                fill(
+                    rect_to_bounds(mini_rect),
+                    rgb_to_hsla(
+                        card.snapshot
+                            .as_ref()
+                            .map_or(scene.default_bg, |snap| Rgb(snap.bg_rgb)),
+                        1.0,
+                    ),
+                )
+                .corner_radii(px(6.0 * s)),
+            );
             let label_px = role_px(ChromeRole::Label);
             if let Some(snap) = &card.snapshot {
                 paint_tab_snapshot(window, snap, mini_rect);
@@ -3076,13 +3082,16 @@ fn paint_sidebar(
                 sb.theme.inactive
             };
             if pal.background != sb.theme.fill_bg {
-                window.paint_quad(fill(
-                    Bounds {
-                        origin: point(px(padding - 4.0 * s), px(y)),
-                        size: size(px(card_w + 8.0 * s), px(row.height)),
-                    },
-                    rgb_to_hsla(pal.background, 1.0),
-                ));
+                window.paint_quad(
+                    fill(
+                        Bounds {
+                            origin: point(px(padding - 4.0 * s), px(y)),
+                            size: size(px(card_w + 8.0 * s), px(row.height)),
+                        },
+                        rgb_to_hsla(pal.background, 1.0),
+                    )
+                    .corner_radii(px(6.0 * s)),
+                );
             }
             let label_px = role_px(ChromeRole::Label);
             let idx_w = paint_text_line(
@@ -3207,6 +3216,13 @@ fn paint_sidebar(
             }
         }
     });
+
+    if let Some(thumb) = sb.scroll_thumb() {
+        let alpha = if sb.theme.high_contrast { 1.0 } else { 0.15 };
+        window.paint_quad(
+            fill(rect_to_bounds(thumb), rgb_to_hsla(sb.theme.fill_fg, alpha)).corner_radii(px(1.5)),
+        );
+    }
 
     // Keyboard focus ring: drawn above the sidebar content so a keyboard-only user can
     // always see which tab/buffer Enter will activate. Hidden when the sidebar is not focused.
