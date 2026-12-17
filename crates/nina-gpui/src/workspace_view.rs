@@ -878,6 +878,7 @@ impl NinaWorkspaceView {
     fn completion_accessibility(
         node: nina_core::accessibility::Node,
         frame: &PresentedFrame,
+        layout: &nina_core::presentation::scene::PopupmenuSurface,
         external_grid: Option<u64>,
         owner: WeakEntity<Self>,
     ) -> Option<impl IntoElement + use<>> {
@@ -898,6 +899,7 @@ impl NinaWorkspaceView {
         };
         Some(crate::accessibility::completion(
             node,
+            layout,
             generation,
             frame.editable.then_some(&invoke),
         ))
@@ -1718,8 +1720,15 @@ impl Render for NinaWorkspaceView {
             workspace = workspace.child(live).aria_label(tree.name).children(
                 tree.children.into_iter().filter_map(|node| {
                     if node.id == nina_core::accessibility::Id::Completion {
-                        Self::completion_accessibility(node, &frame, None, cx.weak_entity())
-                            .map(IntoElement::into_any_element)
+                        let scene = self.scene.borrow();
+                        Self::completion_accessibility(
+                            node,
+                            &frame,
+                            scene.as_ref()?.popupmenu.as_ref()?,
+                            None,
+                            cx.weak_entity(),
+                        )
+                        .map(IntoElement::into_any_element)
                     } else {
                         let bounds = if let nina_core::accessibility::Id::Window(win) = node.id {
                             self.scene.borrow().as_ref().and_then(|scene| {
@@ -4434,15 +4443,20 @@ mod tests {
 
     #[gpui::test]
     fn completion_click_uses_the_main_surfaces_painted_rows(cx: &mut TestAppContext) {
-        click_painted_completion(cx, false);
+        click_painted_completion(cx, false, "");
     }
 
     #[gpui::test]
     fn completion_click_uses_the_external_surfaces_painted_rows(cx: &mut TestAppContext) {
-        click_painted_completion(cx, true);
+        click_painted_completion(cx, true, "");
     }
 
-    fn click_painted_completion(cx: &mut TestAppContext, external: bool) {
+    #[gpui::test]
+    fn external_completion_offsets_the_inner_panel_below_the_title(cx: &mut TestAppContext) {
+        click_painted_completion(cx, true, "double");
+    }
+
+    fn click_painted_completion(cx: &mut TestAppContext, external: bool, border: &str) {
         use nina_core::{
             config::LaunchMode, presentation::scene::MotionMode, replay, state::CoreEffect,
         };
@@ -4483,11 +4497,12 @@ mod tests {
         session.send_user_action(UserAction::KeyInput {
             keys: format!(
                 concat!(
-                    ":set mouse=a completeopt=menuone,noselect,noinsert<CR>",
+                    ":set mouse=a completeopt=menuone,noselect,noinsert pumborder={}<CR>",
                     ":lua vim.keymap.set('i','<F5>',function() ",
                     "vim.fn.complete(1,vim.tbl_map(tostring,vim.fn.range(1,16))) end)<CR>",
                     "i<F5>{}"
                 ),
+                border,
                 "<Down>".repeat(14)
             ),
         });
@@ -4521,11 +4536,12 @@ mod tests {
             };
             assert_eq!(menu.visible_rows, 10);
             assert_eq!(menu.scroll_top, 4);
+            assert_eq!(menu.border.is_some(), !border.is_empty());
             // Third visible row: index 6 with painted scroll_top=4, index 2 after scrolling.
             (
                 point(
-                    px(menu.rect.x + 6.0),
-                    px(header + menu.rect.y + 4.0 + 2.5 * menu.row_height_px),
+                    px(menu.panel().x + 6.0),
+                    px(header + menu.first_row_y() + 2.5 * menu.row_height_px),
                 ),
                 grid,
             )

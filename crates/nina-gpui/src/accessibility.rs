@@ -106,6 +106,7 @@ fn text_runs(builder: &mut gpui::A11ySubtreeBuilder<'_>, node: &Node) {
 
 pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
     node: Node,
+    layout: &nina_core::presentation::scene::PopupmenuSurface,
     generation: u64,
     invoke: Option<&F>,
 ) -> impl IntoElement + use<F> {
@@ -113,8 +114,17 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
         .children
         .iter()
         .position(|child| Some(child.id) == node.active);
+    // Match pointer targets, excluding decorative borders, padding and the scrollbar.
+    let panel = layout.panel();
+    let width = layout
+        .scrollbar()
+        .map_or(panel.width, |bar| bar.x - panel.x);
+    let height = layout.row_height_px;
     let mut list = div()
         .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .size_full()
         .id(gpui::SharedString::from(format!("completion-{generation}")))
         .role(role(node.role))
         .aria_label(node.name)
@@ -130,11 +140,16 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
             }
         });
     let mut accept = None;
+    let mut y = 0.0;
     for child in node.children {
         let Id::Item(index) = child.id else { continue };
         let selected = node.active == Some(child.id);
         let mut option = div()
             .absolute()
+            .left(px(0.0))
+            .top(px(y))
+            .w(px(width))
+            .h(px(height))
             .id(index)
             .role(role(child.role))
             .aria_label(child.name.clone())
@@ -150,6 +165,10 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
                 accept = Some(
                     div()
                         .absolute()
+                        .left(px(0.0))
+                        .top(px(y))
+                        .w(px(width))
+                        .h(px(height))
                         .id(gpui::SharedString::from(format!(
                             "accept-{generation}-{index}"
                         )))
@@ -162,9 +181,17 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
             }
         }
         list = list.child(option);
+        y += height;
     }
     // Keep the command outside the list's Selection child indices.
-    div().absolute().child(list).children(accept)
+    div()
+        .absolute()
+        .left(px(panel.x))
+        .top(px(layout.first_row_y()))
+        .w(px(width))
+        .h(px(y))
+        .child(list)
+        .children(accept)
 }
 
 pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone + 'static>(

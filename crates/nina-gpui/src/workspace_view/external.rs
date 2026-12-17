@@ -325,24 +325,29 @@ impl Render for External {
             .as_ref()
             .filter(|(anchor, _)| *anchor == grid)
             .map(|(_, layout)| layout.clone());
-        let completion = window
-            .is_a11y_active()
-            .then(|| nina_core::accessibility::completion(&frame, menu.as_ref()))
-            .flatten()
-            .and_then(|node| {
-                NinaWorkspaceView::completion_accessibility(
-                    node,
-                    &frame,
-                    Some(grid),
-                    self.owner.clone(),
-                )
-            });
         if let Some(layout) = &mut menu {
+            // Paint, hit testing and native bounds all use window coordinates.
             layout.rect.y += HEADER;
+            if let Some(border) = &mut layout.border {
+                border.panel.y += HEADER;
+            }
             if let Some(info) = &mut layout.info_rect {
                 info.y += HEADER;
             }
         }
+        let completion = menu
+            .as_ref()
+            .filter(|_| window.is_a11y_active())
+            .and_then(|layout| {
+                let node = nina_core::accessibility::completion(&frame, Some(layout))?;
+                NinaWorkspaceView::completion_accessibility(
+                    node,
+                    &frame,
+                    layout,
+                    Some(grid),
+                    self.owner.clone(),
+                )
+            });
         let menu_font = scene.type_scale.size_px(
             frame
                 .role_fonts
