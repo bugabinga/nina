@@ -125,50 +125,63 @@ fn fixture() -> Recorder {
     recorder
 }
 
-fn metadata(epoch: usize, text_rows: u32) -> CoreInput {
-    let buffer = |buffer, kind, inspection| SplitBuffer {
-        buffer,
-        name: String::new(),
-        kind,
-        inspection,
-    };
+fn source_metadata() -> SplitBuffer {
+    SplitBuffer {
+        buffer: 11,
+        name: "source.rs".into(),
+        kind: None,
+        inspection: None,
+    }
+}
+
+fn preview_metadata(text_rows: u32) -> (i64, SplitBuffer) {
+    (
+        PREVIEW_WIN,
+        SplitBuffer {
+            buffer: 12,
+            name: String::new(),
+            kind: Some(WindowKind::LspHover),
+            inspection: Some(InspectionAnchor {
+                window: SOURCE_WIN,
+                buffer: 11,
+                row: 1,
+                col: 2,
+                topline: 0,
+                text_rows,
+                height: 6,
+                leading_fill: 0,
+                fixed_col: None,
+            }),
+        },
+    )
+}
+
+fn metadata_reply(epoch: usize, windows: Vec<(i64, SplitBuffer)>) -> CoreInput {
     CoreInput::AsyncCompletion {
         completion: AsyncCompletion::SplitBuffers {
             epoch,
-            result: Some(vec![
-                (SOURCE_WIN, buffer(11, None, None)),
-                (
-                    PREVIEW_WIN,
-                    buffer(
-                        12,
-                        Some(WindowKind::LspHover),
-                        Some(InspectionAnchor {
-                            window: SOURCE_WIN,
-                            buffer: 11,
-                            row: 1,
-                            col: 2,
-                            topline: 0,
-                            text_rows,
-                            height: 6,
-                            leading_fill: 0,
-                            fixed_col: None,
-                        }),
-                    ),
-                ),
-            ]),
+            result: Some(windows),
         },
     }
 }
 
-fn tail_edit() -> CoreInput {
-    redraw(vec![
-        cells(SOURCE, 2, "C", 10, true),
-        cells(SOURCE, 3, "D", 10, true),
-        line(SOURCE, 4, "E"),
-        // Same cursor, topline, buffer line count and EOF sentinel: the last line wrapped.
-        viewport(SOURCE_WIN, 0, 0),
-        RedrawEvent::Flush,
-    ])
+fn initial_metadata() -> CoreInput {
+    metadata_reply(
+        1,
+        vec![(SOURCE_WIN, source_metadata()), preview_metadata(3)],
+    )
+}
+
+fn tail_edit(extra_wrap: bool) -> CoreInput {
+    let mut events = vec![cells(SOURCE, 2, "C", 10, true)];
+    if extra_wrap {
+        events.extend([cells(SOURCE, 3, "D", 10, true), line(SOURCE, 4, "E")]);
+    } else {
+        events.push(line(SOURCE, 3, "D"));
+    }
+    // Same cursor, topline, buffer line count and EOF sentinel: the last line wrapped.
+    events.extend([viewport(SOURCE_WIN, 0, 0), RedrawEvent::Flush]);
+    redraw(events)
 }
 
 fn advance(recorder: &mut Recorder, delta_ms: u64) -> usize {
@@ -209,10 +222,21 @@ fn assert_source_hit(
     );
 }
 
+fn assert_open_preview(frame: &PresentedFrame, scene: &PresentationScene) {
+    let x = scene.editor_rect.x;
+    assert_eq!(scene.inspection_gap, Some(Rect::new(x, 44.0, 90.0, 44.0)));
+    assert!(
+        matches!(scene.hit_test_px(frame, x + 19.0, 45.0), Some(SceneHit::EditorCell(hit))
+        if (hit.grid, hit.win, hit.row, hit.col, hit.cell_text.as_str())
+            == (PREVIEW, Some(PREVIEW_WIN), 0, 0, "?"))
+    );
+    assert!(scene.hit_test_px(frame, x + 1.0, 45.0).is_none());
+}
+
 #[test]
 fn active_interline_yields_to_scroll_and_dismissal_keeps_the_new_viewport() {
     let mut recorder = fixture();
-    recorder.record(metadata(1, 3));
+    recorder.record(initial_metadata());
     let opened = settle(&mut recorder);
     recorder.record(CoreInput::FramePainted);
     recorder.record(CoreInput::WheelOffset {
@@ -262,7 +286,7 @@ fn active_interline_yields_to_scroll_and_dismissal_keeps_the_new_viewport() {
 #[test]
 fn moving_source_reanchors_and_reused_preview_grid_does_not_inherit_the_cut() {
     let mut recorder = fixture();
-    recorder.record(metadata(1, 3));
+    recorder.record(initial_metadata());
     let opened = settle(&mut recorder);
     recorder.record(CoreInput::FramePainted);
     recorder.record(redraw(vec![
@@ -312,10 +336,10 @@ fn moving_source_reanchors_and_reused_preview_grid_does_not_inherit_the_cut() {
 #[test]
 fn source_edit_interrupts_an_opening_without_displacing_the_new_text() {
     let mut recorder = fixture();
-    recorder.record(metadata(1, 3));
+    recorder.record(initial_metadata());
     let opening = advance(&mut recorder, 36);
     recorder.record(CoreInput::FramePainted);
-    recorder.record(tail_edit());
+    recorder.record(tail_edit(true));
     let edited = advance(&mut recorder, 0);
     let run = replay_fixture(recorder);
 
@@ -331,13 +355,14 @@ fn source_edit_interrupts_an_opening_without_displacing_the_new_text() {
 
 #[test]
 fn first_interline_lookup_cannot_lend_tail_rows_occupied_by_an_intervening_edit() {
-    for (edit, paint_before_reply) in [(false, true), (true, true), (true, false)] {
+    for (text_rows, paint_before_reply) in [(3, true), (4, false), (5, true), (5, false)] {
         let mut recorder = fixture();
-        if edit {
+        let edited = text_rows > 3;
+        if edited {
             recorder.record(CoreInput::UserAction {
                 action: UserAction::KeyInput { keys: "x".into() },
             });
-            recorder.record(tail_edit());
+            recorder.record(tail_edit(text_rows == 5));
         } else {
             recorder.record(redraw(vec![RedrawEvent::Flush]));
         }
@@ -345,10 +370,10 @@ fn first_interline_lookup_cannot_lend_tail_rows_occupied_by_an_intervening_edit(
             recorder.record(CoreInput::FramePainted);
         }
         let reply = recorder.capture().inputs.len();
-        recorder.record(metadata(1, 3));
+        recorder.record(initial_metadata());
         let shown = settle(&mut recorder);
-        if edit {
-            recorder.record(metadata(2, 5));
+        if edited {
+            recorder.record(metadata_reply(2, vec![preview_metadata(text_rows)]));
             settle(&mut recorder);
         }
         let run = replay_fixture(recorder);
@@ -376,13 +401,18 @@ fn first_interline_lookup_cannot_lend_tail_rows_occupied_by_an_intervening_edit(
         assert_eq!(frame.viewports[&SOURCE].topline, 0);
         assert_eq!(frame.cursor.unwrap().row, 1);
         assert_source_hit(frame, &scene, 1, 1, "B");
-        if edit {
-            assert_eq!(frame.cell_text(SOURCE, 4, 0), Some("E"));
+        if edited {
+            let (last_row, text) = if text_rows == 5 { (4, "E") } else { (3, "D") };
+            assert_eq!(
+                frame.split_buffers.get(&SOURCE_WIN),
+                Some(&source_metadata())
+            );
+            assert_eq!(frame.split_buffers.get(&PREVIEW_WIN), None);
             assert_eq!(
                 scene.inspection_gap, None,
                 "stale reply opened a gap after an edit (paint={paint_before_reply})"
             );
-            assert_source_hit(frame, &scene, 4, 4, "E");
+            assert_source_hit(frame, &scene, last_row, last_row, text);
             assert!(
                 run.steps[reply]
                     .effects
@@ -393,14 +423,21 @@ fn first_interline_lookup_cannot_lend_tail_rows_occupied_by_an_intervening_edit(
             );
             let (fresh, scene, _) = scenes_at_step(&run, run.steps.len()).unwrap();
             assert_eq!(
-                fresh.split_buffers[&PREVIEW_WIN]
-                    .inspection
-                    .unwrap()
-                    .text_rows,
-                5
+                fresh.split_buffers.get(&SOURCE_WIN),
+                Some(&source_metadata())
             );
-            assert_eq!(scene.inspection_gap, None);
-            assert_source_hit(fresh, &scene, 4, 4, "E");
+            assert_eq!(
+                fresh.split_buffers.get(&PREVIEW_WIN),
+                Some(&preview_metadata(text_rows).1)
+            );
+            if text_rows == 4 {
+                assert_open_preview(fresh, &scene);
+                assert_source_hit(fresh, &scene, 1, 1, "B");
+                assert_source_hit(fresh, &scene, 3, 5, "D");
+            } else {
+                assert_eq!(scene.inspection_gap, None);
+                assert_source_hit(fresh, &scene, 4, 4, "E");
+            }
             assert_eq!(
                 run.all_effects
                     .iter()
@@ -409,15 +446,8 @@ fn first_interline_lookup_cannot_lend_tail_rows_occupied_by_an_intervening_edit(
                 [&CoreEffect::SendInput { keys: "x".into() }]
             );
         } else {
-            let x = scene.editor_rect.x;
-            assert_eq!(scene.inspection_gap, Some(Rect::new(x, 44.0, 90.0, 44.0)));
+            assert_open_preview(frame, &scene);
             assert_source_hit(frame, &scene, 2, 4, "C");
-            assert!(
-                matches!(scene.hit_test_px(frame, x + 19.0, 45.0), Some(SceneHit::EditorCell(hit))
-                if (hit.grid, hit.win, hit.row, hit.col, hit.cell_text.as_str())
-                    == (PREVIEW, Some(PREVIEW_WIN), 0, 0, "?"))
-            );
-            assert!(scene.hit_test_px(frame, x + 1.0, 45.0).is_none());
         }
     }
 }
