@@ -259,7 +259,7 @@ impl Render for External {
         owner.update(cx, |view, cx| {
             if view.session.presented_frame().external_windows.get(&grid) == Some(&win) {
                 // The main surface can be occluded while this grid is still being painted.
-                view.arm_motion_ticks(cx);
+                view.arm_motion_ticks(window, cx);
             }
         });
         let view = owner.read(cx);

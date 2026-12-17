@@ -57,8 +57,10 @@ pub struct NinaWorkspaceView {
     font_changed_this_frame: bool,
     scene: Rc<RefCell<Option<PresentationScene>>>,
     recheck_timer_armed: bool,
-    /// Whether a frame tick for a running decorative transition is already scheduled.
-    motion_timer_armed: bool,
+    /// Presentation callback owner and last tick, shared with native external grids.
+    motion_driver: Option<(gpui::WindowId, Instant)>,
+    /// Last whole millisecond delivered to the core; retains sub-millisecond remainder.
+    motion_clock: Option<Instant>,
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
@@ -269,7 +271,8 @@ impl NinaWorkspaceView {
             font_changed_this_frame: false,
             scene: Rc::new(RefCell::new(None)),
             recheck_timer_armed: false,
-            motion_timer_armed: false,
+            motion_driver: None,
+            motion_clock: None,
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
@@ -324,8 +327,17 @@ impl NinaWorkspaceView {
     }
 
     fn poll_session(&mut self) -> usize {
+        let now = Instant::now();
+        if self.motion_clock.is_some() {
+            self.advance_motion_clock(now);
+        }
         let before = self.session.restart_count();
         let events = self.session.poll();
+        if self.session.motion_active() {
+            self.motion_clock.get_or_insert(now);
+        } else {
+            self.motion_clock = None;
+        }
         if self.session.restart_count() != before {
             // Old window and grid IDs can be reused by the successor.
             self.memory = PresentationMemory::new();
@@ -482,26 +494,48 @@ impl NinaWorkspaceView {
         .detach();
     }
 
-    /// Advance transitions on the recorded clock. Input never waits for a tick.
-    fn arm_motion_ticks(&mut self, cx: &mut Context<'_, Self>) {
-        if self.motion_timer_armed || !self.session.motion_active() {
+    /// Feed actual elapsed time at presentation cadence, without a 60 Hz timer cap.
+    fn arm_motion_ticks(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if !self.session.motion_active() {
+            self.motion_driver = None;
+            self.motion_clock = None;
             return;
         }
-        self.motion_timer_armed = true;
-        let started = Instant::now();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(16))
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.motion_timer_armed = false;
-                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(16);
-                view.session.frame_tick(elapsed.max(1));
+        let id = window.window_handle().window_id();
+        if self
+            .motion_driver
+            .is_some_and(|(driver, _)| driver == id || !window.is_window_active())
+        {
+            return;
+        }
+        let scheduled = Instant::now();
+        self.motion_clock.get_or_insert(scheduled);
+        self.motion_driver = Some((id, scheduled));
+        let view = cx.weak_entity();
+        window.on_next_frame(move |_, cx| {
+            let _ = view.update(cx, |view, cx| {
+                // A focused external surface can take over from an occluded owner.
+                if view.motion_driver != Some((id, scheduled)) {
+                    return;
+                }
+                view.motion_driver = None;
+                view.advance_motion_clock(Instant::now());
+                // Notify even if the callback arrived in the same millisecond.
+                // The next render arms the next callback only if motion remains.
                 cx.notify();
-                view.arm_motion_ticks(cx);
             });
-        })
-        .detach();
+        });
+    }
+
+    fn advance_motion_clock(&mut self, now: Instant) {
+        if !self.session.motion_active() {
+            self.motion_clock = None;
+        } else if let Some(last) = &mut self.motion_clock {
+            let elapsed = whole_motion_millis(last, now);
+            if elapsed != 0 {
+                self.session.frame_tick(elapsed);
+            }
+        }
     }
 
     /// Writes the opt-in development capture once the session has ended.
@@ -1462,7 +1496,7 @@ impl Render for NinaWorkspaceView {
             }
         }
         self.sync_external_windows(&frame, metrics, cx);
-        self.arm_motion_ticks(cx);
+        self.arm_motion_ticks(window, cx);
 
         // Synchronize Neovim grid dimensions once the session accepts input so the
         // initial viewport resize is never dropped during `SessionLifecycle::Starting`.
@@ -3315,10 +3349,103 @@ impl WheelAccumulator {
     }
 }
 
+fn whole_motion_millis(last: &mut Instant, now: Instant) -> u64 {
+    let elapsed =
+        u64::try_from(now.saturating_duration_since(*last).as_millis()).unwrap_or(u64::MAX);
+    *last += std::time::Duration::from_millis(elapsed);
+    elapsed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn motion_clock_preserves_elapsed_time_at_60_and_144_hz_after_a_render_gap() {
+        use nina_core::{
+            config::LaunchMode,
+            protocol::RedrawEvent,
+            state::{CoreInput, SessionCore},
+        };
+        use std::time::Duration;
+
+        let mut initial = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        initial.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 80,
+                    height: 23,
+                },
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 1000,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 80,
+                    height: 23,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        initial.step(CoreInput::FramePainted);
+        initial.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 0,
+                    col: 20,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let caret_x = |core: &SessionCore| {
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(1000.0, 700.0, CellMetrics::default()),
+            )
+            .cursor_rect
+            .unwrap()
+            .x
+        };
+        let origin = Instant::now();
+        let compare = Duration::from_millis(72);
+        let result = |rate: u64| {
+            let mut last = origin;
+            let mut core = initial.clone();
+            let samples = (1..)
+                .map(|i| Duration::from_nanos(i * 1_000_000_000 / rate))
+                .take_while(|&t| t < compare)
+                .filter(|&t| !(Duration::from_millis(18)..Duration::from_millis(52)).contains(&t))
+                .chain([compare]);
+            for sample in samples {
+                core.step(CoreInput::FrameTick {
+                    delta_ms: whole_motion_millis(&mut last, origin + sample),
+                });
+            }
+            (core.virtual_time_ms(), caret_x(&core))
+        };
+        let at_sixty = result(60);
+        assert_eq!(at_sixty.0, 72);
+        assert_eq!(result(144), at_sixty);
+        let start = caret_x(&initial);
+        initial.step(CoreInput::FrameTick { delta_ms: 200 });
+        assert!(start < at_sixty.1 && at_sixty.1 < caret_x(&initial));
+    }
 
     #[cfg(all(target_os = "linux", debug_assertions))]
     #[test]
