@@ -25,11 +25,15 @@ Nvim interprets `'mousemodel'`, `'mousescroll'` and mouse mappings when it handl
 Nina's scene can still hit a mouse-disabled float in front of a split; https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/mouse.c#L1854-L1868[Nvim rejects an explicitly targeted mouse-disabled float grid] rather than retargeting the split behind it.
 * `'mousehide'`: Nina sets GPUI's hide-on-typing policy from `option_set`.
 Native restoration still belongs to the platform; toggling the policy off does not itself warp or move an already hidden pointer.
-* `'mousefocus'`: received but not applied.
-https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/api/vim.c#L407-L450[`nvim_input_mouse` encodes `move` as `KE_MOUSEMOVE`]; the https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/mouse.c#L393-L396[default mouse handler returns without activating a window].
-Using `nvim_set_current_win` on hover instead could switch tabpages and reset Visual mode across buffers; a painted grid alone does not establish that the switch is safe now.
-The reverse behavior documented for this option, moving the pointer after a keyboard-driven split change, has no GPUI platform-window API in use here.
-Nina does not synthesize clicks or silently implement only the hover half.
+* `'mousefocus'`: in Normal mode, moving the pointer into another tiled split in the active main window requests focus without clicking or positioning the text cursor.
+This works with `mouse=` and `nomousemoveevent`.
+Nina checks the painted and current grids, then uses an extra `nvim_exec_lua` notification to recheck the option, mode and window membership before `nvim_set_current_win`.
+That API can implicitly change tabs, and https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/window.c#L5043-L5068[entering another buffer can end Visual mode].
+Nina skips drags, Visual selections, other input modes, floats, external windows and sidebar controls.
+Nvim still runs user mappings and window autocommands.
+On Linux X11, a focus or layout change can move the pointer from another split to the center of the focused split when both points hit unobstructed editor cells.
+Wayland and other backends have no reverse movement in Nina; GPUI 0.3 exposes no portable pointer warp.
+Replay checks the focus request, not the live Nvim decision or system pointer position.
 * Native editor focus: Nina reports `FocusGained` and `FocusLost` via https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/api/ui.c#L298-L312[`nvim_ui_set_focus`] after session eligibility, independently of `'mousefocus'`.
 The main and owned external editor windows share one notification stream; the developer inspector is not an editor window.
 Surface blur clears active input immediately, but the notification to Nvim waits 32 ms for another editor window to activate.

@@ -1086,6 +1086,15 @@ impl LiveSession {
                         ],
                     ));
                 }
+                CoreEffect::FocusHoveredSplit { win } => {
+                    staged.push(encode_notification(
+                        "nvim_exec_lua",
+                        vec![
+                            Value::Str(include_str!("hover_split.lua").into()),
+                            Value::Array(vec![Value::Int(win)]),
+                        ],
+                    ));
+                }
                 CoreEffect::SetCurrentWindow { win } => {
                     staged.push(encode_notification(
                         "nvim_set_current_win",

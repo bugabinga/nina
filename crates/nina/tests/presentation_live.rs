@@ -1879,6 +1879,81 @@ fn desktop_appearance_leaves_a_multi_ui_owned_editor_unchanged() {
     session.poll();
 }
 
+#[test]
+fn mousefocus_rechecks_visual_selection_and_tab_in_nvim_after_paint() {
+    let dir = fresh_temp_dir("mousefocus");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+          require('vim._core.ui2').enable({})
+          vim.cmd('set mouse= nomousemoveevent mousefocus')
+          vim.cmd('vnew')
+          vim.fn.setline(1, 'abcdef')
+        end })
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    assert!(session.wait_until(timeout, |s| {
+        let frame = s.presented_frame();
+        frame.follows_pointer() && frame.placements.values().filter(|p| !p.floating).count() == 2
+    }));
+    session.mark_frame_painted(&[]);
+    let frame = session.presented_frame();
+    let (&grid, target) = frame
+        .placements
+        .iter()
+        .find(|(grid, p)| !p.floating && **grid != frame.cursor.unwrap().grid)
+        .unwrap();
+    let win = target.win;
+    let hover = |s: &mut LiveSession| {
+        assert_eq!(
+            s.send_user_action(UserAction::HoverSplit { grid, win }),
+            [CoreEffect::FocusHoveredSplit { win }]
+        );
+    };
+    let lua = |s: &LiveSession, code: &str| {
+        s.rpc_call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(code.into()), Value::Array(vec![])],
+            timeout,
+        )
+        .unwrap()
+    };
+
+    // Intentionally don't pump redraws: every request uses the old Normal-mode paint.
+    lua(&session, "vim.cmd('normal! vll')");
+    hover(&mut session);
+    assert_eq!(
+        lua(
+            &session,
+            "return vim.fn.mode() == 'v' and vim.fn.col('v') == 1 and vim.fn.col('.') == 3"
+        ),
+        Value::Bool(true)
+    );
+    lua(&session, "vim.cmd('normal! v'); vim.cmd('tabnew')");
+    hover(&mut session);
+    assert_eq!(
+        lua(&session, "return vim.fn.tabpagenr() == 2"),
+        Value::Bool(true)
+    );
+    lua(&session, "vim.cmd('tabprevious'); vim.o.mousefocus = false");
+    hover(&mut session);
+    assert_eq!(
+        lua(&session, "return vim.fn.winnr() == 1"),
+        Value::Bool(true)
+    );
+    lua(&session, "vim.o.mousefocus = true");
+    hover(&mut session);
+    assert_eq!(
+        lua(&session, "return vim.fn.winnr() == 2"),
+        Value::Bool(true)
+    );
+}
+
 fn start_presentation_session(root: &Path, init: &Path) -> LiveSession {
     let mut session = LiveSession::start(
         presentation_config(init),

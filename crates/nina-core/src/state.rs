@@ -944,6 +944,20 @@ impl PresentedFrame {
         })
     }
 
+    /// Whether a split can follow the pointer without taking over another input context.
+    /// The live editor must still validate its mode and window membership at dispatch.
+    pub fn follows_pointer(&self) -> bool {
+        self.options.get("mousefocus") == Some(&OptionValue::Bool(true))
+            && self.mode == "normal"
+            && !self.busy
+            && self.ime.preedit.is_none()
+            && self.sidebar_focus.focused.is_none()
+            && self.popupmenu.is_none()
+            && self
+                .cursor
+                .is_some_and(|c| self.placements.get(&c.grid).is_some_and(|p| !p.floating))
+    }
+
     /// Whether this frame requests unbuttoned `<MouseMove>` input independently of clicks.
     pub fn reports_mouse_move(&self) -> bool {
         self.options
@@ -1063,6 +1077,13 @@ pub enum UserAction {
     SelectBuffer {
         /// Buffer handle.
         buffer: i64,
+    },
+    /// Unbuttoned pointer entered a painted split, independently of mouse mappings.
+    HoverSplit {
+        /// Painted grid handle.
+        grid: u64,
+        /// Window handle at the time of hit testing.
+        win: i64,
     },
     /// The main surface regained focus. Prefer its last tiled window if still present.
     FocusMainWindow {
@@ -1488,6 +1509,11 @@ pub enum CoreEffect {
     SetCurrentBuf {
         /// Buffer handle.
         buffer: i64,
+    },
+    /// Request a guarded Normal-mode switch within the current tab only.
+    FocusHoveredSplit {
+        /// Candidate tiled window, not authority to change tabs or modes.
+        win: i64,
     },
     /// Select the reactivated editor window (`nvim_set_current_win`).
     SetCurrentWindow {
@@ -3473,6 +3499,27 @@ impl SessionCore {
                 } else {
                     let lifecycle = self.lifecycle.kind();
                     tracing::warn!(buffer, ?lifecycle, "dropped buffer selection");
+                }
+            }
+            UserAction::HoverSplit { grid, win } => {
+                let Some(painted) = self.painted_frame() else {
+                    return;
+                };
+                let eligible = |frame: &PresentedFrame| {
+                    frame.follows_pointer()
+                        && frame
+                            .placements
+                            .get(&grid)
+                            .is_some_and(|p| p.win == win && !p.floating && p.focusable)
+                };
+                if self.lifecycle.accepts_input()
+                    && self.environment.focused
+                    && !self.left_button_held
+                    && painted.tabline.current_tab == self.presented.tabline.current_tab
+                    && eligible(painted)
+                    && eligible(&self.presented)
+                {
+                    effects.push(CoreEffect::FocusHoveredSplit { win });
                 }
             }
             UserAction::FocusMainWindow { previous } => {

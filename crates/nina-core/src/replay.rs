@@ -3263,6 +3263,101 @@ mod tests {
     }
 
     #[test]
+    fn mousefocus_replays_only_eligible_painted_split_entries_without_clicks() {
+        use crate::protocol::OptionValue;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "hover",
+        );
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        let place = |grid, win, start_col| RedrawEvent::WinPos {
+            grid,
+            win,
+            start_row: 0,
+            start_col,
+            width: 10,
+            height: 2,
+        };
+        let option = |enabled| RedrawEvent::OptionSet {
+            name: "mousefocus".into(),
+            value: OptionValue::Bool(enabled),
+        };
+        let mode = |name: &str| RedrawEvent::ModeChange {
+            mode: name.into(),
+            mode_idx: 0,
+        };
+        let hover = CoreInput::UserAction {
+            action: UserAction::HoverSplit { grid: 4, win: 41 },
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        for input in [
+            redraw(vec![
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 10,
+                    height: 2,
+                },
+                RedrawEvent::GridResize {
+                    grid: 4,
+                    width: 10,
+                    height: 2,
+                },
+                place(3, 31, 0),
+                place(4, 41, 11),
+                RedrawEvent::GridCursorGoto {
+                    grid: 3,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::MouseOff,
+                RedrawEvent::Flush,
+            ]),
+            CoreInput::FramePainted,
+            hover.clone(),
+            redraw(vec![option(true), RedrawEvent::Flush]),
+            CoreInput::FramePainted,
+            hover.clone(),
+            redraw(vec![mode("visual"), RedrawEvent::Flush]),
+            hover.clone(),
+            redraw(vec![mode("normal"), place(4, 42, 11), RedrawEvent::Flush]),
+            hover.clone(),
+            redraw(vec![place(4, 41, 11), option(false), RedrawEvent::Flush]),
+            hover,
+        ] {
+            recorder.record(input);
+        }
+        let capture = recorder.finish();
+        let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        let entries: Vec<_> = capture
+            .inputs
+            .iter()
+            .zip(&run.steps)
+            .filter_map(|(input, step)| {
+                matches!(input, CoreInput::UserAction { .. }).then_some(step.effects.as_slice())
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                &[][..],
+                &[CoreEffect::FocusHoveredSplit { win: 41 }],
+                &[],
+                &[],
+                &[],
+            ]
+        );
+    }
+
+    #[test]
     fn pointer_tracks_paint_not_the_latest_flush_and_never_redirects_to_a_reused_grid() {
         let mut inputs = active_owned_prefix();
         let redraw = |events| CoreInput::RedrawBatch { events };

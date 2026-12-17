@@ -34,6 +34,8 @@ use crate::cell_painter::{
 mod appearance;
 mod completion_border;
 mod external;
+#[cfg(target_os = "linux")]
+mod pointer_warp;
 
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
 pub struct NinaWorkspaceView {
@@ -65,6 +67,9 @@ pub struct NinaWorkspaceView {
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
+    hovered_split: Option<i64>,
+    #[cfg(target_os = "linux")]
+    warp: pointer_warp::PointerWarp,
     pointer_hover: Option<(u64, Option<i64>, u32, u32)>,
     _activation_subscription: Subscription,
     appearance_observer: Option<appearance::Observer>,
@@ -277,6 +282,9 @@ impl NinaWorkspaceView {
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
+            hovered_split: None,
+            #[cfg(target_os = "linux")]
+            warp: pointer_warp::PointerWarp::default(),
             pointer_hover: None,
             _activation_subscription: activation_subscription,
             appearance_observer: None,
@@ -605,6 +613,7 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.hovered_split = None;
         let ks = &event.keystroke;
         if matches!(
             self.session.lifecycle(),
@@ -974,10 +983,34 @@ impl NinaWorkspaceView {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         let target = self.editor_cell_at(f32::from(event.position.x), f32::from(event.position.y));
+        let split = target.as_ref().and_then(|hit| {
+            (event.pressed_button.is_none()
+                && self.pointer_gesture.is_none()
+                && !self.pick_armed
+                && window.is_window_active()
+                && self.session.presented_frame().follows_pointer())
+            .then_some((hit.grid, hit.win?))
+        });
+        let previous = self.hovered_split;
+        self.hovered_split = split.map(|(_, win)| win);
+        // A fast A → B → A crossing can precede the redraw for B. Send the
+        // return even if A still looks current, but not a warp into the current tile.
+        if let Some((grid, win)) = split
+            && previous != Some(win)
+            && (previous.is_some()
+                || self
+                    .session
+                    .presented_frame()
+                    .cursor
+                    .is_none_or(|c| c.grid != grid))
+        {
+            self.session
+                .send_user_action(UserAction::HoverSplit { grid, win });
+        }
         self.move_pointer(event, target, cx);
     }
 
@@ -1433,6 +1466,9 @@ impl Render for NinaWorkspaceView {
             self.native_title.clear();
             self.native_title.push_str(title);
         }
+        if !frame.follows_pointer() || !window.is_window_active() {
+            self.hovered_split = None;
+        }
         if !frame.reports_mouse_move() {
             self.pointer_hover = None;
         }
@@ -1471,6 +1507,14 @@ impl Render for NinaWorkspaceView {
             self.last_tile = Some(tile.win);
         }
         if let Some(scene) = self.scene.borrow().as_ref() {
+            #[cfg(target_os = "linux")]
+            self.warp.follow_focus(
+                window,
+                &frame,
+                scene,
+                self.pointer_gesture.is_some() || self.pick_armed,
+                self.hovered_split.is_some(),
+            );
             self.session.mark_frame_painted(&scene.floats);
             if let Some(menu) = &scene.popupmenu {
                 self.session.report_popupmenu_height(menu.visible_rows);

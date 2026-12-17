@@ -44,6 +44,8 @@ ashpd = { version = "0.13", default-features = false, features = [
   "settings",
 ] }
 futures-lite = "2"
+raw-window-handle = "0.6"
+x11rb = "0.13"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true

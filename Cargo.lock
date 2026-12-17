@@ -3458,12 +3458,14 @@ dependencies = [
  "nina",
  "nina-core",
  "profiling",
+ "raw-window-handle",
  "serde_json",
  "smol_str",
  "tempfile",
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tracing",
+ "x11rb",
 ]
 
 [[package]]
