@@ -521,6 +521,8 @@ fn pending_delete_stays_on_the_visible_buffer_across_sidebar_activation() {
             == b"keeper\n")
     );
     assert_eq!(std::fs::read(b).unwrap(), b"other\nkeeper\n");
+    // The write can reach disk before the redraw that dismisses the command line.
+    assert!(session.wait_until(timeout, |s| s.presented_frame().mode == "normal"));
     session.send_user_action(UserAction::SelectBuffer { buffer: other });
     assert!(
         session.wait_until(timeout, |s| s.presented_frame().tabline.current_buffer
