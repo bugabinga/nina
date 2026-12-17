@@ -1084,8 +1084,11 @@ impl LiveSession {
                 }
                 CoreEffect::SetCurrentTabpage { tab } => {
                     staged.push(encode_notification(
-                        "nvim_set_current_tabpage",
-                        vec![Value::Int(tab)],
+                        "nvim_exec_lua",
+                        vec![
+                            Value::Str(include_str!("select_tab.lua").into()),
+                            Value::Array(vec![Value::Int(tab)]),
+                        ],
                     ));
                 }
                 CoreEffect::SetCurrentBuf { buffer } => {

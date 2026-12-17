@@ -422,6 +422,24 @@ pub struct TablineState {
     pub buffers: Vec<BufferEntry>,
 }
 
+impl TablineState {
+    fn visible_tabs(&self, options: &BTreeMap<String, OptionValue>) -> &[TabEntry] {
+        match options.get("showtabline") {
+            Some(OptionValue::Int(0)) => &[],
+            Some(OptionValue::Int(2)) => &self.tabs,
+            _ if self.tabs.len() < 2 => &[],
+            _ => &self.tabs,
+        }
+    }
+
+    fn lists(&self, target: SidebarTarget, options: &BTreeMap<String, OptionValue>) -> bool {
+        match target {
+            SidebarTarget::Tab(tab) => self.visible_tabs(options).iter().any(|t| t.tab == tab),
+            SidebarTarget::Buffer(buffer) => self.buffers.iter().any(|b| b.buffer == buffer),
+        }
+    }
+}
+
 /// Optional metadata fetched asynchronously for a listed buffer without blocking input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferMetadata {
@@ -848,13 +866,7 @@ impl PresentedFrame {
     /// Tab cards exposed by the external tabline, in Nvim order.
     /// Until the first option update, use Nvim's default ('showtabline' = 1).
     pub fn sidebar_tabs(&self) -> &[TabEntry] {
-        let tabs = &self.tabline.tabs;
-        match self.options.get("showtabline") {
-            Some(OptionValue::Int(0)) => &[],
-            Some(OptionValue::Int(2)) => tabs,
-            _ if tabs.len() < 2 => &[],
-            _ => tabs,
-        }
+        self.tabline.visible_tabs(&self.options)
     }
 
     fn has_prompt(&self) -> bool {
@@ -3083,16 +3095,11 @@ impl SessionCore {
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
                 };
+                // A cancellation from Enter between redraw chunks belongs to this flush only.
+                self.pending.sidebar_focus.cancelled = None;
                 // Validate at flush: tab topology and visibility can change in either order.
                 if let Some(target) = next_frame.sidebar_focus.focused {
-                    let listed = match target {
-                        SidebarTarget::Tab(tab) => next_frame.has_sidebar_tab(tab),
-                        SidebarTarget::Buffer(buffer) => next_frame
-                            .tabline
-                            .buffers
-                            .iter()
-                            .any(|b| b.buffer == buffer),
-                    };
+                    let listed = next_frame.tabline.lists(target, &next_frame.options);
                     if !listed || next_frame.has_prompt() {
                         self.pending.sidebar_focus = SidebarFocus::default();
                         next_frame.sidebar_focus = SidebarFocus {
@@ -3358,6 +3365,14 @@ impl SessionCore {
         }
     }
 
+    // Pending state may veto an activation, never supply a new target before flush.
+    fn can_activate(&self, target: SidebarTarget) -> bool {
+        self.presented
+            .tabline
+            .lists(target, &self.presented.options)
+            && self.pending.tabline.lists(target, &self.pending.options)
+    }
+
     fn picker_key(&mut self, key: SidebarKey, effects: &mut Vec<CoreEffect>) {
         let Some(current) = self.presented.sidebar_focus.focused else {
             return;
@@ -3381,7 +3396,9 @@ impl SessionCore {
                 if key == SidebarKey::Enter {
                     self.apply_user_action(UserAction::SidebarActivate, effects);
                 }
-                self.set_sidebar_focus(None);
+                if self.pending.sidebar_focus.focused.is_some() {
+                    self.set_sidebar_focus(None);
+                }
                 return;
             }
             SidebarKey::First
@@ -3426,14 +3443,9 @@ impl SessionCore {
 
         // A click or native action may refer to a card from an older paint.
         match action {
-            UserAction::SelectTab { tab } if !self.presented.has_sidebar_tab(tab) => return,
+            UserAction::SelectTab { tab } if !self.can_activate(SidebarTarget::Tab(tab)) => return,
             UserAction::SelectBuffer { buffer }
-                if !self
-                    .presented
-                    .tabline
-                    .buffers
-                    .iter()
-                    .any(|b| b.buffer == buffer) =>
+                if !self.can_activate(SidebarTarget::Buffer(buffer)) =>
             {
                 return;
             }
@@ -3806,9 +3818,10 @@ impl SessionCore {
                 };
                 // Activate only if the handle is still listed; a stale focus (closed tab or
                 // buffer) activates nothing instead of selecting a different object.
-                let still_listed = self.sidebar_items().any(|item| item == target);
-                if !still_listed {
-                    tracing::warn!(focus = ?target, "sidebar focus target vanished");
+                if !self.can_activate(target) {
+                    self.set_sidebar_focus(None);
+                    self.pending.sidebar_focus.cancelled = Some(target);
+                    tracing::debug!(focus = ?target, "sidebar focus target vanished");
                     return;
                 }
                 match target {

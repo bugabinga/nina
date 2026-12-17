@@ -946,6 +946,74 @@ fn sidebar_returns_to_recent_views_without_replacing_other_splits() {
 }
 
 #[test]
+fn stale_sidebar_actions_cannot_switch_away_from_a_live_dirty_editor() {
+    let dir = fresh_temp_dir("stale-activation");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        "
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+            vim.cmd('tabnew')
+            vim.api.nvim_set_current_line('unsaved')
+            vim.cmd('redrawtabline')
+        end })
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    assert!(session.wait_until(timeout, |s| {
+        let line = &s.presented_frame().tabline;
+        line.buffers.len() == 2 && line.tabs.len() == 2 && line.current_tab == line.tabs[1].tab
+    }));
+    let line = &session.presented_frame().tabline;
+    let buffer = line.buffers[0].buffer;
+    let tab = line.tabs[0].tab;
+    let lua = |s: &LiveSession, code: &str| {
+        s.rpc_call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(code.into()), Value::Array(vec![])],
+            timeout,
+        )
+        .unwrap()
+    };
+    // Invalidate both handles on the server, without pumping the redraw into Nina yet.
+    lua(
+        &session,
+        &format!(
+            "editor = vim.api.nvim_get_current_win()
+        vim.bo[{buffer}].buflisted = false
+        vim.o.showtabline = 0
+        assert(vim.api.nvim_buf_is_valid({buffer}) and vim.api.nvim_tabpage_is_valid({tab}))"
+        ),
+    );
+    for action in [
+        UserAction::SelectBuffer { buffer },
+        UserAction::SelectTab { tab },
+    ] {
+        assert_eq!(session.send_user_action(action).len(), 1);
+        assert_eq!(
+            lua(
+                &session,
+                "return vim.api.nvim_get_current_win() == editor
+            and vim.bo.modified and vim.api.nvim_get_current_line() == 'unsaved'"
+            ),
+            Value::Bool(true)
+        );
+    }
+    assert_eq!(
+        lua(
+            &session,
+            "local history = vim.api.nvim_exec2('messages', { output=true }).output
+            return history:find('Buffer no longer listed.', 1, true) ~= nil
+               and history:find('Tab hidden.', 1, true) ~= nil"
+        ),
+        Value::Bool(true)
+    );
+}
+
+#[test]
 fn pending_delete_stays_on_the_visible_buffer_across_sidebar_activation() {
     let dir = fresh_temp_dir("command-target");
     let init = dir.0.join("init.lua");

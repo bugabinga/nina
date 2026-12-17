@@ -98,6 +98,9 @@ Nina does not apply `set_icon`: it is the minimized-window label, not a request 
 * `'showtabline'`: Nina uses `option_set` at attach and on changes, counting tabs in `tabline_update`, not buffers or previews.
 Zero hides all cards, one (the default) shows them for two or more tabs, and two always shows them.
 Hidden cards take no space and expose no input or accessibility targets.
+A pending redraw can cancel an activation, never supply a replacement target.
+For both tab and buffer activation, Nina uses `nvim_exec_lua` to recheck the handle and effective `showtabline` or `buflisted` in the same RPC turn as the switch.
+Nina reports stale targets and refused switches through `nvim_echo`.
 Hiding the focused card ends sidebar navigation without selecting anything.
 The global buffer list moves up beneath the title and keeps Nvim's current buffer selected.
 `statusline.c:595` emits `tabline_update` before the internal visibility and format checks; `window.c:7373` reserves no grid rows under `ext_tabline`.

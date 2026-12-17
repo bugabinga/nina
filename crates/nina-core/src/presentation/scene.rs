@@ -3127,6 +3127,42 @@ mod tests {
         assert_eq!(focused(&core), None);
         assert_eq!(core.step(key(Key::Enter)), Vec::new());
 
+        // The latest membership can arrive before the flush that removes the row.
+        core.step(request.clone());
+        core.step(key(Key::Down));
+        let CoreInput::RedrawBatch { mut events } = redraw(&[1, 3, 4]) else {
+            unreachable!();
+        };
+        assert_eq!(events.pop(), Some(RedrawEvent::Flush));
+        events.push(RedrawEvent::OptionSet {
+            name: "showtabline".into(),
+            value: OptionValue::Int(0),
+        });
+        core.step(CoreInput::RedrawBatch { events });
+        for action in [
+            UserAction::SelectBuffer { buffer: 2 },
+            UserAction::SelectTab { tab: 20 },
+            UserAction::SidebarKey { key: Key::Enter },
+        ] {
+            assert_eq!(core.step(CoreInput::UserAction { action }), Vec::new());
+        }
+        assert_eq!(focused(&core), None);
+        core.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.cancelled,
+            Some(SidebarTarget::Buffer(2))
+        );
+        core.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::OptionSet {
+                name: "showtabline".into(),
+                value: OptionValue::Int(1),
+            }],
+        });
+        core.step(redraw(&[1, 2, 3, 4]));
+        assert_eq!(core.presented_frame().sidebar_focus.cancelled, None);
+
         for prefix in [Key::Digit(3), Key::G] {
             core.step(request.clone());
             core.step(key(prefix));
