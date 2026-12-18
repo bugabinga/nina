@@ -1437,20 +1437,24 @@ impl PresentationScene {
 
         // Scope bump-arena scratch slices so `memory` is free afterward for `layout_popupmenu`.
         {
-            let mut tiled_placements: BumpVec<'_, &GridPlacement> =
-                BumpVec::with_capacity_in(frame.placements.len(), &memory.arena);
-            let mut float_placements: BumpVec<'_, &GridPlacement> =
-                BumpVec::with_capacity_in(frame.placements.len(), &memory.arena);
+            // Tiles are already in presentation order. Only floats need scratch
+            // space for sorting, and ordinary editing often has none.
+            let mut classified: BumpVec<'_, (&GridPlacement, FloatRole)> =
+                BumpVec::new_in(&memory.arena);
             for p in frame.placements.values() {
                 if p.floating {
-                    float_placements.push(p);
-                } else {
-                    tiled_placements.push(p);
+                    let role =
+                        frame
+                            .ui2_windows
+                            .role(p.win)
+                            .unwrap_or(if p.anchor_grid.is_some() {
+                                FloatRole::PluginFloat
+                            } else {
+                                FloatRole::UnknownFloat
+                            });
+                    classified.push((p, role));
+                    continue;
                 }
-            }
-            let multi_window = tiled_placements.len() >= 2;
-
-            for p in &tiled_placements {
                 let rect = Rect::new(
                     editor_x + col_px(p.screen_col, params.metrics.cell_width),
                     row_px(p.screen_row, params.metrics.line_height),
@@ -1466,10 +1470,7 @@ impl PresentationScene {
                     params.metrics,
                     out.feedback.interactive_motion,
                 );
-                surface.dimmed = !frame.high_contrast
-                    && out.feedback.focus_dim
-                    && multi_window
-                    && !surface.focused;
+                surface.dimmed = !frame.high_contrast && out.feedback.focus_dim && !surface.focused;
                 if out.feedback.interactive_motion && !frame.scroll.contains_key(&p.grid) {
                     surface.scroll_frac_px = scroll_offset_frac_px(
                         &memory.scroll_offsets_px,
@@ -1479,6 +1480,9 @@ impl PresentationScene {
                     );
                 }
                 out.windows.push(surface);
+            }
+            if let [only] = out.windows.as_mut_slice() {
+                only.dimmed = false;
             }
             if out.feedback.decorative_motion
                 && !out.feedback.effects_shed
@@ -1527,31 +1531,19 @@ impl PresentationScene {
                 }
             }
 
-            // Classify and position floats / ui2 windows using bump-allocated scratch slices.
-            float_placements.sort_by_key(|p| (p.zindex, p.compindex, p.grid));
-            let mut classified: BumpVec<'_, (&GridPlacement, FloatRole)> =
-                BumpVec::with_capacity_in(float_placements.len(), &memory.arena);
-            let mut pager_rect: Option<Rect> = None;
-            for &p in &float_placements {
-                let role = frame
-                    .ui2_windows
-                    .role(p.win)
-                    .unwrap_or(if p.anchor_grid.is_some() {
-                        FloatRole::PluginFloat
-                    } else {
-                        FloatRole::UnknownFloat
-                    });
-                if role == FloatRole::Pager {
+            classified.sort_by_key(|(p, _)| (p.zindex, p.compindex, p.grid));
+            let pager_rect = classified
+                .iter()
+                .any(|&(_, role)| role == FloatRole::Pager)
+                .then(|| {
                     let pw = (editor_width * 0.55).clamp(0.0, 620.0).min(editor_width);
-                    pager_rect = Some(Rect::new(
+                    Rect::new(
                         params.viewport_width_px - pw,
                         0.0,
                         pw,
                         params.viewport_height_px,
-                    ));
-                }
-                classified.push((p, role));
-            }
+                    )
+                });
 
             has_dialog = classified
                 .iter()
