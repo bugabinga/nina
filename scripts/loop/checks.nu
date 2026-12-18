@@ -48,7 +48,7 @@ def run-task [args: list<string>] {
     } catch {|err| $err.exit_code? | default 1 }
     let raw = (open -r $file)
     # Full runner output stays local; reports keep the no-diagnostics rule above.
-    let log = ($args | str join '-' | str replace -a ':' '-')
+    let log = ($args | str join '-' | str replace -a -r '[^A-Za-z0-9._]+' '-' | str trim -c '-')
     mv -f $file ($env.NINA_GATE_DEBUG | path join $'($log).log')
     if ($raw | into binary | bytes length) > 2097152 { error make {msg: 'runner output exceeded 2 MiB'} }
     let output = ($raw | lines | ansi strip)
