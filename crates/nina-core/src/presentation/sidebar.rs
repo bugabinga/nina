@@ -732,45 +732,58 @@ fn middle_ellipsize(
     (format!("{left}…{right}{ext}"), true)
 }
 
-// The terminal status slot leaves roughly sixteen monospace columns at reference size.
-// Count wide text twice so the context does not disappear behind that slot.
-fn terminal_ellipsize(text: &str) -> (String, bool) {
-    const COLUMNS: usize = 16;
-    if text.width() <= COLUMNS {
-        return (text.to_owned(), false);
+// A character budget alone can leave a wide basename covering the directory
+// or clipping its own suffix. Fit the original, not an already elided string.
+impl DisambiguatedLabel {
+    fn fit_columns(&mut self, columns: usize) {
+        if self.basename.is_ascii() || self.basename.width() <= columns {
+            return;
+        }
+        let (stem, extension) = if let Some((_, rest)) = parse_uri(&self.full_name) {
+            (rest, "")
+        } else {
+            let base = self
+                .full_name
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            match base.rfind('.') {
+                Some(dot) if dot > 0 && base[dot..].width() + 5 <= columns => base.split_at(dot),
+                _ => (base, ""),
+            }
+        };
+        self.basename = elide_columns(stem, columns - extension.width());
+        self.basename.push_str(extension);
+        self.truncated = true;
     }
-    let mut budget = 8_usize;
-    let head: String = text
-        .chars()
-        .take_while(|c| {
-            if let Some(left) = budget.checked_sub(c.width().unwrap_or_default()) {
-                budget = left;
+}
+
+fn elide_columns(text: &str, columns: usize) -> String {
+    fn fitting_bytes(chars: impl Iterator<Item = char>, mut remaining: usize) -> usize {
+        chars
+            .take_while(|c| {
+                let Some(left) = remaining.checked_sub(c.width().unwrap_or_default()) else {
+                    return false;
+                };
+                remaining = left;
                 true
-            } else {
-                false
-            }
-        })
-        .collect();
-    let mut budget = COLUMNS - 9;
-    let tail: Vec<_> = text
-        .chars()
-        .rev()
-        .take_while(|c| {
-            if let Some(left) = budget.checked_sub(c.width().unwrap_or_default()) {
-                budget = left;
-                true
-            } else {
-                false
-            }
-        })
-        .collect();
-    (
-        head.chars()
-            .chain(std::iter::once('…'))
-            .chain(tail.into_iter().rev())
-            .collect(),
-        true,
-    )
+            })
+            .map(char::len_utf8)
+            .sum::<usize>()
+    }
+    let head = fitting_bytes(text.chars(), columns / 2);
+    let tail = fitting_bytes(text.chars().rev(), (columns - 1) / 2);
+    format!("{}…{}", &text[..head], &text[text.len() - tail..])
+}
+
+// The terminal status slot leaves roughly sixteen monospace columns at reference size.
+fn terminal_ellipsize(text: &str) -> (String, bool) {
+    if text.width() <= 16 {
+        (text.to_owned(), false)
+    } else {
+        (elide_columns(text, 16), true)
+    }
 }
 
 // Retain the familiar ends for unrelated paths. When both ends coincide,
@@ -1035,7 +1048,8 @@ impl SidebarLayout {
         let mut y = padding + title_band;
         let mut tabs = Vec::with_capacity(cards.len());
         for (idx, entry) in cards.iter().enumerate() {
-            let label = disambiguate_label(&entry.name, &all_names, 24, 26);
+            let mut label = disambiguate_label(&entry.name, &all_names, 24, 26);
+            label.fit_columns(24);
             tabs.push(TabCardItem {
                 tab: entry.tab,
                 index_label: format!("{:>2}", idx + 1),
@@ -1092,7 +1106,9 @@ impl SidebarLayout {
                     truncated,
                 }
             } else {
-                format_path_label(&entry.name, &all_names, 16, dir_budget, true)
+                let mut label = format_path_label(&entry.name, &all_names, 16, dir_budget, true);
+                label.fit_columns(16);
+                label
             };
             let terminal =
                 terminal.map(|state| TerminalRow::build(state, &mut label, &directories));
@@ -1526,6 +1542,40 @@ mod tests {
                 visible.chars().count() - 1 <= BUFFER_LABEL_COLUMNS,
                 "distinguishing characters must fit without clipping: {visible}"
             );
+        }
+    }
+
+    #[test]
+    fn wide_sidebar_names_leave_room_for_extensions_and_duplicate_directories() {
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        let tabline = Arc::make_mut(&mut frame.tabline);
+        let file = "見積書編集画面支払者確認書鑑定結果記録一覧表明細.rs";
+        for (tab, directory) in [(1, "受付"), (2, "経理")] {
+            let name = format!("{directory}/{file}");
+            tabline.tabs.push(TabEntry {
+                tab,
+                name: name.clone(),
+            });
+            tabline.buffers.push(BufferEntry { buffer: tab, name });
+        }
+        let layout = SidebarLayout::build(&frame, 760.0, 0.0, DEFAULT_FONT_SIZE_PX);
+        assert_eq!(layout.tabs.len(), 2);
+        for (card, row) in layout.tabs.iter().zip(&layout.buffers) {
+            for (label, columns) in [(&card.label, 24), (&row.label, 16)] {
+                assert!(label.basename.width() <= columns, "{}", label.basename);
+                assert!(label.basename.ends_with("細.rs"));
+                assert_eq!(label.basename.matches('…').count(), 1);
+                assert!(label.segments[0].distinguishing);
+                assert!(label.full_name.ends_with(file));
+            }
         }
     }
 
