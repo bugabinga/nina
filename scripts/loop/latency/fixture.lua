@@ -192,6 +192,20 @@ if profile == 'clean' then
     require('vim._core.ui2').enable({})
   end})
 end
+-- Start once Nvim has entered, Nina is attached and ui2 is active, not after
+-- a guessed delay. setup() still verifies the effective configuration.
+local function ready()
+  local ui = package.loaded['vim._core.ui2']
+  return vim.v.vim_did_enter == 1 and #api.nvim_list_uis() > 0
+    and type(ui) == 'table' and ui.cmd ~= nil and ui.msg ~= nil
+end
+local waited = 0
+local function start()
+  if ready() then return setup() end
+  waited = waited + 5
+  assert(waited < 10000, 'editor never became ready')
+  vim.defer_fn(start, 5)
+end
 api.nvim_create_autocmd('VimEnter', {once=true, callback=function()
-  vim.defer_fn(setup, 300)
+  vim.schedule(start)
 end})

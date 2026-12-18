@@ -31,6 +31,15 @@ CASES = list(
 )
 
 
+def memory_backed(path):
+    # The fixture journals every input. On disk, an I/O stall delays Nvim and
+    # can lock the editor's frame loop late, measuring storage, not Nina.
+    kind = sp.check_output(["stat", "-f", "-c", "%T", path], text=True).strip()
+    if kind != "tmpfs":
+        raise RuntimeError(f"capture root is on {kind}, not tmpfs")
+    return path
+
+
 def clean_head():
     if sp.check_output(["git", "status", "--porcelain"]):
         raise RuntimeError("dirty candidate")
@@ -273,7 +282,8 @@ def run(directory, nonce, status):
     thread = threading.Thread(target=heartbeat)
     thread.start()
     try:
-        with tempfile.TemporaryDirectory(prefix="nina-perf-") as tmp:
+        temp = memory_backed(tempfile.gettempdir())
+        with tempfile.TemporaryDirectory(prefix="nina-perf-", dir=temp) as tmp:
             collect(Path(tmp), directory, nonce, status)
     finally:
         done.set()

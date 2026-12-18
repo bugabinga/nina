@@ -99,6 +99,13 @@ def collect [dir: path debug: path] {
     $outcome.stderr | save -f ($debug | path join collector.log)
     let failures = ($dir | path join failures)
     if ($failures | path exists) { cp -r $failures $debug }
+    # Keep every pair's rows (numbers only, ~7 MB) so a budget failure can be
+    # traced to the pairs and inputs that regressed.
+    let rows = (glob ($dir | path join '*.json'))
+    if ($rows | is-not-empty) {
+        mkdir ($debug | path join capture)
+        $rows | each {|file| cp $file ($debug | path join capture) } | ignore
+    }
     if $outcome.exit_code != 0 {
         let lines = ($outcome.stderr | lines | where {|line| $line starts-with 'collector failed: ' })
         let reason = if ($lines | is-empty) { 'no structured reason' } else {

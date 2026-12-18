@@ -15,6 +15,7 @@ Use the same locked release command and isolated target directories for both bui
 Each revision supplies its own committed `Cargo.lock`.
 Record SHA-256 digests of each lockfile and executable in `manifest.json` under `builds.{reference,candidate}.{lock,binary}`.
 Use `mise` tasks, private Weston headless GL with fake seat and an isolated bus.
+Keep every capture root on tmpfs: the fixture journals each input, and storage stalls would lock the editor's frame loop late.
 Never attach to the user's desktop.
 Verify actual profile, motion policy, output and native actions; exclude warm-up before the measured interval.
 Reject missing observations, unintended actions, failed commands and unverifiable configurations, exiting nonzero.

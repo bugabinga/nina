@@ -95,6 +95,34 @@ def exercise(channel, stream, applied, nina, hz, controls, navigation):
         ]:
             raise RuntimeError("unexpected fixture outcome")
 
+    def wait_edit(seq, timeout):
+        # Wait for the fixture's journal, not a guessed delay: a fixed sleep
+        # hides a slow or racing start and only fails when it is too short.
+        expected = [f"{i:03d}" for i in range(seq + 1)]
+        deadline = time.monotonic() + timeout
+        while True:
+            if nina.poll() is not None:
+                raise RuntimeError("editor exited before its edit")
+            lines = applied.read_text().splitlines()
+            if lines == expected:
+                return
+            if lines != expected[: len(lines)]:
+                raise RuntimeError("unexpected fixture outcome")
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"fixture edit {seq} not applied")
+            time.sleep(0.002)
+
+    def await_idle_refreshes(period):
+        # Weston counts refreshes without a repaint. Wait until two pass, e.g.
+        # after startup motion, instead of guessing how long Nina animates.
+        deadline = time.monotonic() + 10
+        start = control(b"Q", "idle")[0]
+        while time.monotonic() < deadline:
+            time.sleep(period / 1e9)
+            if control(b"Q", "idle")[0] >= start + 2:
+                return
+        raise RuntimeError("compositor never idle")
+
     def control(command, expected):
         channel.sendall(command)
         deadline = time.monotonic() + 4
@@ -110,11 +138,11 @@ def exercise(channel, stream, applied, nina, hz, controls, navigation):
         raise RuntimeError(f"missing {expected}")
 
     # Do not use any startup or calibration interval as a latency observation.
-    time.sleep(2)
-    check_edit(0)
+    wait_edit(0, 20)
     *focus, period = control(b"F", "focus")
     if focus != [nina.pid, 1200, 760, hz * 1000] or period != 1_000_000_000 // hz:
         raise RuntimeError("unexpected focus or mode")
+    await_idle_refreshes(period)
     idle = 0
     for seq in (1, 2):
         input_id, _, _, _, idle_ticks, _ = control(b"I", "input")
@@ -128,8 +156,8 @@ def exercise(channel, stream, applied, nina, hz, controls, navigation):
                 raise RuntimeError("missing calibration presentation")
             if row[0] == seq:
                 break
-        time.sleep(0.25)
-        check_edit(seq)
+        wait_edit(seq, 4)
+        await_idle_refreshes(period)
         if control(b"C", "calibrated") != [seq % 2]:
             raise RuntimeError("calibration order")
 
@@ -201,8 +229,10 @@ def exercise(channel, stream, applied, nina, hz, controls, navigation):
         check_edit(seq)
         if not navigation and seq != 17 and control(b"M", "mask") != [seq]:
             raise RuntimeError("mask calibration order")
-    # Keep startup, menu reveal and calibration presentations out of the run.
-    time.sleep(0.35)
+    # Keep startup, menu reveal and calibration presentations out of the run:
+    # the measured stream starts after idle refreshes, and editing() ignores
+    # any presentation committed before its first input.
+    await_idle_refreshes(period)
     samples = editing(channel, receive, hz)
     check_edit(317)
     return {"refresh_ns": period, "samples": samples}

@@ -395,6 +395,11 @@ static int drive(int fd, uint32_t mask, void *data)
         wl_signal_add(&surface->destroy_signal, &destroy);
         return 0;
     }
+    if (command == 'Q') {
+        // Side-effect free: refreshes so far without a repaint.
+        dprintf(channel, "idle %lu\n", refresh->idle);
+        return 0;
+    }
     if (remaining || requested || stall_phase > 0)
         fail("not-settled");
     if ((command == 'C' || command == 'M' || command == 'R') && !sample_presented)
