@@ -58,9 +58,9 @@ Absolute plugin links keep working; saved sessions, credentials, personal projec
 Use trusted synthetic files only; Nina itself runs outside Bubblewrap.
 
 Require the `profile=bugabinga` report and a usable workspace before counting coverage.
-The probe checks read-only mounts, no prior sessions, the Bash query path, Nugu, mini.icons and ui2 handlers, then reports effective `cmdheight` and `showtabline`.
+The probe checks read-only mounts, no prior sessions, the loaded user init and ui2 handlers, then reports effective `cmdheight` and `showtabline`.
 Verify task-specific mappings and options separately.
-A missing dependency, changed profile signature or denied namespace is a blocker, not permission to load the profile directly or silently substitute clean.
+An unloaded init, unavailable required ui2 handlers or denied namespace is a blocker, not permission to load the profile directly or silently substitute clean.
 Use clean for attached sessions and restart probes; their sockets must be reachable outside Nvim's namespace.
 
 ## Attached session

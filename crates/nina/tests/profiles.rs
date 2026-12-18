@@ -46,7 +46,7 @@ fn keys(session: &mut LiveSession, keys: &str) {
     session.send_user_action(UserAction::KeyInput { keys: keys.into() });
 }
 
-// RPC only observes Nvim; every state change in the journey comes through Nina.
+// Query Nvim independently of the state presented by Nina.
 fn observe(session: &LiveSession, lua: &str) -> Value {
     session
         .rpc_call_sync(
@@ -80,7 +80,30 @@ fn seed_workspace(dir: &Path) {
     std::fs::write(dir.join("other.txt"), b"other tab\n").unwrap();
 }
 
-fn workspace_journey(session: &mut LiveSession, dir: &Path, noinsert: bool, splitright: bool) {
+// A disposable nonrecursive binding exercises Nina's input path without
+// depending on the user's mappings for editing, completion or Ex commands.
+fn journey_keys(session: &mut LiveSession, mode: &str, input: &str, personal: bool) {
+    if personal {
+        session
+            .rpc_call_sync(
+                "nvim_buf_set_keymap",
+                vec![
+                    Value::Int(0),
+                    Value::Str(mode.into()),
+                    Value::Str("<F12>".into()),
+                    Value::Str(input.into()),
+                    Value::Map(vec![(Value::Str("noremap".into()), Value::Bool(true))]),
+                ],
+                WAIT,
+            )
+            .unwrap();
+        keys(session, "<F12>");
+    } else {
+        keys(session, input);
+    }
+}
+
+fn workspace_journey(session: &mut LiveSession, dir: &Path, personal: bool) {
     let original_tab = observe(session, "return vim.api.nvim_get_current_tabpage()")
         .as_i64()
         .unwrap();
@@ -91,7 +114,7 @@ fn workspace_journey(session: &mut LiveSession, dir: &Path, noinsert: bool, spli
         .as_i64()
         .unwrap();
 
-    keys(session, "Gonina界Z nina_gate_al");
+    journey_keys(session, "n", "Gonina界Z nina_gate_al", personal);
     frame_after(session, "edit and dirty metadata", |f| {
         f.buffer_metadata.get(&main_buf).is_some_and(|m| m.modified)
             && f.cursor.is_some_and(|c| {
@@ -110,61 +133,81 @@ fn workspace_journey(session: &mut LiveSession, dir: &Path, noinsert: bool, spli
     );
 
     // Built-in current-buffer word completion, not a Lua-injected menu.
-    keys(session, "<C-x><C-n>");
-    frame_after(session, "two completion choices", |f| {
-        f.popupmenu.as_ref().is_some_and(|p| {
-            p.items.len() == 2
-                && p.items.iter().any(|i| i.word == "nina_gate_alpha")
-                && p.items.iter().any(|i| i.word == "nina_gate_alpine")
-                && p.selected >= 0
-        })
-    });
-    let popup = session.presented_frame().popupmenu.as_ref().unwrap();
-    assert_eq!(popup.selected, 0, "initial completion index");
-    assert_eq!(
-        popup.items[0].word, "nina_gate_alpha",
-        "initial completion must differ from the requested item"
-    );
-    let initial_text = if noinsert {
-        "nina界Z nina_gate_al"
-    } else {
-        "nina界Z nina_gate_alpha"
-    };
-    assert_eq!(
-        observe(session, "return vim.api.nvim_get_current_line()").as_str(),
-        Some(initial_text),
-        "initial completion must respect noinsert"
-    );
-    let item = popup
-        .items
-        .iter()
-        .position(|i| i.word == "nina_gate_alpine")
+    journey_keys(session, "i", "<C-x><C-n>", personal);
+    assert!(session.wait_until(WAIT, |s| {
+        observe(s, "return #vim.fn.complete_info().items").as_i64() == Some(2)
+    }));
+    let selected = observe(session, "return vim.fn.complete_info().selected")
+        .as_i64()
         .unwrap();
-    let generation = popup.generation;
-    session.send_user_action(UserAction::AccessibleCompletion {
-        item,
-        generation,
-        external_grid: None,
-        accept: false,
-    });
-    frame_after(session, "select completion", |f| {
-        f.popupmenu
-            .as_ref()
-            .is_some_and(|p| p.generation == generation && usize::try_from(p.selected) == Ok(item))
-    });
-    session.send_user_action(UserAction::AccessibleCompletion {
-        item,
-        generation,
-        external_grid: None,
-        accept: true,
-    });
+    let visible = observe(session, "return vim.fn.pumvisible()").as_i64() == Some(1);
+    if visible {
+        frame_after(session, "two completion choices", |f| {
+            f.popupmenu.as_ref().is_some_and(|p| {
+                p.items.len() == 2
+                    && p.items.iter().any(|i| i.word == "nina_gate_alpha")
+                    && p.items.iter().any(|i| i.word == "nina_gate_alpine")
+                    && p.selected == selected
+            })
+        });
+        let popup = session.presented_frame().popupmenu.as_ref().unwrap();
+        if !personal {
+            assert_eq!(popup.selected, 0);
+            assert_eq!(popup.items[0].word, "nina_gate_alpha");
+            assert_eq!(
+                observe(session, "return vim.api.nvim_get_current_line()").as_str(),
+                Some("nina界Z nina_gate_alpha")
+            );
+        }
+        let item = popup
+            .items
+            .iter()
+            .position(|i| i.word == "nina_gate_alpine")
+            .unwrap();
+        let generation = popup.generation;
+        session.send_user_action(UserAction::AccessibleCompletion {
+            item,
+            generation,
+            external_grid: None,
+            accept: false,
+        });
+        frame_after(session, "select completion", |f| {
+            f.popupmenu.as_ref().is_some_and(|p| {
+                p.generation == generation && usize::try_from(p.selected) == Ok(item)
+            })
+        });
+        session.send_user_action(UserAction::AccessibleCompletion {
+            item,
+            generation,
+            external_grid: None,
+            accept: true,
+        });
+    } else {
+        assert!(personal, "controlled clean fixture must present the popup");
+        assert!(session.presented_frame().popupmenu.is_none());
+        let target = observe(
+            session,
+            "return vim.fn.complete_info().items[1].word == 'nina_gate_alpine' and 0 or 1",
+        )
+        .as_i64()
+        .unwrap();
+        let movement = if selected < target {
+            "<C-n>".repeat((target - selected).try_into().unwrap())
+        } else {
+            "<C-p>".repeat((selected - target).try_into().unwrap())
+        };
+        journey_keys(session, "i", &format!("{movement}<C-y>"), personal);
+    }
     frame_after(session, "accept completion", |f| f.popupmenu.is_none());
+    assert!(session.wait_until(WAIT, |s| {
+        observe(s, "return vim.fn.complete_info().mode").as_str() == Some("")
+    }));
     assert_eq!(
         observe(session, "return vim.api.nvim_get_current_line()").as_str(),
         Some("nina界Z nina_gate_alpine"),
-        "accept must commit the requested completion, not the initial selection"
+        "accept must commit the requested completion"
     );
-    keys(session, "<Esc>:vsplit %:h/side.txt<CR>");
+    journey_keys(session, "i", "<Esc>:vsplit %:h/side.txt<CR>", personal);
     frame_after(session, "vertical split", |f| {
         f.placements.values().filter(|p| !p.floating).count() == 2
     });
@@ -185,10 +228,13 @@ fn workspace_journey(session: &mut LiveSession, dir: &Path, noinsert: bool, spli
             .unwrap()
             .screen_col
     };
+    let splitright = observe(session, "return vim.o.splitright")
+        .as_bool()
+        .unwrap();
     assert_eq!(column(side_win) > column(original_win), splitright);
     assert_ne!(column(side_win), column(original_win));
 
-    keys(session, ":tabedit %:h/other.txt<CR>");
+    journey_keys(session, "n", ":tabedit %:h/other.txt<CR>", personal);
     frame_after(session, "open second tab", |f| {
         f.tabline.tabs.len() == 2
             && f.tabline.current_tab != original_tab
@@ -203,14 +249,39 @@ fn workspace_journey(session: &mut LiveSession, dir: &Path, noinsert: bool, spli
         observe(session, "return vim.fn.expand('%:t')").as_str(),
         Some("other.txt")
     );
-    keys(session, "A edited<Esc>:write<CR>");
+    let other_buf = observe(session, "return vim.api.nvim_get_current_buf()")
+        .as_i64()
+        .unwrap();
+    journey_keys(session, "n", "A edited<Esc>", personal);
+    frame_after(session, "second tab modified", |f| {
+        f.mode == "normal"
+            && f.buffer_metadata
+                .get(&other_buf)
+                .is_some_and(|m| m.modified)
+    });
+    journey_keys(session, "n", ":write<CR>", personal);
     assert!(
         session.wait_until(WAIT, |_| std::fs::read(dir.join("other.txt"))
             .is_ok_and(|bytes| bytes == b"other tab edited\n")),
         "second tab must save exactly its own edit"
     );
 
-    session.send_user_action(UserAction::SelectTab { tab: original_tab });
+    // Bytes can reach disk before Nina receives the end of :write. A tab
+    // action during the command prompt is correctly refused, not queued.
+    frame_after(session, "second write returned to normal mode", |f| {
+        f.mode == "normal"
+            && f.tabline.current_buffer == other_buf
+            && f.buffer_metadata
+                .get(&other_buf)
+                .is_some_and(|m| !m.modified)
+    });
+    let hidden = observe(session, "return vim.o.showtabline").as_i64() == Some(0);
+    assert_eq!(session.presented_frame().sidebar_tabs().is_empty(), hidden);
+    if hidden {
+        journey_keys(session, "n", ":tabprevious<CR>", personal);
+    } else {
+        session.send_user_action(UserAction::SelectTab { tab: original_tab });
+    }
     frame_after(session, "return to original split tab", |f| {
         f.tabline.current_tab == original_tab
             && [original_win, side_win]
@@ -230,7 +301,7 @@ fn workspace_journey(session: &mut LiveSession, dir: &Path, noinsert: bool, spli
         b"nina_gate_alpha\nnina_gate_alpine\n",
         "main edit must still be unsaved"
     );
-    keys(session, "<C-w>p:write<CR>");
+    journey_keys(session, "n", "<C-w>p:write<CR>", personal);
     frame_after(
         session,
         "save original buffer and clear dirty metadata",
@@ -303,14 +374,10 @@ fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
 
     assert_ui2(&session);
     assert_eq!(
-        observe(
-            &session,
-            "return vim.tbl_contains(vim.v.argv, '--clean') and not package.loaded['mini.icons']"
-        )
-        .as_bool(),
+        observe(&session, "return vim.tbl_contains(vim.v.argv, '--clean')").as_bool(),
         Some(true)
     );
-    assert_effective_options(&mut session, "menu,popup", false, 1, 2, 2);
+    assert_clean_options(&mut session, "menu,popup", false, 1, 2, 2);
 
     // Colorscheme switch updates default_colors_set.
     let initial_colors = session.presented_frame().default_colors;
@@ -322,7 +389,7 @@ fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
             && s.presented_frame().default_colors != initial_colors
     }));
 
-    workspace_journey(&mut session, dir, false, false);
+    workspace_journey(&mut session, dir, false);
     keys(&mut session, ":echomsg 'clean_ui2_ok'<CR>");
     assert!(session.wait_until(WAIT, |s| {
         observe(
@@ -427,7 +494,7 @@ fn bounded_config_fuzz_variations_do_not_crash() {
     }
 }
 
-fn assert_effective_options(
+fn assert_clean_options(
     session: &mut LiveSession,
     completeopt: &str,
     splitright: bool,
@@ -467,10 +534,12 @@ fn bugabinga_profile_opt_in_verifies_real_config_without_mutating_it() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let config = home.join(".config/nvim");
     let site = home.join(".local/share/nvim/site");
-    assert!(
-        config.join("init.lua").is_file() && site.join("pack").is_dir(),
-        "missing bugabinga init.lua or installed Nvim packages"
-    );
+    assert!(config.is_dir(), "missing Nvim config directory");
+    let site = if site.is_dir() {
+        site.canonicalize().unwrap()
+    } else {
+        site
+    };
 
     // Same Linux boundary as qa:explore: recreate the paths for absolute package/query
     // symlinks, mount only config and site read-only, and never expose host home/sockets.
@@ -486,7 +555,7 @@ exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
     --proc /proc --dev /dev --tmpfs /tmp \
     --ro-bind "$PROFILE_CONFIG" "$PROFILE_HOME/.config/nvim" \
-    --ro-bind "$PROFILE_SITE" "$PROFILE_HOME/.local/share/nvim/site" \
+    --ro-bind-try "$PROFILE_SITE" "$PROFILE_HOME/.local/share/nvim/site" \
     --bind "$PROFILE_WORK" /work --chdir /work /usr/bin/nvim "$@"
 "#,
     )
@@ -496,7 +565,7 @@ exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
     for (name, path) in [
         ("PROFILE_HOME", home),
         ("PROFILE_CONFIG", config.canonicalize().unwrap()),
-        ("PROFILE_SITE", site.canonicalize().unwrap()),
+        ("PROFILE_SITE", site),
         ("PROFILE_WORK", dir.clone()),
     ] {
         env.vars
@@ -521,26 +590,14 @@ exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
     );
 
     assert_ui2(&session);
-    assert_eq!(
-        observe(&session, "return vim.g.colors_name").as_str(),
-        Some("nugu")
-    );
-    assert_eq!(
-        observe(
-            &session,
-            "return type(MiniIcons) == 'table' and MiniIcons == package.loaded['mini.icons']"
-        )
-        .as_bool(),
-        Some(true),
-        "mini.icons setup must run"
-    );
     let isolated = observe(
         &session,
         "local config, site = vim.fn.stdpath('config'), vim.fn.stdpath('data') .. '/site'
          local function readonly(path)
            return vim.uv.fs_access(path, 'R') and not vim.uv.fs_access(path, 'W')
          end
-         return vim.env.MYVIMRC == config .. '/init.lua' and readonly(config) and readonly(site)
+         return vim.env.MYVIMRC and vim.fs.dirname(vim.env.MYVIMRC) == config
+           and readonly(config) and (not vim.uv.fs_stat(site) or readonly(site))
            and vim.fn.stdpath('state') == '/tmp/state/nvim'
            and vim.fn.stdpath('cache') == '/tmp/cache/nvim'",
     );
@@ -549,7 +606,12 @@ exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
         Some(true),
         "expected the actual init with read-only config/packages and disposable state/cache"
     );
-    assert_effective_options(&mut session, "menu,menuone,popup,noinsert", true, 0, 3, 1);
-    workspace_journey(&mut session, dir, true, true);
+    let tabs = observe(&session, "return vim.o.showtabline")
+        .as_i64()
+        .unwrap();
+    frame_after(&mut session, "effective tabline and colors", |f| {
+        f.options.get("showtabline") == Some(&OptionValue::Int(tabs)) && f.default_colors.is_some()
+    });
+    workspace_journey(&mut session, dir, true);
     quit_cleanly(&mut session);
 }

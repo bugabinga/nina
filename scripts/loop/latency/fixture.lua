@@ -75,6 +75,12 @@ local function complete()
   -- first selection alone does not insert a completion word.
   -- Inspect the selected menu row itself, not just the inserted text. Its
   -- visible label has two guards and nine pairs of one bar and one space.
+  -- This workload needs a visible menu. If disabled, enable it only for
+  -- the disposable benchmark buffer, after recording the original options.
+  local opts = vim.opt.completeopt:get()
+  if not vim.tbl_contains(opts, 'menu') and not vim.tbl_contains(opts, 'menuone') then
+    vim.opt_local.completeopt = vim.list_extend(opts, {'menuone'})
+  end
   api.nvim_set_hl(0, 'PmenuSel', {fg='#00ffff', bg='#210000'})
   local choices = {{word='initial'}}
   for i = 0, 300 do
@@ -95,13 +101,16 @@ local function complete()
   vim.cmd('startinsert!')
   vim.schedule(function()
     vim.fn.complete(1, choices)
-    assert(vim.fn.complete_info({'selected'}).selected == 0)
+    local initial = vim.fn.complete_info({'selected'}).selected
+    assert(initial == -1 or initial == 0)
     seq = seq - 1
     api.nvim_create_autocmd('CompleteChanged', {buffer=0, callback=function()
+      if seq == 16 and vim.fn.complete_info({'selected'}).selected == 0 then return end
       seq = seq + 1
       selected()
     end})
-    api.nvim_feedkeys(api.nvim_replace_termcodes('<C-n>', true, false, true), 'n', false)
+    local advance = initial == -1 and '<C-n><C-n>' or '<C-n>'
+    api.nvim_feedkeys(api.nvim_replace_termcodes(advance, true, false, true), 'n', false)
   end)
 end
 
@@ -130,10 +139,10 @@ local function setup()
   local ui = package.loaded['vim._core.ui2']
   assert(type(ui) == 'table' and ui.cmd and ui.msg and ui.cfg.enable ~= false)
   if profile == 'bugabinga' then
-    assert(vim.g.colors_name == 'nugu' and package.loaded['mini.icons'])
-    for _, path in ipairs({vim.fn.stdpath('config'), vim.fn.stdpath('data') .. '/site'}) do
-      assert(vim.uv.fs_access(path, 'R') and not vim.uv.fs_access(path, 'W'))
-    end
+    local config, site = vim.fn.stdpath('config'), vim.fn.stdpath('data') .. '/site'
+    assert(vim.env.MYVIMRC and vim.fs.dirname(vim.env.MYVIMRC) == config)
+    assert(vim.uv.fs_access(config, 'R') and not vim.uv.fs_access(config, 'W'))
+    assert(not vim.uv.fs_stat(site) or not vim.uv.fs_access(site, 'W'))
   else
     assert(profile == 'clean' and vim.tbl_contains(vim.v.argv, '--clean'))
   end

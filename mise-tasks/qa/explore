@@ -140,8 +140,8 @@ def personal_nvim(work, project):
     home = Path.home()
     config = home / '.config/nvim'
     site = home / '.local/share/nvim/site'
-    if not (config / 'init.lua').is_file() or not (site / 'pack').is_dir():
-        raise SystemExit('Missing bugabinga init.lua or installed Nvim packages')
+    if not config.is_dir():
+        raise SystemExit('Missing Nvim config directory')
     if not os.access('/usr/bin/bwrap', os.X_OK):
         raise SystemExit('The bugabinga profile requires /usr/bin/bwrap')
     probe = work / 'probe-data'
@@ -153,7 +153,7 @@ def personal_nvim(work, project):
         '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
         '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64',
         '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
-        '--ro-bind', str(config.resolve()), str(config), '--ro-bind', str(site.resolve()), str(site),
+        '--ro-bind', str(config.resolve()), str(config), '--ro-bind-try', str(site.resolve()), str(site),
         '--bind', str(project), str(project), '--chdir', str(project),
         '--bind', str(probe), '/run/qa', '/usr/bin/nvim',
     ]
@@ -161,20 +161,20 @@ def personal_nvim(work, project):
     wrapper = work / 'nvim-qa'
     wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
     wrapper.chmod(0o700)
-    probe.joinpath('observe.lua').write_text("""-- Run before init.lua. Never accept a writable config or pre-existing sessions.
+    probe.joinpath('observe.lua').write_text("""-- Run before the user init. Never accept a writable config or pre-existing sessions.
 local config, data = vim.fn.stdpath('config'), vim.fn.stdpath('data')
 local function readonly(path)
   return vim.uv.fs_access(path, 'R') and not vim.uv.fs_access(path, 'W')
 end
-if not readonly(config) or not readonly(data .. '/site') or vim.uv.fs_stat(data .. '/sessions')
-    or not vim.uv.fs_stat(data .. '/site/queries/bash') then
+if not readonly(config) or vim.uv.fs_stat(data .. '/sessions')
+    or (vim.uv.fs_stat(data .. '/site') and not readonly(data .. '/site')) then
   vim.cmd('cquit 1')
 end
 vim.api.nvim_create_autocmd('VimEnter', {
   once = true, callback = vim.schedule_wrap(function()
     local ui = package.loaded['vim._core.ui2']
     local settings = {
-      nugu = vim.g.colors_name == 'nugu', icons = package.loaded['mini.icons'] ~= nil,
+      profile_loaded = vim.env.MYVIMRC ~= nil and vim.fs.dirname(vim.env.MYVIMRC) == config,
       ui2 = type(ui) == 'table' and ui.cmd ~= nil and ui.msg ~= nil and ui.cfg.enable ~= false,
       cmdheight = vim.o.cmdheight, showtabline = vim.o.showtabline,
     }
@@ -253,7 +253,7 @@ end})
                 if not report.is_file():
                     raise RuntimeError('No bugabinga startup evidence; check sandbox and Nvim init')
                 settings = json.loads(report.read_text())
-                if not all(settings.get(key) is True for key in ('nugu', 'icons', 'ui2')):
+                if not all(settings.get(key) is True for key in ('profile_loaded', 'ui2')):
                     raise RuntimeError(f'Incomplete bugabinga profile: {settings}')
                 print('profile=bugabinga', settings, flush=True)
             print(f'pid={app.pid} project={project} frame={work}/frame.png', flush=True)

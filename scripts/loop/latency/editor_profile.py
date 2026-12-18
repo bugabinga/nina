@@ -20,8 +20,8 @@ def nvim_args(root, profile, work):
     home = Path.home()
     config = home / ".config/nvim"
     site = home / ".local/share/nvim/site"
-    if not (config / "init.lua").is_file() or not (site / "pack").is_dir():
-        raise RuntimeError("missing profile or installed packages")
+    if not config.is_dir():
+        raise RuntimeError("missing Nvim config directory")
     # Same isolation boundary as qa:explore. No host sockets, writable home,
     # sessions, network, or inherited editor environment in personal Nvim.
     command = [
@@ -71,7 +71,7 @@ def nvim_args(root, profile, work):
         "--ro-bind",
         str(config.resolve()),
         str(config),
-        "--ro-bind",
+        "--ro-bind-try",
         str(site.resolve()),
         str(site),
         "--ro-bind",
