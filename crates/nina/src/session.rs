@@ -153,29 +153,16 @@ pub struct SpawnEnv {
 #[derive(Debug)]
 enum PendingRpc {
     SeedInitSettings,
-    #[cfg(target_os = "linux")]
     ObserveExit,
     InitSettings,
     UiAttach,
     ApiInfo,
-    Ui2Probe {
-        version: NvimVersion,
-    },
-    Metadata {
-        core_request_id: u64,
-    },
-    SplitBuffers {
-        epoch: usize,
-    },
-    OptionValue {
-        name: String,
-    },
-    PopupShadow {
-        through: bool,
-    },
-    SyncBackground {
-        requested: &'static str,
-    },
+    Ui2Probe { version: NvimVersion },
+    Metadata { core_request_id: u64 },
+    SplitBuffers { epoch: usize },
+    OptionValue { name: String },
+    PopupShadow { through: bool },
+    SyncBackground { requested: &'static str },
     SidebarBridge,
     Quit,
 }
@@ -1237,7 +1224,6 @@ impl LiveSession {
                             tracing::warn!("could not initialize vim.g.nina before Neovim startup");
                         }
                     }
-                    #[cfg(target_os = "linux")]
                     PendingRpc::ObserveExit => {
                         if result.is_err() {
                             tracing::warn!("could not observe owned Neovim exit intent");
