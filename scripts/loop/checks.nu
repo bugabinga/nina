@@ -94,7 +94,7 @@ def nextest [lines: list<string>, configured: bool] {
     }
 }
 
-def libtest [lines: list<string>, replay: bool] {
+def libtest [lines: list<string>, suite: string] {
     let rows = ($lines | parse -r '^test (?P<case>[\w:/ .<>-]+?) (?:\(line \d+\) )?\.\.\. (?P<status>ok|FAILED|ignored)$')
     let summaries = ($lines | parse -r '^test result: (?:ok|FAILED)\. (?P<passed>\d+) passed; (?P<failed>\d+) failed; 0 ignored; 0 measured; 0 filtered out; finished in ')
     let full = (
@@ -102,7 +102,9 @@ def libtest [lines: list<string>, replay: bool] {
         and ($summaries | get passed | into int | math sum) == ($rows | where status == 'ok' | length)
         and ($summaries | get failed | into int | math sum) == ($rows | where status == 'FAILED' | length)
     )
-    if $replay {
+    if $suite == 'live' {
+        cases 'Live edit → offline replay' [live_edit_capture_replays_offline_with_rebatch_and_first_divergence] $rows ($full and ($summaries | length) == 1)
+    } else if $suite == 'offline' {
         cases 'split-wide-grid.json' $replay_cases $rows ($full and ($summaries | length) == 1)
     } else {
         let docs = ($lines | parse -r '^\s*Doc-tests (?P<crate>\w+)$' | each {|row| $row.crate })
@@ -141,7 +143,7 @@ def repository [lines: list<string>] {
     let diagnostics = ($warnings | where {|line| $line !~ '^warning: \d+ allowed warnings found$' }
         | each {|line| $'compiler or tooling warning #($line | hash sha256 | str substring 0..15)' }
         | append $audit.rejected | uniq)
-    $milestones | append (nextest $lines false) | append (libtest $lines false) | append $notices
+    $milestones | append (nextest $lines false) | append (libtest $lines docs) | append $notices
         | append (group 'Unexpected warnings' ($diagnostics | length) $audit.complete $diagnostics)
 }
 
@@ -167,8 +169,9 @@ def collect-results [gate: string] {
         configured => [test:rust --crate nina --test-file profiles --all --no-doc]
         replay => [replay:ci]
     }
-    progress ($args | str join ' ') 0 1
+    progress ($args | str join ' ') 0 (if $gate == 'replay' { 2 } else { 1 })
     let result = (run-task $args)
+    mut code = $result.code
     let groups = match $gate {
         correctness => {
             let groups = (repository $result.lines)
@@ -181,10 +184,13 @@ def collect-results [gate: string] {
             let valid = (($result.lines | any {|line| $line == $'Replay fixture: ($fixture)' }) and (open -r $fixture | hash sha256) == '386c162c87034e89d49c8f212ff9cf5782fd7412c8f0c2154ce08df9da132572')
             let divergence = ($result.lines | parse -r 'first divergence at flush (?P<flush>\d+)' | each {|row| $row.flush })
             let first = if ($divergence | is-empty) { [] } else { [$'flush ($divergence.0)'] }
-            [(group 'Fixture identity' 1 $valid $first) (libtest $result.lines true)]
+            progress 'Capturing a live edit for offline replay' 1 2
+            let live = (run-task [replay:live])
+            $code = ([$code $live.code] | math max)
+            [(group 'Fixture identity' 1 $valid $first) (libtest $result.lines offline) (libtest $live.lines live)]
         }
     }
-    {code: $result.code groups: $groups}
+    {code: $code groups: $groups}
 }
 
 def report [gate: string, result: record] {
