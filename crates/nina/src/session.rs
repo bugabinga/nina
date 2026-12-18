@@ -1610,9 +1610,19 @@ impl LiveSession {
         match std::mem::replace(&mut self.transport, TransportHandle::None) {
             TransportHandle::Owned { mut child, rpc, .. } => {
                 drop(rpc);
-                if wait_child_bounded(&mut child, Duration::from_millis(200)).is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                // Closing stdio is the ownership boundary. Nvim may deliberately
+                // survive it (:detach! or another owning channel), and a slow
+                // shutdown can still be writing recovery files. Reap, never kill.
+                if wait_child_bounded(&mut child, Duration::from_millis(200)).is_none()
+                    && let Err(error) = std::thread::Builder::new()
+                        .name("nina-reap-nvim".into())
+                        .spawn(move || {
+                            if let Err(error) = child.wait() {
+                                tracing::warn!(%error, "could not reap Neovim");
+                            }
+                        })
+                {
+                    tracing::warn!(%error, "could not start Neovim reaper");
                 }
             }
             // The reader thread still holds socket handles. Shut down the channel explicitly

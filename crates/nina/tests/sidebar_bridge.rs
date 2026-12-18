@@ -334,6 +334,44 @@ fn existing_command_and_module_are_preserved() {
 }
 
 #[test]
+fn detachable_editor_survives_the_original_view() {
+    let dir = temp_dir("detachable");
+    let mut session = start_owned(&dir.0, "");
+    let endpoint = lua(&session, "return vim.v.servername");
+    let socket = UnixStream::connect(endpoint.as_str().unwrap()).unwrap();
+    let peer = RpcClient::start(socket.try_clone().unwrap(), socket);
+    let dirty = "return vim.bo.modified and vim.api.nvim_get_current_line() == 'retain'";
+    raw_lua(&peer, "vim.api.nvim_set_current_line('retain')");
+    assert_eq!(raw_lua(&peer, dirty), Value::Bool(true));
+    // :detach closes the embedded channel but leaves the modified editor alive.
+    // Retry owns a new process, never the old process's edits or sidebar bridge.
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":detach<CR>".into(),
+    });
+    let disconnected = session.wait_until(WAIT, |s| {
+        matches!(s.lifecycle(), SessionLifecycle::Disconnected { .. })
+    });
+    session.send_user_action(UserAction::RequestRetry);
+    let replacement = session.wait_for_eligibility(WAIT);
+    let retained = peer.call_sync(
+        "nvim_exec_lua",
+        vec![Value::Str(dirty.into()), Value::Array(vec![])],
+        WAIT,
+    );
+    let targets = peer.call_sync(
+        "nvim_exec_lua",
+        vec![Value::Str(TARGETS.into()), Value::Array(vec![])],
+        WAIT,
+    );
+    let _ = peer.call_sync("nvim_command", vec![Value::Str("qall!".into())], WAIT);
+    assert!(disconnected);
+    assert_eq!(replacement, SessionLifecycle::Active);
+    assert_eq!(retained.unwrap(), Value::Bool(true));
+    assert_eq!(targets.unwrap().as_u64(), Some(0));
+    assert_eq!(lua(&session, dirty), Value::Bool(false));
+}
+
+#[test]
 fn attached_sessions_focus_only_a_unique_nina_and_clean_up_on_detach() {
     let dir = temp_dir("attach");
     let socket = dir.0.join("server.sock");
