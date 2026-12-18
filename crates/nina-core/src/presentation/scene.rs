@@ -2024,15 +2024,11 @@ impl PresentationScene {
             if float_surf.visible_rect().contains(x, y)
                 && let Some(grid) = frame.grids.get(&float_surf.grid)
             {
-                if matches!(
-                    float_surf.role,
-                    FloatRole::PluginFloat | FloatRole::UnknownFloat
-                ) && frame
+                if frame
                     .placements
                     .get(&float_surf.grid)
-                    .is_some_and(|p| !p.focusable)
+                    .is_some_and(|p| !frame.receives_pointer(p))
                 {
-                    // win_float_pos reports mouse eligibility, independent of keyboard focus.
                     continue;
                 }
                 let metrics = float_surf.cell_metrics(self.metrics);
@@ -5711,6 +5707,21 @@ mod tests {
                 panic!("no target for {lower}/{upper}")
             };
             assert_eq!((hit.grid, hit.row, hit.col), expected);
+            let raw = frame.hit_test(4, 3).unwrap();
+            assert_eq!((raw.grid, raw.row, raw.col), expected);
+            let effects = core.step(CoreInput::UserAction {
+                action: UserAction::PointerClick {
+                    button: "left".into(),
+                    action: "press".into(),
+                    modifier: String::new(),
+                    screen_col: 4,
+                    screen_row: 3,
+                },
+            });
+            let [CoreEffect::SendMouse { grid, row, col, .. }] = effects.as_slice() else {
+                panic!("expected one mouse event, got {effects:?}");
+            };
+            assert_eq!((*grid, *row, *col), expected);
         }
     }
 

@@ -919,29 +919,39 @@ impl PresentedFrame {
             .map(|c| c.text.as_str())
     }
 
-    /// Resolves a screen-cell coordinate `(screen_col, screen_row)` to the frontmost hit target.
+    // win_float_pos reports mouse eligibility, independent of keyboard focus.
+    // Nina's own ui2 panels still intercept hits on their displayed surfaces.
+    pub(crate) fn receives_pointer(&self, placement: &GridPlacement) -> bool {
+        !placement.floating || placement.focusable || self.ui2_windows.role(placement.win).is_some()
+    }
+
+    /// Resolves a screen-cell coordinate `(screen_col, screen_row)` to the frontmost pointer target.
     ///
     /// Floating windows are checked highest `(zindex, compindex, grid)` first, followed by
     /// tiled `win_pos` grids, falling back to default grid `1`.
     pub fn hit_test(&self, screen_col: u32, screen_row: u32) -> Option<HitTarget> {
-        let mut floats: Vec<&GridPlacement> =
-            self.placements.values().filter(|p| p.floating).collect();
-        floats.sort_by_key(|a| std::cmp::Reverse((a.zindex, a.compindex, a.grid)));
-
-        for placement in floats {
-            if let Some(hit) = self.hit_in_placement(placement, screen_col, screen_row) {
-                return Some(hit);
-            }
-        }
-
-        let mut tiled: Vec<&GridPlacement> =
-            self.placements.values().filter(|p| !p.floating).collect();
-        tiled.sort_by_key(|a| std::cmp::Reverse(a.grid));
-
-        for placement in tiled {
-            if let Some(hit) = self.hit_in_placement(placement, screen_col, screen_row) {
-                return Some(hit);
-            }
+        let front = self
+            .placements
+            .values()
+            .filter_map(|p| {
+                let row = screen_row.checked_sub(p.screen_row)?;
+                let col = screen_col.checked_sub(p.screen_col)?;
+                if row >= p.height || col >= p.width || !self.receives_pointer(p) {
+                    return None;
+                }
+                // A resized placement can outlive its grid or extend beyond it.
+                self.grids.get(&p.grid)?.cell(row, col)?;
+                Some((p, row, col))
+            })
+            .max_by_key(|(p, _, _)| {
+                if p.floating {
+                    (true, p.zindex, p.compindex, p.grid)
+                } else {
+                    (false, 0, 0, p.grid)
+                }
+            });
+        if let Some((placement, row, col)) = front {
+            return self.grid_cell_target(placement.grid, row, col);
         }
 
         let default_grid = self.grids.get(&1)?;
@@ -960,23 +970,6 @@ impl PresentedFrame {
             is_wide_continuation,
             flush_index: self.flush_index,
         })
-    }
-
-    fn hit_in_placement(
-        &self,
-        placement: &GridPlacement,
-        screen_col: u32,
-        screen_row: u32,
-    ) -> Option<HitTarget> {
-        if screen_col < placement.screen_col || screen_row < placement.screen_row {
-            return None;
-        }
-        self.grid_cell_target(
-            placement.grid,
-            screen_row - placement.screen_row,
-            screen_col - placement.screen_col,
-        )
-        .filter(|target| target.row < placement.height && target.col < placement.width)
     }
 
     /// Resolves an already chosen grid-local cell into a [`HitTarget`] against this frame.
