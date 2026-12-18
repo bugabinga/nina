@@ -399,20 +399,43 @@ pub enum CaptureError {
 
 /// Snake-case name of a redraw event's kind, as Nvim spells it (`popupmenu_show`, `grid_line`).
 fn event_kind(event: &RedrawEvent) -> String {
-    let debug = format!("{event:?}");
-    let camel = debug.split(['(', ' ']).next().unwrap_or(&debug);
-    let mut out = String::with_capacity(camel.len() + 4);
-    for (index, ch) in camel.chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if index > 0 {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
+    // A grid line or completion list can contain a large private payload.
+    // Never format that payload just to find the event's name.
+    match event {
+        RedrawEvent::GridResize { .. } => "grid_resize",
+        RedrawEvent::GridClear { .. } => "grid_clear",
+        RedrawEvent::GridDestroy { .. } => "grid_destroy",
+        RedrawEvent::GridLine { .. } => "grid_line",
+        RedrawEvent::GridScroll { .. } => "grid_scroll",
+        RedrawEvent::GridCursorGoto { .. } => "grid_cursor_goto",
+        RedrawEvent::WinPos { .. } => "win_pos",
+        RedrawEvent::WinFloatPos { .. } => "win_float_pos",
+        RedrawEvent::WinHide { .. } => "win_hide",
+        RedrawEvent::WinClose { .. } => "win_close",
+        RedrawEvent::WinViewport { .. } => "win_viewport",
+        RedrawEvent::WinViewportMargins { .. } => "win_viewport_margins",
+        RedrawEvent::OptionSet { .. } => "option_set",
+        RedrawEvent::DefaultColorsSet { .. } => "default_colors_set",
+        RedrawEvent::HlAttrDefine { .. } => "hl_attr_define",
+        RedrawEvent::HlGroupSet { .. } => "hl_group_set",
+        RedrawEvent::ModeInfoSet { .. } => "mode_info_set",
+        RedrawEvent::ModeChange { .. } => "mode_change",
+        RedrawEvent::WinExternalPos { .. } => "win_external_pos",
+        RedrawEvent::SetTitle { .. } => "set_title",
+        RedrawEvent::MouseOn => "mouse_on",
+        RedrawEvent::MouseOff => "mouse_off",
+        RedrawEvent::Bell => "bell",
+        RedrawEvent::VisualBell => "visual_bell",
+        RedrawEvent::TablineUpdate { .. } => "tabline_update",
+        RedrawEvent::PopupmenuShow { .. } => "popupmenu_show",
+        RedrawEvent::PopupmenuSelect { .. } => "popupmenu_select",
+        RedrawEvent::PopupmenuHide => "popupmenu_hide",
+        RedrawEvent::BusyStart => "busy_start",
+        RedrawEvent::BusyStop => "busy_stop",
+        RedrawEvent::Flush => "flush",
+        RedrawEvent::Unknown { name } => name.as_str(),
     }
-    out
+    .to_owned()
 }
 
 /// Replays `capture` from a fresh [`SessionCore`] with zero Nvim, window, GPU, or OS queries.

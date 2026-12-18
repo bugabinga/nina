@@ -495,7 +495,21 @@ mod tests {
             events: vec![RedrawEvent::Flush],
         });
 
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::Unknown {
+                    name: "chdir".into(),
+                },
+                RedrawEvent::SetTitle {
+                    title: "private title".into(),
+                },
+                RedrawEvent::Unknown {
+                    name: "set_icon".into(),
+                },
+            ],
+        });
         let run = replay_capture(&recorder.finish());
+        assert_eq!(run.steps[4].received, ["chdir", "set_title", "set_icon"]);
         let show = &run.steps[2];
         assert_eq!(
             show.received,
