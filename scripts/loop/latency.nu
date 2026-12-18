@@ -64,10 +64,6 @@ def evaluate [dir: path m: record] {
     progress 'Checked presentation data' 32
     let verdict = if $missing { 'blocked' } else if $failed { 'failed' } else if $unstable { 'inconclusive' } else { 'passed' }
     let issue = if ($blockers | is-empty) { 'within budgets' } else { $'($blockers.0.0): ($blockers.0.1)' }
-    # Loop requires a nonempty promised table, including on a clean pass.
-    if $verdict == 'passed' {
-        $blockers = [['All measured populations' 'None: p95, p99 and missed refresh deltas within budget; stable across leave-one-pair-out checks.']]
-    }
     let result = (report $'($complete | length) measured populations; ($issue).' $verdict $latency $refresh $blockers | insert findings $findings
         | insert approach 'Seven alternating release pairs per population, 300 inputs per side per pair. Native input to Weston presentation, not physical display latency. Compare absolute misses too: parity with a slow reference does not resolve a bottleneck.')
     let with_modes = if ($m.unavailable | is-empty) { $result } else {
@@ -136,9 +132,6 @@ def main [] {
         let hint = ($result.next? | default '')
         $result | upsert next ($'($hint) Local diagnostics: .pi/loop/debug/presentation-performance/' | str trim)
     }
-    let json = ($result | to json -r)
-    let oversized = (($json | encode utf-8 | bytes length) > 16384)
-    let output = if $oversized { blocked 'Presentation report exceeds 16 KiB.' | to json -r } else { $json }
-    $output | save -rf $env.PI_LOOP_GATE_REPORT
-    if $oversized or $result.verdict != 'passed' { exit 1 }
+    $result | to json -r | save -rf $env.PI_LOOP_GATE_REPORT
+    if $result.verdict != 'passed' { exit 1 }
 }

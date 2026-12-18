@@ -244,9 +244,7 @@ def main [gate: string] {
     $env.NEXTEST_MESSAGE_FORMAT = 'libtest-json-plus'
     $env.NEXTEST_MESSAGE_FORMAT_VERSION = '0.1'
     let data = try {
-        let value = (report $gate (collect-results $gate))
-        if ($value | to json -r | into binary | bytes length) > 16384 { error make {msg: 'report too large'} }
-        $value
+        report $gate (collect-results $gate)
     } catch {
         let title = ($contracts | get $gate | first)
         {version: 2 verdict: blocked confidence: deterministic metrics: [] summary: $'($title): malformed, oversized or unavailable runner evidence' tables: [{title: $title columns: ['Check' 'Complete'] rows: [[$gate false]]}]}

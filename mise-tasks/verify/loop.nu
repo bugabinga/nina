@@ -34,7 +34,8 @@ def main [gate: string] {
         } catch {|err| $err.exit_code? | default 1 }
     })
     let result = try {
-        if (ls $pending | first | get size) <= 16kib { open --raw $pending | from json }
+        # Loop's single report limit; adapters keep no smaller copy of it.
+        if (ls $pending | first | get size) <= 4mib { open --raw $pending | from json }
     }
     rm -f $pending
     if $result.version? != 2 or ($result.verdict? == 'passed') != ($status == 0) {
