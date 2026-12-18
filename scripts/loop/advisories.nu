@@ -9,10 +9,13 @@ const known = [
 ]
 
 export def main [lines: list<string>] {
-    let summary = ($lines | parse -r '^warning: (?P<count>\d+) allowed warnings found$')
+    # The stderr summary may arrive between any two stdout record fields.
+    let pattern = '^warning: (?P<count>\d+) allowed warnings found$'
+    let summary = ($lines | parse -r $pattern)
+    let records = ($lines | where {|line| $line !~ $pattern })
     let notices = ($lines | where {|line| $line =~ '^Warning:' })
     let ids = ($lines | where {|line| $line =~ '^ID:\s+RUSTSEC-' })
-    let entries = ($lines | str join "\n" | parse -r '(?m)^Crate:[ \t]+(?P<crate>\S+)\nVersion:[ \t]+(?P<version>\S+)\nWarning:[ \t]+(?P<kind>\S+)\nTitle:[^\n]*\nDate:[^\n]*\nID:[ \t]+(?P<id>RUSTSEC-\d{4}-\d+)$')
+    let entries = ($records | str join "\n" | parse -r '(?m)^Crate:[ \t]+(?P<crate>\S+)\nVersion:[ \t]+(?P<version>\S+)\nWarning:[ \t]+(?P<kind>\S+)\nTitle:[^\n]*\nDate:[^\n]*\nID:[ \t]+(?P<id>RUSTSEC-\d{4}-\d+)$')
     let n = ($entries | length)
     let count_ok = if ($summary | is-empty) { $n == 0 } else {
         ($summary | length) == 1 and ($summary.0.count | into int) == $n

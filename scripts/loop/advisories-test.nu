@@ -18,6 +18,12 @@ for row in [[index value]; [0 'Crate: other'] [1 'Version: 1.0.16'] [2 'Warning:
     assert equal $changed.accepted []
     assert equal ($changed.rejected | length) 1
 }
+for position in 0..5 {
+    let interleaved = ($audit | drop | insert $position $audit.6)
+    assert equal (advisories $interleaved) (advisories $audit)
+}
+assert not (advisories ($audit | insert 3 $audit.6)).complete
+assert not (advisories ($audit | insert 3 'warning: other')).complete
 assert not (advisories ($audit | drop)).complete
 assert not (advisories ($audit | skip)).complete
 assert not (advisories ($audit | update 6 'warning: 2 allowed warnings found')).complete
