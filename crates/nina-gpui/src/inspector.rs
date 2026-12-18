@@ -15,7 +15,7 @@ use nina_core::presentation::sidebar::Rgb;
 use nina_core::replay::{
     Capture, CompletionReveal, PopupmenuReceipt, replay_with_completion_duration,
 };
-use nina_core::state::{CursorPosition, HitTarget, PresentedFrame};
+use nina_core::state::{CoreInput, CursorPosition, HitTarget, PresentedFrame};
 
 use crate::cell_painter::{
     CellEvidence, ChromeSample, FontEvidence, GridFont, resolve_cell_colors,
@@ -564,6 +564,23 @@ struct Replay {
     // Dropping this task cancels a stale or closed window's pending comparison.
     comparison_task: Option<Task<()>>,
     tuning_inputs: Vec<usize>,
+    tracks: [Vec<usize>; 3],
+}
+
+// One-based step numbers, not flush numbers. Index once so scrubbing through
+// long runs of paint acknowledgements never scans the entire recording.
+fn event_tracks(inputs: &[CoreInput]) -> [Vec<usize>; 3] {
+    let mut tracks = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, input) in inputs.iter().enumerate() {
+        let lane = match input {
+            CoreInput::UserAction { .. } => 0,
+            CoreInput::RedrawBatch { .. } => 1,
+            CoreInput::FrameTick { .. } | CoreInput::WheelOffset { .. } => 2,
+            _ => continue,
+        };
+        tracks[lane].push(i + 1);
+    }
+    tracks
 }
 
 /// Creates the lab without a window, so an owner can attach to it.
@@ -647,7 +664,7 @@ fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
         .filter(|step| {
             matches!(
                 capture.inputs.get(step.step_index),
-                Some(nina_core::state::CoreInput::Tuning { .. })
+                Some(CoreInput::Tuning { .. })
             )
         })
         .map(|step| step.step_index + 1)
@@ -670,6 +687,7 @@ fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
             comparison_task: None,
             run,
             tuning_inputs,
+            tracks: event_tracks(&capture.inputs),
         }),
         unpublished_tuning: None,
         flush: 0,
@@ -995,6 +1013,10 @@ impl Inspector {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
         match event.keystroke.key.as_str() {
+            "left" if self.replay.is_some() => self.scrub(self.flush.saturating_sub(1), cx),
+            "right" if self.replay.is_some() => self.scrub(self.flush + 1, cx),
+            "home" if self.replay.is_some() => self.scrub(0, cx),
+            "end" if self.replay.is_some() => self.scrub(usize::MAX, cx),
             "left" => self.step_row(-1, cx),
             "right" => self.step_row(1, cx),
             "escape" => window.remove_window(),
@@ -1159,6 +1181,104 @@ fn response_controls_reset_only_the_selected_value() {
     );
     assert!(!Value::Response(Response::CursorGlide).overridden(&tuning, base));
     assert!(Value::Response(Response::ScrollSettle).overridden(&tuning, base));
+}
+
+fn event_mark(
+    name: &str,
+    target: usize,
+    selected: bool,
+    glyph: &'static str,
+    cx: &mut Context<'_, Inspector>,
+) -> AnyElement {
+    let weak = cx.entity().downgrade();
+    let title = format!("{name} · step {target}");
+    div()
+        .id(SharedString::from(title.clone()))
+        .role(Role::Button)
+        .aria_label(title)
+        .aria_selected(selected)
+        .flex_1()
+        .text_center()
+        .bg(rgb(if selected { LIME } else { 0x0037_423d }))
+        .text_color(rgb(if selected { PANEL } else { LIME }))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x008c_ccf1)).text_color(rgb(PANEL)))
+        .on_click(cx.listener(move |lab, _, _, cx| lab.scrub(target, cx)))
+        .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+            let _ = weak.update(cx, |lab, cx| lab.scrub(target, cx));
+        })
+        .child(glyph)
+        .into_any_element()
+}
+
+fn timeline(replay: &Replay, step: usize, cx: &mut Context<'_, Inspector>) -> impl IntoElement {
+    const WIDTH: usize = 12;
+    let total = replay.capture.inputs.len();
+    let start = step
+        .saturating_sub(WIDTH / 2)
+        .min(total.saturating_sub(WIDTH))
+        + 1;
+    let end = (start + WIDTH).min(total + 1);
+    let mut panel = div().flex_none().flex().flex_col().gap_1();
+    if total == 0 {
+        return panel;
+    }
+    let tick = step
+        .checked_sub(1)
+        .map_or(0, |i| replay.run.steps[i].virtual_time_ms);
+    let event = match step.checked_sub(1).map(|i| &replay.capture.inputs[i]) {
+        None => "Start".into(),
+        Some(CoreInput::FrameTick { delta_ms }) => format!("Motion tick +{delta_ms} ms"),
+        Some(CoreInput::WheelOffset { grid, .. }) => format!("Wheel · grid {grid}"),
+        Some(CoreInput::UserAction { .. }) => "User input".into(),
+        Some(CoreInput::RedrawBatch { .. }) => "Redraw batch".into(),
+        Some(CoreInput::Tuning { .. }) => "Presentation settings".into(),
+        Some(CoreInput::AsyncCompletion { .. }) => "Async observation".into(),
+        Some(_) => "Host observation".into(),
+    };
+    panel = panel.child(label(
+        "track-range",
+        format!("Steps {start}–{} · {tick} ms · {event}", end - 1),
+    ));
+    for (name, marks) in ["Input", "Redraw", "Motion"]
+        .into_iter()
+        .zip(&replay.tracks)
+    {
+        let earlier = marks.partition_point(|&mark| mark < start);
+        let later = marks.partition_point(|&mark| mark < end);
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().w(px(66.)).child(name));
+        let blank = || {
+            div()
+                .flex_1()
+                .h(px(3.))
+                .bg(rgb(0x0037_423d))
+                .into_any_element()
+        };
+        row = row.child(
+            earlier
+                .checked_sub(1)
+                .map_or_else(blank, |i| event_mark(name, marks[i], false, "‹", cx)),
+        );
+        for target in start..end {
+            row = row.child(if marks[earlier..later].contains(&target) {
+                event_mark(name, target, step == target, "●", cx)
+            } else {
+                blank()
+            });
+        }
+        panel = panel.child(
+            row.child(
+                marks
+                    .get(later)
+                    .map_or_else(blank, |&next| event_mark(name, next, false, "›", cx)),
+            ),
+        );
+    }
+    panel
 }
 
 /// Compact evidence: how many events, which kinds once each, newest last.
@@ -1589,6 +1709,7 @@ impl Inspector {
             .role(Role::Group)
             .aria_label("Frame lab")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
             .size_full()
             .overflow_y_scroll()
             .bg(rgb(0x0014_1716))
@@ -1655,6 +1776,7 @@ impl Inspector {
                         format!("Tuning changes at steps {marks:?}"),
                     ))),
             )
+            .child(timeline(replay, step, cx))
             .child(label(
                 "evidence",
                 if step > 0 && self.unpublished_tuning.is_some() {
@@ -1666,7 +1788,7 @@ impl Inspector {
                     format!("{what} · tuning applied to the retained frame, not yet published")
                 } else {
                     match (received.is_empty(), flushed, frame_index) {
-                        (true, _, 0) => "No input yet".to_string(),
+                        (true, _, 0) if step == 0 => "No input yet".to_string(),
                         (true, false, _) => "No redraw events".to_string(),
                         (true, true, _) => format!("Flush · published frame {frame_index}"),
                         (false, false, _) => {
@@ -2467,10 +2589,19 @@ mod replay_tests {
                     ..layout
                 },
             },
+            CoreInput::UserAction {
+                action: nina_core::state::UserAction::SidebarFocusRequest,
+            },
         ] {
             recorder.record(input);
         }
         let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        lab.read_with(cx, |lab, _| {
+            let tracks = &lab.replay.as_ref().unwrap().tracks;
+            assert_eq!(tracks[0], [9]);
+            assert_eq!(tracks[1], [3, 4, 7]); // Includes the unpublished cursor move.
+            assert_eq!(tracks[2], [5, 6]);
+        });
         // Sidebar origins: 390 tuned, 260 baseline. Split starts 2 columns and
         // 2 rows in. The 100px jump advances 48.8px after 17 of 85ms (cubic ease-out).
         for (step, x, baseline_x, y, w, h) in [
