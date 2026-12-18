@@ -47,7 +47,9 @@ def run-task [args: list<string>] {
         0
     } catch {|err| $err.exit_code? | default 1 }
     let raw = (open -r $file)
-    rm $file
+    # Full runner output stays local; reports keep the no-diagnostics rule above.
+    let log = ($args | str join '-' | str replace -a ':' '-')
+    mv -f $file ($env.NINA_GATE_DEBUG | path join $'($log).log')
     if ($raw | into binary | bytes length) > 2097152 { error make {msg: 'runner output exceeded 2 MiB'} }
     let output = ($raw | lines | ansi strip)
     let bad_tasks = ($output | parse -r '\[test:(?P<name>[a-z-]+)\] ERROR task failed$' | each {|row| $row.name })
@@ -248,6 +250,9 @@ def main [gate: string] {
     } catch {
         let title = ($contracts | get $gate | first)
         {version: 2 verdict: blocked confidence: deterministic metrics: [] summary: $'($title): malformed, oversized or unavailable runner evidence' tables: [{title: $title columns: ['Check' 'Complete'] rows: [[$gate false]]}]}
+    }
+    let data = if $data.verdict == 'passed' { $data } else {
+        $data | upsert next ([($data.next? | default '') $'Local runner logs: .pi/loop/debug/($gate)/'] | str join ' ' | str trim)
     }
     $data | to json -r | save -fr $env.PI_LOOP_GATE_REPORT
     if $data.verdict != 'passed' { exit 1 }

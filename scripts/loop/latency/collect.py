@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import json
 import os
+import shutil
 import signal
 import subprocess as sp
 import sys
@@ -17,6 +18,8 @@ sys.path.insert(0, str(HERE))
 from probe import build, build_weston, probe, terminate
 
 REFERENCE = "99a64bdf4b5959382f4d0632593564eb71474998"
+# Retried pairs across all 224; each pair at most once.
+MAX_RETRIES = 3
 RATES = (60, 144)
 CASES = list(
     itertools.product(
@@ -111,12 +114,28 @@ def write(path, data):
         f.write(raw)
 
 
-def capture(root, binary, weston, hz, **kwargs):
+def capture(root, binary, weston, hz, keep=None, **kwargs):
     with tempfile.TemporaryDirectory(dir=root) as run:
-        return probe(Path(run), binary, hz, weston, **kwargs)
+        try:
+            return probe(Path(run), binary, hz, weston, **kwargs)
+        except Exception:
+            # Weston's log and the sequence-only event journal, never editor content.
+            if keep is not None:
+                keep.mkdir(parents=True, exist_ok=True)
+                for name in ("weston.log", "events"):
+                    source = Path(run) / name
+                    if source.is_dir():
+                        shutil.copytree(source, keep / name, dirs_exist_ok=True)
+                    elif source.is_file():
+                        shutil.copy2(source, keep / name)
+            raise
 
 
-def pair(root, binaries, weston, revisions, case, number, shared):
+def head():
+    return sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
+
+
+def pair(root, binaries, weston, revisions, case, number, shared, keep):
     work, profile, motion, hz = case
     name = ".".join(map(str, case))
     data = dict(shared, case=name, pair=number)
@@ -126,7 +145,14 @@ def pair(root, binaries, weston, revisions, case, number, shared):
     end = 0
     for side in order:
         result = capture(
-            root, binaries[side], weston, hz, work=work, profile=profile, motion=motion
+            root,
+            binaries[side],
+            weston,
+            hz,
+            keep=keep / side,
+            work=work,
+            profile=profile,
+            motion=motion,
         )
         rows = result["samples"]
         if len(rows) != 300 or rows[0][1] <= end:
@@ -145,20 +171,42 @@ def collect(root, directory, nonce, status):
     src, weston = build_weston(root)
     build(root, src, weston)
     shared = dict(fingerprints(binaries, root), nonce=nonce)
+    failures = directory / "failures"
+
+    def unchanged():
+        # Binaries are fingerprinted, so later worktree edits cannot alter what
+        # was measured. A new HEAD or changed host, tools or harness can.
+        if head() != revisions["candidate"]:
+            raise RuntimeError("candidate revision changed")
+        changed = [k for k, v in fingerprints(binaries, root).items() if shared[k] != v]
+        if changed:
+            raise RuntimeError(f"capture environment changed: {', '.join(changed)}")
+
     modes = []
     for hz in RATES:
         status["activity"] = f"Checking independent {hz} Hz scanout and paint stall"
-        modes.append(capture(root, binaries["candidate"], weston, hz, controls=True))
+        keep = failures / f"controls.{hz}"
+        modes.append(capture(root, binaries["candidate"], weston, hz, keep=keep, controls=True))
+    retries = []
     for index, case in enumerate(CASES):
         name = ".".join(map(str, case))
         for number in range(7):
             status.update(activity=f"{name}: pair {number + 1}/7", current=index)
-            result = pair(root, binaries, weston, revisions, case, number, shared)
+            for attempt in (1, 2):
+                keep = failures / f"{name}.{number}.{attempt}"
+                try:
+                    result = pair(root, binaries, weston, revisions, case, number, shared, keep)
+                    break
+                except (RuntimeError, TimeoutError) as reason:
+                    # Rerun both sides of one pair once. A repeated or frequent
+                    # failure is a finding, not noise.
+                    if attempt == 2 or len(retries) == MAX_RETRIES:
+                        raise
+                    retries.append({"case": name, "pair": number, "reason": describe(reason)})
             write(directory / f"{name}.{number}.json", result)
-    if clean_head() != revisions["candidate"] or fingerprints(binaries, root) != {
-        k: v for k, v in shared.items() if k != "nonce"
-    }:
-        raise RuntimeError("capture environment changed")
+        status["activity"] = f"{name}: rechecking capture environment"
+        unchanged()
+    status["activity"] = "Writing manifest"
     write(
         directory / "manifest.json",
         dict(
@@ -173,6 +221,7 @@ def collect(root, directory, nonce, status):
                 for side, revision in revisions.items()
             },
             modes=modes,
+            retries=retries,
             source="weston-gl-native",
             feedback="wp_presentation_feedback.presented",
             clock="CLOCK_MONOTONIC",
@@ -180,15 +229,38 @@ def collect(root, directory, nonce, status):
     )
 
 
+def describe(reason):
+    # Collector messages are ours. Reduce tool failures to program and status:
+    # command lines and OS errors may carry paths or sandbox environment.
+    if isinstance(reason, sp.CalledProcessError):
+        cmd = reason.cmd[0] if isinstance(reason.cmd, (list, tuple)) else reason.cmd
+        return f"{Path(str(cmd)).name} exited {reason.returncode}"
+    if isinstance(reason, RuntimeError):
+        return str(reason)
+    if isinstance(reason, OSError):
+        return f"{type(reason).__name__}: {reason.strerror or 'no detail'}"
+    return type(reason).__name__
+
+
 def main(directory, nonce):
-    if directory.is_symlink() or any(directory.iterdir()) or not nonce:
-        raise RuntimeError("expected empty private directory and nonce")
-    signal.signal(signal.SIGTERM, terminate)
     status = {
         "activity": "Building paired release executables",
         "current": 0,
         "total": len(CASES),
     }
+    try:
+        run(directory, nonce, status)
+    except Exception as reason:
+        # Exactly one structured line reaches the gate: stage and stable reason.
+        line = f"{status['activity']}: {describe(reason)}"[:200]
+        print(f"collector failed: {line}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
+
+
+def run(directory, nonce, status):
+    if directory.is_symlink() or any(directory.iterdir()) or not nonce:
+        raise RuntimeError("expected empty private directory and nonce")
+    signal.signal(signal.SIGTERM, terminate)
     done = threading.Event()
 
     def heartbeat():

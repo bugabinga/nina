@@ -57,7 +57,7 @@ def measure [tree: path, target: path, cpu: string] {
     # Inherit the parent's mise toolchain for both trees. Do not trust or
     # activate the temporary checkout's config. Keep build stderr out of JSON.
     with-env {CARGO_TARGET_DIR: $target, DIVAN_SAMPLE_COUNT: '501', DIVAN_SAMPLE_SIZE: '8'} {
-        ^taskset -c $cpu mise --no-config run --skip-tools bench o> $output e> /dev/null
+        ^taskset -c $cpu mise --no-config run --skip-tools bench o> $output e> ($target | path join bench.log)
     }
     if (ls $output | first | get size) > 256kib { error make {msg: 'Oversized Divan output'} }
     parse-divan (open --raw $output)
@@ -159,7 +159,18 @@ def main [] {
         }
     }
     if ($reference | path join .git | path exists) { ^git worktree remove --force $reference }
+    # Divan output and build/run stderr only, not the Cargo targets.
+    let debug = $env.NINA_GATE_DEBUG
+    for side in [reference candidate] {
+        for file in [divan.txt bench.log] {
+            let source = ($temp | path join $'($side)-target' $file)
+            if ($source | path exists) { cp $source ($debug | path join $'($side)-($file)') }
+        }
+    }
     rm -rf $temp
+    let result = if $result.verdict == 'passed' { $result } else {
+        $result | upsert next ([($result.next? | default '') 'Local Divan output and logs: .pi/loop/debug/core-performance/'] | str join ' ' | str trim)
+    }
     $result | to json -r | save -f $env.PI_LOOP_GATE_REPORT
     if $result.verdict != 'passed' { exit 1 }
 }

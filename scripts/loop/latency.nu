@@ -77,7 +77,14 @@ def evaluate [dir: path m: record] {
     if $missing { $with_modes } else { $with_modes | update metrics (metrics $complete) }
 }
 
-def collect [dir: path] {
+def retried [retries: list] {
+    let result = $in
+    if ($retries | is-empty) { return $result }
+    let notes = ($retries | each {|r| {id: $'retry.($r.case).($r.pair)' severity: warning message: $'Pair ($r.pair + 1) of ($r.case) rerun once: ($r.reason)'} })
+    $result | update findings {|r| $r.findings | append $notes }
+}
+
+def collect [dir: path debug: path] {
     progress 'Checking native presentation collector' 0
     let collector = ($env.FILE_PWD | path join latency-collect.nu)
     if ($collector | path type) != 'file' {
@@ -86,23 +93,42 @@ def collect [dir: path] {
     let nonce = (random uuid)
     let revision = (^git rev-parse --verify HEAD | str trim)
     if (^git status --porcelain | is-not-empty) { return (blocked 'Dirty candidate cannot be bound to a release build.') }
-    # Never reprocess a pre-existing capture or ingest raw collector diagnostics.
-    ^nu --no-config-file $collector $dir $nonce out+err> /dev/null
-    if $env.LAST_EXIT_CODE != 0 { return (blocked 'Native presentation collection failed.') }
-    if (^git rev-parse --verify HEAD | str trim) != $revision or (^git status --porcelain | is-not-empty) {
+    # Never reprocess a pre-existing capture. Keep the full collector log and
+    # failed-run Weston logs locally; report only the structured reason line.
+    let outcome = (do { ^nu --no-config-file $collector $dir $nonce } | complete)
+    $outcome.stderr | save -f ($debug | path join collector.log)
+    let failures = ($dir | path join failures)
+    if ($failures | path exists) { cp -r $failures $debug }
+    if $outcome.exit_code != 0 {
+        let lines = ($outcome.stderr | lines | where {|line| $line starts-with 'collector failed: ' })
+        let reason = if ($lines | is-empty) { 'no structured reason' } else {
+            $lines | last | str replace 'collector failed: ' '' | str substring 0..199
+        }
+        return (blocked $'Native presentation collection failed: ($reason)')
+    }
+    # Measured executables are fingerprinted; only a new HEAD rebinds the result.
+    if (^git rev-parse --verify HEAD | str trim) != $revision {
         return (blocked 'Candidate changed during collection.')
     }
     let data = (manifest $dir $nonce $revision)
     let builds = (measured-builds $data)
     evaluate $dir $data | update tables {|result|
         $result.tables | append {title: 'Measured builds' columns: [Side Revision 'Cargo.lock SHA-256' 'Executable SHA-256'] rows: $builds}
-    }
+    } | retried ($data.retries? | default [])
 }
 
 def main [] {
     let dir = (mktemp -d -t nina-latency.XXXXXXXX)
-    let result = (try { collect $dir } catch { blocked 'Invalid native presentation capture or collector failure.' })
+    let debug = $env.NINA_GATE_DEBUG
+    let result = (try { collect $dir $debug } catch {|err|
+        $err.msg | save -f ($debug | path join error.txt)
+        blocked 'Invalid native presentation capture or collector failure.'
+    })
     rm -rf $dir
+    let result = if $result.verdict == 'passed' { $result } else {
+        let hint = ($result.next? | default '')
+        $result | upsert next ($'($hint) Local diagnostics: .pi/loop/debug/presentation-performance/' | str trim)
+    }
     let json = ($result | to json -r)
     let oversized = (($json | encode utf-8 | bytes length) > 16384)
     let output = if $oversized { blocked 'Presentation report exceeds 16 KiB.' | to json -r } else { $json }

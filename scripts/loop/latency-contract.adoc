@@ -2,6 +2,10 @@
 
 `latency.nu` runs `nu --no-config-file scripts/loop/latency-collect.nu DIR NONCE` from the repository root.
 An incomplete capture blocks verification; a failed collector is not a timing result.
+On failure the collector prints one stderr line, `collector failed: STAGE: REASON`, and exits nonzero.
+The gate reports only that line, never other collector output.
+It names the case and pair or the final recheck, and tool failures only by program and exit status.
+It must never contain buffer text, keystrokes, paths or environment values.
 Run `mise exec -- nu --no-config-file scripts/loop/latency-test.nu` for synthetic validator tests, not performance evidence.
 
 == Collector obligations

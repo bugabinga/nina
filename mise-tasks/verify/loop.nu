@@ -22,9 +22,14 @@ def main [gate: string] {
     let script = $"scripts/loop/($route.0).nu"
     let args = ($route | skip 1)
     let pending = (mktemp)
-    let status = (with-env {PI_LOOP_GATE_REPORT: $pending} {
+    # Latest local diagnostics per gate under ignored `.pi/loop/debug/GATE/`.
+    # Adapters may name this path in reports but never copy its contents there.
+    let debug = ('.pi/loop/debug' | path join $gate | path expand)
+    rm -rf $debug
+    mkdir $debug
+    let status = (with-env {PI_LOOP_GATE_REPORT: $pending, NINA_GATE_DEBUG: $debug} {
         try {
-            ^nu --no-config-file $script ...$args o> /dev/null
+            ^nu --no-config-file $script ...$args o> ($debug | path join adapter.out)
             0
         } catch {|err| $err.exit_code? | default 1 }
     })

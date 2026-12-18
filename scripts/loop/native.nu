@@ -4,7 +4,7 @@ def check-mode [mode: record, work: path] {
     mkdir $dir
     let ran = (with-env {NINA_UI_EVIDENCE: $dir} {
         try {
-            ^mise run ...$mode.args --screenshots out+err> /dev/null
+            ^mise run ...$mode.args --screenshots out+err> ($dir | path join run.log)
             true
         } catch { false }
     })
@@ -19,7 +19,7 @@ def check-mode [mode: record, work: path] {
     } catch { [] })
     let ids = ($cases | each { $in.case })
     let visual = (try {
-        ^python3 scripts/loop/native-frames.py $mode.id $dir $mode.frame $mode.size ...$mode.expected err> /dev/null
+        ^python3 scripts/loop/native-frames.py $mode.id $dir $mode.frame $mode.size ...$mode.expected err> ($dir | path join frames.log)
         | from json --strict
     } catch { {cases: {}, frame: 'Visual validator did not complete', controls: []} })
     mut findings = []
@@ -143,13 +143,23 @@ def verify [work: path] {
     }
 }
 
+# Keep each mode's runner log, AT-SPI results and original frames locally.
+def keep [work: path] {
+    let debug = $env.NINA_GATE_DEBUG
+    ls $work | each {|entry| cp -r $entry.name $debug } | ignore
+    rm -rf $work
+}
+
 def main [] {
     let work = (mktemp -d)
     let report = (try { verify $work } catch {|e|
-        rm -rf $work
+        keep $work
         error make {msg: $e.msg}
     })
-    rm -rf $work
+    keep $work
+    let report = if $report.verdict == 'passed' { $report } else {
+        $report | upsert next ([($report.next? | default '') 'Local runner logs and frames: .pi/loop/debug/workspace/'] | str join ' ' | str trim)
+    }
     $report | to json -r | save -f $env.PI_LOOP_GATE_REPORT
     if $report.verdict != 'passed' { exit 1 }
 }
