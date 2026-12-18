@@ -3238,6 +3238,14 @@ impl SessionCore {
         }
     }
 
+    /// Whether metadata requested for the published frame is still outstanding:
+    /// window buffers or optional buffer metadata. A view may briefly hold a
+    /// paint for the reply, but must not wait for it indefinitely.
+    #[must_use]
+    pub fn awaiting_metadata(&self) -> bool {
+        self.in_flight_split_buffers.is_some() || !self.in_flight_metadata.is_empty()
+    }
+
     /// Last frame used by the native scene, absent before first paint or after retry.
     #[must_use]
     pub fn painted_frame(&self) -> Option<&PresentedFrame> {

@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, InputHandler, InteractiveElement, IntoElement,
@@ -67,6 +67,11 @@ pub struct NinaWorkspaceView {
     /// Last whole millisecond delivered to the core; retains sub-millisecond remainder.
     motion_clock: Option<Instant>,
     last_key: Option<Instant>,
+    /// Flush index presented when the last key was forwarded.
+    key_flush: Option<usize>,
+    /// First new flush of a held key paint, if any yet, and its live timer token.
+    paint_hold: Option<(Option<Instant>, u64)>,
+    hold_token: u64,
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
@@ -244,7 +249,7 @@ impl NinaWorkspaceView {
             while wake_rx.recv().await.is_ok() {
                 let keep_going = this.update(cx, |view, cx| {
                     if view.poll_for_redraw() {
-                        cx.notify();
+                        view.request_paint(cx);
                     }
                     // A deferred `ui2` probe has its own deadline; RPC silence must not park it.
                     view.arm_recheck_wakeup(cx);
@@ -289,6 +294,9 @@ impl NinaWorkspaceView {
             motion_driver: None,
             motion_clock: None,
             last_key: None,
+            key_flush: None,
+            paint_hold: None,
+            hold_token: 0,
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
@@ -362,6 +370,78 @@ impl NinaWorkspaceView {
             || (!Arc::ptr_eq(&before, &after) && !confirms_editor(&before, &after))
     }
 
+    /// Paints a publication, letting one key's burst settle into a single paint.
+    ///
+    /// Nvim answers one key with several flushes, and Nina's window metadata
+    /// replies follow. Each invalidation after a commit waits for the
+    /// compositor's frame callback, which can arrive after its repaint deadline,
+    /// so the key's final state would miss the next refresh. Until Nvim's first
+    /// flush for the key, hold other changes (at most [`KEY_FLUSH_WAIT`]); then
+    /// hold for RPC silence and outstanding metadata (at most [`SETTLE_MAX`]).
+    fn request_paint(&mut self, cx: &mut Context<'_, Self>) {
+        let now = Instant::now();
+        let Some((key, key_flush)) = self
+            .last_key
+            .zip(self.key_flush)
+            .filter(|(key, _)| now.duration_since(*key) < SETTLE_AFTER_KEY)
+        else {
+            self.paint_hold = None;
+            cx.notify();
+            return;
+        };
+        if !self.session.presented_frame().editable {
+            self.paint_hold = None;
+            cx.notify();
+            return;
+        }
+        let flushed = self.session.presented_frame().flush_index != key_flush;
+        let first = match self.paint_hold {
+            Some((Some(first), _)) => Some(first),
+            _ => flushed.then_some(now),
+        };
+        let until = match first {
+            Some(first) => (now + SETTLE_QUIET).min(first + SETTLE_MAX),
+            None => key + KEY_FLUSH_WAIT,
+        };
+        self.hold_paint(first, until, cx);
+    }
+
+    fn hold_paint(&mut self, first: Option<Instant>, until: Instant, cx: &mut Context<'_, Self>) {
+        self.hold_token += 1;
+        let token = self.hold_token;
+        self.paint_hold = Some((first, token));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(until.saturating_duration_since(Instant::now()))
+                .await;
+            let _ = this.update(cx, |view, cx| view.release_paint(token, cx));
+        })
+        .detach();
+    }
+
+    fn release_paint(&mut self, token: u64, cx: &mut Context<'_, Self>) {
+        let Some((first, current)) = self.paint_hold else {
+            return;
+        };
+        if current != token {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(first) = first
+            && self.session.core().awaiting_metadata()
+            && now < first + SETTLE_MAX
+        {
+            self.hold_paint(
+                Some(first),
+                (now + SETTLE_QUIET).min(first + SETTLE_MAX),
+                cx,
+            );
+            return;
+        }
+        self.paint_hold = None;
+        cx.notify();
+    }
+
     fn poll_session(&mut self) {
         let now = Instant::now();
         self.advance_motion_clock(now);
@@ -385,6 +465,7 @@ impl NinaWorkspaceView {
     // gestures without sending their release to the replacement editor.
     fn reset_editor_view(&mut self) {
         self.last_key = None;
+        self.paint_hold = None;
         self.motion_driver = None;
         self.motion_clock = None;
         self.memory = PresentationMemory::new();
@@ -502,7 +583,7 @@ impl NinaWorkspaceView {
             // Surface input is cleared immediately in either case.
             self.pending_editor_blur = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(32))
+                    .timer(Duration::from_millis(32))
                     .await;
                 let _ = this.update(cx, |view, _| {
                     view.session
@@ -718,6 +799,7 @@ impl NinaWorkspaceView {
             && let Some(keys) = translate_keystroke(event)
         {
             self.last_key = Some(Instant::now());
+            self.key_flush = Some(self.session.presented_frame().flush_index);
             tracing::trace!(key_bytes = keys.len(), "forwarding key input");
             self.session.send_user_action(UserAction::KeyInput { keys });
             // Forward each key immediately, but let the RPC waker publish editor updates.
@@ -1571,6 +1653,15 @@ impl NinaWorkspaceView {
 // An ordinary focused split already gets its accessible name from the current
 // tabline buffer. A lookup confirming just that association adds no new ink,
 // hit targets or accessible attributes. Never carry it across a flush.
+/// Publications this soon after a forwarded key belong to its redraw burst.
+const SETTLE_AFTER_KEY: Duration = Duration::from_millis(8);
+/// RPC silence that ends a burst.
+const SETTLE_QUIET: Duration = Duration::from_micros(250);
+/// Longest a key's burst settles after its first flush.
+const SETTLE_MAX: Duration = Duration::from_millis(1);
+/// Longest other changes wait for Nvim's first flush after a key.
+const KEY_FLUSH_WAIT: Duration = Duration::from_millis(3);
+
 fn confirms_editor(before: &PresentedFrame, after: &PresentedFrame) -> bool {
     if before.flush_index != after.flush_index
         || !before.split_buffers.is_empty()
@@ -1622,6 +1713,7 @@ impl Render for NinaWorkspaceView {
         self.session
             .set_window_environment(display_scale, cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
+        self.paint_hold = None;
         tracing::trace!(flush = frame.flush_index, "starting workspace render");
         let title = if frame.title.is_empty() {
             "Nina"
@@ -3869,7 +3961,7 @@ impl WheelAccumulator {
 fn whole_motion_millis(last: &mut Instant, now: Instant) -> u64 {
     let elapsed =
         u64::try_from(now.saturating_duration_since(*last).as_millis()).unwrap_or(u64::MAX);
-    *last += std::time::Duration::from_millis(elapsed);
+    *last += Duration::from_millis(elapsed);
     elapsed
 }
 
@@ -4461,6 +4553,66 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn a_key_paint_waits_for_its_flush_then_settles_within_bounds(cx: &mut TestAppContext) {
+        use std::{cell::Cell, time::Duration};
+
+        let (_dir, mut session) = ui2_session(None);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        let invalidations = Rc::new(Cell::new(0));
+        let count = Rc::clone(&invalidations);
+        let _observer = view.update(cx, |_, cx| {
+            cx.observe_self(move |_, _| count.set(count.get() + 1))
+        });
+        // `flushed`: whether Nvim has flushed since the key was forwarded.
+        let publish = |cx: &mut gpui::VisualTestContext, key: bool, flushed: bool| {
+            view.update(cx, |view, cx| {
+                let settled = |s: &LiveSession| !s.core().awaiting_metadata();
+                assert!(view.session.wait_until(Duration::from_secs(5), settled));
+                let flush = view.session.presented_frame().flush_index;
+                view.last_key = key.then(Instant::now);
+                view.key_flush = Some(if flushed {
+                    flush.wrapping_sub(1)
+                } else {
+                    flush
+                });
+                view.request_paint(cx);
+            });
+            cx.run_until_parked();
+        };
+        let mut painted = 0;
+        let mut expect = |cx: &mut gpui::VisualTestContext, paint: bool, step: &str| {
+            painted += usize::from(paint);
+            cx.run_until_parked();
+            assert_eq!(invalidations.get(), painted, "{step}");
+        };
+
+        publish(cx, false, true);
+        expect(cx, true, "without a recent key, paint at once");
+
+        assert_eq!(KEY_FLUSH_WAIT, Duration::from_millis(3));
+        publish(cx, true, false);
+        expect(cx, false, "hold changes that precede the key's flush");
+        // Just short of KEY_FLUSH_WAIT, then past it.
+        cx.executor().advance_clock(Duration::from_micros(2_900));
+        expect(cx, false, "still waiting for the key's flush");
+        cx.executor().advance_clock(Duration::from_micros(200));
+        expect(cx, true, "a key without a flush paints after the bound");
+
+        publish(cx, true, true);
+        expect(cx, false, "settle after the key's flush");
+        cx.executor()
+            .advance_clock(SETTLE_QUIET + Duration::from_micros(50));
+        expect(cx, true, "a quiet burst paints once");
+        cx.executor().advance_clock(KEY_FLUSH_WAIT);
+        expect(cx, false, "a released hold leaves no further paint");
+    }
+
     fn test_view(
         session: LiveSession,
         window: &mut Window,
@@ -4916,7 +5068,7 @@ mod tests {
     #[gpui::test]
     fn a_release_held_across_retry_never_reaches_the_replacement(cx: &mut TestAppContext) {
         use nina_core::{config::LaunchMode, replay, state::CoreEffect};
-        let timeout = std::time::Duration::from_secs(5);
+        let timeout = Duration::from_secs(5);
         let recorder = replay::Recorder::new(
             LaunchMode::Owned {
                 executable: None,
@@ -5647,7 +5799,7 @@ mod tests {
     #[gpui::test]
     fn picker_consumes_ctrl_w_without_closing_the_external_editor(cx: &mut TestAppContext) {
         use nina::msgpack::Value;
-        let timeout = std::time::Duration::from_secs(10);
+        let timeout = Duration::from_secs(10);
         let (_dir, mut session) = ui2_session(None);
         assert_eq!(
             session.wait_for_eligibility(timeout),
@@ -5804,7 +5956,7 @@ mod tests {
     fn window_deactivation_ends_drag_and_composition(cx: &mut TestAppContext) {
         let (_dir, mut session) = ui2_session(None);
         assert_eq!(
-            session.wait_for_eligibility(std::time::Duration::from_secs(10)),
+            session.wait_for_eligibility(Duration::from_secs(10)),
             SessionLifecycle::Active
         );
         let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
@@ -5834,14 +5986,10 @@ mod tests {
         // Ctrl went up outside the window. No matching release arrives here.
         cx.simulate_keystrokes("i x escape");
         view.update(cx, |view, _| {
-            assert!(
-                view.session
-                    .wait_until(std::time::Duration::from_secs(5), |session| {
-                        let frame = session.presented_frame();
-                        frame.mode == "normal"
-                            && row_texts(frame, 0).iter().any(|row| row.trim() == "x")
-                    })
-            );
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                let frame = session.presented_frame();
+                frame.mode == "normal" && row_texts(frame, 0).iter().any(|row| row.trim() == "x")
+            }));
         });
     }
 
