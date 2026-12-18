@@ -1,4 +1,5 @@
 # Read-only acceptance ledger. Nothing in this task approves a review or publishes a build.
+use release-proof.nu [native-proof hosted-proof]
 const baseline = '99a64bdf4b5959382f4d0632593564eb71474998'
 const ids = [GXVKOCHL JUFOGQCC LJZHA2XM NCVDP_IC QBPHA3YR RUIBTQWT WNSVOUWH W_9__STT XA8JNXMP XDZTGSKY YFWXLKEE]
 const views = {
@@ -35,55 +36,21 @@ def blob [root: path, hash: string] {
     $file
 }
 
-# Reject metadata-only CI, cancelled jobs and checks from a different revision.
-def native-proof [r: record] {
-    let run = ($r.run | split row '/' | last)
-    let jobs = (^gh api $"repos/bugabinga/nina/actions/runs/($run)/jobs?per_page=100" | from json | get jobs)
-    let os = ({linux: Linux, macos: macOS, windows: Windows} | get $r.platform)
-    let matching = ($jobs | where {|j|
-        $j.head_sha == $r.revision and $j.conclusion == 'success' and ($j.name ends-with $"Native / ($os)")
-        and ($j.steps | any {|s| $s.name == 'Build, extract and verify the native package' and $s.conclusion == 'success' })
-    })
-    ($matching | length) == 1
-}
-
-def hosted-proof [r: record] {
-    let release = (^gh api repos/bugabinga/nina/releases/latest | from json)
-    let tag = $release.tag_name
-    if $tag !~ '^v[0-9]+\.[0-9]+\.[0-9]+$' or $tag != $r.tag or $release.draft or $release.prerelease { return false }
-    let commit = (^gh api $"repos/bugabinga/nina/commits/($tag)" --jq '.sha' | str trim)
-    if $commit != $r.revision { return false }
-    let assets = ($release.assets | get name)
-    for name in [nina-linux-x86_64.zip nina-macos-aarch64.zip nina-windows-x86_64.zip provenance.json SHA256SUMS] {
-        if $name not-in $assets { return false }
-    }
-    if $r.spec == 'WNSVOUWH' {
-        let files = ($r.bundled | transpose name digest)
-        if 'index.html' not-in ($files | get name) or 'reference.html' not-in ($files | get name) or not ($files | any {|f| $f.name =~ '\.(svg|png|webp)$' }) { return false }
-        for file in $files {
-            if $file.name !~ '^[A-Za-z0-9_/-]+\.[A-Za-z0-9]+$' { return false }
-            let hash = (^curl --fail --silent --max-time 20 --max-filesize 16777216 $"https://bugabinga.github.io/nina/help/($file.name)" | hash sha256)
-            if $hash != $file.digest { return false }
-        }
-    }
-    true
-}
-
 # Each receipt is independently authored. Citations link observations to content-addressed
 # primary evidence. The orchestrator must inspect the originals before admitting receipts.
-def verify [root: path, sha: string, id: string, role: string, keys: list<string>, build: string] {
+def verify [root: path, sha: string, id: string, role: string, keys: list<string>, build: string, packages: record] {
     let file = ($root | path join $id $"($role).json")
     if not ($file | path exists) { return {state: missing} }
     try {
         if (ls $file | first | get size) > 1mib { return {state: oversized} }
         let r = (open --raw $file | from json)
         if $r.revision != $sha or $r.spec != $id or $r.role != $role or $r.verdict != 'passed' { return {state: stale-or-failed} }
-        if $r.build !~ '^[a-f0-9]{64}$' or ($build != '' and $r.build != $build) { return {state: wrong-build} }
+        if $r.build !~ '^[a-f0-9]{64}$' or ($role in [qa claude openai] and $build != '' and $r.build != $build) { return {state: wrong-build} }
         if $r.session !~ '^[a-zA-Z0-9_.:-]{8,128}$' or $r.session in $r.implementers or ($r.implementers | is-empty) { return {state: not-independent} }
         if $role in [claude openai] and ($r.family != $role or $r.model == '' or $r.fresh != true) { return {state: wrong-judge} }
         if $role in [linux macos windows] and ($r.platform != $role or $r.native != true or $r.run !~ '^https://github.com/[Bb]ugabinga/nina/actions/runs/[0-9]+$') { return {state: wrong-runner} }
         if $role in [linux macos windows] and not (native-proof $r) { return {state: unverified-ci} }
-        if $role == 'hosted' and not (hosted-proof $r) { return {state: unverified-release} }
+        if $role == 'hosted' and not (hosted-proof $r $packages) { return {state: unverified-release} }
         if $role == 'qa' and ($r.platform != 'linux' or $r.fresh != true or $r.blind != true) { return {state: wrong-qa} }
         if ($r.checks | columns | sort) != ($keys | sort) { return {state: incomplete} }
         let refs = ($r.checks | transpose key proof)
@@ -93,7 +60,7 @@ def verify [root: path, sha: string, id: string, role: string, keys: list<string
             }
         }
         for digest in ($refs | get proof.digest | uniq) { blob $root $digest | ignore }
-        {state: passed, build: $r.build, session: $r.session}
+        {state: passed, build: $r.build, session: $r.session, run: $r.run?, implementers: $r.implementers}
     } catch { {state: invalid-proof} }
 }
 
@@ -116,6 +83,33 @@ def comparison [root: path, id: string, title: string, sha: string, build: strin
     } catch { null }
 }
 
+# Review the complete set of per-spec receipts, including their cited object
+# hashes. Replacing a platform build or a review invalidates both final votes.
+export def evidence-set [root: path] {
+    $ids | each {|id|
+        let files = (glob ($root | path join $id '*.json') | sort)
+        $files | each {|file| $'($id)/($file | path basename): (open -r $file | hash sha256)' }
+    } | flatten | str join "\n" | hash sha256
+}
+
+export def final-review [root: path sha: string reviewers: list implementers: list] {
+    let keys = ($dimensions | append [bottleneck-resolution release-qa cross-spec-behavior])
+    let build = (evidence-set $root)
+    mut excluded = ($reviewers | append $implementers)
+    mut states = {}
+    for family in [claude openai] {
+        let r = (verify $root $sha integration $family $keys $build {})
+        let state = if $r.state != 'passed' { $r.state } else if $r.session in $excluded {
+            'not-independent'
+        } else {
+            $excluded = ($excluded | append $r.session)
+            'passed'
+        }
+        $states = ($states | insert $family $state)
+    }
+    $states
+}
+
 def main [] {
     let sha = (^git rev-parse HEAD | str trim)
     let root = ('.pi/loop/proof' | path join $sha)
@@ -129,6 +123,10 @@ def main [] {
     mut platforms = []
     mut publication = []
     mut artifacts = []
+    let initial = (evidence-set $root)
+    mut reviewers = []
+    mut judge_sessions = []
+    mut implementers = []
     for id in $ids {
         if $env.PI_LOOP_GATE_PROGRESS? != null {
             {activity: $"Checking ($id)", current: ($acceptance | length), total: 11} | to json -r | save -f $env.PI_LOOP_GATE_PROGRESS
@@ -154,16 +152,21 @@ def main [] {
         mut sessions = []
         mut gaps = []
         mut build = ''
+        mut packages = {}
         for role in ($roles | columns) {
-            let r = (verify $root $sha $id $role ($roles | get $role) $build)
+            let r = (verify $root $sha $id $role ($roles | get $role) $build $packages)
             $states = ($states | insert $role $r.state)
             if $r.state != 'passed' {
                 $gaps = ($gaps | append $"($role):($r.state)")
             } else {
+                $implementers = ($implementers | append $r.implementers | uniq)
+                if $role in [linux macos windows] { $packages = ($packages | insert $role $r) }
                 if $role == 'mechanical' { $build = $r.build }
+                if $role in [claude openai] { $judge_sessions = ($judge_sessions | append $r.session) }
                 if $role in [mechanical qa claude openai] { $sessions = ($sessions | append $r.session) }
             }
         }
+        $reviewers = ($reviewers | append $sessions)
         if ($sessions | uniq | length) != ($sessions | length) { $gaps = ($gaps | append 'shared reviewer') }
         for title in ($views | get -o $id | default []) {
             let pair = (comparison $root $id $title $sha $build)
@@ -180,7 +183,18 @@ def main [] {
         if $id in $published { $publication = ($publication | append [[$id $states.hosted]]) }
     }
     let count = ($acceptance | where {|row| $row.4 == true } | length)
-    let ok = ($count == 11)
+    let integration = (final-review $root $sha $reviewers $implementers)
+    $judges = ($judges | append [['Integration' $integration.claude $integration.openai]])
+    if $integration.claude != 'passed' or $integration.openai != 'passed' {
+        $findings = ($findings | append {id: 'integration' severity: error message: $'claude:($integration.claude); openai:($integration.openai)'})
+    }
+    if ($judge_sessions | any {|s| $s in $implementers or ($reviewers | where {|other| $other == $s } | length) != 1 }) {
+        $findings = ($findings | append {id: 'independence' severity: error message: 'Reused or implementing judge session'})
+    }
+    if $initial != (evidence-set $root) or $sha != (^git rev-parse HEAD | str trim) or ($clean and (^git status --porcelain --untracked-files=normal | is-not-empty)) {
+        error make {msg: 'Candidate or evidence changed during verification'}
+    }
+    let ok = ($count == 11 and ($findings | is-empty))
     let reason = if $ok { '' } else { $"; ($findings.0.id): ($findings.0.message)" }
     {
         version: 2, confidence: subjective, verdict: (if $ok { 'passed' } else { 'blocked' }),
