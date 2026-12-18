@@ -2546,11 +2546,19 @@ fn cursor_colors(
         && let Some(attr) = frame.hl_attrs.get(&id)
     {
         let (fg, bg) = resolve_cell_colors(Some(attr), default_ink, default_canvas);
-        (
-            fg,
-            bg.unwrap_or(default_canvas),
-            1.0 - f32::from(attr.blend.unwrap_or(0)) / 100.0,
-        )
+        let bg = bg.unwrap_or(default_canvas);
+        let alpha = 1.0 - f32::from(attr.blend.unwrap_or(0)) / 100.0;
+        if frame.high_contrast {
+            // Substitution can map two distinct backgrounds onto the same swatch.
+            // Use the more visible side of the cursor pair for the block or bar.
+            let (_, canvas) =
+                resolve_cell_colors(frame.hl_attrs.get(&cell_hl), default_ink, default_canvas);
+            let canvas = canvas.unwrap_or(default_canvas);
+            if fg.contrast_ratio(canvas) > bg.contrast_ratio(canvas) {
+                return (bg, fg, alpha);
+            }
+        }
+        (fg, bg, alpha)
     } else {
         let (fg, bg) =
             resolve_cell_colors(frame.hl_attrs.get(&cell_hl), default_ink, default_canvas);
@@ -4068,6 +4076,45 @@ mod tests {
             cursor_colors(&frame, 1, defaults),
             (Rgb(0x00ff_ff00), Rgb(0x0000_6600), 0.5)
         );
+    }
+
+    #[test]
+    fn high_contrast_cursor_stands_out_on_both_normal_and_reversed_cells() {
+        use nina_core::{config::LaunchMode, protocol::HlAttr, state::SessionCore};
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        let (ink, canvas) = (Rgb(0xffff), Rgb(0x2050));
+        let attr = HlAttr {
+            foreground: Some(ink.0),
+            background: Some(canvas.0),
+            ..HlAttr::default()
+        };
+        Arc::make_mut(&mut frame.hl_attrs).extend([
+            (1, attr.clone()),
+            (
+                2,
+                HlAttr {
+                    reverse: true,
+                    ..attr
+                },
+            ),
+        ]);
+        let defaults = (Rgb(0xff_ffff), Rgb(0));
+        frame.cursor_style.attr_id = 1;
+        assert_eq!(cursor_colors(&frame, 1, defaults), (ink, canvas, 1.0));
+        frame.high_contrast = true;
+        for id in [1, 2] {
+            frame.cursor_style.attr_id = id;
+            assert_eq!(cursor_colors(&frame, 1, defaults), (canvas, ink, 1.0));
+            assert_eq!(cursor_colors(&frame, 2, defaults), (ink, canvas, 1.0));
+        }
     }
 
     #[cfg(target_os = "linux")]
