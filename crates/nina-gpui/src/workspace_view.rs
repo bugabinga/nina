@@ -66,6 +66,7 @@ pub struct NinaWorkspaceView {
     motion_driver: Option<(gpui::WindowId, Instant)>,
     /// Last whole millisecond delivered to the core; retains sub-millisecond remainder.
     motion_clock: Option<Instant>,
+    last_key: Option<Instant>,
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
     pointer_gesture: Option<PointerGesture>,
@@ -287,6 +288,7 @@ impl NinaWorkspaceView {
             recheck_timer_armed: false,
             motion_driver: None,
             motion_clock: None,
+            last_key: None,
             wheel: WheelAccumulator::default(),
             capture_path,
             pointer_gesture: None,
@@ -350,9 +352,11 @@ impl NinaWorkspaceView {
     // Drawing it still consumes a compositor callback and can delay the next
     // edit by a refresh. Observe publication, not just the number of messages.
     fn poll_for_redraw(&mut self) -> bool {
+        let now = Instant::now();
+        self.advance_motion_clock(now);
         let before = self.session.presented_frame_arc();
         let lifecycle = self.session.lifecycle().clone();
-        self.poll_session();
+        self.drain_session(now);
         let after = self.session.presented_frame_arc();
         *self.session.lifecycle() != lifecycle
             || (!Arc::ptr_eq(&before, &after) && !confirms_editor(&before, &after))
@@ -360,9 +364,11 @@ impl NinaWorkspaceView {
 
     fn poll_session(&mut self) {
         let now = Instant::now();
-        if self.motion_clock.is_some() {
-            self.advance_motion_clock(now);
-        }
+        self.advance_motion_clock(now);
+        self.drain_session(now);
+    }
+
+    fn drain_session(&mut self, now: Instant) {
         let before = self.session.restart_count();
         self.session.poll();
         if self.session.motion_active() {
@@ -372,6 +378,8 @@ impl NinaWorkspaceView {
         }
         if self.session.restart_count() != before {
             // Old window and grid IDs can be reused by the successor.
+            self.last_key = None;
+            self.motion_driver = None;
             self.memory = PresentationMemory::new();
             // Drop native gestures without sending their release to the new editor.
             self.pointer_gesture = None;
@@ -536,29 +544,45 @@ impl NinaWorkspaceView {
             return;
         }
         let id = window.window_handle().window_id();
-        if self
-            .motion_driver
-            .is_some_and(|(driver, _)| driver == id || !window.is_window_active())
-        {
+        if self.motion_driver.is_some_and(|(driver, scheduled)| {
+            if driver == id {
+                self.last_key.is_none_or(|key| key <= scheduled)
+            } else {
+                !window.is_window_active()
+            }
+        }) {
             return;
         }
         let scheduled = Instant::now();
         self.motion_clock.get_or_insert(scheduled);
         self.motion_driver = Some((id, scheduled));
-        let view = cx.weak_entity();
-        window.on_next_frame(move |_, cx| {
-            let _ = view.update(cx, |view, cx| {
-                // A focused external surface can take over from an occluded owner.
-                if view.motion_driver != Some((id, scheduled)) {
-                    return;
-                }
+        let tick = move |view: &mut Self, cx: &mut Context<'_, Self>| {
+            // A newer edit or a focused external surface can take ownership.
+            if view.motion_driver == Some((id, scheduled)) {
                 view.motion_driver = None;
                 view.advance_motion_clock(Instant::now());
-                // Notify even if the callback arrived in the same millisecond.
-                // The next render arms the next callback only if motion remains.
                 cx.notify();
+            }
+        };
+        // A compositor callback can precede the next key by part of a refresh.
+        // Don't spend that presentation on decoration: the editor redraw advances
+        // the clock itself. Allow a quarter-period for its reply, then resume
+        // normal callbacks even if the key produced no redraw.
+        if let Some(key) = self.last_key
+            && let Some(period) = window.refresh_interval(cx)
+            && let Some(delay) = (period + period / 4).checked_sub(scheduled.duration_since(key))
+        {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, tick);
+            })
+            .detach();
+        } else {
+            let view = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = view.update(cx, tick);
             });
-        });
+        }
     }
 
     fn advance_motion_clock(&mut self, now: Instant) {
@@ -678,6 +702,7 @@ impl NinaWorkspaceView {
         } else if !self.handle_sidebar_key(event, cx)
             && let Some(keys) = translate_keystroke(event)
         {
+            self.last_key = Some(Instant::now());
             tracing::trace!(key_bytes = keys.len(), "forwarding key input");
             self.session.send_user_action(UserAction::KeyInput { keys });
             // Forward each key immediately, but let the RPC waker publish editor updates.
