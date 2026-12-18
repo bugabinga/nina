@@ -7,6 +7,8 @@ High contrast substitutes both runs; pass `high_contrast=True` to expect that pa
 
 import sys
 
+from native_frame import checkpoint
+
 WIDE = {
     "fg-color": "18,171,52",
     "bg-color": "18,35,52",
@@ -55,6 +57,7 @@ def run(s, high_contrast=False):
     tabs = s.tree(role="tab", name="beta.txt")
     s.check(len(tabs) == 2, "expected two existing beta views", tabs=tabs)
     selected("tab", "beta.txt", tabs[1]["path"])
+    checkpoint("initial")
 
     s.step("ambiguous selector is rejected before any action")
     s.expect_error("3 matches", s.act, "activate", role="tab")
@@ -121,12 +124,18 @@ def run(s, high_contrast=False):
             run=run,
         )
 
+    checkpoint("alpha")
+
     s.step("buffer activation returns to the recent beta view without replacing alpha")
     s.act("activate", role="item", name="beta.txt")
     selected("item", "beta.txt")
     s.wait(role="tab", name="alpha.txt")
     first = s.text(role="entry", name="beta.txt").splitlines()[0].rstrip()
     s.check(first == "Beta", "buffer switch left stale accessible text", first=first)
+    tabs = s.tree(role="tab", name="beta.txt")
+    s.check(len(tabs) == 2, "expected two existing beta views", tabs=tabs)
+    selected("tab", "beta.txt", tabs[1]["path"])
+    checkpoint("beta")
 
     if sys.platform == "linux":
         s.step("Selection belongs to the buffer list, not its actionable items")
@@ -158,6 +167,7 @@ def run(s, high_contrast=False):
     s.expect_error("2 matches", s.act, "activate", role="tab", name="beta.txt")
     s.act("activate", role="tab", name="beta.txt", path=target)
     selected("tab", "beta.txt", target)
+    checkpoint("first-beta")
 
 
 def high_contrast(s):

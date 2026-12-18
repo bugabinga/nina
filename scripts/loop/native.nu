@@ -1,4 +1,4 @@
-# Keep only scenario identities, failed step names and selected synthetic fixture frames.
+# Keep only scenario identities, failed checks and selected synthetic fixture frames.
 def check-mode [mode: record, work: path] {
     let dir = ($work | path join $mode.id)
     mkdir $dir
@@ -18,12 +18,25 @@ def check-mode [mode: record, work: path] {
         }
     } catch { [] })
     let ids = ($cases | each { $in.case })
+    let visual = (try {
+        ^python3 scripts/loop/native-frames.py $mode.id $dir $mode.frame $mode.size ...$mode.expected err> /dev/null
+        | from json --strict
+    } catch { {cases: {}, frame: 'Visual validator did not complete', controls: []} })
     mut findings = []
     mut rows = []
     for id in $mode.expected {
         let matches = ($cases | where {|c| $c.case == $id })
         let case = if ($matches | length) == 1 { $matches.0 } else { null }
-        let defect = if $case == null { 'Missing or duplicate scenario result' } else { $case.failed }
+        let defect = if $case == null {
+            'Missing or duplicate scenario result'
+        } else if $case.failed != null {
+            $case.failed
+        } else if $id not-in ($visual.cases | columns) {
+            'Missing scenario visual contract'
+        } else {
+            let failed = ($visual.cases | get $id)
+            if $failed != null { $"Visual: ($failed)" }
+        }
         $rows = ($rows | append [[$mode.title $id $case.steps? ($defect == null)]])
         if $defect != null {
             let key = ($id | str replace --all --regex '[:/]' '.')
@@ -45,10 +58,11 @@ def check-mode [mode: record, work: path] {
             {kind: image, title: $mode.title, path: $filename}
         }
     } catch { null })
-    if $artifact == null {
-        $findings = ($findings | append {id: $"native.($mode.id).frame", severity: error, message: $"($mode.title): expected nonblank ($mode.size) Weston frame; check capture and ImageMagick"})
+    if $artifact == null or $visual.frame != null {
+        let reason = ($visual.frame | default $"expected nonblank ($mode.size) Weston frame; check capture and ImageMagick")
+        $findings = ($findings | append {id: $"native.($mode.id).frame", severity: error, message: $"($mode.title): ($reason)"})
     }
-    {complete: $complete, rows: $rows, findings: $findings, artifact: $artifact}
+    {complete: $complete, rows: $rows, findings: $findings, artifact: $artifact, controls: ($visual.controls | length)}
 }
 
 def verify [work: path] {
@@ -80,7 +94,10 @@ def verify [work: path] {
     let findings = ($results | get findings | flatten)
     let complete = ($results | all {|r| $r.complete })
     let failed = ($rows | where {|r| not $r.3 } | length)
-    let summary = if ($findings | is-empty) { $"($rows | length) native scenarios passed in four launch modes" } else { $findings.0.message }
+    let controls = ($results | get controls | math sum)
+    let summary = if ($findings | is-empty) {
+        $"($rows | length) native scenarios passed AT-SPI and visual checks in four launch modes; ($controls) visual mismatch controls rejected"
+    } else { $findings.0.message }
     let verdict = if not $complete { 'blocked' } else if ($findings | is-empty) { 'passed' } else { 'failed' }
     {
         version: 2, summary: $summary, verdict: $verdict, confidence: deterministic

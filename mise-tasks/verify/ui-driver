@@ -21,6 +21,7 @@ import subprocess as sp
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,19 +38,19 @@ def stop(process):
             process.wait()
 
 
-def verify(pid, capture, inspector, high_contrast):
+def verify(pid, capture, inspector, high_contrast, run):
     """Runs the persisted scenarios against the live fixture; the harness only stages."""
     failures = 0
     entry = "high_contrast" if high_contrast else "dev" if inspector else "run"
     capture("01-initial")
-    failures += run_one(pid, "generic/actionable-controls")
-    failures += run_one(pid, "nina/accessibility", entry)
+    failures += run(pid, "generic/actionable-controls")
+    failures += run(pid, "nina/accessibility", entry)
     capture("02-workspace")
     if inspector:
-        failures += run_one(pid, "nina/frame-lab")
+        failures += run(pid, "nina/frame-lab")
         capture("03-frame-lab")
         if failures == 0:
-            failures += run_one(pid, "nina/frame-lab", "end_session")
+            failures += run(pid, "nina/frame-lab", "end_session")
     if failures:
         raise RuntimeError(f"{failures} scenario(s) failed")
     print("AT-SPI: scenarios verified against the live workspace.")
@@ -102,10 +103,17 @@ def retained_capture(source, target):
     print(f"Retained capture: tuning change at step {at + 1}", flush=True)
 
 
-def run_one(pid, name, entry="run"):
+def run_one(pid, name, entry="run", *, frame_runtime=None):
     """Runs one scenario through the runner and prints its step verdicts; returns 1 on failure."""
     skill = ROOT / ".agents/skills/ui-driver/scripts/scenario.py"
     print(f"[scenario] {name} ({entry})", flush=True)
+    env = os.environ.copy()
+    env.pop("NINA_UI_FRAME_RUNTIME", None)
+    if frame_runtime is not None:
+        env.update(
+            NINA_UI_FRAME_RUNTIME=str(frame_runtime),
+            NINA_UI_FRAME_CASE=f"{name.replace('/', '-')}--{entry}",
+        )
     run = sp.run(
         [
             "uv",
@@ -123,6 +131,7 @@ def run_one(pid, name, entry="run"):
         capture_output=True,
         text=True,
         timeout=300,
+        env=env,
     )
     try:
         report = json.loads(
@@ -172,7 +181,7 @@ def run_one(pid, name, entry="run"):
     return 0 if report.get("ok") else 1
 
 
-def run_scenarios(pid, scenario, high_contrast, inspector):
+def run_scenarios(pid, scenario, high_contrast, inspector, run):
     """Runs every persisted scenario plus any ad-hoc files against the live fixture."""
     skill = ROOT / ".agents/skills/ui-driver/scripts/scenario.py"
     listed = sp.run(
@@ -192,7 +201,7 @@ def run_scenarios(pid, scenario, high_contrast, inspector):
     )
     failures = 0
     for name in requested:
-        failures += run_one(
+        failures += run(
             pid,
             name,
             # The accessibility scenario asserts that no developer lab exists, which is only
@@ -342,6 +351,24 @@ def main():
     else:
         sp.run(["mise", "run", "build", "nina"], check=True)
     with desktop(inspector, screenshots) as (work, env, start, _):
+        evidence = os.environ.get("NINA_UI_EVIDENCE")
+        if screenshots:
+            output = Path(evidence or tempfile.mkdtemp(prefix="nina-ui-"))
+            print(f"Weston screenshots: {output}", flush=True)
+
+        def capture(stage):
+            if not screenshots:
+                return
+            # Weston names files by wall-clock second. Move each before taking the next.
+            sp.run(["weston-screenshooter"], cwd=work, env=env, check=True, timeout=5)
+            (png,) = work.glob("wayland-screenshot*.png")
+            png.rename(output / f"{stage}.png")
+
+        if inspector and screenshots and evidence:
+            # Keep the private desktop without Nina as the visual exit control.
+            time.sleep(0.6)
+            capture("desktop")
+
         (work / "beta.txt").write_text("Beta\n", encoding="utf-8")
         (work / "alpha.txt").write_text("A界Z\nsecond\n", encoding="utf-8")
         init = work / "init.lua"
@@ -383,20 +410,7 @@ end})
         )
         os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
         os.environ["AT_SPI_BUS_ADDRESS"] = env["AT_SPI_BUS_ADDRESS"]
-        if screenshots:
-            output = Path(
-                os.environ.get("NINA_UI_EVIDENCE") or tempfile.mkdtemp(prefix="nina-ui-")
-            )
-            print(f"Weston screenshots: {output}", flush=True)
-
-        def capture(stage):
-            if not screenshots:
-                return
-            # Weston names files by wall-clock second. Move each before taking the next.
-            sp.run(["weston-screenshooter"], cwd=work, env=env, check=True, timeout=5)
-            (png,) = work.glob("wayland-screenshot*.png")
-            png.rename(output / f"{stage}.png")
-
+        run = partial(run_one, frame_runtime=work if screenshots and evidence else None)
         if scenarios:
             # The external scenario closes its window; retain the frame before activation.
             if screenshots and scenario == "nina/external-window":
@@ -408,12 +422,12 @@ end})
                 time.sleep(0.6)
                 capture("external")
             try:
-                run_scenarios(app.pid, scenario, high_contrast, inspector)
+                run_scenarios(app.pid, scenario, high_contrast, inspector, run)
             finally:
                 capture("workspace")
             stop(app)
             return
-        verify(app.pid, capture, inspector, high_contrast)
+        verify(app.pid, capture, inspector, high_contrast, run)
         if inspector:
             # The lab scenario ended the session; SIGTERM would skip capture finalization.
             app.wait(15)
@@ -438,7 +452,7 @@ end})
             else:
                 raise RuntimeError("replay lab did not register with AT-SPI")
             capture("replay")
-            if run_one(replay.pid, "nina/frame-lab-replay"):
+            if run(replay.pid, "nina/frame-lab-replay"):
                 raise RuntimeError("replay scenario failed")
             stop(replay)
             print("Replay: scrubbed the recorded capture without Nvim.")
@@ -466,7 +480,7 @@ end})
             else:
                 raise RuntimeError("split replay lab did not register with AT-SPI")
             capture("replay-split")
-            if run_one(split.pid, "nina/frame-lab-replay", "split"):
+            if run(split.pid, "nina/frame-lab-replay", "split"):
                 raise RuntimeError("split replay scenario failed")
             print("Replay: a received event is shown as evidence until its flush.")
             stop(split)
@@ -494,7 +508,7 @@ end})
             else:
                 raise RuntimeError("retained replay lab did not register with AT-SPI")
             capture("replay-retained")
-            if run_one(retained.pid, "nina/frame-lab-replay", "retained"):
+            if run(retained.pid, "nina/frame-lab-replay", "retained"):
                 raise RuntimeError("retained replay scenario failed")
             print("Replay: an override no flush published is shown from its step.")
             stop(retained)
