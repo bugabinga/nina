@@ -242,7 +242,7 @@ impl NinaWorkspaceView {
         cx.spawn(async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
                 let keep_going = this.update(cx, |view, cx| {
-                    if view.poll_session() > 0 {
+                    if view.poll_for_redraw() {
                         cx.notify();
                     }
                     // A deferred `ui2` probe has its own deadline; RPC silence must not park it.
@@ -346,13 +346,25 @@ impl NinaWorkspaceView {
         false
     }
 
-    fn poll_session(&mut self) -> usize {
+    // A reply can complete bookkeeping without changing anything on screen.
+    // Drawing it still consumes a compositor callback and can delay the next
+    // edit by a refresh. Observe publication, not just the number of messages.
+    fn poll_for_redraw(&mut self) -> bool {
+        let before = self.session.presented_frame_arc();
+        let lifecycle = self.session.lifecycle().clone();
+        self.poll_session();
+        let after = self.session.presented_frame_arc();
+        *self.session.lifecycle() != lifecycle
+            || (!Arc::ptr_eq(&before, &after) && !confirms_editor(&before, &after))
+    }
+
+    fn poll_session(&mut self) {
         let now = Instant::now();
         if self.motion_clock.is_some() {
             self.advance_motion_clock(now);
         }
         let before = self.session.restart_count();
-        let events = self.session.poll();
+        self.session.poll();
         if self.session.motion_active() {
             self.motion_clock.get_or_insert(now);
         } else {
@@ -368,7 +380,6 @@ impl NinaWorkspaceView {
             self.pointer_hover = None;
             self.wheel = WheelAccumulator::default();
         }
-        events
     }
 
     /// Finalizes the capture once the session has ended; returns `true` when it has.
@@ -508,7 +519,7 @@ impl NinaWorkspaceView {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |view, cx| {
                 view.recheck_timer_armed = false;
-                if view.poll_session() > 0 {
+                if view.poll_for_redraw() {
                     cx.notify();
                 }
                 view.arm_recheck_wakeup(cx);
@@ -1514,6 +1525,43 @@ impl NinaWorkspaceView {
             self.font_changed_this_frame = true;
         }
     }
+}
+
+// An ordinary focused split already gets its accessible name from the current
+// tabline buffer. A lookup confirming just that association adds no new ink,
+// hit targets or accessible attributes. Never carry it across a flush.
+fn confirms_editor(before: &PresentedFrame, after: &PresentedFrame) -> bool {
+    if before.flush_index != after.flush_index
+        || !before.split_buffers.is_empty()
+        || after.split_buffers.len() != 1
+        || after.terminals.contains_key(&after.tabline.current_buffer)
+    {
+        return false;
+    }
+    let Some(placement) = after
+        .cursor
+        .and_then(|cursor| after.placements.get(&cursor.grid))
+    else {
+        return false;
+    };
+    let Some(entry) = after.split_buffers.get(&placement.win) else {
+        return false;
+    };
+    if placement.floating
+        || entry.kind.is_some()
+        || entry.inspection.is_some()
+        || entry.buffer != after.tabline.current_buffer
+        || !after
+            .tabline
+            .buffers
+            .iter()
+            .any(|b| b.buffer == entry.buffer && b.name == entry.name)
+    {
+        return false;
+    }
+    let mut confirmed = before.clone();
+    confirmed.split_buffers = Arc::clone(&after.split_buffers);
+    confirmed == *after
 }
 
 impl Focusable for NinaWorkspaceView {
@@ -4386,6 +4434,56 @@ mod tests {
             }
         }
         panic!("painted scene matching the flushed frame");
+    }
+
+    #[test]
+    fn only_a_redundant_editor_lookup_can_skip_the_second_paint() {
+        use nina_core::state::WindowKind;
+        use std::time::Duration;
+
+        let (_dir, mut session) = ui2_session(None);
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        assert!(session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame.cursor.is_some()
+                && !frame.tabline.buffers.is_empty()
+                && frame.split_buffers.len() == 1
+        }));
+        let mut after = session.presented_frame().clone();
+        let mut before = after.clone();
+        before.split_buffers = Arc::default();
+        let tree = |frame: &PresentedFrame| {
+            let scene = PresentationScene::build(
+                frame,
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(1000.0, 700.0, CellMetrics::default()),
+            );
+            nina_core::accessibility::tree(frame, &scene, None)
+        };
+        assert_eq!(tree(&before), tree(&after));
+        assert!(confirms_editor(&before, &after));
+        // A single drain can also contain a cursor change without a new flush.
+        before.cursor_visible = !after.cursor_visible;
+        assert!(!confirms_editor(&before, &after));
+        before.cursor_visible = after.cursor_visible;
+        let win = *after.split_buffers.keys().next().unwrap();
+        Arc::make_mut(&mut after.split_buffers)
+            .get_mut(&win)
+            .unwrap()
+            .kind = Some(WindowKind::Help);
+        assert_ne!(tree(&before), tree(&after));
+        assert!(!confirms_editor(&before, &after));
+        let entry = Arc::make_mut(&mut after.split_buffers)
+            .get_mut(&win)
+            .unwrap();
+        entry.kind = None;
+        entry.name = "other.txt".into();
+        assert_ne!(tree(&before), tree(&after));
+        assert!(!confirms_editor(&before, &after));
     }
 
     #[test]
