@@ -4641,6 +4641,25 @@ mod tests {
         assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
         core.step(redraw(vec![viewport(5, 1), RedrawEvent::Flush]));
         assert_eq!(build(&core).windows[0].scroll_frac_px, -h);
+
+        // A stream of editor scrolls must reveal each incoming row instead of
+        // staying one full row behind until input stops. Keep the historical
+        // strip out of hit testing and keep the live edge interactive.
+        for top in 6..10 {
+            core.step(CoreInput::FrameTick { delta_ms: 12 });
+            core.step(redraw(vec![viewport(top, 1), RedrawEvent::Flush]));
+            let scene = build(&core);
+            let shift = scene.windows[0].scroll_frac_px;
+            assert!(shift > -0.5 * h && shift < 0.0, "{shift}");
+            assert_eq!(
+                scene.hit_test_px(core.presented_frame(), x, h - shift / 2.0),
+                None
+            );
+            let bottom = scene.hit_test_px(core.presented_frame(), x, 6.5 * h);
+            assert!(matches!(bottom, Some(SceneHit::EditorCell(hit)) if hit.row == 6));
+        }
+        core.step(CoreInput::FrameTick { delta_ms: 200 });
+        assert_eq!(build(&core).windows[0].scroll_frac_px, 0.0);
     }
 
     #[test]
