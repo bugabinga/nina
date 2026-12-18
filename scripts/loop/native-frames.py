@@ -316,7 +316,7 @@ def replay(frame, phase):
 STEP_MISMATCH = "visible replay step disagrees with AT-SPI"
 
 
-def verify_case(case, mode, frame, desktop, native_step):
+def verify_case(case, mode, frame, desktop, native_step, observations=None):
     scenario, variant = case.split(":")
     if scenario == "generic/actionable-controls":
         selection(frame("controls"), mode, 3, labels=True)
@@ -341,7 +341,10 @@ def verify_case(case, mode, frame, desktop, native_step):
 
         def replay_at(phase):
             observed = replay(frame(phase), phase)
-            require(observed == native_step(phase), STEP_MISMATCH)
+            native = native_step(phase)
+            if observations is not None:
+                observations.append([variant, phase, native, observed])
+            require(observed == native, STEP_MISMATCH)
             return observed
 
         for phase in ("empty", "published"):
@@ -381,6 +384,7 @@ def main():
     mode, directory = args.mode, args.directory
     size = tuple(map(int, args.size.split("x")))
     controls = []
+    observations = []
 
     def desktop():
         return Frame(directory / "desktop.png", size)
@@ -400,7 +404,9 @@ def main():
             require(re.fullmatch(r"[0-9]{1,9}", value), "malformed native replay step")
             return int(value)
 
-        defect = failure(lambda: verify_case(case, mode, load, desktop, native_step))
+        defect = failure(
+            lambda: verify_case(case, mode, load, desktop, native_step, observations)
+        )
         if defect is not None:
             return defect
         # Substitute genuine, correctly sized nonblank frames, not native
@@ -435,7 +441,7 @@ def main():
                 )
             )
             if rejected == expected:
-                controls.append(target)
+                controls.append([case, f"{source} instead of {target}", rejected])
             else:
                 return f"visual negative control did not reject {target} substitution as expected"
         if case == "nina/frame-lab-replay:split":
@@ -453,7 +459,7 @@ def main():
                 )
             )
             if rejected == STEP_MISMATCH:
-                controls.append("replay-step")
+                controls.append([case, "adjacent native step", rejected])
             else:
                 return (
                     "visual negative control did not reject mismatched replay counter"
@@ -472,7 +478,12 @@ def main():
     cases = {case: check_case(case) for case in args.cases}
     print(
         json.dumps(
-            {"cases": cases, "frame": failure(representative), "controls": controls}
+            {
+                "cases": cases,
+                "frame": failure(representative),
+                "controls": controls,
+                "steps": observations,
+            }
         )
     )
 

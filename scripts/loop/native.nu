@@ -62,7 +62,35 @@ def check-mode [mode: record, work: path] {
         let reason = ($visual.frame | default $"expected nonblank ($mode.size) Weston frame; check capture and ImageMagick")
         $findings = ($findings | append {id: $"native.($mode.id).frame", severity: error, message: $"($mode.title): ($reason)"})
     }
-    {complete: $complete, rows: $rows, findings: $findings, artifact: $artifact, controls: ($visual.controls | length)}
+    let controls = ($visual.controls | each {|row| [$mode.title] | append $row })
+    {complete: $complete, rows: $rows, findings: $findings, artifact: $artifact, controls: $controls, steps: ($visual.steps? | default [])}
+}
+
+# Keep original settled frames, including on failures. Only these synthetic
+# fixture files may enter the dashboard. Never include a desktop or trace dump.
+def comparisons [work: path] {
+    let lab = 'inspector/nina-frame-lab--run'
+    let replay = 'inspector/nina-frame-lab-replay--split'
+    let tabs = 'workspace/nina-accessibility--run'
+    let external = 'external/nina-external-window--run'
+    let pairs = [
+        ['Same-name tabs: second to third' $'($tabs)--first-beta' $'($tabs)--beta']
+        ['Styled cells: normal to high contrast' $'($tabs)--alpha' 'contrast/nina-accessibility--high_contrast--alpha']
+        ['Inspector: baseline to override' $'($lab)--baseline' $'($lab)--override']
+        ['Replay: received to published' $'($replay)--received' $'($replay)--flush']
+        ['External window: visible to restored' $'($external)--visible' $'($external)--restored']
+    ]
+    $pairs | enumerate | each {|pair|
+        let source = ($work | path join $'($pair.item.1).png')
+        let target = ($work | path join $'($pair.item.2).png')
+        if ($source | path type) == 'file' and ($target | path type) == 'file' {
+            let before = $'native-($pair.index)-before.png'
+            let after = $'native-($pair.index)-after.png'
+            cp $source ($env.PI_LOOP_ARTIFACTS | path join $before)
+            cp $target ($env.PI_LOOP_ARTIFACTS | path join $after)
+            {kind: comparison title: $pair.item.0 reference: $before actual: $after}
+        }
+    }
 }
 
 def verify [work: path] {
@@ -94,7 +122,9 @@ def verify [work: path] {
     let findings = ($results | get findings | flatten)
     let complete = ($results | all {|r| $r.complete })
     let failed = ($rows | where {|r| not $r.3 } | length)
-    let controls = ($results | get controls | math sum)
+    let rejected = ($results | get controls | reduce -f [] {|r, acc| $acc | append $r })
+    let controls = ($rejected | length)
+    let steps = ($results | get steps | reduce -f [] {|r, acc| $acc | append $r })
     let summary = if ($findings | is-empty) {
         $"($rows | length) native scenarios passed AT-SPI and visual checks in four launch modes; ($controls) visual mismatch controls rejected"
     } else { $findings.0.message }
@@ -103,8 +133,13 @@ def verify [work: path] {
         version: 2, summary: $summary, verdict: $verdict, confidence: deterministic
         metrics: (if $complete { [{name: 'Native failures', unit: scenarios, value: $failed, target: 0, direction: lower}] } else { [] })
         findings: $findings
-        tables: [{title: 'Native scenarios', columns: [Mode Scenario Steps Passed], rows: $rows}]
-        artifacts: ($results | get artifact | compact)
+        markdown: 'Compare **before → after**, not expected → actual. Both sides are original Weston frames from this run. Check the highlighted tab while the selected buffer stays fixed, the wide character and adjacent Z, the editor edge under the override, the replay counter at flush, and focus after closing the external window. Settled frames do not prove motion quality.'
+        tables: [
+            {title: 'Native scenarios', columns: [Mode Scenario Steps Passed], rows: $rows}
+            {title: 'Replay step agreement', columns: [Variant Checkpoint 'AT-SPI step' 'Visible step (OCR)'], rows: $steps}
+            {title: 'Rejected substitutions', columns: [Mode Scenario Substitution Reason], rows: $rejected}
+        ]
+        artifacts: ($results | get artifact | compact | append (comparisons $work))
     }
 }
 
