@@ -196,6 +196,10 @@ pub struct LiveSession {
     spawn_env: SpawnEnv,
     core: SessionCore,
     transport: TransportHandle,
+    retry: Option<(
+        String,
+        std::sync::mpsc::Receiver<Result<ServerProbe, RefusalReason>>,
+    )>,
     channel: Option<u64>,
     restart_args: Option<Vec<Value>>,
     nvim_leaving: Option<(bool, bool)>,
@@ -221,6 +225,7 @@ impl LiveSession {
             spawn_env,
             core,
             transport: TransportHandle::None,
+            retry: None,
             channel: None,
             restart_args: None,
             nvim_leaving: None,
@@ -348,7 +353,7 @@ impl LiveSession {
     /// Pumps all currently available inbound RPC events (redraws, async replies, disconnects)
     /// into [`SessionCore`] without blocking.
     pub fn poll(&mut self) -> usize {
-        let mut processed = 0;
+        let mut processed = usize::from(self.poll_retry(Duration::ZERO));
         loop {
             let ev = self.transport.rpc().and_then(RpcClient::try_recv_event);
             match ev {
@@ -375,6 +380,9 @@ impl LiveSession {
     /// Waits up to `timeout` for at least one inbound RPC event and drains any immediately
     /// following events.
     pub fn wait_event(&mut self, timeout: Duration) -> bool {
+        if self.retry.is_some() {
+            return self.poll_retry(timeout);
+        }
         self.maybe_recheck_pending_ui2();
         let first = self
             .transport
@@ -590,81 +598,81 @@ impl LiveSession {
                     }
                 }
             }
-            LaunchMode::Attach { endpoint } => match connect_endpoint(&endpoint) {
-                Ok((rpc, shutdown)) => {
-                    // Check version BEFORE calling nvim_ui_attach so an unsupported server
-                    // is never disturbed at all.
-                    let version_check =
-                        rpc.call_sync("nvim_get_api_info", vec![], Duration::from_secs(5));
+            LaunchMode::Attach { endpoint } => self.finish_attach(probe_server(endpoint)),
+        }
+    }
+
+    fn retry_server(&mut self, endpoint: String) {
+        self.cleanup_transport();
+        self.clear_transport_work();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.waker.clone();
+        let address = endpoint.clone();
+        // Neither DNS/connect nor the API version handshake may block the GUI.
+        // Only the session thread can issue ui_attach, after consuming the result.
+        match std::thread::Builder::new()
+            .name("nina-reconnect".into())
+            .spawn(move || {
+                if tx.send(probe_server(address)).is_ok()
+                    && let Some(wake) = wake
+                {
+                    wake();
+                }
+            }) {
+            Ok(_) => self.retry = Some((endpoint, rx)),
+            Err(err) => self.finish_attach(Err(RefusalReason::UnreachableEndpoint {
+                endpoint,
+                reason: err.to_string(),
+            })),
+        }
+    }
+
+    fn poll_retry(&mut self, timeout: Duration) -> bool {
+        let Some((endpoint, rx)) = &self.retry else {
+            return false;
+        };
+        let result = match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(RefusalReason::UnreachableEndpoint {
+                    endpoint: endpoint.clone(),
+                    reason: "connection worker stopped".into(),
+                })
+            }
+        };
+        self.retry = None;
+        self.finish_attach(result);
+        true
+    }
+
+    fn finish_attach(&mut self, result: Result<ServerProbe, RefusalReason>) {
+        let completion = match result {
+            Err(reason) => AsyncCompletion::StartupFailed { reason },
+            Ok(probe) if !probe.version.is_supported() => AsyncCompletion::EligibilityChecked {
+                version: probe.version.clone(),
+                ui2: Ui2ProbeStatus::Unverifiable {
+                    reason: "skipped ui2 probe for unsupported Nvim version".into(),
+                },
+            },
+            Ok(mut probe) => {
+                self.transport = std::mem::replace(&mut probe.transport, TransportHandle::None);
+                if let Some(rpc) = self.transport.rpc() {
                     if let Some(waker) = &self.waker {
                         rpc.set_waker(Arc::clone(waker));
                     }
                     tracing::info!(
-                        endpoint = %endpoint,
                         writer = rpc.writer_backend_name(),
                         "connected to Neovim server"
                     );
-                    self.transport = TransportHandle::Socket {
-                        endpoint: endpoint.clone(),
-                        rpc,
-                        shutdown,
-                    };
-                    match version_check {
-                        Ok(val) => match parse_api_info_version(&val) {
-                            Ok(ver) if !ver.is_supported() => {
-                                self.feed_core_input(CoreInput::AsyncCompletion {
-                                    completion: AsyncCompletion::EligibilityChecked {
-                                        version: ver,
-                                        ui2: Ui2ProbeStatus::Unverifiable {
-                                            reason:
-                                                "skipped ui2 probe for unsupported Nvim version"
-                                                    .into(),
-                                        },
-                                    },
-                                });
-                            }
-                            Ok(ver) => {
-                                if let Some(rec) = &mut self.recorder {
-                                    rec.set_nvim_version(ver);
-                                }
-                                self.feed_core_input(CoreInput::AsyncCompletion {
-                                    completion: AsyncCompletion::TransportReady,
-                                });
-                            }
-                            Err(reason) => {
-                                self.feed_core_input(CoreInput::AsyncCompletion {
-                                    completion: AsyncCompletion::StartupFailed {
-                                        reason: RefusalReason::UnreachableEndpoint {
-                                            endpoint,
-                                            reason,
-                                        },
-                                    },
-                                });
-                            }
-                        },
-                        Err(err) => {
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::StartupFailed {
-                                    reason: RefusalReason::UnreachableEndpoint {
-                                        endpoint,
-                                        reason: err.to_string(),
-                                    },
-                                },
-                            });
-                        }
-                    }
                 }
-                Err(err) => {
-                    let reason = RefusalReason::UnreachableEndpoint {
-                        endpoint,
-                        reason: err.to_string(),
-                    };
-                    self.feed_core_input(CoreInput::AsyncCompletion {
-                        completion: AsyncCompletion::StartupFailed { reason },
-                    });
+                if let Some(rec) = &mut self.recorder {
+                    rec.set_nvim_version(probe.version.clone());
                 }
-            },
-        }
+                AsyncCompletion::TransportReady
+            }
+        };
+        self.feed_core_input(CoreInput::AsyncCompletion { completion });
     }
 
     /// Resolve a host clipboard request once, recording the observation for offline replay.
@@ -1138,7 +1146,8 @@ impl LiveSession {
                 CoreEffect::RetrySession { offer } => {
                     staged.clear();
                     match offer {
-                        RetryOffer::RetryServer { .. } | RetryOffer::NewOwnedLaunch { .. } => {
+                        RetryOffer::RetryServer { endpoint } => self.retry_server(endpoint),
+                        RetryOffer::NewOwnedLaunch { .. } => {
                             self.connect_current_mode();
                         }
                     }
@@ -1691,6 +1700,49 @@ fn encode_notification(method: &str, params: Vec<Value>) -> Value {
 }
 
 type AttachedConnection = (RpcClient, Box<dyn FnOnce() + Send>);
+
+// If the window closes before the worker hands off the socket, wake the
+// blocking reader as well as dropping the writer. No UI has been attached yet.
+struct ServerProbe {
+    transport: TransportHandle,
+    version: NvimVersion,
+}
+
+impl Drop for ServerProbe {
+    fn drop(&mut self) {
+        if let TransportHandle::Socket { shutdown, .. } =
+            std::mem::replace(&mut self.transport, TransportHandle::None)
+        {
+            shutdown();
+        }
+    }
+}
+
+fn probe_server(endpoint: String) -> Result<ServerProbe, RefusalReason> {
+    let unavailable = |reason| RefusalReason::UnreachableEndpoint {
+        endpoint: endpoint.clone(),
+        reason,
+    };
+    let (rpc, shutdown) = connect_endpoint(&endpoint).map_err(|e| unavailable(e.to_string()))?;
+    let result = rpc
+        .call_sync("nvim_get_api_info", vec![], Duration::from_secs(5))
+        .map_err(|e| e.to_string())
+        .and_then(|value| parse_api_info_version(&value));
+    match result {
+        Ok(version) => Ok(ServerProbe {
+            transport: TransportHandle::Socket {
+                endpoint,
+                rpc,
+                shutdown,
+            },
+            version,
+        }),
+        Err(reason) => {
+            shutdown();
+            Err(unavailable(reason))
+        }
+    }
+}
 
 fn observe_exit_args(channel: u64) -> Vec<Value> {
     vec![

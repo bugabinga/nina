@@ -458,6 +458,57 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         },
         other => panic!("expected Disconnected, got {other:?}"),
     }
+    #[cfg(unix)]
+    {
+        server_guard.child.wait().unwrap();
+        let _ = std::fs::remove_file(&sock);
+        let (mut replacement, _) = start_headless_server(&ui2_dir, Some(&init));
+        s2.send_user_action(UserAction::RequestRetry);
+        assert_eq!(s2.lifecycle(), &SessionLifecycle::Starting);
+        assert_eq!(
+            s2.send_user_action(UserAction::KeyInput {
+                keys: "iSTALE<Esc>".into(),
+            }),
+            Vec::new()
+        );
+        assert_eq!(s2.wait_for_eligibility(timeout), SessionLifecycle::Active);
+        assert_eq!(
+            s2.rpc_call_sync("nvim_get_current_line", vec![], timeout)
+                .unwrap(),
+            Value::Str(String::new())
+        );
+        replacement.child.kill().unwrap();
+        replacement.child.wait().unwrap();
+        assert!(s2.wait_until(timeout, |s| matches!(
+            s.lifecycle(),
+            SessionLifecycle::Disconnected { .. }
+        )));
+
+        // A replacement may accept the connection but stall before answering API info.
+        // The retry action must return control to the window without that answer.
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let (wake, ready) = std::sync::mpsc::channel();
+        s2.set_waker(std::sync::Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        s2.send_user_action(UserAction::RequestRetry);
+        assert_eq!(s2.lifecycle(), &SessionLifecycle::Starting);
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(timeout)).unwrap();
+        let mut bytes = [0; 128];
+        assert!(std::io::Read::read(&mut peer, &mut bytes).unwrap() > 0);
+        s2.poll();
+        assert_eq!(s2.lifecycle(), &SessionLifecycle::Starting);
+        drop(peer);
+        ready.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            s2.wait_for_eligibility(timeout),
+            SessionLifecycle::Refused {
+                reason: RefusalReason::UnreachableEndpoint { .. }
+            }
+        ));
+    }
     drop(s2);
 
     let _ = std::fs::remove_dir_all(&dir);
