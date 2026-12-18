@@ -377,16 +377,30 @@ impl NinaWorkspaceView {
             self.motion_clock = None;
         }
         if self.session.restart_count() != before {
-            // Old window and grid IDs can be reused by the successor.
-            self.last_key = None;
-            self.motion_driver = None;
-            self.memory = PresentationMemory::new();
-            // Drop native gestures without sending their release to the new editor.
-            self.pointer_gesture = None;
-            self.completion_press = None;
-            self.hovered_tab = None;
-            self.pointer_hover = None;
-            self.wheel = WheelAccumulator::default();
+            self.reset_editor_view();
+        }
+    }
+
+    // Both retry and :restart can reuse every editor handle. Drop captured
+    // gestures without sending their release to the replacement editor.
+    fn reset_editor_view(&mut self) {
+        self.last_key = None;
+        self.motion_driver = None;
+        self.motion_clock = None;
+        self.memory = PresentationMemory::new();
+        self.announcements = nina_core::accessibility::Announcements::default();
+        self.sidebar_reveal = SidebarReveal::default();
+        self.sidebar_scroll_px = 0.0;
+        self.pointer_gesture = None;
+        self.completion_press = None;
+        self.hovered_tab = None;
+        self.hovered_split = None;
+        self.pointer_hover = None;
+        self.last_tile = None;
+        self.wheel = WheelAccumulator::default();
+        #[cfg(target_os = "linux")]
+        {
+            self.warp = pointer_warp::PointerWarp::default();
         }
     }
 
@@ -674,6 +688,7 @@ impl NinaWorkspaceView {
                 self.session.config().columns.value,
                 self.session.config().lines.value,
             );
+            self.reset_editor_view();
             self.session.send_user_action(UserAction::RequestRetry);
             self.poll_session();
             cx.notify();
@@ -4830,6 +4845,63 @@ mod tests {
         let _ = painted_window_rect(&view, cx);
         assert_eq!(cx.window_title().as_deref(), Some("WorkspaceB"));
         drop(view);
+    }
+
+    #[gpui::test]
+    fn a_release_held_across_retry_never_reaches_the_replacement(cx: &mut TestAppContext) {
+        use nina_core::{config::LaunchMode, replay, state::CoreEffect};
+        let timeout = std::time::Duration::from_secs(5);
+        let recorder = replay::Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "retry during drag",
+        );
+        let (_dir, mut session) = ui2_session(Some(recorder));
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        let rect = painted_window_rect(&view, cx);
+        let inside = point(px(rect.x + 3.0), px(rect.y + 3.0));
+        let mods = gpui::Modifiers::default();
+        cx.simulate_mouse_down(inside, MouseButton::Left, mods);
+        view.update(cx, |view, _| {
+            assert!(view.pointer_gesture.is_some());
+            view.session.kill_owned_child().unwrap();
+            assert!(view.session.wait_until(timeout, |s| matches!(
+                s.lifecycle(),
+                SessionLifecycle::Disconnected { .. }
+            )));
+        });
+        cx.simulate_keystrokes("ctrl-shift-r");
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.session.wait_for_eligibility(timeout),
+                SessionLifecycle::Active
+            );
+        });
+        let _ = painted_window_rect(&view, cx);
+        cx.simulate_mouse_up(inside, MouseButton::Left, mods);
+        cx.simulate_mouse_down(inside, MouseButton::Left, mods);
+        cx.simulate_mouse_up(inside, MouseButton::Left, mods);
+        let capture = cx.update(|_, cx| view.read(cx).session.snapshot_capture().unwrap());
+        let run = replay::verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        let actions: Vec<_> = run
+            .steps
+            .iter()
+            .flat_map(|step| &step.effects)
+            .filter_map(|effect| match effect {
+                CoreEffect::SendMouse { action, .. } => Some(action.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions, ["press", "press", "release"]);
     }
 
     #[gpui::test]
