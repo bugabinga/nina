@@ -1189,7 +1189,8 @@ impl NinaWorkspaceView {
                     scene.sidebar.content_height_px,
                     scene.sidebar.viewport_height_px,
                 );
-                ScrollOutcome::Sidebar((self.sidebar_scroll_px + dy).clamp(0.0, max_scroll))
+                let proposed = scene.sidebar.scroll_offset_px + dy;
+                ScrollOutcome::Sidebar(self.sidebar_reveal.manual_scroll(proposed, max_scroll))
             } else {
                 // GPUI reports negative deltas for down and right (X11 `Down => -SCROLL_LINES`,
                 // Wayland `vertical_modifier = -1.0`), so negating yields clicks toward the end.
@@ -3765,6 +3766,18 @@ struct SidebarReveal {
 }
 
 impl SidebarReveal {
+    // Never let a wheel gesture hide the handle that Enter would activate.
+    // A card taller than the viewport may scroll within its own bounds.
+    fn manual_scroll(&self, proposed: f32, max_scroll: f32) -> f32 {
+        let offset = if let Some((_, top, height, viewport)) = self.focus {
+            let bottom = top + height - viewport;
+            proposed.clamp(top.min(bottom), top.max(bottom))
+        } else {
+            proposed
+        };
+        offset.clamp(0.0, max_scroll)
+    }
+
     fn update(
         &mut self,
         frame: &PresentedFrame,
@@ -4337,6 +4350,12 @@ mod tests {
         let revealed = last.update(&frame, &moved).expect("follow focused handle");
         assert!(row.y >= revealed && row.y + row.height <= revealed + 500.0);
         assert_eq!(last.update(&frame, &moved), None);
+        let max = max_sidebar_scroll(moved.content_height_px, moved.viewport_height_px);
+        assert_eq!(last.manual_scroll(0.0, max), revealed);
+        assert_eq!(last.manual_scroll(max, max), max);
+        frame.sidebar_focus.focused = None;
+        last.update(&frame, &moved);
+        assert_eq!(last.manual_scroll(0.0, max), 0.0);
     }
 
     #[test]
