@@ -2,6 +2,12 @@
 use release-proof.nu [native-proof hosted-proof]
 const baseline = '99a64bdf4b5959382f4d0632593564eb71474998'
 const ids = [GXVKOCHL JUFOGQCC LJZHA2XM NCVDP_IC QBPHA3YR RUIBTQWT WNSVOUWH W_9__STT XA8JNXMP XDZTGSKY YFWXLKEE]
+const topics = {
+    GXVKOCHL: 'GUI compatibility', JUFOGQCC: 'Motion', LJZHA2XM: 'Inspector',
+    NCVDP_IC: 'Session and replay', QBPHA3YR: 'Typography', RUIBTQWT: 'Workspace',
+    WNSVOUWH: 'Manual', W_9__STT: 'Contributions and releases', XA8JNXMP: 'Accessibility',
+    XDZTGSKY: 'Terminals', YFWXLKEE: 'Sidebar focus'
+}
 const views = {
     RUIBTQWT: ['Workspace fidelity' 'Interline inspection']
     JUFOGQCC: ['Split transition']
@@ -177,7 +183,7 @@ def main [] {
         if not $ok {
             $findings = ($findings | append {id: $"spec.($id)", severity: error, message: ($gaps | str join '; ')})
         }
-        $acceptance = ($acceptance | append [[$id ($requirements | length) $states.mechanical $states.qa $ok]])
+        $acceptance = ($acceptance | append [[$id ($requirements | length) $states.mechanical $states.qa $ok ($topics | get $id) ($build | str substring 0..<12)]])
         $judges = ($judges | append [[$id $states.claude $states.openai]])
         if $id in $native { $platforms = ($platforms | append [[$id $states.linux $states.macos $states.windows]]) }
         if $id in $published { $publication = ($publication | append [[$id $states.hosted]]) }
@@ -201,8 +207,14 @@ def main [] {
         summary: $"($count)/11 verified at ($sha | str substring 0..7)($reason)",
         metrics: [{name: 'Verified specs', unit: specs, value: $count, target: 11, direction: higher}],
         findings: $findings, artifacts: $artifacts,
+        markdown: ([
+            $'Candidate `($sha)` · receipt set `($initial)`'
+            'Source lines locate obligations, not passed tests. Build identifies the first 12 SHA-256 digits of the executable verified by mechanical review. Missing evidence is not a negative vote.'
+            'Compare reference → candidate: workspace layout and clipping, split continuity, interline spacing, visible sidebar focus, fallback glyphs and terminal status. Frames alone cannot establish motion, accessibility or edit safety.'
+            'Both integration votes must cover this receipt set, release QA, bottleneck resolution and cross-spec behavior. Inspect the original receipts under `.pi/loop/proof/<candidate>/`.'
+        ] | str join "\n\n"),
         tables: [
-            {title: 'Spec acceptance', columns: [Spec SourceLines Mechanical QA Verified], rows: $acceptance}
+            {title: 'Spec acceptance', columns: [Spec SourceLines Mechanical QA Verified Topic Build], rows: $acceptance}
             {title: 'Independent judges', columns: [Spec Claude OpenAI], rows: $judges}
             {title: 'Native platforms', columns: [Spec Linux macOS Windows], rows: $platforms}
             {title: 'Publication evidence', columns: [Spec Hosted], rows: $publication}

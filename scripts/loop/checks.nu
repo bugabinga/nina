@@ -63,7 +63,10 @@ def cases [name: string, expected: list<string>, observed: list, summarized: boo
     let names = ($observed | each {|row| $row.case })
     let full = ($summarized and ($expected | all {|id| $id in $names }) and (($names | uniq | length) == ($names | length)))
     let failed = ($observed | where status != 'ok' | each {|row| $row.case } | uniq)
-    group $name ($names | length) $full $failed
+    group $name ($names | length) $full $failed | insert cases ($observed | each {|row|
+        let label = ($row.case | str replace -r '^(nina::profiles\$|test_)' '' | str replace -a '_' ' ')
+        [$name $label $row.status]
+    })
 }
 
 def nextest [lines: list<string>, configured: bool] {
@@ -209,11 +212,22 @@ def report [gate: string, result: record] {
     } else if $result.code != 0 and $count == 0 { $'Runner failed with exit ($result.code) before complete evidence' } else {
         $'($spec.0): ($count) failures'
     }
+    let approach = match $gate {
+        release => 'Local fixture outcomes only. No package is published. Check refusal, partial upload recovery and protection against replacing existing releases.'
+        replay => 'Independent expectations: frozen split fixture plus a freshly saved UTF-8 edit. Replay must preserve wide-cell boundaries across rebatching and identify the first deliberately incorrect expectation.'
+        configured => 'Verify the loaded init and read-only sandbox independently of personal preferences. Compare completion, split placement and tab visibility with live Nvim state. Check both saved UTF-8 files and the untouched third file.'
+        correctness => 'Upstream rows identify accepted unmaintained crate versions, not ignored vulnerabilities. Unexpected warnings, failed commands and missing checks block verification. The opt-in profile runs in Configured editor.'
+    }
+    mut tables = [{title: $spec.0 columns: ['Check' 'Observed' 'Complete' 'Failures'] rows: $rows}]
+    if $gate != 'correctness' {
+        let outcomes = ($result.groups | reduce -f [] {|g, acc| $acc | append ($g.cases? | default []) })
+        $tables = ($tables | append {title: 'Case outcomes' columns: [Suite Case Result] rows: $outcomes})
+    }
     let data = {
-        version: 2 summary: $summary confidence: deterministic
+        version: 2 summary: $summary confidence: deterministic approach: $approach
         verdict: (if $passed { 'passed' } else if $complete { 'failed' } else { 'blocked' })
         metrics: (if $complete { [{name: $spec.1 unit: $spec.2 value: $count target: 0 direction: lower}] } else { [] })
-        tables: [{title: $spec.0 columns: ['Check' 'Observed' 'Complete' 'Failures'] rows: $rows}]
+        tables: $tables
     }
     if $complete or ($count > 0 and $count <= 32) { $data | insert findings $errors } else { $data }
 }
