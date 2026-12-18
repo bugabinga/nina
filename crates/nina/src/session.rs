@@ -113,6 +113,14 @@ const OBSERVE_UI2_LUA: &str = concat!(
 );
 const SNAPSHOT_UI2_LUA: &str = concat!(include_str!("ui2_snapshot.lua"), "publish()");
 const SIDEBAR_BRIDGE_LUA: &str = include_str!("sidebar_bridge.lua");
+const SELECT_TAB_LUA: &str = concat!(
+    include_str!("sidebar_guard.lua"),
+    include_str!("select_tab.lua")
+);
+const SELECT_BUFFER_LUA: &str = concat!(
+    include_str!("sidebar_guard.lua"),
+    include_str!("select_buffer.lua")
+);
 
 // Use VimL via nvim_call_function so the option setter retains our RPC script context.
 // Neovim's SID_API_CLIENT (-9) and last_set_chan distinguish our writes from local scripts,
@@ -1074,11 +1082,20 @@ impl LiveSession {
                     // Host clipboard integration belongs to the native window layer; no live
                     // clipboard access happens in the headless transport layer.
                 }
+                CoreEffect::ReportPendingOperator => {
+                    staged.push(encode_notification(
+                        "nvim_exec_lua",
+                        vec![
+                            Value::Str(include_str!("sidebar_guard.lua").into()),
+                            Value::Array(vec![]),
+                        ],
+                    ));
+                }
                 CoreEffect::SetCurrentTabpage { tab } => {
                     staged.push(encode_notification(
                         "nvim_exec_lua",
                         vec![
-                            Value::Str(include_str!("select_tab.lua").into()),
+                            Value::Str(SELECT_TAB_LUA.into()),
                             Value::Array(vec![Value::Int(tab)]),
                         ],
                     ));
@@ -1087,7 +1104,7 @@ impl LiveSession {
                     staged.push(encode_notification(
                         "nvim_exec_lua",
                         vec![
-                            Value::Str(include_str!("select_buffer.lua").into()),
+                            Value::Str(SELECT_BUFFER_LUA.into()),
                             Value::Array(vec![
                                 Value::Int(buffer),
                                 Value::Uint(self.channel.unwrap_or_default()),

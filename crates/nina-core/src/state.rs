@@ -1511,6 +1511,8 @@ pub enum CoreEffect {
         /// Zero-based grid-local column.
         col: u32,
     },
+    /// Explain a refused sidebar switch if Nvim still has an operator pending.
+    ReportPendingOperator,
     /// Select a completion via `nvim_select_popupmenu_item`.
     SelectPopupmenuItem {
         /// Zero-based item index in the current menu.
@@ -3454,17 +3456,23 @@ impl SessionCore {
     }
 
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
-        // Nvim can switch buffers behind a still-visible command line. Enter would
-        // then execute the pending command against a target the user cannot see.
+        // Never redirect a pending command or operator to another buffer. Check
+        // both sides of a flush; the RPC also guards changes not yet received.
         if matches!(
             action,
             UserAction::SelectBuffer { .. }
                 | UserAction::SelectTab { .. }
                 | UserAction::SidebarActivate
-        ) && (self.presented.mode.starts_with("cmdline")
-            || self.pending.mode.starts_with("cmdline"))
-        {
-            return;
+        ) {
+            if self.presented.has_prompt() || self.pending.mode.starts_with("cmdline") {
+                return;
+            }
+            if self.presented.mode == "operator" || self.pending.mode == "operator" {
+                if self.lifecycle.accepts_input() {
+                    effects.push(CoreEffect::ReportPendingOperator);
+                }
+                return;
+            }
         }
 
         // A click or native action may refer to a card from an older paint.

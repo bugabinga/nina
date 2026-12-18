@@ -103,6 +103,9 @@ Hidden cards take no space and expose no input or accessibility targets.
 A pending redraw can cancel an activation, never supply a replacement target.
 For both tab and buffer activation, Nina uses `nvim_exec_lua` to recheck the handle and effective `showtabline` or `buflisted` in the same RPC turn as the switch.
 Nina reports stale targets and refused switches through `nvim_echo`.
+Command lines, prompts and pending operators keep their input target.
+For example, after `d`, a sidebar click cannot redirect the second `d` to a different file.
+Nina checks `mode_change` on both sides of a flush and calls `nvim_get_mode()` in the switching RPC to cover a redraw still in transit.
 Hiding the focused card ends sidebar navigation without selecting anything.
 Remote buffer changes can leave `ext_tabline` stale while Nvim waits for input.
 After `BufAdd` or `BufDelete`, the shared bridge schedules one experimental `nvim__redraw({ tabline = true })` per batch so a rename keeps its handle and a deleted target loses focus before the next editor key.

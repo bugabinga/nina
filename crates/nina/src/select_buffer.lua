@@ -29,7 +29,6 @@ local function activate()
   if buffer <= 0 or not api.nvim_buf_is_valid(buffer) or not vim.bo[buffer].buflisted then
     error('Buffer no longer listed. Nothing activated.', 0)
   end
-  if api.nvim_get_mode().mode:sub(1, 1) == 'c' then return end
   if api.nvim_get_current_buf() == buffer then return end
   local history = package.loaded['nina.sidebar.' .. channel] or { tabs = {}, windows = {} }
   local win = preferred_window(history)

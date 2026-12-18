@@ -1020,11 +1020,94 @@ fn stale_sidebar_actions_cannot_switch_away_from_a_live_dirty_editor() {
 }
 
 #[test]
-fn pending_delete_stays_on_the_visible_buffer_across_sidebar_activation() {
-    let dir = fresh_temp_dir("command-target");
-    let init = dir.0.join("init.lua");
-    let a = dir.0.join("a.txt");
-    let b = dir.0.join("b.txt");
+fn sidebar_switch_cannot_redirect_a_pending_operator() {
+    for by_tab in [true, false] {
+        let dir = fresh_temp_dir("operator-target");
+        let (mut session, a, b) = delete_session(&dir.0);
+        let timeout = Duration::from_secs(5);
+        assert!(session.wait_until(timeout, |s| s.presented_frame().tabline.buffers.len() == 2));
+        let other = session.presented_frame().tabline.buffers[1].buffer;
+        let action = if by_tab {
+            session.send_user_action(UserAction::KeyInput {
+                keys: ":set showtabline=2 | tabedit b.txt | tabfirst<CR>".into(),
+            });
+            assert!(session.wait_until(timeout, |s| {
+                let line = &s.presented_frame().tabline;
+                line.tabs.len() == 2 && line.current_tab == line.tabs[0].tab
+            }));
+            UserAction::SelectTab {
+                tab: session.presented_frame().tabline.tabs[1].tab,
+            }
+        } else {
+            UserAction::SelectBuffer { buffer: other }
+        };
+        let lua = |s: &LiveSession, code: &str| {
+            s.rpc_call_sync(
+                "nvim_exec_lua",
+                vec![Value::Str(code.into()), Value::Array(vec![])],
+                timeout,
+            )
+            .unwrap()
+        };
+        let original = lua(&session, "return vim.api.nvim_get_current_buf()");
+        session.send_user_action(UserAction::KeyInput { keys: "d".into() });
+        // Leave the redraw queued. The live guard must work before Nina sees the operator.
+        let deadline = std::time::Instant::now() + timeout;
+        while lua(&session, "return vim.api.nvim_get_mode().mode").as_str() != Some("no") {
+            assert!(std::time::Instant::now() < deadline);
+        }
+        let effects = session.send_user_action(action.clone());
+        assert!(matches!(
+            effects.as_slice(),
+            [CoreEffect::SetCurrentTabpage { .. } | CoreEffect::SetCurrentBuf { .. }]
+        ));
+        // Barrier: the fast nvim_input notification must not overtake activation.
+        assert_eq!(
+            lua(&session, "return vim.api.nvim_get_current_buf()"),
+            original
+        );
+        assert!(session.wait_until(timeout, |s| s.presented_frame().mode == "operator"));
+        assert_eq!(
+            session.send_user_action(action.clone()),
+            [CoreEffect::ReportPendingOperator]
+        );
+        assert_eq!(
+            lua(&session, "return vim.api.nvim_get_mode().mode").as_str(),
+            Some("no")
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: "d:wa<CR>".into(),
+        });
+        assert!(
+            session.wait_until(timeout, |_| std::fs::read(&a).unwrap_or_default()
+                == b"keeper\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "other\nkeeper\n",
+            "by_tab={by_tab}"
+        );
+        assert!(session.wait_until(timeout, |s| s.presented_frame().mode == "normal"));
+        assert_eq!(
+            lua(
+                &session,
+                "return vim.api.nvim_exec2('messages', { output=true }).output
+            :find('pending operator', 1, true) ~= nil"
+            ),
+            Value::Bool(true)
+        );
+        session.send_user_action(action);
+        assert!(
+            session.wait_until(timeout, |s| s.presented_frame().tabline.current_buffer
+                == other)
+        );
+    }
+}
+
+fn delete_session(root: &Path) -> (LiveSession, PathBuf, PathBuf) {
+    let init = root.join("init.lua");
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
     std::fs::write(&a, "first\nkeeper\n").unwrap();
     std::fs::write(&b, "other\nkeeper\n").unwrap();
     std::fs::write(
@@ -1039,7 +1122,13 @@ fn pending_delete_stays_on_the_visible_buffer_across_sidebar_activation() {
     ",
     )
     .unwrap();
-    let mut session = start_presentation_session(&dir.0, &init);
+    (start_presentation_session(root, &init), a, b)
+}
+
+#[test]
+fn pending_delete_stays_on_the_visible_buffer_across_sidebar_activation() {
+    let dir = fresh_temp_dir("command-target");
+    let (mut session, a, b) = delete_session(&dir.0);
     let timeout = Duration::from_secs(5);
     assert!(session.wait_until(timeout, |s| s.presented_frame().tabline.buffers.len() == 2));
     let other = session.presented_frame().tabline.buffers[1].buffer;

@@ -8,7 +8,6 @@ local function activate()
   if vim.o.showtabline == 0 or (vim.o.showtabline == 1 and #api.nvim_list_tabpages() < 2) then
     error('Tab hidden. Nothing activated.', 0)
   end
-  if api.nvim_get_mode().mode:sub(1, 1) == 'c' then return end
   api.nvim_set_current_tabpage(tab)
 end
 
