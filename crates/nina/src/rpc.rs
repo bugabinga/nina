@@ -8,7 +8,7 @@ use std::io::{self, BufReader, Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -160,7 +160,9 @@ impl RpcClient {
         let waker: Arc<Mutex<Option<RpcWaker>>> = Arc::new(Mutex::new(None));
         let (events_tx, events_rx) = mpsc::channel();
 
-        let writer_for_reader = Arc::clone(&writer);
+        // Never hold the child's stdin open while waiting on its stdout.
+        // Dropping the client must deliver EOF even if the peer is idle.
+        let writer_for_reader = Arc::downgrade(&writer);
         let waiters_for_reader = Arc::clone(&sync_waiters);
         let waker_for_reader = Arc::clone(&waker);
         let reader_thread = thread::spawn(move || {
@@ -466,6 +468,19 @@ fn terminal_label(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn dropping_the_client_closes_stdin_even_when_stdout_is_idle() -> io::Result<()> {
+    use std::os::unix::net::UnixStream;
+
+    let (stdout, _idle) = UnixStream::pair()?;
+    let (stdin, mut peer) = UnixStream::pair()?;
+    peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+    drop(RpcClient::start(stdout, stdin));
+    assert_eq!(peer.read(&mut [0])?, 0);
+    Ok(())
+}
+
 #[test]
 fn only_an_argumentless_sidebar_focus_notification_requests_focus() {
     let mut bytes = Vec::new();
@@ -511,7 +526,7 @@ fn invalid_ui2_observations_cannot_steal_a_role_or_clear_the_registry() {
 
 fn dispatch_frame(
     frame: &Value,
-    writer: &Arc<Mutex<BatchedWriter>>,
+    writer: &Weak<Mutex<BatchedWriter>>,
     sync_waiters: &Arc<Mutex<HashMap<u64, SyncWaiter>>>,
     events_tx: &mpsc::Sender<RpcEvent>,
 ) -> bool {
@@ -601,7 +616,9 @@ fn dispatch_frame(
                     Value::Str("nina does not accept server-initiated RPC requests".into()),
                     Value::Nil,
                 ]);
-                if let Ok(mut guard) = writer.lock() {
+                if let Some(writer) = writer.upgrade()
+                    && let Ok(mut guard) = writer.lock()
+                {
                     guard.stage(|buf| encode(&reply, buf));
                     let _ = guard.flush();
                 }
