@@ -74,9 +74,9 @@ pub struct NinaWorkspaceView {
     hold_token: u64,
     /// First invalidation not yet drawn.
     notified_at: Option<Instant>,
-    /// The last draw started well after its invalidation: GPUI waited for a
-    /// compositor frame callback rather than drawing from a parked frame loop.
-    paced: bool,
+    /// When the last draw started well after its invalidation: GPUI waited for
+    /// a compositor frame callback rather than drawing from a parked frame loop.
+    paced_at: Option<Instant>,
     /// When a publication was deferred so that pending callback finds no work.
     deferred_since: Option<Instant>,
     /// Refresh period observed at the last paint, if the platform reports one.
@@ -307,7 +307,7 @@ impl NinaWorkspaceView {
             paint_hold: None,
             hold_token: 0,
             notified_at: None,
-            paced: false,
+            paced_at: None,
             deferred_since: None,
             refresh: None,
             wheel: WheelAccumulator::default(),
@@ -465,10 +465,14 @@ impl NinaWorkspaceView {
     /// once again. A callback right after vblank, as other compositors send,
     /// would present the deferred paint on the same refresh. Motion schedules
     /// its own frames, so the loop cannot park and deferring would only delay.
+    /// A paced draw older than one refresh has had its callback: the loop is
+    /// parked and a publication draws at once.
     fn paint(&mut self, cx: &mut Context<'_, Self>) {
         self.paint_hold = None;
-        let paced = self.paced && !self.session.motion_active();
-        let (true, Some(period)) = (paced, self.refresh) else {
+        let period = self.refresh.filter(|period| {
+            self.paced_at.is_some_and(|at| at.elapsed() < *period) && !self.session.motion_active()
+        });
+        let Some(period) = period else {
             self.deferred_since = None;
             self.notified_at.get_or_insert_with(Instant::now);
             cx.notify();
@@ -484,7 +488,7 @@ impl NinaWorkspaceView {
             let _ = this.update(cx, |view, cx| {
                 if view.deferred_since == Some(since) {
                     view.deferred_since = None;
-                    view.paced = false;
+                    view.paced_at = None;
                     view.notified_at.get_or_insert_with(Instant::now);
                     cx.notify();
                 }
@@ -519,7 +523,7 @@ impl NinaWorkspaceView {
         self.paint_hold = None;
         self.deferred_since = None;
         self.notified_at = None;
-        self.paced = false;
+        self.paced_at = None;
         self.motion_driver = None;
         self.motion_clock = None;
         self.memory = PresentationMemory::new();
@@ -1773,10 +1777,11 @@ impl Render for NinaWorkspaceView {
         self.deferred_since = None;
         self.refresh = window.refresh_interval(cx);
         // A parked frame loop draws within a fraction of a millisecond.
-        self.paced = self
+        self.paced_at = self
             .notified_at
             .take()
-            .is_some_and(|notified| notified.elapsed() > PACED_DRAW);
+            .filter(|notified| notified.elapsed() > PACED_DRAW)
+            .map(|_| Instant::now());
         tracing::trace!(flush = frame.flush_index, "starting workspace render");
         let title = if frame.title.is_empty() {
             "Nina"
@@ -4639,7 +4644,7 @@ mod tests {
                 assert!(view.session.wait_until(Duration::from_secs(5), settled));
                 let flush = view.session.presented_frame().flush_index;
                 // Independent of frame-loop pacing: start from a parked loop.
-                view.paced = false;
+                view.paced_at = None;
                 view.last_key = key.then(Instant::now);
                 view.key_flush = Some(if flushed {
                     flush.wrapping_sub(1)
@@ -4697,12 +4702,12 @@ mod tests {
             cx.observe_self(move |_, _| count.set(count.get() + 1))
         });
         let period = Duration::from_millis(16);
-        // `paced`: the last draw started long after its invalidation.
-        let publish = |cx: &mut gpui::VisualTestContext, paced: Option<bool>| {
+        // `paced`: when the last draw started long after its invalidation.
+        let publish = |cx: &mut gpui::VisualTestContext, paced: Option<Option<Instant>>| {
             view.update(cx, |view, cx| {
                 view.last_key = None;
                 if let Some(paced) = paced {
-                    view.paced = paced;
+                    view.paced_at = paced;
                 }
                 view.refresh = Some(period);
                 view.request_paint(cx);
@@ -4716,10 +4721,20 @@ mod tests {
             assert_eq!(invalidations.get(), painted, "{step}");
         };
 
-        publish(cx, Some(false));
+        let recent = || Some(Some(Instant::now()));
+        publish(cx, Some(None));
         expect(cx, true, "after an unpaced draw, paint at once");
 
-        publish(cx, Some(true));
+        let stale = Instant::now().checked_sub(period * 2);
+        assert!(stale.is_some());
+        publish(cx, Some(stale));
+        expect(
+            cx,
+            true,
+            "a paced draw older than a refresh has had its callback",
+        );
+
+        publish(cx, recent());
         expect(
             cx,
             false,
@@ -4734,9 +4749,9 @@ mod tests {
         publish(cx, None);
         expect(cx, true, "the loop is parked again: paint at once");
 
-        publish(cx, Some(true));
+        publish(cx, recent());
         expect(cx, false, "deferred again");
-        publish(cx, Some(false));
+        publish(cx, Some(None));
         expect(cx, true, "an unpaced draw supersedes the deferral");
         cx.executor().advance_clock(period * 2);
         expect(cx, false, "the superseded deferral paints nothing more");
