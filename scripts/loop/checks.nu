@@ -70,7 +70,8 @@ def nextest [lines: list<string>, configured: bool] {
     let events = ($lines | where {|line| $line | str starts-with '{"type":' } | each {|line| $line | from json --strict })
     let tests = ($events | where type == 'test')
     let started = ($tests | where event == 'started' | each {|row| $row.name })
-    let expected = (open -r ($env.FILE_PWD | path join checks-nextest.txt) | lines)
+    let expected = (open -r ($env.FILE_PWD | path join checks-nextest.txt) | lines
+        | where {|name| not $configured or ($name | str starts-with 'nina::profiles$') })
     let observed = ($tests | where event not-in ['ignored' 'started'] | each {|row| {case: $row.name status: $row.event} })
     let n = ($observed | length)
     let failed = ($observed | where status != 'ok' | length)
@@ -86,8 +87,8 @@ def nextest [lines: list<string>, configured: bool] {
         and ($observed | all {|row| $row.case in $started })
     )
     if $configured {
-        # The named test verifies real colorscheme, active ui2, default colors and live split.
-        cases 'Bugabinga profile' [$profile] $observed $full
+        # Neither profile may silently disappear or remain ignored.
+        cases 'Clean and bugabinga journeys' $expected $observed ($full and $skipped == 0)
     } else {
         cases 'Nextest' ($started | where {|id| $id != $profile }) $observed ($full and $skipped == 1)
     }
@@ -163,7 +164,7 @@ def collect-results [gate: string] {
     }
     let args = match $gate {
         correctness => [check --all]
-        configured => [test:rust --ignored --no-doc]
+        configured => [test:rust --crate nina --test-file profiles --all --no-doc]
         replay => [replay:ci]
     }
     progress ($args | str join ' ') 0 1

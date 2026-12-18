@@ -6,15 +6,24 @@
 )]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nina::msgpack::Value;
-use nina::session::{LiveSession, SpawnEnv};
+use nina::session::LiveSession;
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
-use nina_core::state::{SessionLifecycle, SessionLifecycleKind, UserAction};
+use nina_core::protocol::OptionValue;
+use nina_core::state::{PresentedFrame, SessionLifecycle, SessionLifecycleKind, UserAction};
 
-fn fresh_temp_dir(label: &str) -> PathBuf {
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fresh_temp_dir(label: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!(
         "nina-profile-{label}-{}-{}",
         std::process::id(),
@@ -23,17 +32,243 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    std::fs::create_dir(&dir).unwrap();
+    TempDir(dir)
 }
 
 #[path = "../../../tests/support/nvim.rs"]
 mod test_nvim;
-use test_nvim::{isolated_spawn_env, resolve_real_nvim_path};
+use test_nvim::isolated_spawn_env;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+fn keys(session: &mut LiveSession, keys: &str) {
+    session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+}
+
+// RPC only observes Nvim; every state change in the journey comes through Nina.
+fn observe(session: &LiveSession, lua: &str) -> Value {
+    session
+        .rpc_call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(lua.into()), Value::Array(vec![])],
+            WAIT,
+        )
+        .unwrap()
+}
+
+fn frame_after(session: &mut LiveSession, step: &str, check: impl Fn(&PresentedFrame) -> bool) {
+    assert!(
+        session.wait_until(WAIT, |s| {
+            *s.lifecycle() == SessionLifecycle::Active && check(s.presented_frame())
+        }),
+        "{step}: expected Nina frame did not arrive ({:?})",
+        session.lifecycle()
+    );
+}
+
+fn quit_cleanly(session: &mut LiveSession) {
+    session.send_user_action(UserAction::RequestClose);
+    assert!(session.wait_until(WAIT, |s| {
+        s.lifecycle().kind() == SessionLifecycleKind::ExitedCleanly
+    }));
+}
+
+fn seed_workspace(dir: &Path) {
+    std::fs::write(dir.join("main.txt"), b"nina_gate_alpha\nnina_gate_alpine\n").unwrap();
+    std::fs::write(dir.join("side.txt"), b"split sentinel\n").unwrap();
+    std::fs::write(dir.join("other.txt"), b"other tab\n").unwrap();
+}
+
+fn workspace_journey(session: &mut LiveSession, dir: &Path, noinsert: bool, splitright: bool) {
+    let original_tab = observe(session, "return vim.api.nvim_get_current_tabpage()")
+        .as_i64()
+        .unwrap();
+    let original_win = observe(session, "return vim.api.nvim_get_current_win()")
+        .as_i64()
+        .unwrap();
+    let main_buf = observe(session, "return vim.api.nvim_get_current_buf()")
+        .as_i64()
+        .unwrap();
+
+    keys(session, "Gonina界Z nina_gate_al");
+    frame_after(session, "edit and dirty metadata", |f| {
+        f.buffer_metadata.get(&main_buf).is_some_and(|m| m.modified)
+            && f.cursor.is_some_and(|c| {
+                f.grids.get(&c.grid).is_some_and(|g| {
+                    (0..g.width.saturating_sub(2)).any(|col| {
+                        f.cell_text(c.grid, c.row, col) == Some("界")
+                            && f.cell_text(c.grid, c.row, col + 1) == Some("")
+                            && f.cell_text(c.grid, c.row, col + 2) == Some("Z")
+                    })
+                })
+            })
+    });
+    assert_eq!(
+        observe(session, "return vim.api.nvim_get_current_line()").as_str(),
+        Some("nina界Z nina_gate_al")
+    );
+
+    // Built-in current-buffer word completion, not a Lua-injected menu.
+    keys(session, "<C-x><C-n>");
+    frame_after(session, "two completion choices", |f| {
+        f.popupmenu.as_ref().is_some_and(|p| {
+            p.items.len() == 2
+                && p.items.iter().any(|i| i.word == "nina_gate_alpha")
+                && p.items.iter().any(|i| i.word == "nina_gate_alpine")
+                && p.selected >= 0
+        })
+    });
+    let popup = session.presented_frame().popupmenu.as_ref().unwrap();
+    assert_eq!(popup.selected, 0, "initial completion index");
+    assert_eq!(
+        popup.items[0].word, "nina_gate_alpha",
+        "initial completion must differ from the requested item"
+    );
+    let initial_text = if noinsert {
+        "nina界Z nina_gate_al"
+    } else {
+        "nina界Z nina_gate_alpha"
+    };
+    assert_eq!(
+        observe(session, "return vim.api.nvim_get_current_line()").as_str(),
+        Some(initial_text),
+        "initial completion must respect noinsert"
+    );
+    let item = popup
+        .items
+        .iter()
+        .position(|i| i.word == "nina_gate_alpine")
+        .unwrap();
+    let generation = popup.generation;
+    session.send_user_action(UserAction::AccessibleCompletion {
+        item,
+        generation,
+        external_grid: None,
+        accept: false,
+    });
+    frame_after(session, "select completion", |f| {
+        f.popupmenu
+            .as_ref()
+            .is_some_and(|p| p.generation == generation && usize::try_from(p.selected) == Ok(item))
+    });
+    session.send_user_action(UserAction::AccessibleCompletion {
+        item,
+        generation,
+        external_grid: None,
+        accept: true,
+    });
+    frame_after(session, "accept completion", |f| f.popupmenu.is_none());
+    assert_eq!(
+        observe(session, "return vim.api.nvim_get_current_line()").as_str(),
+        Some("nina界Z nina_gate_alpine"),
+        "accept must commit the requested completion, not the initial selection"
+    );
+    keys(session, "<Esc>:vsplit %:h/side.txt<CR>");
+    frame_after(session, "vertical split", |f| {
+        f.placements.values().filter(|p| !p.floating).count() == 2
+    });
+    let side_win = observe(session, "return vim.api.nvim_get_current_win()")
+        .as_i64()
+        .unwrap();
+    assert_ne!(side_win, original_win);
+    assert_eq!(
+        observe(session, "return vim.fn.expand('%:t')").as_str(),
+        Some("side.txt")
+    );
+    let column = |win| {
+        session
+            .presented_frame()
+            .placements
+            .values()
+            .find(|p| !p.floating && p.win == win)
+            .unwrap()
+            .screen_col
+    };
+    assert_eq!(column(side_win) > column(original_win), splitright);
+    assert_ne!(column(side_win), column(original_win));
+
+    keys(session, ":tabedit %:h/other.txt<CR>");
+    frame_after(session, "open second tab", |f| {
+        f.tabline.tabs.len() == 2
+            && f.tabline.current_tab != original_tab
+            && f.placements.values().filter(|p| !p.floating).count() == 1
+    });
+    let other_tab = observe(session, "return vim.api.nvim_get_current_tabpage()")
+        .as_i64()
+        .unwrap();
+    assert_ne!(other_tab, original_tab);
+    assert_eq!(session.presented_frame().tabline.current_tab, other_tab);
+    assert_eq!(
+        observe(session, "return vim.fn.expand('%:t')").as_str(),
+        Some("other.txt")
+    );
+    keys(session, "A edited<Esc>:write<CR>");
+    assert!(
+        session.wait_until(WAIT, |_| std::fs::read(dir.join("other.txt"))
+            .is_ok_and(|bytes| bytes == b"other tab edited\n")),
+        "second tab must save exactly its own edit"
+    );
+
+    session.send_user_action(UserAction::SelectTab { tab: original_tab });
+    frame_after(session, "return to original split tab", |f| {
+        f.tabline.current_tab == original_tab
+            && [original_win, side_win]
+                .iter()
+                .all(|win| f.placements.values().any(|p| !p.floating && p.win == *win))
+    });
+    assert_eq!(
+        observe(session, "return vim.api.nvim_get_current_tabpage()").as_i64(),
+        Some(original_tab)
+    );
+    assert_eq!(
+        observe(session, "return vim.api.nvim_get_current_win()").as_i64(),
+        Some(side_win)
+    );
+    assert_eq!(
+        std::fs::read(dir.join("main.txt")).unwrap(),
+        b"nina_gate_alpha\nnina_gate_alpine\n",
+        "main edit must still be unsaved"
+    );
+    keys(session, "<C-w>p:write<CR>");
+    frame_after(
+        session,
+        "save original buffer and clear dirty metadata",
+        |f| {
+            f.tabline.current_buffer == main_buf
+                && f.buffer_metadata
+                    .get(&main_buf)
+                    .is_some_and(|m| !m.modified)
+        },
+    );
+    assert_eq!(
+        std::fs::read(dir.join("main.txt")).unwrap(),
+        "nina_gate_alpha\nnina_gate_alpine\nnina界Z nina_gate_alpine\n".as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(dir.join("side.txt")).unwrap(),
+        b"split sentinel\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("other.txt")).unwrap(),
+        b"other tab edited\n"
+    );
+}
+
+fn assert_ui2(session: &LiveSession) {
+    assert_eq!(session.core().observed_ext_messages(), Some(true));
+    let ui2 = observe(
+        session,
+        "local ui = package.loaded['vim._core.ui2']
+         return not not (ui and ui.cmd and ui.msg and ui.cfg.enable ~= false)",
+    );
+    assert_eq!(ui2.as_bool(), Some(true), "ui2 must be enabled in Nvim");
+}
 
 #[test]
 fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
-    let dir = fresh_temp_dir("clean");
+    let TempDir(ref dir) = fresh_temp_dir("clean");
+    seed_workspace(dir);
     let init = dir.join("init-clean-ui2.lua");
     std::fs::write(
         &init,
@@ -51,6 +286,7 @@ fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
                 "--clean".into(),
                 "-u".into(),
                 init.display().to_string(),
+                dir.join("main.txt").display().to_string(),
             ]),
             ..Default::default()
         },
@@ -59,13 +295,24 @@ fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
     )
     .unwrap();
 
-    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(dir, None), None);
     assert_eq!(
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
     );
 
-    // 1. Colorscheme switch updates default_colors_set.
+    assert_ui2(&session);
+    assert_eq!(
+        observe(
+            &session,
+            "return vim.tbl_contains(vim.v.argv, '--clean') and not package.loaded['mini.icons']"
+        )
+        .as_bool(),
+        Some(true)
+    );
+    assert_effective_options(&mut session, "menu,popup", false, 1, 2, 2);
+
+    // Colorscheme switch updates default_colors_set.
     let initial_colors = session.presented_frame().default_colors;
     session.send_user_action(UserAction::KeyInput {
         keys: ":colorscheme habamax<CR>".into(),
@@ -75,53 +322,24 @@ fn clean_profile_verifies_config_dependent_features_under_effective_settings() {
             && s.presented_frame().default_colors != initial_colors
     }));
 
-    // 2. Listed buffer edit populates non-blocking buffer metadata (modified=true).
-    session.send_user_action(UserAction::KeyInput {
-        keys: "ialpha_word alpha_<C-n><Esc>".into(),
-    });
-    assert!(session.wait_until(Duration::from_secs(5), |s| {
-        s.presented_frame()
-            .buffer_metadata
-            .values()
-            .any(|m| m.modified)
-    }));
-
-    // 3. ui2 message echo completes without crash and keeps ext_messages=true.
-    session.send_user_action(UserAction::KeyInput {
-        keys: ":echo 'clean_ui2_ok'<CR>".into(),
-    });
-    assert!(session.wait_until(Duration::from_secs(5), |s| {
-        s.core().observed_ext_messages() == Some(true) && *s.lifecycle() == SessionLifecycle::Active
-    }));
-
-    // Discard scratch edit and exit cleanly.
-    session.send_user_action(UserAction::KeyInput {
-        keys: ":set nomodified<CR>".into(),
-    });
-    assert!(session.wait_until(Duration::from_secs(3), |s| {
-        s.rpc_call_sync(
-            "nvim_get_option_value",
-            vec![
-                Value::Str("modified".into()),
-                Value::Map(vec![(Value::Str("buf".into()), Value::Int(0))]),
-            ],
-            Duration::from_secs(2),
+    workspace_journey(&mut session, dir, false, false);
+    keys(&mut session, ":echomsg 'clean_ui2_ok'<CR>");
+    assert!(session.wait_until(WAIT, |s| {
+        observe(
+            s,
+            "local history = vim.api.nvim_exec2('messages', { output = true }).output
+             return history:find('clean_ui2_ok', 1, true) ~= nil",
         )
-        .ok()
-        .and_then(|v| v.as_bool())
-            == Some(false)
+        .as_bool()
+            == Some(true)
     }));
-    session.send_user_action(UserAction::RequestClose);
-    assert!(session.wait_until(Duration::from_secs(5), |s| {
-        s.lifecycle().kind() == SessionLifecycleKind::ExitedCleanly
-    }));
-
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_ui2(&session);
+    quit_cleanly(&mut session);
 }
 
 #[test]
 fn bounded_config_fuzz_variations_do_not_crash() {
-    let dir = fresh_temp_dir("fuzz");
+    let TempDir(ref dir) = fresh_temp_dir("fuzz");
 
     // Deterministic matrix of trusted Neovim option combinations + rapid split/tab/resize actions.
     let configs = [
@@ -207,83 +425,131 @@ fn bounded_config_fuzz_variations_do_not_crash() {
             "fuzz case {idx} did not exit cleanly"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-#[ignore = "Opt-in personal bugabinga profile check; run with `-- --ignored`"]
-fn bugabinga_profile_opt_in_verifies_real_config_without_mutating_it() {
-    let dir = fresh_temp_dir("bugabinga");
-    let real_nvim = resolve_real_nvim_path();
+fn assert_effective_options(
+    session: &mut LiveSession,
+    completeopt: &str,
+    splitright: bool,
+    cmdheight: i64,
+    laststatus: i64,
+    showtabline: i64,
+) {
+    let settings = observe(
+        session,
+        "return {vim.o.completeopt, vim.o.splitright, vim.o.cmdheight,
+                 vim.o.laststatus, vim.o.showtabline}",
+    );
+    let settings = settings.as_array().unwrap();
+    assert_eq!(settings[0].as_str(), Some(completeopt), "completeopt");
+    assert_eq!(settings[1].as_bool(), Some(splitright), "splitright");
+    assert_eq!(settings[2].as_i64(), Some(cmdheight), "cmdheight");
+    assert_eq!(settings[3].as_i64(), Some(laststatus), "laststatus");
+    assert_eq!(settings[4].as_i64(), Some(showtabline), "showtabline");
+    frame_after(
+        session,
+        "effective tabline setting and default colors",
+        |f| {
+            f.options.get("showtabline") == Some(&OptionValue::Int(showtabline))
+                && f.default_colors.is_some()
+        },
+    );
+}
 
-    // Keep real HOME/XDG_CONFIG_HOME/XDG_DATA_HOME read-only; isolate state & cache to temp dir
-    // so ShaDa/swap/log writes never pollute the user's daily directories.
-    let mut vars = BTreeMap::new();
-    vars.insert(
-        "XDG_STATE_HOME".into(),
-        dir.join("state").display().to_string(),
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "Opt-in personal bugabinga profile check; run with --ignored on Linux"]
+fn bugabinga_profile_opt_in_verifies_real_config_without_mutating_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let TempDir(ref dir) = fresh_temp_dir("bugabinga");
+    seed_workspace(dir);
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let config = home.join(".config/nvim");
+    let site = home.join(".local/share/nvim/site");
+    assert!(
+        config.join("init.lua").is_file() && site.join("pack").is_dir(),
+        "missing bugabinga init.lua or installed Nvim packages"
     );
-    vars.insert(
-        "XDG_CACHE_HOME".into(),
-        dir.join("cache").display().to_string(),
-    );
+
+    // Same Linux boundary as qa:explore: recreate the paths for absolute package/query
+    // symlinks, mount only config and site read-only, and never expose host home/sockets.
+    // Nina inserts --embed first; the wrapper forwards it to Nvim, not bubblewrap.
+    let wrapper = dir.join("nvim-profile");
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
+    --die-with-parent --new-session --clearenv \
+    --setenv HOME "$PROFILE_HOME" --setenv PATH /usr/bin:/bin --setenv LANG C.UTF-8 \
+    --setenv XDG_STATE_HOME /tmp/state --setenv XDG_CACHE_HOME /tmp/cache \
+    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --proc /proc --dev /dev --tmpfs /tmp \
+    --ro-bind "$PROFILE_CONFIG" "$PROFILE_HOME/.config/nvim" \
+    --ro-bind "$PROFILE_SITE" "$PROFILE_HOME/.local/share/nvim/site" \
+    --bind "$PROFILE_WORK" /work --chdir /work /usr/bin/nvim "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut env = isolated_spawn_env(dir, None);
+    for (name, path) in [
+        ("PROFILE_HOME", home),
+        ("PROFILE_CONFIG", config.canonicalize().unwrap()),
+        ("PROFILE_SITE", site.canonicalize().unwrap()),
+        ("PROFILE_WORK", dir.clone()),
+    ] {
+        env.vars
+            .insert(name.into(), path.into_os_string().into_string().unwrap());
+    }
 
     let cfg = resolve_launch_config_from_parts(
         &CliConfigOverrides {
-            nvim: Some(real_nvim.display().to_string()),
+            nvim: Some(wrapper.display().to_string()),
+            nvim_args: Some(vec!["/work/main.txt".into()]),
             ..Default::default()
         },
         &BTreeMap::new(),
         None,
     )
     .unwrap();
-
-    let spawn_env = SpawnEnv {
-        clear_inherited: false,
-        vars,
-        remove: vec!["NVIM".into(), "NVIM_LISTEN_ADDRESS".into()],
-    };
-
-    let mut session = LiveSession::start(cfg, spawn_env, None);
-    let state = session.wait_for_eligibility(Duration::from_secs(15));
+    let mut session = LiveSession::start(cfg, env, None);
     assert_eq!(
-        state,
+        session.wait_for_eligibility(Duration::from_secs(15)),
         SessionLifecycle::Active,
-        "bugabinga profile must reach Active with ui2 enabled by user config"
+        "bugabinga profile must reach Active under bubblewrap with its own ui2"
     );
 
-    // Independently assert real config loaded (non-empty colors_name & ui2 ext_messages active).
-    let colors = session
-        .rpc_call_sync(
-            "nvim_exec_lua",
-            vec![
-                Value::Str("return vim.g.colors_name or ''".into()),
-                Value::Array(vec![]),
-            ],
-            Duration::from_secs(5),
+    assert_ui2(&session);
+    assert_eq!(
+        observe(&session, "return vim.g.colors_name").as_str(),
+        Some("nugu")
+    );
+    assert_eq!(
+        observe(
+            &session,
+            "return type(MiniIcons) == 'table' and MiniIcons == package.loaded['mini.icons']"
         )
-        .unwrap();
-    let colors_name = colors.as_string_lossy().unwrap_or_default();
-    assert!(
-        !colors_name.is_empty(),
-        "expected bugabinga profile to load its configured colorscheme, got empty colors_name"
+        .as_bool(),
+        Some(true),
+        "mini.icons setup must run"
     );
-    assert_eq!(session.core().observed_ext_messages(), Some(true));
-    assert!(session.presented_frame().default_colors.is_some());
-
-    // Exercise split + wide glyph + clean quit without modifying personal config.
-    session.send_user_action(UserAction::KeyInput {
-        keys: ":enew<CR>inina界Z<Esc>:vsplit<CR>".into(),
-    });
-    assert!(session.wait_until(Duration::from_secs(5), |s| {
-        let frame = s.presented_frame();
-        frame.placements.values().filter(|p| !p.floating).count() >= 2
-    }));
-
-    session.send_user_action(UserAction::KeyInput {
-        keys: ":qa!<CR>".into(),
-    });
-
-    let _ = std::fs::remove_dir_all(&dir);
+    let isolated = observe(
+        &session,
+        "local config, site = vim.fn.stdpath('config'), vim.fn.stdpath('data') .. '/site'
+         local function readonly(path)
+           return vim.uv.fs_access(path, 'R') and not vim.uv.fs_access(path, 'W')
+         end
+         return vim.env.MYVIMRC == config .. '/init.lua' and readonly(config) and readonly(site)
+           and vim.fn.stdpath('state') == '/tmp/state/nvim'
+           and vim.fn.stdpath('cache') == '/tmp/cache/nvim'",
+    );
+    assert_eq!(
+        isolated.as_bool(),
+        Some(true),
+        "expected the actual init with read-only config/packages and disposable state/cache"
+    );
+    assert_effective_options(&mut session, "menu,menuone,popup,noinsert", true, 0, 3, 1);
+    workspace_journey(&mut session, dir, true, true);
+    quit_cleanly(&mut session);
 }
