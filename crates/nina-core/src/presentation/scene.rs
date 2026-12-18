@@ -3361,6 +3361,8 @@ mod tests {
             events: vec![listed("second"), RedrawEvent::Flush],
         });
         let renamed = project(core.presented_frame());
+        let mut batched = Announcements::default();
+        batched.update(core.presented_frame(), &renamed, false);
         for (i, key) in [Id::Tab(42), Id::Buffer(7)].into_iter().enumerate() {
             let before = &first.children[i].children[0];
             let after = &renamed.children[i].children[0];
@@ -3390,6 +3392,21 @@ mod tests {
             announcements.update(core.presented_frame(), &closed, false),
             ["Focused item closed. Nothing activated."]
         );
+        // A single transport wake can drain several flushes before the next paint.
+        core.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush, RedrawEvent::Flush],
+        });
+        let latest = project(core.presented_frame());
+        assert_eq!(
+            batched.update(core.presented_frame(), &latest, false),
+            ["Focused item closed. Nothing activated."]
+        );
+        for mut tracker in [announcements, batched, Announcements::default()] {
+            assert_eq!(
+                tracker.update(core.presented_frame(), &latest, false),
+                Vec::<String>::new()
+            );
+        }
         for action in [
             UserAction::SidebarActivate,
             UserAction::CloseExternalWindow { win },

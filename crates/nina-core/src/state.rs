@@ -839,6 +839,10 @@ pub struct PresentedFrame {
     /// Sidebar keyboard-focus state (`focused == None` means all keys go to Nvim).
     #[serde(default)]
     pub sidebar_focus: SidebarFocus,
+    /// Most recent flush and vanished picker target, retained for consumers that
+    /// skip intermediate frames. This is historical, never an activation target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sidebar_cancellation: Option<(usize, SidebarTarget)>,
     /// Whether Nvim is currently busy.
     pub busy: bool,
     /// Non-`None` when the retained frame is visibly disconnected and read-only.
@@ -1910,6 +1914,7 @@ impl SessionCore {
             changed_cells: Vec::new(),
             ime: ImeState::default(),
             sidebar_focus: SidebarFocus::default(),
+            last_sidebar_cancellation: None,
             busy: false,
             disconnected: None,
             editable: false,
@@ -3112,6 +3117,7 @@ impl SessionCore {
                     changed_cells,
                     ime: self.pending.ime.clone(),
                     sidebar_focus: self.pending.sidebar_focus.clone(),
+                    last_sidebar_cancellation: self.presented.last_sidebar_cancellation,
                     busy: self.pending.busy,
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
@@ -3128,6 +3134,9 @@ impl SessionCore {
                             ..SidebarFocus::default()
                         };
                     }
+                }
+                if let Some(target) = next_frame.sidebar_focus.cancelled {
+                    next_frame.last_sidebar_cancellation = Some((next_flush, target));
                 }
                 self.external_paints.retain(|grid, old| {
                     old.external_windows.get(grid) == next_frame.external_windows.get(grid)

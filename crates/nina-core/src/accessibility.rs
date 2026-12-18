@@ -428,18 +428,22 @@ impl Announcements {
         self.eligible = eligible;
         let new_flush = self.flush != Some(frame.flush_index);
         if new_flush {
+            // Do not lose a cancellation to a second flush in the same RPC drain,
+            // or replay old history to a newly attached accessibility client.
+            let cancelled = frame.sidebar_focus.cancelled.or_else(|| {
+                let (at, target) = frame.last_sidebar_cancellation?;
+                (self.flush? < at).then_some(target)
+            });
             self.flush = Some(frame.flush_index);
             let vanished = frame
                 .sidebar_focus
                 .focused
                 .filter(|_| !matches!(root.active, Some(Id::Tabs | Id::Buffers)));
-            if let Some(SidebarTarget::Tab(tab)) = frame.sidebar_focus.cancelled
+            if let Some(SidebarTarget::Tab(tab)) = cancelled
                 && frame.tabline.tabs.iter().any(|entry| entry.tab == tab)
             {
                 messages.push("Focused tab hidden. Nothing activated.".into());
-            } else if frame.sidebar_focus.cancelled.is_some()
-                || vanished.is_some() && self.vanished != vanished
-            {
+            } else if cancelled.is_some() || vanished.is_some() && self.vanished != vanished {
                 messages.push("Focused item closed. Nothing activated.".into());
             }
             self.vanished = vanished;
