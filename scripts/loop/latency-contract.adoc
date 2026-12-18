@@ -1,12 +1,15 @@
 = Native presentation capture
 
 `latency.nu` runs `nu --no-config-file scripts/loop/latency-collect.nu DIR NONCE` from the repository root.
-The collector is not yet available; until implemented, gate 7 exits nonzero, without a timing metric.
+An incomplete capture blocks verification; a failed collector is not a timing result.
 Run `mise exec -- nu --no-config-file scripts/loop/latency-test.nu` for synthetic validator tests, not performance evidence.
 
 == Collector obligations
 
 Build the exact reference `99a64bdf4b5959382f4d0632593564eb71474998` and clean candidate HEAD in release mode, using identical measurement instrumentation, toolchain, hardware, viewport, fixture, font resources and compositor settings.
+Use the same locked release command and isolated target directories for both builds.
+Each revision supplies its own committed `Cargo.lock`.
+Record SHA-256 digests of each lockfile and executable in `manifest.json` under `builds.{reference,candidate}.{lock,binary}`.
 Use `mise` tasks, private Weston headless GL with fake seat and an isolated bus.
 Never attach to the user's desktop.
 Verify actual profile, motion policy, output and native actions; exclude warm-up before the measured interval.

@@ -4,7 +4,6 @@ import hashlib
 import itertools
 import json
 import os
-import shutil
 import signal
 import subprocess as sp
 import sys
@@ -35,42 +34,36 @@ def clean_head():
     return sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
 
 
-def releases(root):
+def releases(root, revisions):
     # Use the build task's release invocation from the trusted candidate root.
     # Never activate the archived config. Keep the two Cargo targets apart.
     src = root / "reference"
     src.mkdir()
     archive = root / "source.tar"
-    sp.run(["git", "archive", "--output", archive, REFERENCE], check=True)
+    sp.run(["git", "archive", "--output", archive, revisions["reference"]], check=True)
     with tarfile.open(archive) as source:
         source.extractall(src, filter="data")
-    for name in ("Cargo.lock", "mise.toml", "mise-tasks/build.nu", "scripts/tasks.nu"):
-        if (src / name).read_bytes() != Path(name).read_bytes():
-            raise RuntimeError(f"unverified build inputs: {name}")
     env = dict(os.environ, CARGO_BUILD_JOBS="3", RAYON_NUM_THREADS="3")
-    sp.run(["mise", "run", "build", "nina", "--release"], env=env, check=True)
-    candidate = root / "candidate"
-    shutil.copy("target/release/nina", candidate)
-    sp.run(
-        [
-            "mise",
-            "exec",
-            "--",
-            "cargo",
-            "build",
-            "--locked",
-            "--release",
-            "-p",
-            "nina-gpui",
-            "--manifest-path",
-            src / "Cargo.toml",
-            "--target-dir",
-            root / "ref-target",
-        ],
-        env=env,
-        check=True,
-    )
-    return {"candidate": candidate, "reference": root / "ref-target/release/nina"}
+    binaries = {}
+    for side, tree in (("reference", src), ("candidate", Path.cwd())):
+        # Dependencies are part of the product. Freeze each side to its own
+        # committed resolution, not to the other product's dependency graph.
+        revision = revisions[side]
+        lock = sp.check_output(["git", "show", f"{revision}:Cargo.lock"])
+        target = root / f"{side}-target"
+        if (tree / "Cargo.lock").read_bytes() != lock:
+            raise RuntimeError(f"{side}: lockfile differs from {revision}")
+        sp.run(
+            [
+                "mise", "exec", "--", "cargo", "build", "--locked", "--release",
+                "-p", "nina-gpui", "--manifest-path", tree / "Cargo.toml",
+                "--target-dir", target,
+            ],
+            env=env,
+            check=True,
+        )
+        binaries[side] = target / "release/nina"
+    return binaries
 
 
 def digest(parts):
@@ -147,7 +140,7 @@ def pair(root, binaries, weston, revisions, case, number, shared):
 
 def collect(root, directory, nonce, status):
     revisions = {"reference": REFERENCE, "candidate": clean_head()}
-    binaries = releases(root)
+    binaries = releases(root, revisions)
     status["activity"] = "Building private Weston GL scanout"
     src, weston = build_weston(root)
     build(root, src, weston)
@@ -172,6 +165,13 @@ def collect(root, directory, nonce, status):
             shared,
             **revisions,
             version=1,
+            builds={
+                side: {
+                    "lock": hashlib.sha256(sp.check_output(["git", "show", f"{revision}:Cargo.lock"])).hexdigest(),
+                    "binary": hashlib.sha256(binaries[side].read_bytes()).hexdigest(),
+                }
+                for side, revision in revisions.items()
+            },
             modes=modes,
             source="weston-gl-native",
             feedback="wp_presentation_feedback.presented",

@@ -1,5 +1,5 @@
 #!/usr/bin/env -S nu --no-config-file
-use latency-analysis.nu [manifest populations measure metrics]
+use latency-analysis.nu [manifest populations measure metrics measured-builds]
 
 def progress [activity: string current: int] {
     if $env.PI_LOOP_GATE_PROGRESS? != null {
@@ -87,7 +87,11 @@ def collect [dir: path] {
     if (^git rev-parse --verify HEAD | str trim) != $revision or (^git status --porcelain | is-not-empty) {
         return (blocked 'Candidate changed during collection.')
     }
-    evaluate $dir (manifest $dir $nonce $revision)
+    let data = (manifest $dir $nonce $revision)
+    let builds = (measured-builds $data)
+    evaluate $dir $data | update tables {|result|
+        $result.tables | append {title: 'Measured builds' columns: [Side Revision 'Cargo.lock SHA-256' 'Executable SHA-256'] rows: $builds}
+    }
 }
 
 def main [] {

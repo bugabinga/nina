@@ -1,7 +1,7 @@
 #!/usr/bin/env -S nu --no-config-file
 # Synthetic arithmetic and wire-format tests only. Never feed these to a gate.
 use std/assert
-use latency-analysis.nu [assess manifest measure metrics populations samples]
+use latency-analysis.nu [assess manifest measure metrics populations samples measured-builds]
 
 def series [offset: int latency: int] {
     0..299 | each {|i|
@@ -33,6 +33,16 @@ def check [dir: path] {
     assert (assess $noisy).unstable
 
     let sig = ('test' | hash sha256)
+    let ref = '99a64bdf4b5959382f4d0632593564eb71474998'
+    let sha = (^git rev-parse HEAD | str trim)
+    let builds = {
+        reference: {lock: (^git show $'($ref):Cargo.lock' | hash sha256) binary: $sig}
+        candidate: {lock: (^git show $'($sha):Cargo.lock' | hash sha256) binary: $sig}
+    }
+    let paired_builds = {reference: $ref candidate: $sha builds: $builds}
+    assert equal (measured-builds $paired_builds | length) 2
+    assert error { measured-builds ($paired_builds | update builds.candidate.lock $sig) }
+    assert error { measured-builds ($paired_builds | reject builds.reference.binary) }
     let binding = {nonce: sample host: $sig collector: $sig toolchain: $sig}
     let m = ($binding | merge {
         version: 1 reference: '99a64bdf4b5959382f4d0632593564eb71474998' candidate: 'candidate'

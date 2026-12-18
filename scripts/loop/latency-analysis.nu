@@ -22,6 +22,19 @@ def read-json [path: path] {
     open --raw $path | from json --strict
 }
 
+# Only call after manifest binds both SHAs to the expected revisions.
+export def measured-builds [data: record] {
+    [reference candidate] | each {|side|
+        let sha = ($data | get $side)
+        let binary = ($data.builds | get $side)
+        let lock = (^git show $'($sha):Cargo.lock' | hash sha256)
+        if $binary.lock != $lock or $binary.binary !~ '^[a-f0-9]{64}$' {
+            error make {msg: 'Unverified release build'}
+        }
+        [$side $sha $lock $binary.binary]
+    }
+}
+
 export def manifest [dir: path nonce: string revision: string] {
     let m = (read-json ($dir | path join manifest.json))
     if ($m.version | describe) != 'int' or $m.version != 1 or $m.nonce != $nonce or $m.reference != $reference or $m.candidate != $revision or $m.source != 'weston-gl-native' or $m.feedback != 'wp_presentation_feedback.presented' or $m.clock != 'CLOCK_MONOTONIC' {
