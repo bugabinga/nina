@@ -1,5 +1,7 @@
 # Read fresh runner evidence only. Never copy subprocess diagnostics into reports:
 # a failing assertion may include editor content, a secret or a personal path.
+use advisories.nu
+
 const contracts = {
     correctness: ['Repository checks' 'Failed checks' checks]
     configured: ['Configured editor' 'Configured failures' tests]
@@ -133,15 +135,13 @@ def repository [lines: list<string>] {
         group $item.name (if $found { 1 } else { 0 }) $found []
     })
     let warnings = ($lines | where {|line| $line =~ '^\s*warning(?:\[.+?\])?:' and $line !~ 'tests were not run due to test failure' })
-    let diagnostics = ($warnings | each {|line|
-        if $line =~ '^warning: \d+ allowed warnings found$' {
-            $lines | parse -r '^ID:\s+(?P<id>RUSTSEC-\d{4}-\d+)$' | each {|row| $row.id }
-        } else {
-            $'compiler or tooling warning #($line | hash sha256 | str substring 0..15)'
-        }
-    } | flatten | uniq)
-    let identified = (($warnings | is-empty) or ($diagnostics | is-not-empty))
-    $milestones | append (nextest $lines false) | append (libtest $lines false) | append (group 'Warnings' ($diagnostics | length) $identified $diagnostics)
+    let audit = (advisories $lines)
+    let notices = ($audit.accepted | each {|key| group $'Upstream: ($key)' 1 true [] })
+    let diagnostics = ($warnings | where {|line| $line !~ '^warning: \d+ allowed warnings found$' }
+        | each {|line| $'compiler or tooling warning #($line | hash sha256 | str substring 0..15)' }
+        | append $audit.rejected | uniq)
+    $milestones | append (nextest $lines false) | append (libtest $lines false) | append $notices
+        | append (group 'Unexpected warnings' ($diagnostics | length) $audit.complete $diagnostics)
 }
 
 def release [suite: string, expected: list<string>] {
