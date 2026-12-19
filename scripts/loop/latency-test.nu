@@ -3,33 +3,77 @@
 use std/assert
 use latency-analysis.nu [assess manifest measure metrics populations samples measured-builds]
 
+const period = 16666667
+const window = 5000000
+
+# Input i arrives as refresh i expires, due at refresh i + 1, which expires
+# one period later; latency is in [period, 2 * period).
 def series [offset: int latency: int] {
     0..299 | each {|i|
-        let t = ($offset + $i * 16666667)
+        let t = ($offset + $i * $period)
         [$i $t ($t + 1) ($t + $latency) ($i + 1) ($i + 1) $i]
     }
+}
+
+# One undisturbed repaint per presenting refresh, latched after its commit.
+def paints [rows: list] {
+    $rows | each {|r|
+        let expiry = ($r.1 + $period)
+        [$r.5 ($r.2 + 1) $r.3 ($expiry - $window) $expiry $expiry]
+    }
+}
+
+# Sample k misses refresh k + 1 and appears with k + 1 in refresh k + 2.
+def late [rows: list k: int commit: int] {
+    $rows | update $k {|r| $r | update 2 $commit | update 3 ($rows | get ($k + 1)).3 | update 5 ($k + 2) }
+}
+
+def attribution [] {
+    let rows = (series 1 20000000)
+    let reps = (paints $rows)
+    let t = ($rows.100.1)
+    let missed = {|rows reps| samples $rows $reps $period | select missed slips }
+    let gone = ($reps | drop nth 100)
+    let after = ($t + $period - $window + 1000)
+    assert equal (do $missed $rows $reps) {missed: 0 slips: {compositor: 0 injection: 0}}
+    assert equal (do $missed (late $rows 100 $after) $gone) {missed: 1 slips: {compositor: 0 injection: 0}}
+    assert equal (do $missed (late $rows 100 ($t + 2)) $gone) {missed: 0 slips: {compositor: 1 injection: 0}}
+    let aimed = ($gone | update 100 {|r| $r | update 4 ($t + 2 * $period - 1) | update 3 ($t + 2 * $period - 1 - $window) })
+    assert equal (do $missed (late $rows 100 $after) $aimed) {missed: 0 slips: {compositor: 1 injection: 0}}
+    let delayed = (late $rows 100 $after | update 100.1 ($t + 6000000))
+    assert equal (do $missed $delayed $gone) {missed: 0 slips: {compositor: 0 injection: 1}}
+    assert error { samples (late $rows 100 $after) ($gone | update 100.1 ($after - 1)) $period }
+    assert error { samples $rows ($reps | update 7.2 ($rows.7.3 + 1)) $period }
+    assert error { samples $rows $gone $period }
+    assert error { samples $rows ($reps | update 7.3 0) $period }
+    assert error { samples $rows ($reps | update 7.1 0) $period }
+    assert error { samples ($rows | update 100.1 ($t - 1)) $reps $period }
 }
 
 def check [dir: path] {
     let cases = (populations)
     assert equal ($cases.id | uniq | length) 32
-    let src = (series 1 100)
-    assert error { samples ($src | drop 1) }
-    assert error { samples ($src | update 2.6 1) }
-    assert error { samples ($src | update 2.4 4) }
-    assert error { samples ($src | update 2.3 0) }
-    let a = (samples $src)
-    let b = (samples (series 1 103))
+    let src = (series 1 20000000)
+    let reps = (paints $src)
+    assert error { samples ($src | drop 1) $reps $period }
+    assert error { samples ($src | update 2.6 1) $reps $period }
+    assert error { samples ($src | update 2.4 4) $reps $period }
+    assert error { samples ($src | update 2.3 0) $reps $period }
+    attribution
+    let a = (samples $src $reps $period)
+    let b = (samples (series 1 20600000) (paints (series 1 20600000)) $period)
     let runs = (0..6 | each { {reference: $a candidate: $b} })
     assert equal (assess $runs).exceeded []
     assert equal (metrics [(assess $runs)] | get value) [3.0 3.0 0.0]
     assert error { assess ($runs | drop 1) }
     let tails = (0..299 | each {|i| if $i >= 297 { 106 } else { 100 } })
     let heavy = ($tails | update 296 106)
-    let paired = ($runs | each {|pair| $pair | update candidate {times: $heavy missed: 1} })
+    let none = {compositor: 0 injection: 0}
+    let flat = {times: (0..299 | each { 100 }) missed: 0 slips: $none}
+    let paired = ($runs | each {|pair| $pair | update reference $flat | update candidate {times: $heavy missed: 1 slips: $none} })
     assert equal (assess $paired).exceeded [1 2]
-    assert equal (assess ($paired | update 0.candidate {times: $tails missed: 0})).b.1 106
-    let noisy = ($paired | update 0.candidate {times: $a.times missed: 0} | update 1.candidate {times: $a.times missed: 0})
+    assert equal (assess ($paired | update 0.candidate {times: $tails missed: 0 slips: $none})).b.1 106
+    let noisy = ($paired | update 0.candidate $flat | update 1.candidate $flat)
     assert (assess $noisy).unstable
 
     let sig = ('test' | hash sha256)
@@ -45,7 +89,7 @@ def check [dir: path] {
     assert error { measured-builds ($paired_builds | reject builds.reference.binary) }
     let binding = {nonce: sample host: $sig collector: $sig toolchain: $sig}
     let m = ($binding | merge {
-        version: 1 reference: '99a64bdf4b5959382f4d0632593564eb71474998' candidate: 'candidate'
+        version: 2 reference: '99a64bdf4b5959382f4d0632593564eb71474998' candidate: 'candidate'
         source: weston-gl-native feedback: wp_presentation_feedback.presented clock: CLOCK_MONOTONIC
         modes: [{hz: 60 available: true} {hz: 144 available: true}]
     })
@@ -60,8 +104,8 @@ def check [dir: path] {
         let times = if $i mod 2 == 0 { [$start $end] } else { [$end $start] }
         $binding | merge {
             case: $c.id pair: $i
-            reference: {revision: $m.reference refresh_ns: 16666667 samples: (series $times.0 100)}
-            candidate: {revision: $m.candidate refresh_ns: 16666667 samples: (series $times.1 107)}
+            reference: {revision: $m.reference refresh_ns: $period samples: (series $times.0 20000000) repaints: (paints (series $times.0 20000000))}
+            candidate: {revision: $m.candidate refresh_ns: $period samples: (series $times.1 21400000) repaints: (paints (series $times.1 21400000))}
         } | to json -r | save -r ($dir | path join $'($c.id).($i).json')
     }
     assert equal (measure $dir $verified $c).exceeded [0 1]

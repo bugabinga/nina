@@ -176,7 +176,7 @@ def exercise(channel, stream, applied, nina, hz, controls, navigation):
             event, row = receive()
             if event != "presented" or time.monotonic() > deadline:
                 raise RuntimeError("missing matching presentation")
-            outcome, pattern, commit, presented, refresh, msc, painted = row
+            outcome, pattern, commit, presented, refresh, msc, painted, latch, _, intended, grid = row
             if commit < start or pattern == (seq - 1) % 2:
                 continue
             if (
@@ -190,6 +190,19 @@ def exercise(channel, stream, applied, nina, hz, controls, navigation):
                 raise RuntimeError("unverified commit or feedback")
             if stalled and (painted - painting < 2 or msc <= target):
                 raise RuntimeError("paint stall did not miss real refreshes")
+            # Attribution controls, both directions. The stall is the
+            # compositor's: it latched the edit, meant to present it one
+            # refresh after the latch, and lost the ticks spent in paint. An
+            # undisturbed frame appears at the refresh Weston intended.
+            lost = painted - painting
+            if stalled and not (
+                commit <= latch and abs(grid - intended - lost * refresh) < refresh
+            ):
+                raise RuntimeError("paint stall not attributed to the compositor")
+            if not stalled and lost == 0 and presented - grid < refresh and not (
+                commit <= latch and grid <= intended < grid + refresh
+            ):
+                raise RuntimeError("undisturbed frame not presented when intended")
             check_edit(seq)
             if seq <= 4 or not controls:
                 break
@@ -233,9 +246,9 @@ def exercise(channel, stream, applied, nina, hz, controls, navigation):
     # the measured stream starts after idle refreshes, and editing() ignores
     # any presentation committed before its first input.
     await_idle_refreshes(period)
-    samples = editing(channel, receive, hz)
+    samples, repaints = editing(channel, receive, hz)
     check_edit(317)
-    return {"refresh_ns": period, "samples": samples}
+    return {"refresh_ns": period, "samples": samples, "repaints": repaints}
 
 
 def editing(channel, receive, hz):
@@ -243,6 +256,10 @@ def editing(channel, receive, hz):
     # One cumulative image can prove several edits after discarded commits.
     inputs = []
     rows = []
+    # Every presented frame's refresh, latch (repaint entry), presentation,
+    # Weston's scheduled repaint and intended presentation, and the refresh's
+    # expiration: the deadline evidence that attributes a missed refresh.
+    repaints = []
     deadline = time.monotonic() + 12
     channel.sendall(b"R")
     while len(rows) < 300:
@@ -261,9 +278,17 @@ def editing(channel, receive, hz):
             continue
         if event != "presented":
             raise RuntimeError("unexpected event during editing")
-        outcome, visible, commit, presented, refresh, msc, _ = row
+        outcome, visible, commit, presented, refresh, msc, _, latch, scheduled, intended, grid = row
         if not inputs or commit < inputs[0][0]:
             continue
+        if (
+            latch < commit
+            or scheduled >= intended
+            or presented < grid
+            or (repaints and (msc <= repaints[-1][0] or latch < repaints[-1][1]))
+        ):
+            raise RuntimeError("repaint latch out of order")
+        repaints.append([msc, latch, presented, scheduled, intended, grid])
         if (
             not len(rows) <= visible <= outcome - 17 <= len(inputs)
             or presented <= commit
@@ -291,7 +316,7 @@ def editing(channel, receive, hz):
         or abs(inputs[-1][0] - inputs[0][0] - 299 * refresh) > 2 * refresh
     ):
         raise RuntimeError("input span outside two refresh periods")
-    return rows
+    return rows, repaints
 
 
 def probe(

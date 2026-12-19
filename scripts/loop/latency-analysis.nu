@@ -37,7 +37,7 @@ export def measured-builds [data: record] {
 
 export def manifest [dir: path nonce: string revision: string] {
     let m = (read-json ($dir | path join manifest.json))
-    if ($m.version | describe) != 'int' or $m.version != 1 or $m.nonce != $nonce or $m.reference != $reference or $m.candidate != $revision or $m.source != 'weston-gl-native' or $m.feedback != 'wp_presentation_feedback.presented' or $m.clock != 'CLOCK_MONOTONIC' {
+    if ($m.version | describe) != 'int' or $m.version != 2 or $m.nonce != $nonce or $m.reference != $reference or $m.candidate != $revision or $m.source != 'weston-gl-native' or $m.feedback != 'wp_presentation_feedback.presented' or $m.clock != 'CLOCK_MONOTONIC' {
         error make {msg: 'Unbound capture or wrong presentation boundary'}
     }
     for key in [host toolchain collector] {
@@ -61,10 +61,56 @@ export def manifest [dir: path nonce: string revision: string] {
     $m | insert unavailable $modes
 }
 
+# Repaint records: [refresh, latch_ns, presented_ns, scheduled_ns,
+# intended_ns, refresh_expiry_ns], one per presenting refresh, in order.
+# Weston schedules every repaint a fixed window before its presentation.
+def repaint-window [repaints: list period: int] {
+    if ($repaints | is-empty) { error make {msg: 'Missing repaint records'} }
+    mut last = [0 0]
+    for r in $repaints {
+        if ($r | describe) != 'list<int>' or ($r | length) != 6 {
+            error make {msg: 'Malformed repaint record'}
+        }
+        if $r.0 <= $last.0 or $r.1 < $last.1 or $r.3 >= $r.4 or $r.2 < $r.5 {
+            error make {msg: 'Inconsistent repaint record'}
+        }
+        $last = [$r.0 $r.1]
+    }
+    let window = ($repaints | each {|r| $r.4 - $r.3 } | uniq)
+    if ($window | length) != 1 or $window.0 >= $period {
+        error make {msg: 'Repaint window not fixed'}
+    }
+    $window.0
+}
+
+# Score a missed refresh only when Nina was late. Its deadline for refresh T
+# is Weston's repaint for T: T's expiry minus the fixed repaint window.
+# compositor: Weston had the commit in time, or meant to present the frame by
+# T and did not. injection: Nina's response from the nominal input time
+# (expiry of T - 1) fits the window; only the late delivery missed it.
+def attribute [r: list rec: list window: int period: int] {
+    let expiry = ($rec.5 - ($r.5 - $r.4) * $period)
+    let deadline = ($expiry - $window)
+    let lateness = ($r.1 - ($expiry - $period))
+    if $lateness < 0 { error make {msg: 'Input before its refresh'} }
+    if $r.5 == $r.4 { return 'on-time' }
+    # Weston meant to present by T: it aimed before T + 1 expired.
+    if $r.2 <= $deadline or $rec.4 < ($expiry + $period) {
+        'compositor'
+    } else if ($r.2 - $lateness) <= $deadline {
+        'injection'
+    } else {
+        'nina'
+    }
+}
+
 # Each sample's intended refresh comes from a continuous one-update-per-tick
 # workload. Do not equate idle gaps, callback intervals or RPCs with misses.
-export def samples [rows: list] {
+export def samples [rows: list repaints: list period: int] {
     if ($rows | length) != 300 { error make {msg: 'Incomplete pair'} }
+    let window = (repaint-window $repaints $period)
+    mut next = 0
+    mut slips = {compositor: 0 injection: 0}
     mut last_input = 0
     mut last_commit = 0
     mut last_tick = 0
@@ -83,22 +129,34 @@ export def samples [rows: list] {
         if $start <= 0 or $r.4 != $start + $item.index or $r.5 < $r.4 or $r.5 < $last_tick or (($r.5 == $last_tick) != ($r.3 == $last_present)) {
             error make {msg: 'Inconsistent compositor refresh sequence'}
         }
-        if $r.5 > $r.4 { $missed += 1 }
+        while $next < ($repaints | length) and ($repaints | get $next).0 < $r.5 { $next += 1 }
+        let rec = ($repaints | get -o $next)
+        if $rec == null or $rec.0 != $r.5 or $rec.2 != $r.3 or $rec.1 < $r.2 {
+            error make {msg: 'Presentation without its repaint record'}
+        }
+        match (attribute $r $rec $window $period) {
+            nina => { $missed += 1 }
+            compositor => { $slips.compositor += 1 }
+            injection => { $slips.injection += 1 }
+            _ => {}
+        }
         $times = ($times | append ($r.3 - $r.1))
         $last_input = $r.1
         $last_commit = $r.2
         $last_tick = $r.5
         $last_present = $r.3
     }
-    {times: $times missed: $missed first: $rows.0.1 last: $last_present}
+    {times: $times missed: $missed slips: $slips first: $rows.0.1 last: $last_present}
 }
 
 # Report pooled nearest-rank percentiles. Removing any one pair must not
 # reverse an otherwise passing verdict (sensitivity, not a confidence bound).
+# [p95, p99, Nina misses, samples, compositor slips, injection slips]
 def stats [runs: list] {
     let t = ($runs.times | flatten | sort)
     let n = ($t | length)
-    [($t | get (($n * 95 // 100) - 1)) ($t | get (($n * 99 // 100) - 1)) ($runs.missed | math sum) $n]
+    let slips = $runs.slips
+    [($t | get (($n * 95 // 100) - 1)) ($t | get (($n * 99 // 100) - 1)) ($runs.missed | math sum) $n ($slips.compositor | math sum) ($slips.injection | math sum)]
 }
 
 def compare [runs: list] {
@@ -134,7 +192,7 @@ export def measure [dir: path m: record case: record] {
             if $run.revision != ($m | get $side) or ($run.refresh_ns | describe) != 'int' or (($run.refresh_ns * $case.hz - 1_000_000_000) | math abs) > 1_000_000 {
                 error make {msg: 'Wrong revision or refresh'}
             }
-            let values = (samples $run.samples)
+            let values = (samples $run.samples $run.repaints $run.refresh_ns)
             # Independently check the driven interval, not just the requested mode.
             let expected = (299 * $run.refresh_ns)
             let elapsed = ($run.samples.299.1 - $values.first)

@@ -30,13 +30,25 @@ Do not count callbacks, redraws, elapsed RPC time or redraw gaps as presentation
 Record the compositor's actual refresh ordinal; if MSC is unavailable, instrument the compositor's refresh sequence, never synthesize it by dividing elapsed time.
 Drive one requested update per scheduled refresh, retaining the target refresh even when processing falls behind.
 A miss means no presentation reflecting that update by its scheduled refresh.
+Restart an idle repaint loop from the newest refresh expiry, as DRM does from its last vblank, and signal every counted refresh to the input driver exactly once.
+
+=== Miss attribution
+
+Weston repaints a fixed window `W` before each presentation, `W` = `intended_ns - scheduled_ns` of every repaint record.
+Commits it processes before a repaint starts are in that frame.
+Nina's deadline for scheduled refresh `T` is `expiry(T) - W`, where `expiry` is the kernel timer expiration of a refresh.
+Score a miss against Nina only if its commit came after that deadline, Weston did not intend to present the frame before `T + 1` expired, and the commit minus the input's delivery lateness after `expiry(T - 1)` is still after the deadline.
+Report the rest as compositor slips (Weston had the commit in time or intended to present by `T`) or injection slips (the input arrived late; Nina's response fit the window).
+Budgets apply to Nina misses only.
+A Nina miss caused by waiting for a frame callback a compositor slip delayed still counts; it is rare and affects both builds.
+The probe's stalled-paint control must attribute itself to the compositor, and undisturbed controls must present at the intended refresh.
 Stop if the input, outcome, timestamps or refresh counters cannot be correlated.
 This measures compositor presentation, not photons.
 
 == Fresh private capture format
 
 Write strict JSON regular files ≤256 kB each under the supplied fresh directory only.
-`manifest.json` binds `version` (1), `nonce`, `reference` and `candidate` (full commit IDs), `source` (`weston-gl-native`), `feedback` (`wp_presentation_feedback.presented`), `clock` (`CLOCK_MONOTONIC`), `host`, `toolchain`, `collector` (SHA-256 environment and harness fingerprints) and `modes` (records with integer `hz` and boolean `available` for 60 and 144).
+`manifest.json` binds `version` (2), `nonce`, `reference` and `candidate` (full commit IDs), `source` (`weston-gl-native`), `feedback` (`wp_presentation_feedback.presented`), `clock` (`CLOCK_MONOTONIC`), `host`, `toolchain`, `collector` (SHA-256 environment and harness fingerprints) and `modes` (records with integer `hz` and boolean `available` for 60 and 144).
 Only an unsupported output mode may be excluded, never a failure to obtain feedback.
 For that mode supply `reason: unsupported-mode` and `probe` (SHA-256 of `probe-HZ.json` with `nonce`, `request_hz`, `source: weston-gl-headless`, `status: unsupported-mode` and the native mode probe details).
 Retain independent probe evidence for QA; the private capture directory is removed after evaluation.
@@ -51,6 +63,14 @@ Each record provides `revision`, measured `refresh_ns` and `samples`, an array o
 ----
 
 IDs start at zero per run; each applied ID identifies a verified outcome, not the latest received input.
+Each record also provides `repaints`, one six-integer row per presenting refresh in the run, in refresh order:
+
+----
+[refresh, latch_ns, presented_ns, scheduled_ns, intended_ns, expiry_ns]
+----
+
+`latch_ns` is the entry of the first repaint after the frame's commit, `scheduled_ns` and `intended_ns` Weston's planned repaint and presentation for it, `expiry_ns` the timer expiration of `refresh`.
+Every sample's `actual_refresh` must have a row with the same `presented_ns` and a latch no earlier than its commit.
 Refresh ordinals start positive and remain in the same epoch for the run.
 First-to-last native event timestamps must span 299 refresh periods within two periods; otherwise the driven workload is not comparable.
 Gate uses pooled nearest-rank p95 and p99 (2,100 samples per side), plus absolute percentage-point change in missed deadlines.

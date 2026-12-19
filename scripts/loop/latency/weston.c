@@ -36,6 +36,9 @@ struct frame {
     int pattern, outcome;
     bool sampled;
     long long time;
+    // The first repaint after this commit: its entry (the frame's latch), and
+    // when Weston scheduled it and for which presentation.
+    long long latch, scheduled, intended;
 };
 
 static void fail(const char *reason)
@@ -247,6 +250,15 @@ static int visible_prefix(void)
 // subsequent buffer may already be attached then). Only presented counts.
 static void painted(struct wl_listener *listener, void *data)
 {
+    struct frame *each;
+    wl_list_for_each(each, &pending, link)
+    {
+        if (!each->latch) {
+            each->latch = refresh->repaint_ns;
+            each->scheduled = refresh->scheduled_ns;
+            each->intended = refresh->intended_ns;
+        }
+    }
     if (wl_list_empty(&pending))
         return;
     struct frame *f = wl_container_of(pending.next, f, link);
@@ -316,8 +328,14 @@ static void protocol(void *data, enum wl_protocol_logger_type direction,
             uint64_t msc = ((uint64_t)a[4].u << 32) | a[5].u;
             if (!msc || msc != refresh->output->msc)
                 fail("feedback-msc");
-            dprintf(channel, "presented %d %d %lld %llu %u %lu %lu\n", f->outcome, f->pattern,
-                    f->time, sec * 1000000000ULL + a[2].u, a[3].u, msc, refresh->during_paint);
+            if (!f->latch || f->latch < f->time)
+                fail("unlatched-presentation");
+            // Expiration of the presenting refresh, on the kernel timer grid.
+            long long grid = refresh->origin_ns +
+                             (long long)(msc - refresh->origin_msc - 1) * refresh->interval_ns;
+            dprintf(channel, "presented %d %d %lld %llu %u %lu %lu %lld %lld %lld %lld\n",
+                    f->outcome, f->pattern, f->time, sec * 1000000000ULL + a[2].u, a[3].u, msc,
+                    refresh->during_paint, f->latch, f->scheduled, f->intended, grid);
         } else if (strcmp(event, "discarded"))
             fail("unknown-feedback");
         wl_list_remove(&f->link);

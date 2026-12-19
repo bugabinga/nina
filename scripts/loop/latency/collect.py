@@ -245,7 +245,7 @@ def collect(root, directory, nonce, status):
         dict(
             shared,
             **revisions,
-            version=1,
+            version=2,
             builds={
                 side: {
                     "lock": hashlib.sha256(sp.check_output(["git", "show", f"{revision}:Cargo.lock"])).hexdigest(),

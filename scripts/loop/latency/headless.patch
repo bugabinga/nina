@@ -5,7 +5,13 @@
 @@ -86 +87 @@
 -\tstruct wl_event_source *finish_frame_timer;
 +\tstruct scanout scan;
-@@ -137,10 +137,0 @@
+@@ -129,4 +130 @@
+-\tstruct timespec ts;
+-
+-\tweston_compositor_read_presentation_clock(output->compositor, &ts);
+-\tweston_output_finish_frame(output, &ts, WP_PRESENTATION_FEEDBACK_INVALID);
++\trestart_on_grid(&to_headless_output(output)->scan);
+@@ -137,10 +134,0 @@
 -static int
 -finish_frame_handler(void *data)
 -{
@@ -16,19 +22,20 @@
 -\treturn 1;
 -}
 -
-@@ -169,0 +161,3 @@
+@@ -169,0 +158,4 @@
 +\tif (output->scan.queued)
 +\t\t_exit(1);
 +\toutput->scan.api.idle += consume_refreshes(&output->scan);
-@@ -181 +175,3 @@
++\tstamp_repaint(&output->scan);
+@@ -181 +173,3 @@
 -\tweston_output_arm_frame_timer(output_base, output->finish_frame_timer);
 +\t/* No tick before this buffer was ready can present it. */
 +\toutput->scan.api.during_paint += consume_refreshes(&output->scan);
 +\toutput->scan.queued = true;
-@@ -245 +241 @@
+@@ -245 +239 @@
 -\twl_event_source_remove(output->finish_frame_timer);
 +\tstop_scanout(&output->scan);
-@@ -437,7 +433 @@
+@@ -437,7 +431 @@
 -\toutput->finish_frame_timer =
 -\t\twl_event_loop_add_timer(loop, finish_frame_handler, output);
 -
@@ -37,13 +44,13 @@
 -\t\treturn -1;
 -\t}
 +\tstart_scanout(&output->scan, base, loop);
-@@ -462 +452 @@
+@@ -462 +450 @@
 -\t\twl_event_source_remove(output->finish_frame_timer);
 +\t\tstop_scanout(&output->scan);
-@@ -477 +467 @@
+@@ -477 +465 @@
 -\t\twl_event_source_timer_update(output->finish_frame_timer, 0);
 +\t\toutput->scan.queued = false;
-@@ -670,2 +660 @@
+@@ -670,2 +658 @@
 -\tb->base.supported_presentation_clocks =
 -\t\t\tWESTON_PRESENTATION_CLOCKS_SOFTWARE;
 +\tb->base.supported_presentation_clocks = 1 << CLOCK_MONOTONIC;
