@@ -116,6 +116,11 @@ export def samples [rows: list repaints: list period: int] {
     mut last_tick = 0
     mut last_present = 0
     mut missed = 0
+    # Falling behind: a Nina miss right after an on-time input. Each input
+    # presented after an on-time one (and the first) is a chance to.
+    mut onsets = 0
+    mut chances = 0
+    mut behind = false
     let start = $rows.0.4
     mut times = []
     for item in ($rows | enumerate) {
@@ -134,7 +139,13 @@ export def samples [rows: list repaints: list period: int] {
         if $rec == null or $rec.0 != $r.5 or $rec.2 != $r.3 or $rec.1 < $r.2 {
             error make {msg: 'Presentation without its repaint record'}
         }
-        match (attribute $r $rec $window $period) {
+        let class = (attribute $r $rec $window $period)
+        if not $behind {
+            $chances += 1
+            if $class == 'nina' { $onsets += 1 }
+        }
+        $behind = ($r.5 > $r.4)
+        match $class {
             nina => { $missed += 1 }
             compositor => { $slips.compositor += 1 }
             injection => { $slips.injection += 1 }
@@ -146,26 +157,30 @@ export def samples [rows: list repaints: list period: int] {
         $last_tick = $r.5
         $last_present = $r.3
     }
-    {times: $times missed: $missed slips: $slips first: $rows.0.1 last: $last_present}
+    {times: $times missed: $missed onsets: $onsets chances: $chances slips: $slips first: $rows.0.1 last: $last_present}
 }
 
 # Report pooled nearest-rank percentiles. Removing any one pair must not
 # reverse an otherwise passing verdict (sensitivity, not a confidence bound).
-# [p95, p99, Nina misses, samples, compositor slips, injection slips]
+# [p95, p99, Nina misses, samples, compositor slips, injection slips,
+#  fall-behind onsets, chances]
 def stats [runs: list] {
     let t = ($runs.times | flatten | sort)
     let n = ($t | length)
     let slips = $runs.slips
-    [($t | get (($n * 95 // 100) - 1)) ($t | get (($n * 99 // 100) - 1)) ($runs.missed | math sum) $n ($slips.compositor | math sum) ($slips.injection | math sum)]
+    [($t | get (($n * 95 // 100) - 1)) ($t | get (($n * 99 // 100) - 1)) ($runs.missed | math sum) $n ($slips.compositor | math sum) ($slips.injection | math sum) ($runs.onsets | math sum) ($runs.chances | math sum)]
 }
 
 def compare [runs: list] {
     let a = (stats $runs.reference)
     let b = (stats $runs.candidate)
+    # Misses are scored by how often Nina falls behind, not how long it
+    # stays there: a build that never recovers is one onset per run, and
+    # staying behind already costs it p95 and p99.
     let delta = [
         (100 * ($b.0 - $a.0) / $a.0)
         (100 * ($b.1 - $a.1) / $a.1)
-        (100 * ($b.2 - $a.2) / $a.3)
+        (100 * ($b.6 / $b.7 - $a.6 / $a.7))
     ]
     {a: $a b: $b delta: $delta exceeded: (0..2 | where {|i| ($delta | get $i) > ($budgets | get $i) })}
 }

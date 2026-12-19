@@ -40,6 +40,9 @@ Nina's deadline for scheduled refresh `T` is `expiry(T) - W`, where `expiry` is 
 Score a miss against Nina only if its commit came after that deadline, Weston did not intend to present the frame before `T + 1` expired, and the commit minus the input's delivery lateness after `expiry(T - 1)` is still after the deadline.
 Report the rest as compositor slips (Weston had the commit in time or intended to present by `T`) or injection slips (the input arrived late; Nina's response fit the window).
 Budgets apply to Nina misses only.
+
+The miss budget compares fall-behind rates: onsets (Nina misses whose previous input was on time) divided by chances (the first input and every input after an on-time one), pooled over seven pairs, in percentage points.
+A build that never recovers after one late frame contributes one onset per run, not every later miss, so its luck cannot decide the verdict; staying behind already raises its p95 and p99.
 A Nina miss caused by waiting for a frame callback a compositor slip delayed still counts; it is rare and affects both builds.
 The probe's stalled-paint control must attribute itself to the compositor, and undisturbed controls must present at the intended refresh.
 Stop if the input, outcome, timestamps or refresh counters cannot be correlated.
@@ -73,7 +76,7 @@ Each record also provides `repaints`, one six-integer row per presenting refresh
 Every sample's `actual_refresh` must have a row with the same `presented_ns` and a latch no earlier than its commit.
 Refresh ordinals start positive and remain in the same epoch for the run.
 First-to-last native event timestamps must span 299 refresh periods within two periods; otherwise the driven workload is not comparable.
-Gate uses pooled nearest-rank p95 and p99 (2,100 samples per side), plus absolute percentage-point change in missed deadlines.
+Gate uses pooled nearest-rank p95 and p99 (2,100 samples per side), plus the percentage-point change in fall-behind rate (see Miss attribution).
 Every population must satisfy all budgets; dropping any one pair must not overturn a pass.
 The sensitivity check is not a statistical confidence interval.
 A susceptible pass is inconclusive; an observed budget violation still fails.

@@ -16,7 +16,7 @@ def report [summary: string verdict: string latency: list refresh: list blockers
         metrics: []
         tables: [
             {title: 'Input latency' columns: [Population Samples 'Ref p95 ns' 'New p95 ns' 'Ref p99 ns' 'New p99 ns'] rows: $latency}
-            {title: 'Refresh delivery' columns: [Population Scheduled 'Ref Nina misses' 'New Nina misses' 'Delta pp' 'Ref compositor slips' 'New compositor slips' 'Ref injection slips' 'New injection slips'] rows: $refresh}
+            {title: 'Refresh delivery' columns: [Population Scheduled 'Ref Nina misses' 'New Nina misses' 'Ref fell behind' 'New fell behind' 'Ref chances' 'New chances' 'Delta pp' 'Ref compositor slips' 'New compositor slips' 'Ref injection slips' 'New injection slips'] rows: $refresh}
             {title: 'Performance blockers' columns: [Population Reason] rows: $blockers}
         ]
     }
@@ -46,7 +46,7 @@ def evaluate [dir: path m: record] {
         } else {
             $complete = ($complete | append $r)
             $latency = ($latency | append [[$c.id $r.a.3 $r.a.0 $r.b.0 $r.a.1 $r.b.1]])
-            $refresh = ($refresh | append [[$c.id $r.a.3 $r.a.2 $r.b.2 ($r.delta.2 | math round -p 6) $r.a.4 $r.b.4 $r.a.5 $r.b.5]])
+            $refresh = ($refresh | append [[$c.id $r.a.3 $r.a.2 $r.b.2 $r.a.6 $r.b.6 $r.a.7 $r.b.7 ($r.delta.2 | math round -p 6) $r.a.4 $r.b.4 $r.a.5 $r.b.5]])
             if ($r.exceeded | is-not-empty) {
                 $failed = true
                 let names = ($r.exceeded | each {|i| [p95 p99 misses] | get $i } | str join ', ')
@@ -65,7 +65,7 @@ def evaluate [dir: path m: record] {
     let verdict = if $missing { 'blocked' } else if $failed { 'failed' } else if $unstable { 'inconclusive' } else { 'passed' }
     let issue = if ($blockers | is-empty) { 'within budgets' } else { $'($blockers.0.0): ($blockers.0.1)' }
     let result = (report $'($complete | length) measured populations; ($issue).' $verdict $latency $refresh $blockers | insert findings $findings
-        | insert approach 'Seven alternating release pairs per population, 300 inputs per side per pair. Native input to Weston presentation, not physical display latency. A missed refresh counts against Nina only when its commit came after the Weston repaint deadline for the scheduled refresh; compositor and input-delivery slips are reported, not scored. Compare absolute misses too: parity with a slow reference does not resolve a bottleneck.')
+        | insert approach 'Seven alternating release pairs per population, 300 inputs per side per pair. Native input to Weston presentation, not physical display latency. A missed refresh counts against Nina only when its commit came after the Weston repaint deadline for the scheduled refresh; compositor and input-delivery slips are reported, not scored. The miss budget compares how often each build falls behind (a Nina miss right after an on-time input, per such chance), not how long it stays behind, which p95 and p99 already price. Compare absolute misses too: parity with a slow reference does not resolve a bottleneck.')
     let with_modes = if ($m.unavailable | is-empty) { $result } else {
         let probe = ($m.modes | where available == false | first)
         $result | insert markdown $'Unsupported: ($probe.hz) Hz. Weston capability probe SHA-256: `($probe.probe)`.'

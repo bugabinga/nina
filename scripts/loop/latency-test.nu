@@ -32,16 +32,16 @@ def attribution [] {
     let rows = (series 1 20000000)
     let reps = (paints $rows)
     let t = ($rows.100.1)
-    let missed = {|rows reps| samples $rows $reps $period | select missed slips }
+    let missed = {|rows reps| samples $rows $reps $period | select missed onsets chances slips }
     let gone = ($reps | drop nth 100)
     let after = ($t + $period - $window + 1000)
-    assert equal (do $missed $rows $reps) {missed: 0 slips: {compositor: 0 injection: 0}}
-    assert equal (do $missed (late $rows 100 $after) $gone) {missed: 1 slips: {compositor: 0 injection: 0}}
-    assert equal (do $missed (late $rows 100 ($t + 2)) $gone) {missed: 0 slips: {compositor: 1 injection: 0}}
+    assert equal (do $missed $rows $reps) {missed: 0 onsets: 0 chances: 300 slips: {compositor: 0 injection: 0}}
+    assert equal (do $missed (late $rows 100 $after) $gone) {missed: 1 onsets: 1 chances: 299 slips: {compositor: 0 injection: 0}}
+    assert equal (do $missed (late $rows 100 ($t + 2)) $gone) {missed: 0 onsets: 0 chances: 299 slips: {compositor: 1 injection: 0}}
     let aimed = ($gone | update 100 {|r| $r | update 4 ($t + 2 * $period - 1) | update 3 ($t + 2 * $period - 1 - $window) })
-    assert equal (do $missed (late $rows 100 $after) $aimed) {missed: 0 slips: {compositor: 1 injection: 0}}
+    assert equal (do $missed (late $rows 100 $after) $aimed) {missed: 0 onsets: 0 chances: 299 slips: {compositor: 1 injection: 0}}
     let delayed = (late $rows 100 $after | update 100.1 ($t + 6000000))
-    assert equal (do $missed $delayed $gone) {missed: 0 slips: {compositor: 0 injection: 1}}
+    assert equal (do $missed $delayed $gone) {missed: 0 onsets: 0 chances: 299 slips: {compositor: 0 injection: 1}}
     assert error { samples (late $rows 100 $after) ($gone | update 100.1 ($after - 1)) $period }
     assert error { samples $rows ($reps | update 7.2 ($rows.7.3 + 1)) $period }
     assert error { samples $rows $gone $period }
@@ -69,12 +69,21 @@ def check [dir: path] {
     let tails = (0..299 | each {|i| if $i >= 297 { 106 } else { 100 } })
     let heavy = ($tails | update 296 106)
     let none = {compositor: 0 injection: 0}
-    let flat = {times: (0..299 | each { 100 }) missed: 0 slips: $none}
-    let paired = ($runs | each {|pair| $pair | update reference $flat | update candidate {times: $heavy missed: 1 slips: $none} })
+    let flat = {times: (0..299 | each { 100 }) missed: 0 onsets: 0 chances: 300 slips: $none}
+    let paired = ($runs | each {|pair| $pair | update reference $flat | update candidate {times: $heavy missed: 1 onsets: 1 chances: 300 slips: $none} })
     assert equal (assess $paired).exceeded [1 2]
-    assert equal (assess ($paired | update 0.candidate {times: $tails missed: 0 slips: $none})).b.1 106
+    assert equal (assess ($paired | update 0.candidate {times: $tails missed: 0 onsets: 0 chances: 300 slips: $none})).b.1 106
     let noisy = ($paired | update 0.candidate $flat | update 1.candidate $flat)
     assert (assess $noisy).unstable
+
+    # A reference that falls behind once and never recovers stays one onset
+    # per run; a candidate that falls behind as often but recovers is not
+    # worse. One that falls behind more often is.
+    let stuck = {times: $tails missed: 250 onsets: 1 chances: 50 slips: $none}
+    let recovers = {|n| {times: $tails missed: (3 * $n) onsets: $n chances: (300 - 2 * $n) slips: $none} }
+    let race = {|n| 0..6 | each { {reference: $stuck candidate: (do $recovers $n)} } }
+    assert equal (assess (do $race 6)).exceeded []
+    assert equal (assess (do $race 12)).exceeded [2]
 
     let sig = ('test' | hash sha256)
     let ref = '99a64bdf4b5959382f4d0632593564eb71474998'
