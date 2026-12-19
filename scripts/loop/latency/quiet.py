@@ -45,12 +45,22 @@ def _system_user():
     return int(cpu[1]) + int(cpu[2])  # user + nice, USER_HZ ticks
 
 
+def _program(pid, comm):
+    # Browsers name processes after threads ("MainThread", "Isolated Web Co");
+    # people know the program: name it after the executable when readable.
+    # Processes may rewrite argv, so use the executable they run.
+    try:
+        return Path(os.readlink(f"/proc/{pid}/exe")).name.removesuffix(" (deleted)") or comm
+    except OSError:
+        return comm
+
+
 def _stat(pid):
     raw = Path(f"/proc/{pid}/stat").read_text()
     comm = raw[raw.index("(") + 1 : raw.rindex(")")]
     fields = raw[raw.rindex(")") + 2 :].split()
     # fields[0] is state (stat field 3), so field n is fields[n - 3].
-    return int(fields[1]), comm, int(fields[11]), int(fields[13])  # ppid, comm, utime, cutime
+    return int(fields[1]), _program(pid, comm), int(fields[11]), int(fields[13])  # ppid, program, utime, cutime
 
 
 def _snapshot(own):

@@ -103,7 +103,8 @@ def collect [dir: path debug: path] {
         $rows | each {|file| cp $file ($debug | path join capture) } | ignore
     }
     if $outcome.exit_code != 0 {
-        let lines = ($outcome.stderr | lines | where {|line| $line starts-with 'collector failed: ' })
+        # Build tools redraw progress with bare carriage returns on the same line.
+        let lines = ($outcome.stderr | split row -r '[\r\n]' | where {|line| $line starts-with 'collector failed: ' })
         let reason = if ($lines | is-empty) { 'no structured reason' } else {
             $lines | last | str replace 'collector failed: ' '' | str substring 0..199
         }
