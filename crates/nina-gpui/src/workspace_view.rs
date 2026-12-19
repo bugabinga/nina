@@ -79,6 +79,8 @@ pub struct NinaWorkspaceView {
     paced_at: Option<Instant>,
     /// When a publication was deferred so that pending callback finds no work.
     deferred_since: Option<Instant>,
+    /// When a draw first showed a flush after the last key.
+    key_drawn_at: Option<Instant>,
     /// Refresh period observed at the last paint, if the platform reports one.
     refresh: Option<Duration>,
     wheel: WheelAccumulator,
@@ -309,6 +311,7 @@ impl NinaWorkspaceView {
             notified_at: None,
             paced_at: None,
             deferred_since: None,
+            key_drawn_at: None,
             refresh: None,
             wheel: WheelAccumulator::default(),
             capture_path,
@@ -383,16 +386,29 @@ impl NinaWorkspaceView {
             || (!Arc::ptr_eq(&before, &after) && !confirms_editor(&before, &after))
     }
 
-    /// Paints a publication, letting one key's burst settle into a single paint.
+    /// Paints a publication so that a key's first flush draws at once and the
+    /// rest of its burst does not cost the next key a refresh.
     ///
-    /// Nvim answers one key with several flushes, and Nina's window metadata
-    /// replies follow. Each invalidation after a commit waits for the
-    /// compositor's frame callback, which can arrive after its repaint deadline,
-    /// so the key's final state would miss the next refresh. Until Nvim's first
-    /// flush for the key, hold other changes (at most [`KEY_FLUSH_WAIT`]); then
-    /// hold for RPC silence and outstanding metadata (at most [`SETTLE_MAX`]).
+    /// After a commit, GPUI draws again only at the compositor's frame
+    /// callback, which can arrive after its repaint deadline. A follow-up draw
+    /// there commits after that deadline, its own callback then lands after the
+    /// next key, and that key misses its refresh too. Until Nvim's first flush
+    /// for a key, hold other changes (at most [`KEY_FLUSH_WAIT`]), then paint as
+    /// soon as no window metadata is outstanding (at most [`SETTLE_MAX`]). Once
+    /// that flush is drawn, later publications wait at most one refresh: the
+    /// pending callback finds no work and GPUI parks, so the next key draws at
+    /// once and carries them along.
     fn request_paint(&mut self, cx: &mut Context<'_, Self>) {
         let now = Instant::now();
+        if let Some(until) = self
+            .key_drawn_at
+            .zip(self.refresh)
+            .map(|(drawn, period)| drawn + period)
+            .filter(|until| *until > now)
+        {
+            self.defer_paint(until, cx);
+            return;
+        }
         let Some((key, key_flush)) = self
             .last_key
             .zip(self.key_flush)
@@ -411,10 +427,27 @@ impl NinaWorkspaceView {
             _ => flushed.then_some(now),
         };
         let until = match first {
-            Some(first) => (now + SETTLE_QUIET).min(first + SETTLE_MAX),
+            Some(_) if !self.session.core().awaiting_metadata() => {
+                self.paint(cx);
+                return;
+            }
+            Some(first) => (now + METADATA_POLL).min(first + SETTLE_MAX),
             None => key + KEY_FLUSH_WAIT,
         };
         self.hold_paint(first, until, cx);
+    }
+
+    /// Records a forwarded key. Deferred follow-ups of the previous key now
+    /// wait for this key's flush like any other change: their timer must not
+    /// draw just before it, which would leave the flush waiting for a callback.
+    fn note_key(&mut self, cx: &mut Context<'_, Self>) {
+        let now = Instant::now();
+        self.last_key = Some(now);
+        self.key_flush = Some(self.session.presented_frame().flush_index);
+        self.key_drawn_at = None;
+        if self.deferred_since.take().is_some() {
+            self.hold_paint(None, now + KEY_FLUSH_WAIT, cx);
+        }
     }
 
     fn hold_paint(&mut self, first: Option<Instant>, until: Instant, cx: &mut Context<'_, Self>) {
@@ -444,7 +477,7 @@ impl NinaWorkspaceView {
         {
             self.hold_paint(
                 Some(first),
-                (now + SETTLE_QUIET).min(first + SETTLE_MAX),
+                (now + METADATA_POLL).min(first + SETTLE_MAX),
                 cx,
             );
             return;
@@ -479,13 +512,22 @@ impl NinaWorkspaceView {
             cx.notify();
             return;
         };
+        self.defer_paint(Instant::now() + period, cx);
+    }
+
+    /// Paints at `until` unless a draw or an undeferred paint comes first;
+    /// publications meanwhile join it. Motion ticks pause until then.
+    fn defer_paint(&mut self, until: Instant, cx: &mut Context<'_, Self>) {
+        self.paint_hold = None;
         if self.deferred_since.is_some() {
             return;
         }
         let since = Instant::now();
         self.deferred_since = Some(since);
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(period).await;
+            cx.background_executor()
+                .timer(until.saturating_duration_since(Instant::now()))
+                .await;
             let _ = this.update(cx, |view, cx| {
                 if view.deferred_since == Some(since) {
                     view.deferred_since = None;
@@ -523,6 +565,7 @@ impl NinaWorkspaceView {
         self.last_key = None;
         self.paint_hold = None;
         self.deferred_since = None;
+        self.key_drawn_at = None;
         self.notified_at = None;
         self.paced_at = None;
         self.motion_driver = None;
@@ -868,8 +911,7 @@ impl NinaWorkspaceView {
         } else if !self.handle_sidebar_key(event, cx)
             && let Some(keys) = translate_keystroke(event)
         {
-            self.last_key = Some(Instant::now());
-            self.key_flush = Some(self.session.presented_frame().flush_index);
+            self.note_key(cx);
             tracing::trace!(key_bytes = keys.len(), "forwarding key input");
             self.session.send_user_action(UserAction::KeyInput { keys });
             // Forward each key immediately, but let the RPC waker publish editor updates.
@@ -1725,11 +1767,11 @@ impl NinaWorkspaceView {
 // hit targets or accessible attributes. Never carry it across a flush.
 /// Publications this soon after a forwarded key belong to its redraw burst.
 const SETTLE_AFTER_KEY: Duration = Duration::from_millis(8);
-/// RPC silence that ends a burst.
-const SETTLE_QUIET: Duration = Duration::from_micros(250);
+/// Recheck interval while a key's paint waits for window metadata.
+const METADATA_POLL: Duration = Duration::from_micros(100);
 /// Delay after an invalidation that marks a draw as paced by a frame callback.
 const PACED_DRAW: Duration = Duration::from_millis(1);
-/// Longest a key's burst settles after its first flush.
+/// Longest a key's paint waits for window metadata after its first flush.
 const SETTLE_MAX: Duration = Duration::from_millis(1);
 /// Longest other changes wait for Nvim's first flush after a key.
 const KEY_FLUSH_WAIT: Duration = Duration::from_millis(3);
@@ -1794,6 +1836,17 @@ impl Render for NinaWorkspaceView {
             .take()
             .filter(|notified| notified.elapsed() > PACED_DRAW)
             .map(|_| Instant::now());
+        // A draw after the key's flush, not an unrelated one long after it.
+        if self.key_drawn_at.is_none()
+            && self
+                .last_key
+                .is_some_and(|key| key.elapsed() < SETTLE_AFTER_KEY)
+            && self
+                .key_flush
+                .is_some_and(|flush| flush != frame.flush_index)
+        {
+            self.key_drawn_at = Some(Instant::now());
+        }
         tracing::trace!(flush = frame.flush_index, "starting workspace render");
         let title = if frame.title.is_empty() {
             "Nina"
@@ -4687,12 +4740,120 @@ mod tests {
         expect(cx, true, "a key without a flush paints after the bound");
 
         publish(cx, true, true);
-        expect(cx, false, "settle after the key's flush");
-        cx.executor()
-            .advance_clock(SETTLE_QUIET + Duration::from_micros(50));
-        expect(cx, true, "a quiet burst paints once");
+        expect(cx, true, "the key's flush paints at once");
         cx.executor().advance_clock(KEY_FLUSH_WAIT);
         expect(cx, false, "a released hold leaves no further paint");
+
+        // Once the key's flush is drawn, its follow-ups wait for the next key,
+        // or one refresh.
+        let period = Duration::from_millis(16);
+        let follow_up = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.refresh = Some(period);
+                view.request_paint(cx);
+            });
+            cx.run_until_parked();
+        };
+        view.update(cx, |view, _| view.key_drawn_at = Some(Instant::now()));
+        follow_up(cx);
+        expect(cx, false, "a follow-up leaves the pending callback no work");
+        follow_up(cx);
+        expect(cx, false, "later follow-ups join it");
+        cx.executor().advance_clock(Duration::from_millis(15));
+        expect(cx, false, "still within one refresh");
+        cx.executor().advance_clock(Duration::from_millis(2));
+        expect(
+            cx,
+            true,
+            "without a key, follow-ups land within one refresh",
+        );
+
+        view.update(cx, |view, _| view.key_drawn_at = Some(Instant::now()));
+        follow_up(cx);
+        expect(cx, false, "deferred again after the next key's draw");
+        view.update(cx, |view, _| view.key_drawn_at = None);
+        publish(cx, true, true);
+        expect(cx, true, "the next key's flush paints at once, with them");
+        cx.executor().advance_clock(period * 2);
+        expect(cx, false, "the superseded deferral paints nothing");
+    }
+
+    #[gpui::test]
+    fn a_drawn_keys_follow_ups_wait_for_the_next_keys_flush(cx: &mut TestAppContext) {
+        use std::{cell::Cell, time::Duration};
+
+        let (_dir, mut session) = ui2_session(None);
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(10)),
+            SessionLifecycle::Active
+        );
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        let invalidations = Rc::new(Cell::new(0));
+        let count = Rc::clone(&invalidations);
+        let _observer = view.update(cx, |_, cx| {
+            cx.observe_self(move |_, _| count.set(count.get() + 1))
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let period = Duration::from_millis(16);
+
+        // A real key clears the previous key's mark; drawing its flush sets it.
+        view.update(cx, |view, _| view.key_drawn_at = Some(Instant::now()));
+        cx.update(|window, cx| {
+            let key = gpui::Keystroke::parse_with_os("i", cx.platform_info().os).unwrap();
+            window.dispatch_keystroke(key, cx);
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(view.key_drawn_at, None, "a key clears the last mark");
+            let key_flush = view.key_flush.unwrap();
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                session.presented_frame().flush_index != key_flush
+            }));
+        });
+        draw(cx);
+        let drawn = view.update(cx, |view, _| view.key_drawn_at);
+        assert!(drawn.is_some(), "drawing the key's flush marks it");
+
+        // An unrelated draw long after a key marks nothing.
+        view.update(cx, |view, _| {
+            view.key_drawn_at = None;
+            view.last_key = Instant::now().checked_sub(Duration::from_secs(1));
+            view.key_flush = Some(view.session.presented_frame().flush_index.wrapping_sub(1));
+        });
+        draw(cx);
+        assert_eq!(view.update(cx, |view, _| view.key_drawn_at), None);
+
+        // A follow-up waits; the next key takes it over before the deferral
+        // ends, so it draws with that key's flush or after KEY_FLUSH_WAIT,
+        // never just before the flush.
+        cx.run_until_parked();
+        let before = invalidations.get();
+        view.update(cx, |view, cx| {
+            view.paced_at = None;
+            view.refresh = Some(period);
+            view.key_drawn_at = Some(Instant::now());
+            view.request_paint(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(invalidations.get(), before, "a follow-up is deferred");
+        cx.executor().advance_clock(Duration::from_millis(15));
+        view.update(cx, NinaWorkspaceView::note_key);
+        cx.executor().advance_clock(Duration::from_millis(2));
+        cx.run_until_parked();
+        assert_eq!(
+            invalidations.get(),
+            before,
+            "the deferral no longer draws ahead of the next key's flush"
+        );
+        cx.executor().advance_clock(KEY_FLUSH_WAIT);
+        cx.run_until_parked();
+        assert_eq!(
+            invalidations.get(),
+            before + 1,
+            "without that flush, the follow-ups draw after KEY_FLUSH_WAIT"
+        );
     }
 
     #[gpui::test]
