@@ -463,15 +463,16 @@ impl NinaWorkspaceView {
     /// at most one refresh, without creating frame demand, so the pending
     /// callback finds nothing to draw and GPUI parks; later publications draw at
     /// once again. A callback right after vblank, as other compositors send,
-    /// would present the deferred paint on the same refresh. Motion schedules
-    /// its own frames, so the loop cannot park and deferring would only delay.
-    /// A paced draw older than one refresh has had its callback: the loop is
+    /// would present the deferred paint on the same refresh. Running motion
+    /// keeps drawing at callbacks, so motion ticks pause while a publication
+    /// is deferred (see [`Self::motion_tick`]); the deferred paint carries the
+    /// advanced motion. A paced draw older than one refresh has had its callback: the loop is
     /// parked and a publication draws at once.
     fn paint(&mut self, cx: &mut Context<'_, Self>) {
         self.paint_hold = None;
-        let period = self.refresh.filter(|period| {
-            self.paced_at.is_some_and(|at| at.elapsed() < *period) && !self.session.motion_active()
-        });
+        let period = self
+            .refresh
+            .filter(|period| self.paced_at.is_some_and(|at| at.elapsed() < *period));
         let Some(period) = period else {
             self.deferred_since = None;
             self.notified_at.get_or_insert_with(Instant::now);
@@ -713,8 +714,7 @@ impl NinaWorkspaceView {
             // A newer edit or a focused external surface can take ownership.
             if view.motion_driver == Some((id, scheduled)) {
                 view.motion_driver = None;
-                view.advance_motion_clock(Instant::now());
-                cx.notify();
+                view.motion_tick(cx);
             }
         };
         // A compositor callback can precede the next key by part of a refresh.
@@ -735,6 +735,18 @@ impl NinaWorkspaceView {
             window.on_next_frame(move |_, cx| {
                 let _ = view.update(cx, tick);
             });
+        }
+    }
+
+    /// Advances transitions; draws them unless a publication is deferred.
+    ///
+    /// During recovery the deferred paint draws once, with the advanced motion.
+    /// A motion frame now would land at the pending frame callback and keep the
+    /// loop one refresh late.
+    fn motion_tick(&mut self, cx: &mut Context<'_, Self>) {
+        self.advance_motion_clock(Instant::now());
+        if self.deferred_since.is_none() {
+            cx.notify();
         }
     }
 
@@ -4755,6 +4767,17 @@ mod tests {
         expect(cx, true, "an unpaced draw supersedes the deferral");
         cx.executor().advance_clock(period * 2);
         expect(cx, false, "the superseded deferral paints nothing more");
+
+        // Motion ticks pause during a deferral and resume after it.
+        publish(cx, recent());
+        expect(cx, false, "deferred once more");
+        view.update(cx, NinaWorkspaceView::motion_tick);
+        expect(cx, false, "a motion tick does not draw during a deferral");
+        cx.executor()
+            .advance_clock(period + Duration::from_millis(1));
+        expect(cx, true, "the deferred paint draws once");
+        view.update(cx, NinaWorkspaceView::motion_tick);
+        expect(cx, true, "after recovery a motion tick draws again");
     }
 
     fn test_view(
