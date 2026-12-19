@@ -66,6 +66,18 @@ def check [dir: path] {
     }
     assert equal (measure $dir $verified $c).exceeded [0 1]
     assert error { measure $dir $verified $cases.1 }
+
+    # With a quiet limit, every scored pair must carry a load within it.
+    let quiet = ($verified | insert quiet_limit 0.75)
+    assert error { measure $dir $quiet $c }
+    let load = {|i peak|
+        let file = ($dir | path join $'($c.id).($i).json')
+        open $file | upsert foreign_load {peak: $peak mean: 0.2} | to json -r | save -rf $file
+    }
+    for i in 0..6 { do $load $i 0.5 }
+    assert equal (measure $dir $quiet $c).exceeded [0 1]
+    do $load 3 0.9
+    assert error { measure $dir $quiet $c }
 }
 
 def main [] {

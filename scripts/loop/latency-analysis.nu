@@ -125,6 +125,10 @@ export def measure [dir: path m: record case: record] {
         if ($raw.pair | describe) != 'int' or $raw.nonce != $m.nonce or $raw.case != $case.id or $raw.pair != $pair or $raw.host != $m.host or $raw.toolchain != $m.toolchain or $raw.collector != $m.collector {
             error make {msg: 'Stale or incomparable pair'}
         }
+        # The collector scores only pairs measured on a quiet machine; check it.
+        if $m.quiet_limit? != null and (($raw.foreign_load?.peak? | default inf) > $m.quiet_limit) {
+            error make {msg: 'Pair measured on a busy machine'}
+        }
         let both = ([reference candidate] | each {|side|
             let run = ($raw | get $side)
             if $run.revision != ($m | get $side) or ($run.refresh_ns | describe) != 'int' or (($run.refresh_ns * $case.hz - 1_000_000_000) | math abs) > 1_000_000 {

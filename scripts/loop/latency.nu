@@ -117,7 +117,22 @@ def collect [dir: path debug: path] {
     let builds = (measured-builds $data)
     evaluate $dir $data | update tables {|result|
         $result.tables | append {title: 'Measured builds' columns: [Side Revision 'Cargo.lock SHA-256' 'Executable SHA-256'] rows: $builds}
-    } | retried ($data.retries? | default [])
+    } | retried ($data.retries? | default []) | quietness $data
+}
+
+# Other programs' CPU during each pair; pairs over the limit were rerun or blocked.
+def quietness [data: record] {
+    let result = $in
+    let loads = ($data.foreign_loads? | default [])
+    if ($loads | is-empty) { return $result }
+    let worst = ($loads | sort-by { $in.2 } | last)
+    let discarded = ($data.discarded_pairs? | default [])
+    let reruns = if ($discarded | is-empty) { 'No pair was discarded.' } else {
+        let first = ($discarded | first)
+        $'($discarded | length) pairs were discarded and rerun, e.g. ($first.0) pair ($first.1 + 1) at ($first.2) cores: ($first.3).'
+    }
+    let note = $'Other programs used at most ($worst.2) CPU cores in any second of a scored pair, in ($worst.0) pair ($worst.1 + 1). Pairs over ($data.quiet_limit) cores are rerun, never scored. ($reruns)'
+    $result | upsert markdown {|r| [($r.markdown? | default '') $note] | where {|line| $line != '' } | str join "\n\n" }
 }
 
 def main [] {

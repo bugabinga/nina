@@ -16,6 +16,8 @@ Each revision supplies its own committed `Cargo.lock`.
 Record SHA-256 digests of each lockfile and executable in `manifest.json` under `builds.{reference,candidate}.{lock,binary}`.
 Use `mise` tasks, private Weston headless GL with fake seat and an isolated bus.
 Keep every capture root on tmpfs: the fixture journals each input, and storage stalls would lock the editor's frame loop late.
+Measure only on a quiet machine: before and during every pair, user-space CPU outside the collector's process tree must stay under a recorded limit.
+A pair disturbed by other programs is rerun once, never scored; persistent load blocks the gate and names the busiest programs.
 Never attach to the user's desktop.
 Verify actual profile, motion policy, output and native actions; exclude warm-up before the measured interval.
 Reject missing observations, unintended actions, failed commands and unverifiable configurations, exiting nonzero.
