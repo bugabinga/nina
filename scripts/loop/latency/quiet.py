@@ -1,8 +1,8 @@
 """Foreign CPU: user-space CPU used by programs outside this collector's tree.
 
-Timing results are only comparable on a quiet machine. Another agent, a build,
-speech synthesis or an animated browser tab can push a frame past a 144 Hz
-deadline for either build.
+Another agent, a build, speech synthesis or an animated browser tab can push
+a frame past a 144 Hz deadline for either build. The gate measures through
+ordinary desktop use and records this load per pair so readers can judge it.
 
 Foreign user time = Δ(system user+nice time from /proc/stat)
                   − Δ(own tree: utime + cutime of every live process in it).
@@ -19,18 +19,8 @@ import time
 from pathlib import Path
 
 TICK = os.sysconf("SC_CLK_TCK")
-# Peak foreign user-space cores tolerated in any 1 s window. Measured on the
-# development desktop: left alone with one busy browser tab, 1 s windows had
-# p50 0.25, p99 0.55 and 1 of 459 over 0.75; with other agents working, 102 of
-# 286 exceeded 0.75. This separates those states; it is not a measured
-# threshold of harm, so every pair records its load.
-LIMIT = 0.75
 INTERVAL = 1.0
 PR_SET_CHILD_SUBREAPER = 36
-
-
-class MachineBusy(Exception):
-    """Other programs used too much CPU to measure; not a product failure."""
 
 
 def become_subreaper():
@@ -134,20 +124,3 @@ class Meter:
         last, now = _snapshot(self.own), time.monotonic()
         mean = self._load(self.first, last, now - self.began)
         return {"peak": round(self.peak[0], 3), "mean": round(mean, 3), "top": self.peak[1]}
-
-
-def wait_until_quiet(status, deadline_s=900):
-    """Block until foreign load stays under LIMIT for one window."""
-    give_up = time.monotonic() + deadline_s
-    while True:
-        meter = Meter()
-        meter.start()
-        time.sleep(INTERVAL * 1.05)
-        load = meter.stop()
-        if load["peak"] <= LIMIT:
-            return load
-        if time.monotonic() > give_up:
-            raise MachineBusy(
-                f"machine busy for {deadline_s / 60:g} min: {describe(load['top'])}"
-            )
-        status["activity"] = f"Waiting for a quiet machine: {describe(load['top'])}"

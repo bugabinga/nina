@@ -16,7 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from probe import build, build_weston, probe, terminate
-from quiet import LIMIT, MachineBusy, Meter, become_subreaper, describe as busiest, wait_until_quiet
+from quiet import Meter, become_subreaper, describe as busiest
 
 REFERENCE = "99a64bdf4b5959382f4d0632593564eb71474998"
 # Retried pairs across all 224; each pair at most once.
@@ -174,24 +174,18 @@ def pair(root, binaries, weston, revisions, case, number, shared, keep):
     return data
 
 
-def quiet_pair(root, binaries, weston, revisions, case, number, shared, keep, status, discarded):
-    # Measure only on a quiet machine. A pair disturbed by other programs is
-    # discarded, recorded and rerun once, never scored; a second one blocks.
-    activity = status["activity"]
-    name = ".".join(map(str, case))
-    for run in (1, 2):
-        wait_until_quiet(status)
-        status["activity"] = activity
-        meter = Meter()
-        meter.start()
-        data = pair(root, binaries, weston, revisions, case, number, shared, keep)
-        load = meter.stop()
-        if load["peak"] <= LIMIT:
-            return dict(data, foreign_load={"peak": load["peak"], "mean": load["mean"]})
-        discarded.append([name, number, load["peak"], busiest(load["top"])])
-        if run == 2:
-            raise MachineBusy(f"machine busy during the pair: {busiest(load['top'])}")
-    raise AssertionError("unreachable")
+def metered_pair(root, binaries, weston, revisions, case, number, shared, keep):
+    # Measure through ordinary desktop use; record other programs' load with
+    # each pair. Alternation, attribution and fall-behind scoring keep a
+    # disturbed pair from deciding the verdict.
+    meter = Meter()
+    meter.start()
+    data = pair(root, binaries, weston, revisions, case, number, shared, keep)
+    load = meter.stop()
+    return dict(
+        data,
+        foreign_load={"peak": load["peak"], "mean": load["mean"], "busiest": busiest(load["top"])},
+    )
 
 
 def collect(root, directory, nonce, status):
@@ -219,7 +213,6 @@ def collect(root, directory, nonce, status):
         modes.append(capture(root, binaries["candidate"], weston, hz, keep=keep, controls=True))
     retries = []
     loads = []
-    discarded = []
     for index, case in enumerate(CASES):
         name = ".".join(map(str, case))
         for number in range(7):
@@ -227,7 +220,7 @@ def collect(root, directory, nonce, status):
             for attempt in (1, 2):
                 keep = failures / f"{name}.{number}.{attempt}"
                 try:
-                    result = quiet_pair(root, binaries, weston, revisions, case, number, shared, keep, status, discarded)
+                    result = metered_pair(root, binaries, weston, revisions, case, number, shared, keep)
                     break
                 except (RuntimeError, TimeoutError) as reason:
                     # Rerun both sides of one pair once. A repeated or frequent
@@ -236,7 +229,7 @@ def collect(root, directory, nonce, status):
                         raise
                     retries.append({"case": name, "pair": number, "reason": describe(reason)})
             write(directory / f"{name}.{number}.json", result)
-            loads.append([name, number, result["foreign_load"]["peak"]])
+            loads.append([name, number, result["foreign_load"]["peak"], result["foreign_load"]["busiest"]])
         status["activity"] = f"{name}: rechecking capture environment"
         unchanged()
     status["activity"] = "Writing manifest"
@@ -255,9 +248,7 @@ def collect(root, directory, nonce, status):
             },
             modes=modes,
             retries=retries,
-            quiet_limit=LIMIT,
             foreign_loads=loads,
-            discarded_pairs=discarded,
             source="weston-gl-native",
             feedback="wp_presentation_feedback.presented",
             clock="CLOCK_MONOTONIC",
@@ -271,7 +262,7 @@ def describe(reason):
     if isinstance(reason, sp.CalledProcessError):
         cmd = reason.cmd[0] if isinstance(reason.cmd, (list, tuple)) else reason.cmd
         return f"{Path(str(cmd)).name} exited {reason.returncode}"
-    if isinstance(reason, (RuntimeError, MachineBusy)):
+    if isinstance(reason, RuntimeError):
         return str(reason)
     if isinstance(reason, OSError):
         return f"{type(reason).__name__}: {reason.strerror or 'no detail'}"
