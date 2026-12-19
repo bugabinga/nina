@@ -892,74 +892,83 @@ pub fn paint_grid_row(
                 .is_some_and(|target| std::ptr::eq(row, target))
     });
 
+    let colors = RowColors {
+        hl_attrs,
+        ink: default_ink,
+        canvas: default_canvas,
+        last: std::cell::Cell::new(None),
+    };
+    // Converting a color is costly next to painting one cell; runs share it.
+    let mut last_background: Option<(Rgb, Hsla)> = None;
+    let mut background_color = |bg: Rgb| match last_background {
+        Some((rgb, color)) if rgb == bg => color,
+        _ => {
+            let color = paint.color(bg);
+            last_background = Some((bg, color));
+            color
+        }
+    };
+    let mut last_ink: Option<(Rgb, Hsla)> = None;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "grid column indices fit cleanly in exact f32 integer range"
+    )]
+    let x_of = |rel_idx: usize| row_origin_x + (rel_idx as f32) * metrics.cell_width;
+    // Columns before this one lie under an already painted background run.
+    let mut covered = 0;
     let mut transmitted_tail = false;
     for (rel_idx, cell) in slice.iter().enumerate() {
         if std::mem::take(&mut transmitted_tail) || cell.text.is_empty() {
             continue;
         }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "grid column indices fit cleanly in exact f32 integer range"
-        )]
-        let cell_x = row_origin_x + (rel_idx as f32) * metrics.cell_width;
-        let is_wide = row
-            .get(start_idx + rel_idx + 1)
-            .is_some_and(|next| next.text.is_empty());
-        let attr = hl_attrs.get(&cell.hl_id);
-        let blended = match paint {
-            GridPaint::Float {
-                scene,
-                frame,
-                surface,
-                ..
-            } if attr.is_some_and(|a| a.blend.unwrap_or_default() > 0) => scene.float_cell(
-                frame,
-                surface,
-                cell_x + metrics.cell_width * 0.5,
-                row_origin_y + metrics.line_height * 0.5,
-            ),
-            _ => None,
-        };
-        let (cell, attr, is_wide, fg_rgb, bg_opt, special) = if let Some(b) = blended {
-            transmitted_tail = b.wide && !is_wide;
-            (
-                b.cell,
-                b.attr,
-                b.wide,
-                b.foreground,
-                Some(b.background),
-                b.special,
-            )
-        } else {
-            let (ink, bg) = match paint {
-                GridPaint::Cursor { foreground, .. } => (foreground, None),
-                _ => resolve_cell_colors(attr, default_ink, default_canvas),
-            };
-            (
-                cell,
-                attr,
-                is_wide,
-                ink,
-                bg,
-                attr.and_then(|a| a.special).map(Rgb),
-            )
-        };
-        let span_w = if is_wide {
-            metrics.cell_width * 2.0
-        } else {
-            metrics.cell_width
-        };
-        let background = match paint {
-            GridPaint::Completing(word)
-            | GridPaint::Float {
-                word: Some(word), ..
-            } if (word.start as usize..word.end as usize).contains(&(start_idx + rel_idx))
-                && !attr.is_some_and(|a| a.reverse) =>
-            {
-                Some(word.background)
-            }
-            _ => bg_opt,
-        };
+        let cell_x = x_of(rel_idx);
+        let r = colors.resolve(
+            row,
+            start_idx + rel_idx,
+            cell_x,
+            row_origin_y,
+            metrics,
+            paint,
+        );
+        transmitted_tail = r.transmits_tail;
+        let span_w = r.span(metrics);
+        // One quad per run of equal background, painted before the run's
+        // glyphs: a quad per cell made up most of a frame's primitives, each
+        // inserted into GPUI's bounds tree. The run covers the same area as
+        // the cells' former quads, but no longer clips ink overhanging into
+        // the next cell of the run, as default-background text never did.
+        if rel_idx >= covered
+            && let Some(bg) = r.background
+        {
+            let color = background_color(bg);
+            let (next, last, last_wide) = background_run(slice, rel_idx, r.is_wide, |col| {
+                let n = colors.resolve(
+                    row,
+                    start_idx + col,
+                    x_of(col),
+                    row_origin_y,
+                    metrics,
+                    paint,
+                );
+                (n.background.map(&mut background_color) == Some(color)).then_some(n.is_wide)
+            });
+            let end = x_of(last)
+                + if last_wide {
+                    metrics.cell_width * 2.0
+                } else {
+                    metrics.cell_width
+                };
+            paint_background(window, cell_x, end, row_origin_y, metrics, color);
+            covered = next;
+        }
+        let (cell, attr, is_wide, fg_rgb, background, special) = (
+            r.cell,
+            r.attr,
+            r.is_wide,
+            r.foreground,
+            r.background,
+            r.special,
+        );
         if let Some(sample) = &mut sample {
             let colors = (
                 paint.palette(fg_rgb),
@@ -971,21 +980,35 @@ pub fn paint_grid_row(
                 sample.evidence[col + 1].colors = Some(colors);
             }
         }
-        if let Some(bg_rgb) = background {
-            window.paint_quad(fill(
-                Bounds {
-                    origin: point(px(cell_x), px(row_origin_y)),
-                    size: size(px(span_w + 0.5), px(metrics.line_height)),
-                },
-                paint.color(bg_rgb),
-            ));
-        }
+        // Lines overlap the next cell by half a pixel against seams, but only
+        // where they continue: the run's background no longer covers them.
+        let lines = |attr: Option<&HlAttr>| attr.map(|a| (a.underline, a.strikethrough));
+        let overlap = if lines(attr).is_some_and(|l| l != (false, false)) {
+            let next = rel_idx + if is_wide { 2 } else { 1 };
+            let continues = slice.get(next).is_some_and(|cell| !cell.text.is_empty())
+                && lines(
+                    colors
+                        .resolve(
+                            row,
+                            start_idx + next,
+                            x_of(next),
+                            row_origin_y,
+                            metrics,
+                            paint,
+                        )
+                        .attr,
+                ) == lines(attr);
+            if continues { 0.5 } else { 0.0 }
+        } else {
+            0.0
+        };
         paint_cell_decorations(
             window,
             attr,
             cell_x,
             row_origin_y,
             span_w,
+            overlap,
             special.unwrap_or(fg_rgb),
             metrics,
             paint,
@@ -995,7 +1018,14 @@ pub fn paint_grid_row(
             continue;
         }
 
-        let color = paint.color(fg_rgb);
+        let color = match last_ink {
+            Some((rgb, color)) if rgb == fg_rgb => color,
+            _ => {
+                let color = paint.color(fg_rgb);
+                last_ink = Some((fg_rgb, color));
+                color
+            }
+        };
         if cell.text == "▒" {
             let bounds = Rect::new(cell_x, row_origin_y, span_w, metrics.line_height);
             for tile in shade_tiles(bounds, dpi) {
@@ -1161,6 +1191,154 @@ pub fn paint_grid_row(
     if sample.is_some() {
         glyph_cache.row_sample = sample;
     }
+}
+
+/// Highlights and default colors shared by one row's cells.
+struct RowColors<'a> {
+    hl_attrs: &'a std::collections::BTreeMap<u64, HlAttr>,
+    ink: Rgb,
+    canvas: Rgb,
+    /// Neighboring cells mostly share a highlight.
+    last: std::cell::Cell<Option<(u64, Option<&'a HlAttr>)>>,
+}
+
+/// One cell as painted: possibly a blended glyph from a lower layer.
+struct ResolvedCell<'a> {
+    cell: &'a GridCell,
+    attr: Option<&'a HlAttr>,
+    is_wide: bool,
+    foreground: Rgb,
+    background: Option<Rgb>,
+    special: Option<Rgb>,
+    /// A wide glyph from below covers the next cell, which paints nothing.
+    transmits_tail: bool,
+}
+
+impl ResolvedCell<'_> {
+    fn span(&self, metrics: CellMetrics) -> f32 {
+        if self.is_wide {
+            metrics.cell_width * 2.0
+        } else {
+            metrics.cell_width
+        }
+    }
+}
+
+impl<'a> RowColors<'a> {
+    fn attr(&self, id: u64) -> Option<&'a HlAttr> {
+        match self.last.get() {
+            Some((last, attr)) if last == id => attr,
+            _ => {
+                let attr = self.hl_attrs.get(&id);
+                self.last.set(Some((id, attr)));
+                attr
+            }
+        }
+    }
+
+    fn resolve(
+        &self,
+        row: &'a [GridCell],
+        col: usize,
+        cell_x: f32,
+        row_origin_y: f32,
+        metrics: CellMetrics,
+        paint: GridPaint<'a>,
+    ) -> ResolvedCell<'a> {
+        let cell = &row[col];
+        let is_wide = row.get(col + 1).is_some_and(|next| next.text.is_empty());
+        let attr = self.attr(cell.hl_id);
+        let blended = match paint {
+            GridPaint::Float {
+                scene,
+                frame,
+                surface,
+                ..
+            } if attr.is_some_and(|a| a.blend.unwrap_or_default() > 0) => scene.float_cell(
+                frame,
+                surface,
+                cell_x + metrics.cell_width * 0.5,
+                row_origin_y + metrics.line_height * 0.5,
+            ),
+            _ => None,
+        };
+        let mut resolved = if let Some(b) = blended {
+            ResolvedCell {
+                cell: b.cell,
+                attr: b.attr,
+                is_wide: b.wide,
+                foreground: b.foreground,
+                background: Some(b.background),
+                special: b.special,
+                transmits_tail: b.wide && !is_wide,
+            }
+        } else {
+            let (foreground, background) = match paint {
+                GridPaint::Cursor { foreground, .. } => (foreground, None),
+                _ => resolve_cell_colors(attr, self.ink, self.canvas),
+            };
+            ResolvedCell {
+                cell,
+                attr,
+                is_wide,
+                foreground,
+                background,
+                special: attr.and_then(|a| a.special).map(Rgb),
+                transmits_tail: false,
+            }
+        };
+        if let GridPaint::Completing(word)
+        | GridPaint::Float {
+            word: Some(word), ..
+        } = paint
+            && (word.start as usize..word.end as usize).contains(&col)
+            && !resolved.attr.is_some_and(|a| a.reverse)
+        {
+            resolved.background = Some(word.background);
+        }
+        resolved
+    }
+}
+
+/// Extends a background run from the painted cell at `start` while
+/// `continues(col)` reports the next painted cell's width flag, stepping over
+/// wide continuations as the painter does. Returns the column after the run
+/// and its last cell with that cell's width flag.
+fn background_run(
+    cells: &[GridCell],
+    start: usize,
+    start_wide: bool,
+    mut continues: impl FnMut(usize) -> Option<bool>,
+) -> (usize, usize, bool) {
+    let mut last = (start, start_wide);
+    let mut next = start + if start_wide { 2 } else { 1 };
+    while cells.get(next).is_some_and(|cell| !cell.text.is_empty()) {
+        let Some(wide) = continues(next) else {
+            break;
+        };
+        last = (next, wide);
+        next += if wide { 2 } else { 1 };
+    }
+    (next, last.0, last.1)
+}
+
+/// Fills cells from `start` to `end`, overlapping the next by half a pixel as
+/// each cell's quad did, so no seam shows at fractional positions.
+fn paint_background(
+    window: &mut Window,
+    start: f32,
+    end: f32,
+    row_origin_y: f32,
+    metrics: CellMetrics,
+    color: Hsla,
+) {
+    window.paint_quad(fill(
+        Bounds {
+            origin: point(px(start), px(row_origin_y)),
+            size: size(px(end - start + 0.5), px(metrics.line_height)),
+        },
+        color,
+    ));
 }
 
 impl RowSample {
@@ -1540,6 +1718,7 @@ fn paint_cell_decorations(
     cell_x: f32,
     row_origin_y: f32,
     span_w: f32,
+    overlap: f32,
     ink: Rgb,
     metrics: CellMetrics,
     paint: GridPaint<'_>,
@@ -1559,7 +1738,7 @@ fn paint_cell_decorations(
                     px(cell_x),
                     px(row_origin_y + metrics.line_height - thickness),
                 ),
-                size: size(px(span_w + 0.5), px(thickness)),
+                size: size(px(span_w + overlap), px(thickness)),
             },
             color,
         ));
@@ -1571,7 +1750,7 @@ fn paint_cell_decorations(
                     px(cell_x),
                     px(row_origin_y + metrics.line_height * 0.5 - thickness * 0.5),
                 ),
-                size: size(px(span_w + 0.5), px(thickness)),
+                size: size(px(span_w + overlap), px(thickness)),
             },
             color,
         ));
@@ -1613,6 +1792,43 @@ pub fn size_px(width: f32, height: f32) -> Size<Pixels> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_runs_join_equal_cells_and_step_over_wide_tails() {
+        use super::{GridCell, background_run};
+        // Background per column; wide cells are followed by an empty tail.
+        let row: Vec<GridCell> = ["a", "界", "", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|text| GridCell {
+                text: text.into(),
+                hl_id: 0,
+            })
+            .collect();
+        let backgrounds = [1, 1, 1, 1, 2, 2, 1];
+        let run = |start: usize| {
+            let wide = row.get(start + 1).is_some_and(|c| c.text.is_empty());
+            background_run(&row, start, wide, |col| {
+                (backgrounds[col] == backgrounds[start])
+                    .then(|| row.get(col + 1).is_some_and(|c| c.text.is_empty()))
+            })
+        };
+        assert_eq!(run(0), (4, 3, false), "a, wide 界 and b join one run");
+        assert_eq!(run(1), (4, 3, false), "a wide start steps over its tail");
+        assert_eq!(run(4), (6, 5, false), "a change of color ends a run");
+        assert_eq!(run(6), (7, 6, false), "the row end ends a run");
+        let gap: Vec<GridCell> = ["a", "", "b"]
+            .into_iter()
+            .map(|text| GridCell {
+                text: text.into(),
+                hl_id: 0,
+            })
+            .collect();
+        assert_eq!(
+            background_run(&gap, 0, false, |_| Some(false)),
+            (1, 0, false),
+            "a stray empty cell, painted by nothing, ends a run"
+        );
+    }
+
     use std::collections::BTreeMap;
 
     use gpui::TestAppContext;
