@@ -63,7 +63,12 @@ impl NinaWorkspaceView {
             if !self.external.insert((grid, win)) {
                 continue;
             }
-            let requested = grid_size(cells.width, cells.height, metrics);
+            // The native window opens at the cells' own size, before the grid has a surface.
+            let requested = grid_size(
+                cells.width,
+                cells.height,
+                frame.grid_metrics_for(frame.grid_role(grid), metrics),
+            );
             let bounds = Bounds::centered(None, requested, cx);
             let workspace = cx.entity();
             let opening = cx.open_window(
@@ -178,12 +183,10 @@ impl External {
             .or_else(|| {
                 painted
                     .surface
-                    .hit_test_px(frame, painted.metrics, x, y)
+                    .hit_test_px(frame, x, y)
                     .or_else(|| {
                         if wheel {
-                            painted
-                                .surface
-                                .wheel_edge_target(frame, painted.metrics, x, y)
+                            painted.surface.wheel_edge_target(frame, x, y)
                         } else {
                             None
                         }
@@ -291,7 +294,7 @@ impl Render for External {
             super::PresentationScene::build(&frame, &mut view.memory.clone(), params)
         });
         let scene = refreshed.as_ref().unwrap_or(scene);
-        let metrics = scene.metrics;
+        let metrics = scene.grid_metrics(&frame, grid);
         let depth_ink = scene.depth_ink();
         let font_resizing = view.font_changed_this_frame;
         if let Some(cells) = frame.grids.get(&grid) {

@@ -317,6 +317,7 @@ impl Typography {
             size_px: native.size_px,
             explicit_size: false,
             completion_metrics: None,
+            grid_metrics: None,
             linespace_px: native.linespace_px,
             face: GridFace {
                 bold: native.bold,
@@ -356,6 +357,12 @@ pub struct RoleFont {
     /// Only completion uses this; missing measurements retain editor-based layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_metrics: Option<CellMetrics>,
+    /// Host-measured cell geometry of this role's face for the grids it owns.
+    ///
+    /// Recorded so replay lays those grids out as painted, never re-measured on the
+    /// replaying host. `None` leaves the grid on the editor's metrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_metrics: Option<CellMetrics>,
     /// Shared grid row padding in logical pixels.
     pub linespace_px: f32,
     /// Base emphasis before highlight attributes.

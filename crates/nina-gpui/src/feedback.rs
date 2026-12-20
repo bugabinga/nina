@@ -124,7 +124,7 @@ pub(crate) fn tile(
         return;
     }
     let r = tile.rect;
-    let m = scene.metrics;
+    let m = tile.metrics;
     let cell = |c: CursorPosition| tile.painted_cell_rect(c.row, c.col, m);
     let fx = &scene.feedback;
     let clock = &frame.feedback;

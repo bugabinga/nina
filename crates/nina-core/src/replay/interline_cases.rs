@@ -1,7 +1,7 @@
 use super::tests::active_owned_prefix;
 use super::*;
 use crate::presentation::scene::{
-    LayoutParams, MotionMode, PresentationScene, Rect, SceneHit, Tuning,
+    CellMetrics, LayoutParams, MotionMode, PresentationScene, Rect, SceneHit, Tuning,
 };
 use crate::state::{AsyncCompletion, InspectionAnchor, SplitBuffer, UserAction, WindowKind};
 
@@ -470,4 +470,56 @@ fn first_interline_lookup_cannot_lend_tail_rows_occupied_by_an_intervening_edit(
             assert_source_hit(frame, &scene, 2, 4, "C");
         }
     }
+}
+
+#[test]
+fn a_preview_at_smaller_cell_size_fits_the_rows_it_was_lent() {
+    use crate::typography::{Role, Typography};
+
+    // The workshop's inspection style (90% in docs/workshop.kdl; 80% here for a round
+    // number) measures a smaller face. The loan stays in verified blank source rows;
+    // the gap and the closing retraction follow the preview's own cell size.
+    let mut recorder = fixture();
+    recorder.record(initial_metadata());
+    let native = crate::font::EffectiveFont::default_with_scale(1.0);
+    let mut fonts = Typography::parse(r#"[{"role":"hover","scale":80}]"#)
+        .unwrap()
+        .resolve(&native, &[]);
+    let inspect = CellMetrics {
+        cell_width: 7.2,
+        line_height: 17.6,
+    };
+    fonts.get_mut(&Role::Hover).unwrap().grid_metrics = Some(inspect);
+    recorder.record(CoreInput::Typography {
+        fonts: fonts.into(),
+    });
+    let opened = settle(&mut recorder);
+    recorder.record(close_preview());
+    let closing = advance(&mut recorder, 60);
+    let closed = settle(&mut recorder);
+    let run = replay_fixture(recorder);
+
+    let (frame, scene, _) = scenes_at_step(&run, opened).unwrap();
+    let x = scene.editor_rect.x;
+    assert_eq!(scene.inspection_gap, Some(Rect::new(x, 44.0, 90.0, 35.2)));
+    let preview = &scene.floats[0];
+    assert_eq!(preview.metrics, inspect);
+    assert_eq!(preview.rect, Rect::new(x + 18.0, 44.0, 28.8, 35.2));
+    assert!(
+        matches!(scene.hit_test_px(frame, x + 19.0, 45.0), Some(SceneHit::EditorCell(hit))
+            if (hit.grid, hit.win, hit.row, hit.col) == (PREVIEW, Some(PREVIEW_WIN), 0, 0))
+    );
+    assert!(
+        matches!(scene.hit_test_px(frame, x + 1.0, 80.2), Some(SceneHit::EditorCell(hit))
+            if (hit.grid, hit.row, hit.cell_text.as_str()) == (SOURCE, 2, "C")),
+        "source row 2 follows the smaller loan"
+    );
+
+    let (_, scene, _) = scenes_at_step(&run, closing).unwrap();
+    let gap = scene.inspection_gap.expect("the retraction is in progress");
+    assert!(gap.height > 0.0 && gap.height < 35.2, "{gap:?}");
+    assert_eq!((gap.x, gap.y, gap.width), (x, 44.0, 90.0));
+
+    let (_, scene, _) = scenes_at_step(&run, closed).unwrap();
+    assert_eq!(scene.inspection_gap, None);
 }

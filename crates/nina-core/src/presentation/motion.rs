@@ -396,7 +396,7 @@ impl TileMotion {
                 let caret = frame
                     .cursor
                     .filter(|c| c.grid == tile.grid)
-                    .map(|c| axis.pixels(tile.cell_rect(c.row, c.col, metrics)));
+                    .map(|c| axis.pixels(tile.own_cell_rect(c.row, c.col)));
                 let (lo, hi, depth) = caret.map_or((center, center, 0.0), |(edge, cw, y, ch)| {
                     (
                         y.min(center),

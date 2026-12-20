@@ -133,7 +133,8 @@ impl Node {
             return;
         };
         self.count = frame.viewports.get(&grid).and_then(|v| v.line_count);
-        let cols = visible_cells(clip.rect.width, scene.metrics.cell_width)
+        let metrics = scene.grid_metrics(frame, grid);
+        let cols = visible_cells(clip.rect.width, metrics.cell_width)
             .min(cells.width.saturating_sub(clip.start));
         let float = scene.floats.iter().find(|f| f.grid == grid);
         let role = crate::typography::Role::window(
@@ -145,7 +146,6 @@ impl Node {
             .get(&role)
             .filter(|font| !font.families.is_empty())
             .map_or(scene.grid_face, |font| font.face);
-        let metrics = scene.metrics;
         let tile = scene.windows.iter().find(|tile| tile.grid == grid);
         let viewport = if let Some(tile) = tile {
             tile.visible_bounds()
@@ -817,7 +817,7 @@ pub fn tree_with_cells(
             ),
         };
         let mut node = Node::new(Id::Window(f.win), role, name);
-        let metrics = scene.metrics;
+        let metrics = f.metrics;
         let mut content = f.rect;
         let mut row = f.scroll_row_start;
         if let Some(clip) = f.inspection_clip {
@@ -1013,6 +1013,7 @@ mod tests {
             focused: false,
             background: scene.default_bg,
             zindex: 0,
+            metrics: scene.metrics,
         });
         let mut node = Node::new(Id::Window(42), Role::Log, "Pager");
         let mut cells = Vec::new();

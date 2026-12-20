@@ -103,8 +103,8 @@ impl PresentationScene {
             {
                 return None;
             }
-            let row = px_to_index(y - f.rect.y, self.metrics.line_height) + f.scroll_row_start;
-            let col = px_to_index(x - f.rect.x, self.metrics.cell_width) + f.scroll_col_start;
+            let row = px_to_index(y - f.rect.y, f.metrics.line_height) + f.scroll_row_start;
+            let col = px_to_index(x - f.rect.x, f.metrics.cell_width) + f.scroll_col_start;
             sample(f.grid, row, col, f.background)
         };
         let (front, next) = at(surface)?;
@@ -117,7 +117,7 @@ impl PresentationScene {
             .rev()
             .find(|win| win.contains_painted(x, y));
         let base = if let Some(win) = tile {
-            win.source_cell(self.metrics, x, y)
+            win.source_cell(x, y)
                 .and_then(|(row, col)| sample(win.grid, row, col, self.default_bg))
         } else {
             sample(

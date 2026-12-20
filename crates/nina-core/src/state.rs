@@ -959,6 +959,48 @@ impl PresentedFrame {
         self.split_buffers.get(&win)?.kind.map(WindowKind::label)
     }
 
+    /// Role of the window drawn on `grid`, classified from verified metadata only.
+    /// The default grid resolves to the editor role.
+    pub fn grid_role(&self, grid: u64) -> crate::typography::Role {
+        let (win, float) = match self.placements.get(&grid) {
+            Some(placement) => (
+                Some(placement.win),
+                placement.floating.then(|| {
+                    self.ui2_windows.role(placement.win).unwrap_or(
+                        if placement.anchor_grid.is_some() {
+                            crate::presentation::scene::FloatRole::PluginFloat
+                        } else {
+                            crate::presentation::scene::FloatRole::UnknownFloat
+                        },
+                    )
+                }),
+            ),
+            None => (self.external_windows.get(&grid).copied(), None),
+        };
+        crate::typography::Role::window(
+            win.and_then(|win| self.split_buffers.get(&win))
+                .and_then(|buffer| buffer.kind),
+            float,
+        )
+    }
+
+    /// Cell geometry of the grids drawn for `role`: the host-measured face of the role's
+    /// font, or `fallback` for the editor, unmeasured roles and invalid recordings.
+    pub fn grid_metrics_for(
+        &self,
+        role: crate::typography::Role,
+        fallback: crate::presentation::scene::CellMetrics,
+    ) -> crate::presentation::scene::CellMetrics {
+        if role == crate::typography::Role::Editor {
+            return fallback;
+        }
+        self.role_fonts
+            .get(&role)
+            .and_then(|font| font.grid_metrics)
+            .filter(|metrics| metrics.cell_width > 0.0 && metrics.line_height > 0.0)
+            .unwrap_or(fallback)
+    }
+
     fn grid_window(&self, grid: u64) -> Option<i64> {
         self.placements
             .get(&grid)

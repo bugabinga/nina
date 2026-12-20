@@ -1482,9 +1482,11 @@ impl NinaWorkspaceView {
                 let target = match scene.hit_test_px(frame, x, y) {
                     Some(SceneHit::EditorCell(target)) => target,
                     None => {
-                        let Some(edge) = scene.windows.iter().find_map(|window| {
-                            window.wheel_edge_target(frame, scene.metrics, x, y)
-                        }) else {
+                        let Some(edge) = scene
+                            .windows
+                            .iter()
+                            .find_map(|window| window.wheel_edge_target(frame, x, y))
+                        else {
                             return;
                         };
                         edge
@@ -1492,8 +1494,8 @@ impl NinaWorkspaceView {
                     Some(SceneHit::Sidebar(_) | SceneHit::Completion { .. }) => return,
                 };
                 ScrollOutcome::Editor {
+                    metrics: scene.grid_metrics(frame, target.grid),
                     target,
-                    metrics: scene.metrics,
                 }
             }
         };
@@ -1798,6 +1800,21 @@ impl NinaWorkspaceView {
                         font_size,
                         font.linespace_px,
                     ));
+                } else if role != Role::Editor {
+                    // Each grid of this role is measured once per resolution, so replay
+                    // lays it out as painted instead of re-measuring on its own host.
+                    font.grid_metrics = Some(measure_cell_metrics(
+                        window,
+                        GridFont {
+                            family: &font.families[0],
+                            ink: Some(&font.ink),
+                            size_px: font.size_px,
+                            face: font.face,
+                            fallbacks: fallbacks.get(&role),
+                            wide: None,
+                        },
+                        font.linespace_px,
+                    ));
                 }
                 tracing::info!(
                     ?role,
@@ -1806,6 +1823,7 @@ impl NinaWorkspaceView {
                     submitted_weight = ?font.ink.weight(font.face),
                     size_px = font.size_px,
                     face = ?font.face,
+                    grid_metrics = ?font.grid_metrics,
                     "resolved typography"
                 );
             }
@@ -2501,7 +2519,7 @@ fn paint_scene(
                         grid,
                         *piece,
                         win.rect,
-                        scene.metrics,
+                        win.metrics,
                         grid_font,
                         (scene.default_fg, scene.default_bg, canvas),
                         style,
@@ -2521,7 +2539,7 @@ fn paint_scene(
                 glyph_cache,
                 frame,
                 win,
-                scene.metrics,
+                win.metrics,
                 grid_font,
                 (scene.default_fg, scene.default_bg),
                 scene
@@ -2531,7 +2549,7 @@ fn paint_scene(
             crate::feedback::tile(window, scene, frame, win);
             if scene.feedback.scroll_fade && win.scroll_frac_px != 0.0 && !frame.high_contrast {
                 let r = win.scroll_rect;
-                let depth = (scene.metrics.line_height * 0.65).min(r.height * 0.5);
+                let depth = (win.metrics.line_height * 0.65).min(r.height * 0.5);
                 for i in 0..8_u8 {
                     let inset = depth * f32::from(i) / 8.0;
                     let band = depth / 8.0;
@@ -2601,7 +2619,7 @@ fn paint_scene(
                     fl.rect,
                     (fl.scroll_row_start, fl.scroll_col_start),
                     None,
-                    scene.metrics,
+                    fl.metrics,
                     grid_font,
                     scene.default_fg,
                     fl.background,
@@ -2689,7 +2707,7 @@ fn paint_scene(
             cur,
             CellMetrics {
                 line_height: cur.height,
-                ..scene.metrics
+                ..scene.grid_metrics(frame, frame.cursor.map_or(1, |c| c.grid))
             },
             cursor_font,
             (scene.default_fg, scene.default_bg),
@@ -4639,6 +4657,176 @@ mod tests {
                 assert_eq!(metrics(view), before);
             });
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn role_faces_measure_their_own_grids_and_only_shared_cells_clamp_larger_ink() {
+        struct Painted {
+            frame: Arc<PresentedFrame>,
+            font: nina_core::typography::RoleFont,
+            metrics: [CellMetrics; 2],
+            sizes: Rc<RefCell<Vec<f32>>>,
+        }
+        impl Render for Painted {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                let frame = self.frame.clone();
+                let font = self.font.clone();
+                let metrics = self.metrics;
+                let sizes = self.sizes.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |_, (), window, _| {
+                        let mut cache = GlyphCache::new();
+                        let ink = font.ink.clone();
+                        for metrics in metrics {
+                            cache.sample_row(&frame, frame.cursor.unwrap());
+                            paint_grid(
+                                window,
+                                &mut cache,
+                                &frame.grids[&1],
+                                Rect::new(0.0, 0.0, 400.0, 100.0),
+                                (0, 0),
+                                None,
+                                metrics,
+                                GridFont {
+                                    family: &font.families[0],
+                                    ink: Some(&ink),
+                                    size_px: font.size_px,
+                                    face: font.face,
+                                    fallbacks: None,
+                                    wide: None,
+                                },
+                                Rgb(0xff_ffff),
+                                Rgb(0),
+                                GridPaint::Opacity(1.0),
+                                &frame.hl_attrs,
+                            );
+                            let crate::cell_painter::FontEvidence::Shaped { faces, .. } =
+                                &cache.take_row_sample()[0].font
+                            else {
+                                panic!("expected a shaped glyph");
+                            };
+                            sizes.borrow_mut().push(f32::from(faces[0].2));
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+        use nina::session::SpawnEnv;
+        use nina_core::config::{CliConfigOverrides, LaunchMode, resolve_launch_config_from_parts};
+        use nina_core::protocol::{GridLineCell, RedrawEvent};
+
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(
+                gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+            ),
+        );
+        cx.update(|app| crate::cell_painter::install_fonts(app.text_system()));
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                nvim: Some("/".into()),
+                typography: Some(
+                    r#"[{"role":"terminal","families":["Nugu Mono"],"scale":80},
+                        {"role":"dialog","families":["Nugu Serif"],"scale":150}]"#
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let session = LiveSession::start(config, SpawnEnv::default(), None);
+        let frame = session.presented_frame().clone();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        let dialog = cx.update(|window, cx| {
+            view.update(cx, |view, _| {
+                view.apply_nvim_font(&frame, window);
+                let editor = measure_cell_metrics(window, view.grid_font(), view.linespace_px);
+                let fonts = &view.session.presented_frame().role_fonts;
+                let terminal = fonts[&Role::Terminal].grid_metrics.unwrap();
+                let dialog = fonts[&Role::Dialog].grid_metrics.unwrap();
+                // A smaller terminal face is denser, not just smaller ink in the same cells
+                // (NINA-SPEC-QBPHA3YR L4, L16); a larger reading face gets taller rows (L18).
+                assert!(
+                    (terminal.cell_width / editor.cell_width - 0.8).abs() < 0.03,
+                    "{terminal:?} vs {editor:?}"
+                );
+                assert!(
+                    (terminal.line_height / editor.line_height - 0.8).abs() < 0.08,
+                    "{terminal:?} vs {editor:?}"
+                );
+                assert!(dialog.line_height > editor.line_height * 1.4);
+                assert!(dialog.cell_width > editor.cell_width * 1.3);
+                assert_eq!(fonts[&Role::Editor].grid_metrics, None);
+                (
+                    dialog,
+                    editor,
+                    view.session.presented_frame().role_fonts[&Role::Dialog].clone(),
+                )
+            })
+        });
+
+        // Within the shared default grid a larger style respects the existing rows (L38):
+        // its ink is fitted into the editor's line. On its own grid it is not (L37).
+        let mut core = nina_core::state::SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            40,
+            4,
+        );
+        core.step(nina_core::state::CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 40,
+                    height: 4,
+                },
+                RedrawEvent::GridLine {
+                    grid: 1,
+                    row: 0,
+                    col_start: 0,
+                    cells: vec![GridLineCell {
+                        text: "M".into(),
+                        hl_id: Some(0),
+                        repeat: 1,
+                    }],
+                    wrap: false,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 1,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame_arc();
+        let (dialog_metrics, editor, dialog_font) = dialog;
+        let size = dialog_font.size_px;
+        let sizes = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Painted {
+            frame,
+            font: dialog_font,
+            metrics: [editor, dialog_metrics],
+            sizes: sizes.clone(),
+        });
+        cx.run_until_parked();
+        let sizes = sizes.borrow();
+        assert_eq!(sizes.len(), 2);
+        assert!(
+            sizes[0] < size - 0.5,
+            "shared rows clamp larger ink: {} vs {size}",
+            sizes[0]
+        );
+        assert_eq!(sizes[1], size);
     }
 
     #[test]

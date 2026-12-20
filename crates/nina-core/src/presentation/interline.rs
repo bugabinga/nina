@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::feedback::{STRUCTURAL_MS, remaining};
 use super::motion::TilePiece;
-use super::scene::{CellMetrics, PresentationScene, Rect};
+use super::scene::{CellMetrics, PresentationMemory, PresentationScene, Rect};
 use crate::state::{GridPlacement, InspectionAnchor, PresentedFrame, WindowKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -282,7 +282,13 @@ impl Inspection {
         }
     }
 
-    pub(crate) fn apply(self, scene: &mut PresentationScene, editor: Rect, m: CellMetrics) {
+    pub(crate) fn apply(
+        self,
+        scene: &mut PresentationScene,
+        memory: &mut PresentationMemory,
+        editor: Rect,
+        m: CellMetrics,
+    ) {
         let motion = scene.feedback.decorative_motion;
         let Some(tile) = scene
             .windows
@@ -297,7 +303,31 @@ impl Inspection {
             return;
         }
         let r = tile.rect;
-        let h = super::scene::row_px(self.height, m.line_height);
+        // Verified blank source rows bound the loan; the preview's own cell size sets it,
+        // so a face at smaller metrics still fits the rows it was lent.
+        let lent = super::scene::row_px(self.height, m.line_height);
+        let h = if self.closing {
+            memory
+                .interline_gap
+                .filter(|(source, _)| *source == self.source)
+                .map_or(lent, |(_, px)| px)
+        } else {
+            let Some(float) = scene.floats.iter().find(|float| float.grid == self.preview) else {
+                return;
+            };
+            let h = super::scene::row_px(self.height, float.metrics.line_height);
+            if h > lent + 0.01 {
+                tracing::trace!(
+                    source = self.anchor.window,
+                    preview = self.preview_win,
+                    preview_height = h,
+                    lent = lent,
+                    "interline preview is taller than its lent rows"
+                );
+                return;
+            }
+            h
+        };
         let cut =
             r.y + super::scene::row_px(self.anchor.row + u32::from(!self.above), m.line_height);
         let bottom = r.y + r.height;
@@ -323,11 +353,8 @@ impl Inspection {
                 return;
             };
             let x = editor.x + super::scene::col_px(self.left, m.cell_width);
-            let width = super::scene::col_px(self.width, m.cell_width);
-            if (float.rect.height - h).abs() >= 0.01
-                || (float.rect.width - width).abs() >= 0.01
-                || x < r.x
-                || x + width > r.x + r.width + 0.01
+            let width = float.rect.width;
+            if (float.rect.height - h).abs() >= 0.01 || x < r.x || x + width > r.x + r.width + 0.01
             {
                 tracing::trace!(
                     source = self.anchor.window,
@@ -341,6 +368,7 @@ impl Inspection {
                 );
                 return;
             }
+            memory.interline_gap = Some((self.source, h));
             float.rect.x = x;
             // Reveal from the source edge without painting over undisplaced text.
             float.rect.y = if self.above { cut - h } else { cut };

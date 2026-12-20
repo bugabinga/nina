@@ -242,6 +242,9 @@ pub struct PresentationMemory {
     /// Popup scale the remembered width was measured at; a change starts a new measurement.
     pum_scale: f32,
     scroll_offsets_px: BTreeMap<u64, f32>,
+    /// Opened interline loan per source grid: its pixel height, set by the preview's
+    /// own cell size, so the closing animation retracts exactly what was lent.
+    pub(super) interline_gap: Option<(u64, f32)>,
 }
 
 impl Default for PresentationMemory {
@@ -252,6 +255,7 @@ impl Default for PresentationMemory {
             pum_widest_px: 0.0,
             pum_scale: 1.0,
             scroll_offsets_px: BTreeMap::new(),
+            interline_gap: None,
         }
     }
 }
@@ -264,6 +268,7 @@ impl Clone for PresentationMemory {
             pum_widest_px: self.pum_widest_px,
             pum_scale: self.pum_scale,
             scroll_offsets_px: self.scroll_offsets_px.clone(),
+            interline_gap: self.interline_gap,
         }
     }
 }
@@ -432,6 +437,10 @@ pub struct TiledWindowSurface {
     pub scroll_rect: Rect,
     /// Fractional vertical scroll shift in pixels (0 when aligned).
     pub scroll_frac_px: f32,
+    /// Cell geometry of this grid's own face. The frame above stays in default-grid
+    /// cells; only the cells inside follow the role's measured face.
+    #[serde(default)]
+    pub metrics: CellMetrics,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pieces: Option<[Option<TilePiece>; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -478,6 +487,7 @@ impl TiledWindowSurface {
             dimmed: false,
             scroll_rect,
             scroll_frac_px,
+            metrics,
             pieces: None,
             seam: None,
             incision: None,
@@ -576,18 +586,18 @@ impl TiledWindowSurface {
 
     /// Resolves a pixel against this surface and its matching painted frame.
     /// Exposed gaps and outgoing historical rows are never input targets.
-    pub fn hit_test_px(
-        &self,
-        frame: &PresentedFrame,
-        metrics: CellMetrics,
-        x: f32,
-        y: f32,
-    ) -> Option<HitTarget> {
-        let (row, col) = self.source_cell(metrics, x, y)?;
-        frame.grid_cell_target(self.grid, row, col)
+    pub fn hit_test_px(&self, frame: &PresentedFrame, x: f32, y: f32) -> Option<HitTarget> {
+        let (row, col) = self.source_cell(x, y)?;
+        let grid = frame.grids.get(&self.grid)?;
+        // A cell remainder of the frame still belongs to this window: target its edge cell.
+        frame.grid_cell_target(
+            self.grid,
+            row.min(grid.height.saturating_sub(1)),
+            col.min(grid.width.saturating_sub(1)),
+        )
     }
 
-    pub(super) fn source_cell(&self, metrics: CellMetrics, x: f32, y: f32) -> Option<(u32, u32)> {
+    pub(super) fn source_cell(&self, x: f32, y: f32) -> Option<(u32, u32)> {
         let (x, y) = if let Some(pieces) = &self.pieces {
             let [dx, dy] = pieces
                 .iter()
@@ -610,25 +620,20 @@ impl TiledWindowSurface {
         } else {
             y
         };
-        let row = px_to_index(source_y - self.rect.y, metrics.line_height);
-        let col = px_to_index(x - self.rect.x, metrics.cell_width);
+        let row = px_to_index(source_y - self.rect.y, self.metrics.line_height);
+        let col = px_to_index(x - self.rect.x, self.metrics.cell_width);
         Some((row, col))
     }
 
     /// Resolve wheel input over the outgoing strip to the adjacent live viewport edge.
     /// Unlike clicks, scrolling targets the window even as old rows pass under the pointer.
     /// Never route a wheel event through a margin or to a historical grid cell.
-    pub fn wheel_edge_target(
-        &self,
-        frame: &PresentedFrame,
-        metrics: CellMetrics,
-        x: f32,
-        y: f32,
-    ) -> Option<HitTarget> {
+    pub fn wheel_edge_target(&self, frame: &PresentedFrame, x: f32, y: f32) -> Option<HitTarget> {
         if !self.scroll_rect.contains(x, y) || self.scroll_rect.contains(x, y + self.scroll_frac_px)
         {
             return None;
         }
+        let metrics = self.metrics;
         let edge = if self.scroll_frac_px < 0.0 {
             self.scroll_rect.y + metrics.line_height * 0.5
         } else {
@@ -643,6 +648,11 @@ impl TiledWindowSurface {
     pub fn cell_rect(&self, row: u32, col: u32, metrics: CellMetrics) -> Rect {
         let r = self.untranslated_cell(row, col, metrics);
         self.translated_cell(r).unwrap_or(r)
+    }
+
+    /// The painted cell rectangle in this grid's own cell geometry.
+    pub fn own_cell_rect(&self, row: u32, col: u32) -> Rect {
+        self.cell_rect(row, col, self.metrics)
     }
 
     /// Cell bounds when the entire cell is painted, excluding clipped viewport filler.
@@ -720,6 +730,9 @@ pub struct FloatingSurface {
     pub background: Rgb,
     /// Layering z-index.
     pub zindex: u32,
+    /// Cell geometry of this surface's own face; the position stays in default-grid cells.
+    #[serde(default)]
+    pub metrics: CellMetrics,
 }
 
 impl FloatingSurface {
@@ -1362,6 +1375,10 @@ impl PresentationScene {
         let panel_bg =
             group_bg(frame, "Pmenu").unwrap_or_else(|| default_ink.mix(default_canvas, 0.08));
         let float_bg = group_bg(frame, "NormalFloat").unwrap_or(panel_bg);
+        // Only independent grids take the metrics of their own face (NINA-SPEC-QBPHA3YR
+        // L37): every Nvim window and float is its own grid. A role without a measured
+        // face, the editor and the default grid share the editor's cell geometry.
+        let metrics_for = |grid: u64| frame.grid_metrics_for(frame.grid_role(grid), params.metrics);
 
         // Scope bump-arena scratch slices so `memory` is free afterward for `layout_popupmenu`.
         {
@@ -1389,23 +1406,20 @@ impl PresentationScene {
                     col_px(p.width, params.metrics.cell_width),
                     row_px(p.height, params.metrics.line_height),
                 );
+                let metrics = metrics_for(p.grid);
                 let mut surface = TiledWindowSurface::new(
                     frame,
                     p.grid,
                     p.win,
                     rect,
                     p.height,
-                    params.metrics,
+                    metrics,
                     out.feedback.interactive_motion,
                 );
                 surface.dimmed = !frame.high_contrast && out.feedback.focus_dim && !surface.focused;
                 if out.feedback.interactive_motion && !frame.scroll.contains_key(&p.grid) {
-                    surface.scroll_frac_px = scroll_offset_frac_px(
-                        &memory.scroll_offsets_px,
-                        frame,
-                        p.grid,
-                        params.metrics,
-                    );
+                    surface.scroll_frac_px =
+                        scroll_offset_frac_px(&memory.scroll_offsets_px, frame, p.grid, metrics);
                 }
                 out.windows.push(surface);
             }
@@ -1440,10 +1454,10 @@ impl PresentationScene {
                                 1.0
                             };
                             let r = Rect::new(
-                                window.rect.x + col_px(c.col, params.metrics.cell_width),
-                                window.rect.y + row_px(c.row, params.metrics.line_height),
-                                cols * params.metrics.cell_width,
-                                params.metrics.line_height,
+                                window.rect.x + col_px(c.col, window.metrics.cell_width),
+                                window.rect.y + row_px(c.row, window.metrics.line_height),
+                                cols * window.metrics.cell_width,
+                                window.metrics.line_height,
                             );
                             window.visible_cell_offset(r).is_some()
                         })
@@ -1463,7 +1477,8 @@ impl PresentationScene {
             // Every float, ui2 included, keeps Nvim's reported position, cell dimensions
             // and composition order; roles only change emphasis.
             for &(p, role) in &classified {
-                let rect = plugin_bounds(p, editor_rect, params.metrics);
+                let metrics = metrics_for(p.grid);
+                let rect = plugin_bounds(p, editor_rect, params.metrics, metrics);
                 let bg = match role {
                     FloatRole::PluginFloat | FloatRole::UnknownFloat => float_bg,
                     FloatRole::Command
@@ -1488,11 +1503,13 @@ impl PresentationScene {
                     focused: active_grid == Some(p.grid),
                     background: bg,
                     zindex: p.zindex,
+                    metrics,
                 });
             }
         }
 
         for surface in &mut out.floats {
+            let metrics = surface.metrics;
             if out.feedback.decorative_motion
                 && !out.feedback.effects_shed
                 && !params.font_resizing
@@ -1509,9 +1526,9 @@ impl PresentationScene {
                 {
                     let [x, y] = mv.offset();
                     let r = &mut surface.rect;
-                    r.x = (r.x + x * params.metrics.cell_width)
+                    r.x = (r.x + x * metrics.cell_width)
                         .clamp(editor_x, editor_x + (editor_rect.width - r.width).max(0.0));
-                    r.y = (r.y + y * params.metrics.line_height).clamp(
+                    r.y = (r.y + y * metrics.line_height).clamp(
                         editor_rect.y,
                         editor_rect.y + (editor_rect.height - r.height).max(0.0),
                     );
@@ -1519,8 +1536,8 @@ impl PresentationScene {
             }
             // A grid cropped by the editor edge still reveals its cursor cell.
             if let Some(cursor) = frame.cursor.filter(|c| c.grid == surface.grid) {
-                let cols = px_to_index(surface.rect.width, params.metrics.cell_width);
-                let rows = px_to_index(surface.rect.height, params.metrics.line_height);
+                let cols = px_to_index(surface.rect.width, metrics.cell_width);
+                let rows = px_to_index(surface.rect.height, metrics.line_height);
                 surface.scroll_col_start = cursor.col.saturating_sub(cols.saturating_sub(1));
                 surface.scroll_row_start = cursor.row.saturating_sub(rows.saturating_sub(1));
             } else if surface.role == FloatRole::Pager
@@ -1531,8 +1548,8 @@ impl PresentationScene {
                     .find(|c| c.grid == surface.grid)
                 && let Some(grid) = frame.grids.get(&surface.grid)
             {
-                let cols = px_to_index(surface.rect.width, params.metrics.cell_width).max(1);
-                let rows = px_to_index(surface.rect.height, params.metrics.line_height).max(1);
+                let cols = px_to_index(surface.rect.width, metrics.cell_width).max(1);
+                let rows = px_to_index(surface.rect.height, metrics.line_height).max(1);
                 surface.scroll_row_start = origin.row.min(grid.height.saturating_sub(rows));
                 surface.scroll_col_start = origin.col.min(grid.width.saturating_sub(cols));
             }
@@ -1545,7 +1562,7 @@ impl PresentationScene {
             && super::interline::allowed(frame)
             && let Some(inspection) = frame.feedback.inspection
         {
-            inspection.apply(out, editor_rect, params.metrics);
+            inspection.apply(out, memory, editor_rect, params.metrics);
         }
 
         let command_area = CommandAreaSummary {
@@ -1639,15 +1656,31 @@ impl PresentationScene {
             && let Some([dx, dy]) = frame
                 .feedback
                 .cursor_displacement(params.tuning.unwrap_or_default().cursor_glide_ms)
-            && let Some(rect) = &mut out.cursor_rect
+            && let Some(cursor) = frame.cursor
         {
-            rect.x += dx * params.metrics.cell_width;
-            rect.y += dy * params.metrics.line_height;
+            let metrics = out.grid_metrics(frame, cursor.grid);
+            if let Some(rect) = &mut out.cursor_rect {
+                rect.x += dx * metrics.cell_width;
+                rect.y += dy * metrics.line_height;
+            }
         }
         out.cursor_shape = frame.cursor_style.cursor_shape;
         out.grid_face = params.grid_face;
         out.type_scale = params.tuning.unwrap_or_default().type_scale();
         out.editable = frame.editable;
+    }
+
+    /// Cell geometry of `grid`: its surface's face for a tiled window or float, the role's
+    /// measured face for a grid painted elsewhere (external windows), else the default grid's.
+    #[must_use]
+    pub fn grid_metrics(&self, frame: &PresentedFrame, grid: u64) -> CellMetrics {
+        if let Some(win) = self.windows.iter().find(|surface| surface.grid == grid) {
+            win.metrics
+        } else if let Some(float) = self.floats.iter().find(|surface| surface.grid == grid) {
+            float.metrics
+        } else {
+            frame.grid_metrics_for(frame.grid_role(grid), self.metrics)
+        }
     }
 
     /// Hit-tests a logical pixel coordinate `(x, y)` against the presented frame the user saw.
@@ -1676,10 +1709,11 @@ impl PresentationScene {
                     continue;
                 }
                 let content = float_surf.rect;
-                let col = px_to_index(x - content.x, self.metrics.cell_width)
+                let metrics = float_surf.metrics;
+                let col = px_to_index(x - content.x, metrics.cell_width)
                     .saturating_add(float_surf.scroll_col_start)
                     .min(grid.width.saturating_sub(1));
-                let row = px_to_index(y - content.y, self.metrics.line_height)
+                let row = px_to_index(y - content.y, metrics.line_height)
                     .saturating_add(float_surf.scroll_row_start)
                     .min(grid.height.saturating_sub(1));
                 if let Some(cell) = grid.cell(row, col) {
@@ -1709,9 +1743,7 @@ impl PresentationScene {
         for win in &self.windows {
             if win.contains_painted(x, y) && frame.grids.contains_key(&win.grid) {
                 // A spring gap contains no editor cell. Never fall through to grid 1.
-                return win
-                    .hit_test_px(frame, self.metrics, x, y)
-                    .map(SceneHit::EditorCell);
+                return win.hit_test_px(frame, x, y).map(SceneHit::EditorCell);
             }
         }
 
@@ -2116,9 +2148,9 @@ impl PresentationScene {
     }
 }
 
-fn plugin_bounds(p: &GridPlacement, editor: Rect, metrics: CellMetrics) -> Rect {
-    let width = col_px(p.width, metrics.cell_width).min(editor.width);
-    let height = row_px(p.height, metrics.line_height).min(editor.height);
+fn plugin_bounds(p: &GridPlacement, editor: Rect, metrics: CellMetrics, own: CellMetrics) -> Rect {
+    let width = col_px(p.width, own.cell_width).min(editor.width);
+    let height = row_px(p.height, own.line_height).min(editor.height);
     let x = editor.x + col_px(p.screen_col, metrics.cell_width).min(editor.width - width);
     let y = row_px(p.screen_row, metrics.line_height).min(editor.height - height);
     Rect::new(x, y, width, height)
@@ -2132,23 +2164,16 @@ fn compute_cursor_rect(
     metrics: CellMetrics,
 ) -> Rect {
     if let Some(f) = floats.iter().find(|f| f.grid == cursor.grid) {
+        let m = f.metrics;
         return Rect::new(
-            f.rect.x
-                + col_px(
-                    cursor.col.saturating_sub(f.scroll_col_start),
-                    metrics.cell_width,
-                ),
-            f.rect.y
-                + row_px(
-                    cursor.row.saturating_sub(f.scroll_row_start),
-                    metrics.line_height,
-                ),
-            metrics.cell_width,
-            metrics.line_height,
+            f.rect.x + col_px(cursor.col.saturating_sub(f.scroll_col_start), m.cell_width),
+            f.rect.y + row_px(cursor.row.saturating_sub(f.scroll_row_start), m.line_height),
+            m.cell_width,
+            m.line_height,
         );
     }
     if let Some(w) = windows.iter().find(|w| w.grid == cursor.grid) {
-        return w.cell_rect(cursor.row, cursor.col, metrics);
+        return w.own_cell_rect(cursor.row, cursor.col);
     }
     Rect::new(
         editor_x + col_px(cursor.col, metrics.cell_width),
@@ -4574,9 +4599,7 @@ mod tests {
             let y = pointer * h;
             let frame = core.presented_frame();
             assert!(scene.hit_test_px(frame, x, y).is_none());
-            let target = surface
-                .wheel_edge_target(frame, scene.metrics, x, y)
-                .unwrap();
+            let target = surface.wheel_edge_target(frame, x, y).unwrap();
             assert_eq!((target.grid, target.row), (3, edge));
             core.step(CoreInput::FrameTick { delta_ms: 60 });
             let scene = build(&core);
@@ -4584,12 +4607,7 @@ mod tests {
             assert_eq!(surface.scroll_frac_px, rows * h / 8.0);
             let cell = surface.cell_rect(7, 0, scene.metrics);
             let hit = surface
-                .hit_test_px(
-                    core.presented_frame(),
-                    scene.metrics,
-                    cell.x + 1.0,
-                    cell.y + h * 0.5,
-                )
+                .hit_test_px(core.presented_frame(), cell.x + 1.0, cell.y + h * 0.5)
                 .unwrap();
             assert_eq!((hit.grid, hit.row), (3, 7));
             core.step(CoreInput::FrameTick { delta_ms: 60 });
@@ -4805,7 +4823,7 @@ mod tests {
         let window = surface(painted);
         assert_eq!(window.scroll_rect, Rect::new(0.0, 50.0, 50.0, 80.0));
         assert_eq!(window.cell_rect(3, 2, metrics).y, 80.0);
-        let at = |x, y| window.hit_test_px(painted, metrics, x, y);
+        let at = |x, y| window.hit_test_px(painted, x, y);
         assert!(at(21.0, 29.0).is_none()); // Native header.
         assert_eq!(at(21.0, 49.0).unwrap().row, 0); // Winbar stays put.
         assert_eq!(at(21.0, 131.0).unwrap().row, 5); // Bottom margin stays put.
@@ -4862,14 +4880,11 @@ mod tests {
         assert_eq!(old.cell(1, 0).unwrap().text, "old");
         assert_eq!(window.cell_rect(3, 2, metrics).y, 110.0);
         assert!(
-            window.hit_test_px(frame, metrics, 1.0, 60.0).is_none(),
+            window.hit_test_px(frame, 1.0, 60.0).is_none(),
             "historical strip is not clickable"
         );
         assert_eq!(
-            window
-                .hit_test_px(frame, metrics, 1.0, 75.0)
-                .unwrap()
-                .cell_text,
+            window.hit_test_px(frame, 1.0, 75.0).unwrap().cell_text,
             "new"
         );
         core.step(CoreInput::FrameTick { delta_ms: 60 });
@@ -5577,6 +5592,7 @@ mod tests {
             plugin_bounds(
                 &core.presented_frame().placements[&29],
                 s2.editor_rect,
+                s2.metrics,
                 s2.metrics
             )
         );
@@ -5742,6 +5758,193 @@ mod tests {
                 Some(SceneHit::EditorCell(t)) if (t.grid, t.row, t.col) == (5, 0, 0)
             ));
         }
+    }
+
+    #[test]
+    fn independent_grids_take_the_metrics_of_their_role_face() {
+        use crate::accessibility::tree_with_cells;
+        use crate::state::{SplitBuffer, WindowKind};
+        use crate::typography::{Role, Typography};
+
+        // One possible user configuration (NINA-SPEC-QBPHA3YR L7, L18): a denser terminal
+        // and a larger reading face for dialogs, each measured by the host at its own size.
+        let mut core = ui2_core(crate::state::Ui2Windows {
+            dialog: Some(3000),
+            ..Default::default()
+        });
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 120,
+                    height: 32,
+                },
+                RedrawEvent::WinPos {
+                    grid: 5,
+                    win: 100,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 80,
+                    height: 20,
+                },
+                RedrawEvent::GridResize {
+                    grid: 5,
+                    width: 80,
+                    height: 20,
+                },
+                RedrawEvent::GridResize {
+                    grid: 30,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::WinFloatPos {
+                    grid: 30,
+                    win: 3000,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 5.0,
+                    anchor_col: 20.0,
+                    focusable: true,
+                    zindex: 200,
+                    compindex: Some(1),
+                    screen_row: Some(5),
+                    screen_col: Some(20),
+                },
+                RedrawEvent::GridLine {
+                    grid: 30,
+                    row: 3,
+                    col_start: 0,
+                    cells: "keep"
+                        .chars()
+                        .map(|c| GridLineCell {
+                            text: c.to_string(),
+                            hl_id: Some(0),
+                            repeat: 1,
+                        })
+                        .collect(),
+                    wrap: false,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 30,
+                    row: 3,
+                    col: 4,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::SplitBuffers {
+                epoch: core.presented_frame().flush_index,
+                result: Some(vec![(
+                    100,
+                    SplitBuffer {
+                        buffer: 7,
+                        kind: Some(WindowKind::Terminal),
+                        inspection: None,
+                        name: "bash".into(),
+                    },
+                )]),
+            },
+        });
+        let native = crate::font::EffectiveFont::default_with_scale(1.0);
+        let mut fonts =
+            Typography::parse(r#"[{"role":"dialog","scale":150},{"role":"terminal","scale":80}]"#)
+                .unwrap()
+                .resolve(&native, &[]);
+        for (role, metrics) in [
+            (
+                Role::Dialog,
+                CellMetrics {
+                    cell_width: 15.0,
+                    line_height: 33.0,
+                },
+            ),
+            (
+                Role::Terminal,
+                CellMetrics {
+                    cell_width: 7.5,
+                    line_height: 17.6,
+                },
+            ),
+        ] {
+            fonts.get_mut(&role).unwrap().grid_metrics = Some(metrics);
+        }
+        core.step(CoreInput::Typography {
+            fonts: fonts.into(),
+        });
+        let frame = core.presented_frame();
+        let editor = CellMetrics {
+            cell_width: 10.0,
+            line_height: 22.0,
+        };
+        let mut memory = PresentationMemory::new();
+        let scene = PresentationScene::build(
+            frame,
+            &mut memory,
+            SceneParams::baseline(1200.0, 704.0, editor),
+        );
+        let x = scene.editor_rect.x;
+        // Frames and the default grid stay in default-grid cells (L37-L38).
+        assert_eq!(scene.metrics, editor);
+        assert_eq!(scene.grid_metrics(frame, 1), editor);
+        let terminal = CellMetrics {
+            cell_width: 7.5,
+            line_height: 17.6,
+        };
+        let tile = &scene.windows[0];
+        assert_eq!(tile.grid, 5);
+        assert_eq!(tile.rect, Rect::new(x, 0.0, 800.0, 440.0));
+        assert_eq!(tile.metrics, terminal);
+        let reading = CellMetrics {
+            cell_width: 15.0,
+            line_height: 33.0,
+        };
+        let dialog = &scene.floats[0];
+        assert_eq!(dialog.role, FloatRole::Dialog);
+        assert_eq!(dialog.rect, Rect::new(x + 200.0, 110.0, 600.0, 330.0));
+        assert_eq!(dialog.metrics, reading);
+        // Cursor, pointer targets and accessible bounds count each grid's own cells (L39).
+        assert_eq!(
+            scene.cursor_rect,
+            Some(Rect::new(x + 260.0, 209.0, 15.0, 33.0))
+        );
+        for (dx, y, grid, row, col) in [
+            (261.0, 210.0, 30, 3, 4),
+            (259.0, 210.0, 30, 3, 3),
+            (261.0, 208.0, 30, 2, 4),
+            (53.5, 36.2, 5, 2, 7),
+            // The frame's cell remainder still targets the window's edge cell.
+            (100.5, 439.0, 5, 19, 13),
+        ] {
+            assert!(
+                matches!(scene.hit_test_px(frame, x + dx, y), Some(SceneHit::EditorCell(hit))
+                    if (hit.grid, hit.row, hit.col) == (grid, row, col)),
+                "({dx}, {y})"
+            );
+        }
+        assert!(
+            matches!(scene.hit_test_px(frame, x + 900.0, 500.0), Some(SceneHit::EditorCell(hit))
+                if (hit.grid, hit.row, hit.col) == (1, 22, 90))
+        );
+        let mut cells = BTreeMap::new();
+        let tree = tree_with_cells(frame, &scene, None, Some(&mut cells));
+        let node = tree
+            .children
+            .iter()
+            .find(|node| node.id == crate::accessibility::Id::Window(3000))
+            .unwrap();
+        let bounds = cells[&3000]
+            .iter()
+            .filter(|cell| &node.value[cell.bytes.clone()] != " ")
+            .map(|cell| cell.bounds)
+            .collect::<Vec<_>>();
+        assert_eq!(cells[&3000].len(), 40 * 10);
+        assert_eq!(
+            bounds,
+            (0..4_u32)
+                .map(|col| Rect::new(x + 200.0 + col_px(col, 15.0), 209.0, 15.0, 33.0))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

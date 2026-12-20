@@ -268,17 +268,23 @@ impl Inspection {
         if let (Some(menu), Some(data)) = (&scene.popupmenu, &frame.popupmenu) {
             // Only grid 1 has an implicit origin. External cmdline (-1) reports a
             // byte offset, not a cell. Never present layout fallbacks as evidence.
+            // The origin is a default-grid cell; the anchor offset counts the anchor
+            // grid's own cells when that grid has its own face.
             let origin = match data.grid {
-                1 => Some((0, 0)),
-                grid => u64::try_from(grid)
-                    .ok()
-                    .and_then(|grid| frame.placements.get(&grid))
-                    .map(|p| (p.screen_row, p.screen_col)),
+                1 => Some((0, 0, scene.metrics)),
+                grid => u64::try_from(grid).ok().and_then(|grid| {
+                    let placement = frame.placements.get(&grid)?;
+                    Some((
+                        placement.screen_row,
+                        placement.screen_col,
+                        scene.grid_metrics(frame, grid),
+                    ))
+                }),
             };
-            let anchor = origin.and_then(|(row, col)| {
+            let anchor = origin.and_then(|(screen_row, screen_col, _)| {
                 Some((
-                    row.checked_add(u32::try_from(data.row).ok()?)?,
-                    col.checked_add(u32::try_from(data.col).ok()?)?,
+                    screen_row.checked_add(u32::try_from(data.row).ok()?)?,
+                    screen_col.checked_add(u32::try_from(data.col).ok()?)?,
                 ))
             });
             objects.push(Object {
@@ -298,21 +304,24 @@ impl Inspection {
                 grid: None,
                 win: None,
                 anchor_cell: anchor,
-                anchor_point: anchor.map(|(row, col)| {
+                anchor_point: origin.and_then(|(screen_row, screen_col, own)| {
                     #[expect(
                         clippy::cast_precision_loss,
                         reason = "grid coordinates fit exactly in f32"
                     )]
-                    let col = col as f32;
+                    let (screen_row, screen_col) = (screen_row as f32, screen_col as f32);
+                    let (row, col) = anchor?;
                     #[expect(
                         clippy::cast_precision_loss,
                         reason = "grid coordinates fit exactly in f32"
                     )]
-                    let row = row as f32;
-                    (
-                        scene.editor_rect.x + col * scene.metrics.cell_width,
-                        row * scene.metrics.line_height,
-                    )
+                    let (row, col) = (row as f32, col as f32);
+                    Some((
+                        scene.editor_rect.x
+                            + screen_col * scene.metrics.cell_width
+                            + col * own.cell_width,
+                        screen_row * scene.metrics.line_height + row * own.line_height,
+                    ))
                 }),
                 rect_source: Provenance::Layout,
                 cells_source: anchor.map(|_| Provenance::Reported),
