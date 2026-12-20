@@ -4398,6 +4398,9 @@ impl SessionCore {
                 // set would also mute the disconnect announcement indefinitely.
                 presented.busy = false;
                 presented.feedback.settle_geometry();
+                // The picker's handles died with the process. Left in place, the ring kept
+                // swallowing every key except the retry chord for a session that cannot act.
+                self.set_sidebar_focus(None);
             }
         }
     }

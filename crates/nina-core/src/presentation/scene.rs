@@ -3360,6 +3360,71 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_releases_picker_focus_instead_of_stranding_it() {
+        use crate::accessibility::{Announcements, tree};
+        use crate::protocol::{BufferEntry, TabEntry};
+        use crate::state::{DisconnectCause, SidebarFocus, SidebarKey};
+
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: vec![TabEntry {
+                        tab: 1,
+                        name: "a".into(),
+                    }],
+                    current_buffer: 1,
+                    buffers: vec![BufferEntry {
+                        buffer: 1,
+                        name: "a".into(),
+                    }],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarFocusRequest,
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Buffer(1))
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::TransportLost {
+                cause: DisconnectCause::ChildExited {
+                    executable: "nvim".into(),
+                    exit_code: Some(1),
+                    signal: None,
+                },
+            },
+        });
+        // The ring named a handle in a process that no longer exists; nothing may activate it.
+        assert_eq!(
+            core.presented_frame().sidebar_focus,
+            SidebarFocus::default()
+        );
+        for stale in [
+            UserAction::SidebarKey {
+                key: SidebarKey::Enter,
+            },
+            UserAction::SidebarActivate,
+        ] {
+            assert_eq!(
+                core.step(CoreInput::UserAction { action: stale }),
+                Vec::new()
+            );
+        }
+        // XA8JNXMP: the loss itself is the announcement; a released ring adds nothing.
+        let frame = core.presented_frame();
+        let scene =
+            PresentationScene::build(frame, &mut PresentationMemory::new(), default_params());
+        let speech = Announcements::default().update(frame, &tree(frame, &scene, None), false);
+        assert_eq!(speech.len(), 1, "{speech:?}");
+        assert!(speech[0].starts_with("DISCONNECTED"), "{speech:?}");
+    }
+
+    #[test]
     fn disconnect_while_busy_is_announced_without_claiming_readiness() {
         use crate::accessibility::{Announcements, tree};
         let mut core = active_core();
