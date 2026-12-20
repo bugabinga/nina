@@ -1,6 +1,9 @@
 # Native collector contract: see latency-contract.adoc.
 const reference = '99a64bdf4b5959382f4d0632593564eb71474998'
 const budgets = [3 5 0.2]
+# Same-binary runs differ by up to about two fall-behind events; a
+# regression needs more extra events than this noise floor.
+const fall_behind_floor = 5
 const labels = ['Worst p95 regression' 'Worst p99 regression' 'Worst missed refresh increase']
 
 export def populations [] {
@@ -182,7 +185,12 @@ def compare [runs: list] {
         (100 * ($b.1 - $a.1) / $a.1)
         (100 * ($b.6 / $b.7 - $a.6 / $a.7))
     ]
-    {a: $a b: $b delta: $delta exceeded: (0..2 | where {|i| ($delta | get $i) > ($budgets | get $i) })}
+    # Events beyond what the reference's rate predicts for the candidate's chances.
+    let excess = ($b.6 - $a.6 / $a.7 * $b.7)
+    let exceeded = (0..2 | where {|i|
+        ($delta | get $i) > ($budgets | get $i) and ($i != 2 or $excess > $fall_behind_floor)
+    })
+    {a: $a b: $b delta: $delta excess: $excess exceeded: $exceeded}
 }
 
 export def assess [runs: list] {

@@ -85,6 +85,13 @@ def check [dir: path] {
     assert equal (assess (do $race 6)).exceeded []
     assert equal (assess (do $race 12)).exceeded [2]
 
+    # Noise floor: same-binary runs differ by about two fall-behind events.
+    # Five extra events over a clean reference exceed 0.2 pp, yet are not a
+    # regression; six are.
+    let none_ref = {|n| 0..6 | each {|i| {reference: {times: $tails missed: 0 onsets: 0 chances: 300 slips: $none} candidate: {times: $tails missed: 0 onsets: (if $i == 0 { $n } else { 0 }) chances: 300 slips: $none}} } }
+    assert equal (assess (do $none_ref 5)).exceeded [] 'five extra events sit on the noise floor'
+    assert equal (assess (do $none_ref 6)).exceeded [2] 'six extra events are a regression'
+
     let sig = ('test' | hash sha256)
     let ref = '99a64bdf4b5959382f4d0632593564eb71474998'
     let sha = (^git rev-parse HEAD | str trim)

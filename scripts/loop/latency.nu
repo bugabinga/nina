@@ -128,7 +128,12 @@ def quietness [data: record] {
     if ($loads | is-empty) { return $result }
     let worst = ($loads | sort-by { $in.2 } | last)
     let busy = ($loads | where { $in.2 > 1 } | length)
-    let note = $'Measured during ordinary desktop use. Other programs used at most ($worst.2) CPU cores in any second of a pair, in ($worst.0) pair ($worst.1 + 1), busiest ($worst.3); ($busy) of ($loads | length) pairs saw more than one core.'
+    let reruns = ($data.saturated_reruns? | default [])
+    let rerun = if ($reruns | is-empty) { 'No pair ran on a saturated machine.' } else {
+        let first = ($reruns | first)
+        $'Pairs rerun once after other programs saturated the machine, at least ($data.saturation_limit) cores: ($reruns | length), e.g. ($first.0) pair ($first.1 + 1) at ($first.2) cores: ($first.3).'
+    }
+    let note = $'Measured during ordinary desktop use. Other programs used at most ($worst.2) CPU cores in any second of a scored run, in ($worst.0) pair ($worst.1 + 1), busiest ($worst.3); ($busy) of ($loads | length) pairs saw more than one core. ($rerun)'
     $result | upsert markdown {|r| [($r.markdown? | default '') $note] | where {|line| $line != '' } | str join "\n\n" }
 }
 

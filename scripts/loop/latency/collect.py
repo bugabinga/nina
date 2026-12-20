@@ -154,6 +154,8 @@ def pair(root, binaries, weston, revisions, case, number, shared, keep):
     )
     end = 0
     for side in order:
+        meter = Meter()
+        meter.start()
         result = capture(
             root,
             binaries[side],
@@ -164,28 +166,37 @@ def pair(root, binaries, weston, revisions, case, number, shared, keep):
             profile=profile,
             motion=motion,
         )
+        load = meter.stop()
         rows = result["samples"]
         if len(rows) != 300 or rows[0][1] <= end:
             raise RuntimeError(f"{name}: overlapping or incomplete runs")
         end = rows[-1][3]
-        data[side] = dict(result, revision=revisions[side])
+        data[side] = dict(
+            result,
+            revision=revisions[side],
+            foreign_load={"peak": load["peak"], "mean": load["mean"], "busiest": busiest(load["top"])},
+        )
     if data["reference"]["settings"] != data["candidate"]["settings"]:
         raise RuntimeError(f"{name}: profile settings changed between builds")
     return data
 
 
-def metered_pair(root, binaries, weston, revisions, case, number, shared, keep):
-    # Measure through ordinary desktop use; record other programs' load with
-    # each pair. Alternation, attribution and fall-behind scoring keep a
-    # disturbed pair from deciding the verdict.
-    meter = Meter()
-    meter.start()
+# Other programs using half the logical CPUs saturate the machine: a full
+# Rust build did, and decided a population on one side of a pair.
+SATURATED = (os.cpu_count() or 2) / 2
+
+
+def metered_pair(root, binaries, weston, revisions, case, number, shared, keep, reruns):
+    # Measure through ordinary desktop use, recording other programs' load per
+    # side. A pair on a saturated machine is rerun once; the rerun is scored
+    # whatever its load, so the gate never waits for a quiet machine.
     data = pair(root, binaries, weston, revisions, case, number, shared, keep)
-    load = meter.stop()
-    return dict(
-        data,
-        foreign_load={"peak": load["peak"], "mean": load["mean"], "busiest": busiest(load["top"])},
-    )
+    worst = max((data[side]["foreign_load"] for side in ("reference", "candidate")), key=lambda l: l["peak"])
+    if worst["peak"] >= SATURATED:
+        reruns.append([data["case"], number, worst["peak"], worst["busiest"]])
+        data = pair(root, binaries, weston, revisions, case, number, shared, keep / "rerun")
+        worst = max((data[side]["foreign_load"] for side in ("reference", "candidate")), key=lambda l: l["peak"])
+    return dict(data, foreign_load=worst)
 
 
 def collect(root, directory, nonce, status):
@@ -213,6 +224,7 @@ def collect(root, directory, nonce, status):
         modes.append(capture(root, binaries["candidate"], weston, hz, keep=keep, controls=True))
     retries = []
     loads = []
+    reruns = []
     for index, case in enumerate(CASES):
         name = ".".join(map(str, case))
         for number in range(7):
@@ -220,7 +232,7 @@ def collect(root, directory, nonce, status):
             for attempt in (1, 2):
                 keep = failures / f"{name}.{number}.{attempt}"
                 try:
-                    result = metered_pair(root, binaries, weston, revisions, case, number, shared, keep)
+                    result = metered_pair(root, binaries, weston, revisions, case, number, shared, keep, reruns)
                     break
                 except (RuntimeError, TimeoutError) as reason:
                     # Rerun both sides of one pair once. A repeated or frequent
@@ -249,6 +261,8 @@ def collect(root, directory, nonce, status):
             modes=modes,
             retries=retries,
             foreign_loads=loads,
+            saturated_reruns=reruns,
+            saturation_limit=SATURATED,
             source="weston-gl-native",
             feedback="wp_presentation_feedback.presented",
             clock="CLOCK_MONOTONIC",
