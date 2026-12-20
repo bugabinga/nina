@@ -2595,6 +2595,18 @@ impl SessionCore {
                     p.width = width;
                     p.height = height;
                 }
+                // Nvim reports a float's position before reallocating its grid,
+                // so the size taken from win_float_pos can be stale.
+                if self
+                    .pending
+                    .placements
+                    .get(&grid)
+                    .is_some_and(|p| p.floating && (p.width, p.height) != (width, height))
+                    && let Some(p) = Arc::make_mut(&mut self.pending.placements).get_mut(&grid)
+                {
+                    p.width = width;
+                    p.height = height;
+                }
             }
             RedrawEvent::GridClear { grid } => {
                 self.pending.snapshot_dirty = true;
