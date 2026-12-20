@@ -196,10 +196,7 @@ pub struct LiveSession {
     spawn_env: SpawnEnv,
     core: SessionCore,
     transport: TransportHandle,
-    retry: Option<(
-        String,
-        std::sync::mpsc::Receiver<Result<ServerProbe, RefusalReason>>,
-    )>,
+    connecting: Option<PendingConnect>,
     channel: Option<u64>,
     restart_args: Option<Vec<Value>>,
     nvim_leaving: Option<(bool, bool)>,
@@ -225,7 +222,7 @@ impl LiveSession {
             spawn_env,
             core,
             transport: TransportHandle::None,
-            retry: None,
+            connecting: None,
             channel: None,
             restart_args: None,
             nvim_leaving: None,
@@ -308,6 +305,11 @@ impl LiveSession {
         if let Some(rpc) = self.transport.rpc() {
             rpc.set_waker(Arc::clone(&waker));
         }
+        if let Some(slot) = self.connecting.as_ref().map(|c| &c.wake)
+            && let Ok(mut slot) = slot.lock()
+        {
+            *slot = Some(Arc::clone(&waker));
+        }
         self.waker = Some(waker);
     }
 
@@ -353,7 +355,7 @@ impl LiveSession {
     /// Pumps all currently available inbound RPC events (redraws, async replies, disconnects)
     /// into [`SessionCore`] without blocking.
     pub fn poll(&mut self) -> usize {
-        let mut processed = usize::from(self.poll_retry(Duration::ZERO));
+        let mut processed = usize::from(self.poll_connect(Duration::ZERO));
         loop {
             let ev = self.transport.rpc().and_then(RpcClient::try_recv_event);
             match ev {
@@ -380,8 +382,8 @@ impl LiveSession {
     /// Waits up to `timeout` for at least one inbound RPC event and drains any immediately
     /// following events.
     pub fn wait_event(&mut self, timeout: Duration) -> bool {
-        if self.retry.is_some() {
-            return self.poll_retry(timeout);
+        if self.connecting.is_some() {
+            return self.poll_connect(timeout);
         }
         self.maybe_recheck_pending_ui2();
         let first = self
@@ -598,28 +600,40 @@ impl LiveSession {
                     }
                 }
             }
-            LaunchMode::Attach { endpoint } => self.finish_attach(probe_server(endpoint)),
+            LaunchMode::Attach { endpoint } => self.connect_server(endpoint),
         }
     }
 
-    fn retry_server(&mut self, endpoint: String) {
+    /// Connects to `endpoint` and reads its API version on a worker thread.
+    ///
+    /// Neither DNS, connect nor the version handshake may block the GUI, including the first
+    /// attach, which runs before the window exists. Only the session thread issues
+    /// `nvim_ui_attach`, after consuming the result in [`Self::poll_connect`].
+    fn connect_server(&mut self, endpoint: String) {
         self.cleanup_transport();
         self.clear_transport_work();
         let (tx, rx) = std::sync::mpsc::channel();
-        let wake = self.waker.clone();
+        // The host may register its waker after the worker has started.
+        let wake = Arc::new(std::sync::Mutex::new(self.waker.clone()));
+        let worker_wake = Arc::clone(&wake);
         let address = endpoint.clone();
-        // Neither DNS/connect nor the API version handshake may block the GUI.
-        // Only the session thread can issue ui_attach, after consuming the result.
         match std::thread::Builder::new()
-            .name("nina-reconnect".into())
+            .name("nina-connect".into())
             .spawn(move || {
                 if tx.send(probe_server(address)).is_ok()
-                    && let Some(wake) = wake
+                    && let Ok(slot) = worker_wake.lock()
+                    && let Some(wake) = slot.as_ref()
                 {
                     wake();
                 }
             }) {
-            Ok(_) => self.retry = Some((endpoint, rx)),
+            Ok(_) => {
+                self.connecting = Some(PendingConnect {
+                    endpoint,
+                    result: rx,
+                    wake,
+                });
+            }
             Err(err) => self.finish_attach(Err(RefusalReason::UnreachableEndpoint {
                 endpoint,
                 reason: err.to_string(),
@@ -627,21 +641,21 @@ impl LiveSession {
         }
     }
 
-    fn poll_retry(&mut self, timeout: Duration) -> bool {
-        let Some((endpoint, rx)) = &self.retry else {
+    fn poll_connect(&mut self, timeout: Duration) -> bool {
+        let Some(pending) = &self.connecting else {
             return false;
         };
-        let result = match rx.recv_timeout(timeout) {
+        let result = match pending.result.recv_timeout(timeout) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err(RefusalReason::UnreachableEndpoint {
-                    endpoint: endpoint.clone(),
+                    endpoint: pending.endpoint.clone(),
                     reason: "connection worker stopped".into(),
                 })
             }
         };
-        self.retry = None;
+        self.connecting = None;
         self.finish_attach(result);
         true
     }
@@ -1146,7 +1160,7 @@ impl LiveSession {
                 CoreEffect::RetrySession { offer } => {
                     staged.clear();
                     match offer {
-                        RetryOffer::RetryServer { endpoint } => self.retry_server(endpoint),
+                        RetryOffer::RetryServer { endpoint } => self.connect_server(endpoint),
                         RetryOffer::NewOwnedLaunch { .. } => {
                             self.connect_current_mode();
                         }
@@ -1718,14 +1732,28 @@ impl Drop for ServerProbe {
     }
 }
 
+/// A server connection running on a worker thread; see [`LiveSession::connect_server`].
+struct PendingConnect {
+    endpoint: String,
+    result: std::sync::mpsc::Receiver<Result<ServerProbe, RefusalReason>>,
+    wake: Arc<std::sync::Mutex<Option<RpcWaker>>>,
+}
+
 fn probe_server(endpoint: String) -> Result<ServerProbe, RefusalReason> {
     let unavailable = |reason| RefusalReason::UnreachableEndpoint {
         endpoint: endpoint.clone(),
         reason,
     };
-    let (rpc, shutdown) = connect_endpoint(&endpoint).map_err(|e| unavailable(e.to_string()))?;
+    // One budget for connect and handshake keeps a caller's own timeout meaningful.
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let (rpc, shutdown) =
+        connect_endpoint(&endpoint, deadline).map_err(|e| unavailable(e.to_string()))?;
     let result = rpc
-        .call_sync("nvim_get_api_info", vec![], Duration::from_secs(5))
+        .call_sync(
+            "nvim_get_api_info",
+            vec![],
+            deadline.saturating_duration_since(Instant::now()),
+        )
         .map_err(|e| e.to_string())
         .and_then(|value| parse_api_info_version(&value));
     match result {
@@ -1776,7 +1804,8 @@ fn connect_restarted_nvim(
     let Some(config @ Value::Map(_)) = config else {
         return Err("missing channel properties".into());
     };
-    let (rpc, shutdown) = connect_endpoint(endpoint).map_err(|err| err.to_string())?;
+    let (rpc, shutdown) = connect_endpoint(endpoint, Instant::now() + Duration::from_millis(500))
+        .map_err(|err| err.to_string())?;
     let handshake = || {
         let deadline = Instant::now() + Duration::from_millis(500);
         let call = |method, params| {
@@ -1813,7 +1842,8 @@ fn connect_restarted_nvim(
     }
 }
 
-fn connect_endpoint(endpoint: &str) -> io::Result<AttachedConnection> {
+/// Connects to a server endpoint; a TCP connect gives up at `deadline`.
+fn connect_endpoint(endpoint: &str, deadline: Instant) -> io::Result<AttachedConnection> {
     #[cfg(unix)]
     {
         if Path::new(endpoint).exists() || endpoint.starts_with('/') || endpoint.starts_with('.') {
@@ -1832,7 +1862,7 @@ fn connect_endpoint(endpoint: &str) -> io::Result<AttachedConnection> {
             ));
         }
     }
-    let stream = TcpStream::connect(endpoint)?;
+    let stream = connect_tcp(endpoint, deadline)?;
     let reader = stream.try_clone()?;
     let writer = stream.try_clone()?;
     #[cfg(target_os = "linux")]
@@ -1845,6 +1875,33 @@ fn connect_endpoint(endpoint: &str) -> io::Result<AttachedConnection> {
             let _ = stream.shutdown(Shutdown::Both);
         }),
     ))
+}
+
+/// Bounds connecting to a server and reading its API version, together.
+///
+/// An unanswered TCP SYN otherwise waits for the OS limit, once per resolved address.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn connect_tcp(endpoint: &str, deadline: Instant) -> io::Result<TcpStream> {
+    use std::net::ToSocketAddrs as _;
+
+    let mut last_error = None;
+    for address in endpoint.to_socket_addrs()? {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "address resolved to no socket addresses",
+        )
+    }))
 }
 
 fn encode_ui_attach_options(opts: &UiAttachOptions) -> Value {

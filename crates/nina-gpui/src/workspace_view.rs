@@ -645,6 +645,23 @@ impl NinaWorkspaceView {
         }
     }
 
+    /// Status and detail while an attach waits for its server, before any grid exists.
+    ///
+    /// Connecting runs off the GUI thread and may take seconds; say what is pending.
+    fn connecting_banner(&self, frame: &PresentedFrame) -> Option<(&'static str, String)> {
+        match (
+            self.session.lifecycle(),
+            self.session.config().launch_mode(),
+        ) {
+            (SessionLifecycle::Starting, nina_core::config::LaunchMode::Attach { endpoint })
+                if frame.grids.is_empty() && frame.disconnected.is_none() =>
+            {
+                Some(("CONNECTING", format!("Nvim server `{endpoint}`")))
+            }
+            _ => None,
+        }
+    }
+
     /// Finalizes the capture once the session has ended; returns `true` when it has.
     fn finish_ended_session(&mut self) -> bool {
         if matches!(
@@ -2023,19 +2040,28 @@ impl Render for NinaWorkspaceView {
             SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
             _ => None,
         };
+        let connecting = self.connecting_banner(&frame);
+        let status_banner = refusal_banner.clone().or_else(|| {
+            connecting
+                .as_ref()
+                .map(|(state, detail)| format!("{state}: {detail}"))
+        });
         let disconnect = frame
             .disconnected
             .as_ref()
-            .map(nina_core::accessibility::disconnect_banner);
-        let visible_disconnect = disconnect.map(|(recovery, detail)| {
-            disconnect_panel(
-                recovery,
-                detail,
-                bounds.height,
-                self.font_family.clone(),
-                px(self.font_size_px),
-            )
-        });
+            .map(|info| (nina_core::accessibility::disconnect_banner(info), ALERT_RED));
+        let visible_disconnect = disconnect
+            .or(connecting.map(|banner| (banner, STATUS_SLATE)))
+            .map(|((recovery, detail), background)| {
+                session_panel(
+                    recovery,
+                    detail,
+                    background,
+                    bounds.height,
+                    self.font_family.clone(),
+                    px(self.font_size_px),
+                )
+            });
         let mut text_cells = std::collections::BTreeMap::new();
         let tree = self
             .scene
@@ -2046,7 +2072,7 @@ impl Render for NinaWorkspaceView {
                 nina_core::accessibility::tree_with_cells(
                     &frame,
                     scene,
-                    refusal_banner.as_deref(),
+                    status_banner.as_deref(),
                     Some(&mut text_cells),
                 )
             });
@@ -2760,9 +2786,14 @@ fn paint_scene(
     profiling::finish_frame!();
 }
 
-fn disconnect_panel(
+const ALERT_RED: Rgb = Rgb(0x008b_2635);
+const STATUS_SLATE: Rgb = Rgb(0x0033_3b47);
+
+/// Session status above the workspace: disconnect recovery or a pending connection.
+fn session_panel(
     recovery: &'static str,
     detail: String,
+    background: Rgb,
     height: Pixels,
     font_family: SharedString,
     font_size: Pixels,
@@ -2775,26 +2806,26 @@ fn disconnect_panel(
         .right_0()
         .px_3()
         .py_1()
-        .bg(rgb_to_hsla(Rgb(0x008b_2635), 1.0))
+        .bg(rgb_to_hsla(background, 1.0))
         .text_color(gpui::white())
         .font_family(font_family)
         .text_size(font_size)
         .whitespace_normal()
         .child(
             div()
-                .debug_selector(|| "disconnect-recovery".to_string())
+                .debug_selector(|| "session-status".to_string())
                 .font_weight(gpui::FontWeight::BOLD)
                 .child(recovery),
         )
         .child(
             div()
-                .id("disconnect-details")
-                .debug_selector(|| "disconnect-details".to_string())
+                .id("session-details")
+                .debug_selector(|| "session-details".to_string())
                 .max_h(height * 0.5)
                 .overflow_y_scroll()
                 .child(
                     div()
-                        .debug_selector(|| "disconnect-reason".to_string())
+                        .debug_selector(|| "session-reason".to_string())
                         .child(detail),
                 ),
         )
@@ -4270,9 +4301,10 @@ mod tests {
                 window: &mut Window,
                 _: &mut Context<'_, Self>,
             ) -> impl IntoElement {
-                div().size_full().child(disconnect_panel(
+                div().size_full().child(session_panel(
                     "DISCONNECTED (read-only) · Ctrl+Shift+R: reconnect",
                     format!("{}: server state unknown: EOF", "x".repeat(4096)),
+                    ALERT_RED,
                     window.viewport_size().height,
                     DEFAULT_FONT_FAMILY.into(),
                     px(DEFAULT_FONT_SIZE_PX),
@@ -4292,9 +4324,9 @@ mod tests {
         for width in [960.0, 360.0] {
             cx.simulate_resize(size(px(width), px(600.0)));
             cx.run_until_parked();
-            let recovery = cx.debug_bounds("disconnect-recovery").unwrap();
-            let details = cx.debug_bounds("disconnect-details").unwrap();
-            let reason = cx.debug_bounds("disconnect-reason").unwrap();
+            let recovery = cx.debug_bounds("session-status").unwrap();
+            let details = cx.debug_bounds("session-details").unwrap();
+            let reason = cx.debug_bounds("session-reason").unwrap();
             assert!(recovery.origin.y >= px(0.0) && recovery.bottom() <= details.top());
             assert!(reason.right() <= px(width));
             assert!(
@@ -4307,9 +4339,55 @@ mod tests {
                 ..Default::default()
             });
             cx.run_until_parked();
-            assert!(cx.debug_bounds("disconnect-reason").unwrap().top() < reason.top());
-            assert_eq!(cx.debug_bounds("disconnect-recovery"), Some(recovery));
+            assert!(cx.debug_bounds("session-reason").unwrap().top() < reason.top());
+            assert_eq!(cx.debug_bounds("session-status"), Some(recovery));
         }
+    }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn window_shows_a_pending_attach_before_the_server_answers() {
+        use nina::session::SpawnEnv;
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+
+        // Accepts in the kernel backlog but never answers the API handshake.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                server: Some(endpoint.clone()),
+                ..Default::default()
+            },
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(
+                gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+            ),
+        );
+        cx.update(|app| crate::cell_painter::install_fonts(app.text_system()));
+        let session = LiveSession::start(config, SpawnEnv::default(), None);
+        assert_eq!(session.lifecycle(), &SessionLifecycle::Starting);
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("session-status").is_some(),
+            "a pending attach must be visible, not a blank window"
+        );
+        view.update(cx, |view, _| {
+            let frame = view.session.presented_frame_arc();
+            // The shared panel can only be showing the pending attach.
+            assert!(frame.disconnected.is_none());
+            let (state, detail) = view.connecting_banner(&frame).unwrap();
+            assert_eq!(state, "CONNECTING");
+            assert!(detail.contains(&endpoint), "{detail}");
+        });
+        drop(listener);
     }
     #[test]
     fn cursor_paint_uses_cell_proportions_and_live_highlight() {

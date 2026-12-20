@@ -233,6 +233,50 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
 }
 
 #[test]
+fn first_attach_returns_before_the_server_answers_and_wakes_a_late_waker() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("attach-pending");
+    // The kernel completes the TCP handshake, but nothing answers the API request.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(endpoint.clone()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, Some("")), None);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the first attach blocked its caller for {:?}",
+        started.elapsed()
+    );
+    assert_eq!(session.lifecycle(), &SessionLifecycle::Starting);
+
+    // A GUI registers its waker only after the session exists.
+    let (wake, outcome) = std::sync::mpsc::channel();
+    session.set_waker(std::sync::Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let (peer, _) = listener.accept().unwrap();
+    drop(peer);
+    outcome
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the connection outcome must wake the host");
+    match session.wait_for_eligibility(Duration::from_secs(1)) {
+        SessionLifecycle::Refused {
+            reason: RefusalReason::UnreachableEndpoint { endpoint: e, .. },
+        } => assert_eq!(e, endpoint),
+        other => panic!("expected UnreachableEndpoint, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edits_across_detach() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("attach");
