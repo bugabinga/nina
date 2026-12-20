@@ -409,7 +409,7 @@ impl NinaWorkspaceView {
     /// pending callback finds no work and GPUI parks, so the next key draws at
     /// once and carries them along.
     fn request_paint(&mut self, cx: &mut Context<'_, Self>) {
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         if let Some(until) = self
             .key_drawn_at
             .zip(self.refresh)
@@ -451,7 +451,7 @@ impl NinaWorkspaceView {
     /// wait for this key's flush like any other change: their timer must not
     /// draw just before it, which would leave the flush waiting for a callback.
     fn note_key(&mut self, cx: &mut Context<'_, Self>) {
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         self.last_key = Some(now);
         self.key_flush = Some(self.session.presented_frame().flush_index);
         self.key_drawn_at = None;
@@ -468,8 +468,9 @@ impl NinaWorkspaceView {
         let token = self.hold_token;
         self.paint_hold = Some((first, token));
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(until.saturating_duration_since(Instant::now()))
+            let executor = cx.background_executor();
+            executor
+                .timer(until.saturating_duration_since(executor.now()))
                 .await;
             let _ = this.update(cx, |view, cx| view.release_paint(token, cx));
         })
@@ -483,7 +484,7 @@ impl NinaWorkspaceView {
         if current != token {
             return;
         }
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         if let Some(first) = first
             && self.session.core().awaiting_metadata()
             && now < first + SETTLE_MAX
@@ -523,12 +524,14 @@ impl NinaWorkspaceView {
     /// resets once a recovery holds.
     fn paint(&mut self, cx: &mut Context<'_, Self>) {
         self.paint_hold = None;
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         let Some(period) = self.refresh else {
             self.notify_paint(cx);
             return;
         };
-        let paced = self.paced_at.is_some_and(|at| at.elapsed() < period);
+        let paced = self
+            .paced_at
+            .is_some_and(|at| now.duration_since(at) < period);
         let recovering = self
             .recovered_at
             .filter(|at| now.duration_since(*at) < period * RECOVERY_WINDOW);
@@ -554,10 +557,11 @@ impl NinaWorkspaceView {
     }
 
     fn notify_paint(&mut self, cx: &mut Context<'_, Self>) {
+        let now = cx.background_executor().now();
         if self.deferred_since.take().is_some() && std::mem::take(&mut self.recovery_pending) {
-            self.recovered_at = Some(Instant::now());
+            self.recovered_at = Some(now);
         }
-        self.notified_at.get_or_insert_with(Instant::now);
+        self.notified_at.get_or_insert(now);
         cx.notify();
     }
 
@@ -568,21 +572,23 @@ impl NinaWorkspaceView {
         if self.deferred_since.is_some() {
             return;
         }
-        let since = Instant::now();
+        let since = cx.background_executor().now();
         self.deferred_since = Some(since);
         self.recovery_pending = recovery;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(until.saturating_duration_since(Instant::now()))
+            let executor = cx.background_executor();
+            executor
+                .timer(until.saturating_duration_since(executor.now()))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.deferred_since == Some(since) {
+                    let now = cx.background_executor().now();
                     view.deferred_since = None;
                     view.paced_at = None;
                     if std::mem::take(&mut view.recovery_pending) {
-                        view.recovered_at = Some(Instant::now());
+                        view.recovered_at = Some(now);
                     }
-                    view.notified_at.get_or_insert_with(Instant::now);
+                    view.notified_at.get_or_insert(now);
                     cx.notify();
                 }
             });
@@ -1888,27 +1894,29 @@ impl Render for NinaWorkspaceView {
         self.session
             .set_window_environment(display_scale, cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
+        // Pacing uses the executor's clock, which tests can drive.
+        let now = cx.background_executor().now();
         self.paint_hold = None;
         if self.deferred_since.take().is_some() && std::mem::take(&mut self.recovery_pending) {
-            self.recovered_at = Some(Instant::now());
+            self.recovered_at = Some(now);
         }
         self.refresh = window.refresh_interval(cx);
         // A parked frame loop draws within a fraction of a millisecond.
         self.paced_at = self
             .notified_at
             .take()
-            .filter(|notified| notified.elapsed() > PACED_DRAW)
-            .map(|_| Instant::now());
+            .filter(|notified| now.duration_since(*notified) > PACED_DRAW)
+            .map(|_| now);
         // A draw after the key's flush, not an unrelated one long after it.
         if self.key_drawn_at.is_none()
             && self
                 .last_key
-                .is_some_and(|key| key.elapsed() < SETTLE_AFTER_KEY)
+                .is_some_and(|key| now.duration_since(key) < SETTLE_AFTER_KEY)
             && self
                 .key_flush
                 .is_some_and(|flush| flush != frame.flush_index)
         {
-            self.key_drawn_at = Some(Instant::now());
+            self.key_drawn_at = Some(now);
         }
         tracing::trace!(flush = frame.flush_index, "starting workspace render");
         let title = if frame.title.is_empty() {
@@ -4752,6 +4760,8 @@ mod tests {
     #[gpui::test]
     fn a_key_paint_waits_for_its_flush_then_settles_within_bounds(cx: &mut TestAppContext) {
         use std::{cell::Cell, time::Duration};
+        // Pacing reads the executor's clock; advance_clock drives it.
+        let clock = cx.executor();
 
         let (_dir, mut session) = ui2_session(None);
         assert_eq!(
@@ -4773,7 +4783,7 @@ mod tests {
                 let flush = view.session.presented_frame().flush_index;
                 // Independent of frame-loop pacing: start from a parked loop.
                 view.paced_at = None;
-                view.last_key = key.then(Instant::now);
+                view.last_key = key.then(|| clock.now());
                 view.key_flush = Some(if flushed {
                     flush.wrapping_sub(1)
                 } else {
@@ -4817,7 +4827,7 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        view.update(cx, |view, _| view.key_drawn_at = Some(Instant::now()));
+        view.update(cx, |view, _| view.key_drawn_at = Some(clock.now()));
         follow_up(cx);
         expect(cx, false, "a follow-up leaves the pending callback no work");
         follow_up(cx);
@@ -4831,7 +4841,7 @@ mod tests {
             "without a key, follow-ups land within one refresh",
         );
 
-        view.update(cx, |view, _| view.key_drawn_at = Some(Instant::now()));
+        view.update(cx, |view, _| view.key_drawn_at = Some(clock.now()));
         follow_up(cx);
         expect(cx, false, "deferred again after the next key's draw");
         view.update(cx, |view, _| view.key_drawn_at = None);
@@ -4844,6 +4854,8 @@ mod tests {
     #[gpui::test]
     fn a_drawn_keys_follow_ups_wait_for_the_next_keys_flush(cx: &mut TestAppContext) {
         use std::{cell::Cell, time::Duration};
+        // Pacing reads the executor's clock; advance_clock drives it.
+        let clock = cx.executor();
 
         let (_dir, mut session) = ui2_session(None);
         assert_eq!(
@@ -4863,7 +4875,7 @@ mod tests {
         let period = Duration::from_millis(16);
 
         // A real key clears the previous key's mark; drawing its flush sets it.
-        view.update(cx, |view, _| view.key_drawn_at = Some(Instant::now()));
+        view.update(cx, |view, _| view.key_drawn_at = Some(clock.now()));
         cx.update(|window, cx| {
             let key = gpui::Keystroke::parse_with_os("i", cx.platform_info().os).unwrap();
             window.dispatch_keystroke(key, cx);
@@ -4882,7 +4894,7 @@ mod tests {
         // An unrelated draw long after a key marks nothing.
         view.update(cx, |view, _| {
             view.key_drawn_at = None;
-            view.last_key = Instant::now().checked_sub(Duration::from_secs(1));
+            view.last_key = clock.now().checked_sub(Duration::from_secs(1));
             view.key_flush = Some(view.session.presented_frame().flush_index.wrapping_sub(1));
         });
         draw(cx);
@@ -4896,7 +4908,7 @@ mod tests {
         view.update(cx, |view, cx| {
             view.paced_at = None;
             view.refresh = Some(period);
-            view.key_drawn_at = Some(Instant::now());
+            view.key_drawn_at = Some(clock.now());
             view.request_paint(cx);
         });
         cx.run_until_parked();
@@ -4924,6 +4936,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use std::{cell::Cell, time::Duration};
+        // Pacing reads the executor's clock; advance_clock drives it.
+        let clock = cx.executor();
 
         let (_dir, mut session) = ui2_session(None);
         assert_eq!(
@@ -4957,11 +4971,11 @@ mod tests {
             assert_eq!(invalidations.get(), painted, "{step}");
         };
 
-        let recent = || Some(Some(Instant::now()));
+        let recent = || Some(Some(clock.now()));
         publish(cx, Some(None));
         expect(cx, true, "after an unpaced draw, paint at once");
 
-        let stale = Instant::now().checked_sub(period * 2);
+        let stale = clock.now().checked_sub(period * 2);
         assert!(stale.is_some());
         publish(cx, Some(stale));
         expect(
@@ -4985,7 +4999,7 @@ mod tests {
         assert!(view.update(cx, |view, _| view.recovered_at.is_some()));
         // The recovery held: no paced draw followed within its window.
         view.update(cx, |view, _| {
-            view.recovered_at = Instant::now().checked_sub(period * (RECOVERY_WINDOW + 1));
+            view.recovered_at = clock.now().checked_sub(period * (RECOVERY_WINDOW + 1));
         });
         publish(cx, None);
         expect(cx, true, "the loop is parked again: paint at once");
@@ -5000,7 +5014,7 @@ mod tests {
 
         // Motion ticks pause during a deferral and resume after it.
         view.update(cx, |view, _| {
-            view.recovered_at = Instant::now().checked_sub(period * (RECOVERY_WINDOW + 1));
+            view.recovered_at = clock.now().checked_sub(period * (RECOVERY_WINDOW + 1));
         });
         publish(cx, recent());
         expect(cx, false, "deferred once more");
@@ -5017,14 +5031,15 @@ mod tests {
         let backoff = |cx: &mut gpui::VisualTestContext| {
             view.update(cx, |view, _| view.recovery_off.map(|(_, n)| n))
         };
-        view.update(cx, |view, _| view.recovered_at = Some(Instant::now()));
+        view.update(cx, |view, _| view.recovered_at = Some(clock.now()));
         publish(cx, recent());
         expect(cx, true, "a failed recovery draws at the callback");
         assert_eq!(backoff(cx), Some(0));
         publish(cx, recent());
         expect(cx, true, "no recovery during the backoff");
         view.update(cx, |view, _| {
-            view.recovery_off = Instant::now()
+            view.recovery_off = clock
+                .now()
                 .checked_sub(Duration::from_millis(1))
                 .map(|over| (over, 0));
         });
@@ -5037,7 +5052,7 @@ mod tests {
         expect(cx, true, "failed again");
         assert_eq!(backoff(cx), Some(1), "the backoff doubles");
         view.update(cx, |view, _| {
-            view.recovered_at = Instant::now().checked_sub(period * (RECOVERY_WINDOW + 1));
+            view.recovered_at = clock.now().checked_sub(period * (RECOVERY_WINDOW + 1));
         });
         publish(cx, Some(None));
         expect(cx, true, "an unpaced draw");
@@ -5050,7 +5065,7 @@ mod tests {
         expect(cx, false, "a recovery");
         view.update(cx, NinaWorkspaceView::note_key);
         assert!(view.update(cx, |view, _| view.recovered_at.is_some()));
-        view.update(cx, |view, _| view.paced_at = Some(Instant::now()));
+        view.update(cx, |view, _| view.paced_at = Some(clock.now()));
         cx.executor().advance_clock(KEY_FLUSH_WAIT);
         expect(cx, true, "the key's paint draws at the callback");
         assert_eq!(backoff(cx), Some(0), "the taken-over recovery failed");
