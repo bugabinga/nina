@@ -4796,7 +4796,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
-    fn desktop_reduced_motion_reaches_the_session_live(cx: &mut TestAppContext) {
+    fn desktop_reduced_motion_reaches_the_session_and_survives_render(cx: &mut TestAppContext) {
+        use nina_core::presentation::scene::MotionMode;
         use std::time::Duration;
 
         let (_dir, session) = ui2_session(None);
@@ -4813,6 +4814,18 @@ mod tests {
                 assert!(view.session.wait_until(Duration::from_secs(5), |session| {
                     session.core().environment().reduce_motion == reduce_motion
                 }));
+            });
+            // A resize forces a real render, which forwards cx.reduce_motion() again.
+            cx.simulate_resize(size(px(1000.0), px(640.0)));
+            cx.run_until_parked();
+            view.update(cx, |view, _| {
+                let frame = view.session.presented_frame();
+                assert_eq!(frame.feedback.reduce_motion, reduce_motion);
+                assert_eq!(
+                    frame.feedback.decorative(MotionMode::Auto),
+                    !reduce_motion,
+                    "render must keep the observed preference"
+                );
             });
         }
     }
