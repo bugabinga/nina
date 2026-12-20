@@ -31,6 +31,7 @@ fn role(role: Role) -> accesskit::Role {
         Role::Dialog => accesskit::Role::Dialog,
         Role::Alert => accesskit::Role::Alert,
         Role::Log => accesskit::Role::Log,
+        Role::Button => accesskit::Role::Button,
     }
 }
 
@@ -170,6 +171,7 @@ fn text_runs(
 
 pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
     node: Node,
+    mut accept: Option<Node>,
     layout: &nina_core::presentation::scene::PopupmenuSurface,
     generation: u64,
     invoke: Option<&F>,
@@ -203,7 +205,7 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
                 list.set_active_descendant(id);
             }
         });
-    let mut accept = None;
+    let mut command = None;
     let mut y = 0.0;
     for child in node.children {
         let Id::Item(index) = child.id else { continue };
@@ -225,8 +227,8 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
             option = option.on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
                 select(index, false, cx);
             });
-            if selected {
-                accept = Some(
+            if let Some(accept) = accept.take_if(|a| a.id == Id::Accept(index)) {
+                command = Some(
                     div()
                         .absolute()
                         .left(px(0.0))
@@ -236,8 +238,8 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
                         .id(gpui::SharedString::from(format!(
                             "accept-{generation}-{index}"
                         )))
-                        .role(accesskit::Role::Button)
-                        .aria_label(format!("Accept {}", child.name))
+                        .role(role(accept.role))
+                        .aria_label(accept.name)
                         .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
                             invoke(index, true, cx);
                         }),
@@ -255,7 +257,7 @@ pub(crate) fn completion<F: Fn(usize, bool, &mut App) + Clone + 'static>(
         .w(px(width))
         .h(px(y))
         .child(list)
-        .children(accept)
+        .children(command)
 }
 
 pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone + 'static>(

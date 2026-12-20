@@ -3472,7 +3472,11 @@ mod tests {
         let mut changes = Announcements::default();
         let speech = changes.update(&frame, &root, false);
         assert_eq!(speech, ["Message", "Dialog", "Completion, 1 items"]);
-        let completion = root.children.last().unwrap();
+        let completion = root
+            .children
+            .iter()
+            .find(|node| node.id == Id::Completion)
+            .unwrap();
         assert_eq!(completion.active, Some(Id::Item(0)));
         assert_eq!(completion.children[0].name, "open, f, io");
         assert_eq!(changes.update(&frame, &root, false), Vec::<String>::new());
@@ -3497,7 +3501,9 @@ mod tests {
         assert_eq!(muted.update(&frame, &root, true), Vec::<String>::new());
         // A surface that opened and closed while busy is gone by its end; skip it.
         let mut closed = root.clone();
-        closed.children.retain(|node| node.id != Id::Completion);
+        closed
+            .children
+            .retain(|node| !matches!(node.id, Id::Completion | Id::Accept(_)));
         frame.flush_index += 1;
         assert_eq!(muted.update(&frame, &closed, true), Vec::<String>::new());
         frame.busy = true;
@@ -3540,6 +3546,69 @@ mod tests {
             external.external(&frame, Some(completion)),
             ["Completion, 1 items"]
         );
+    }
+
+    #[test]
+    fn completion_accept_command_is_part_of_the_shared_tree_only_while_editable() {
+        let mut core = active_core();
+        let show = |selected| RedrawEvent::PopupmenuShow {
+            items: ["one", "two", "three"]
+                .map(|word| PopupmenuItem {
+                    word: word.into(),
+                    kind: String::new(),
+                    menu: String::new(),
+                    info: String::new(),
+                })
+                .into(),
+            selected,
+            row: 0,
+            col: 0,
+            grid: 1,
+        };
+        let surfaces = |core: &SessionCore| {
+            let frame = core.presented_frame();
+            let scene =
+                PresentationScene::build(frame, &mut PresentationMemory::new(), default_params());
+            crate::accessibility::tree(frame, &scene, None)
+                .children
+                .iter()
+                .skip_while(|node| node.id != crate::accessibility::Id::Completion)
+                .map(|node| (format!("{:?} {:?}", node.id, node.role), node.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        let list = (
+            "Completion ListBox".to_owned(),
+            "Completion, 3 items".to_owned(),
+        );
+        core.step(CoreInput::RedrawBatch {
+            events: vec![show(-1), RedrawEvent::Flush],
+        });
+        assert_eq!(surfaces(&core), std::slice::from_ref(&list));
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::PopupmenuSelect { selected: 1 },
+                RedrawEvent::Flush,
+            ],
+        });
+        assert_eq!(
+            surfaces(&core),
+            [
+                list.clone(),
+                ("Accept(1) Button".to_owned(), "Accept two".to_owned())
+            ]
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::TransportLost {
+                cause: crate::state::DisconnectCause::ChildExited {
+                    executable: "nvim".into(),
+                    exit_code: Some(1),
+                    signal: None,
+                },
+            },
+        });
+        let read_only = surfaces(&core);
+        assert_eq!(read_only[0], list);
+        assert!(!read_only.iter().any(|(id, _)| id.starts_with("Accept")));
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub enum Id {
     Completion,
     /// Absolute completion index, independent of scrolling.
     Item(usize),
+    /// Command accepting the completion item at this absolute index.
+    Accept(usize),
     /// Session status.
     Banner,
 }
@@ -54,6 +56,8 @@ pub enum Role {
     Alert,
     /// Pager.
     Log,
+    /// Nina-owned command.
+    Button,
 }
 
 /// A contiguous highlight range in the node's UTF-8 value.
@@ -330,6 +334,23 @@ pub fn completion(
         return Some(list);
     }
     None
+}
+
+/// Command accepting the selected visible option of `list`, kept out of the list so
+/// platform selection never commits. Absent unless the frame accepts editing.
+pub fn completion_accept(frame: &PresentedFrame, list: &Node) -> Option<Node> {
+    let option = list
+        .children
+        .iter()
+        .find(|option| Some(option.id) == list.active && frame.editable)?;
+    let Id::Item(index) = option.id else {
+        return None;
+    };
+    Some(Node::new(
+        Id::Accept(index),
+        Role::Button,
+        format!("Accept {}", option.name),
+    ))
 }
 
 /// Native text for a separately framed grid. It must not also appear in the main window.
@@ -689,7 +710,9 @@ pub fn tree_with_cells(
         root.children.push(node);
     }
     if let Some(list) = completion(frame, scene.popupmenu.as_ref()) {
+        let accept = completion_accept(frame, &list);
         root.children.push(list);
+        root.children.extend(accept);
     }
     let disconnected = frame.disconnected.as_ref().map(|info| {
         let (recovery, detail) = disconnect_banner(info);

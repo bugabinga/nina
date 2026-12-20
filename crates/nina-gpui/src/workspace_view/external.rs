@@ -372,8 +372,10 @@ impl Render for External {
             crate::accessibility::announcements(speech)
         });
         let completion = options.zip(menu.as_ref()).and_then(|(node, layout)| {
+            let accept = nina_core::accessibility::completion_accept(&frame, &node);
             NinaWorkspaceView::completion_accessibility(
                 node,
+                accept,
                 &frame,
                 layout,
                 Some(grid),

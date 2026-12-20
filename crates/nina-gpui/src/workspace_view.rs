@@ -1191,6 +1191,7 @@ impl NinaWorkspaceView {
 
     fn completion_accessibility(
         node: nina_core::accessibility::Node,
+        accept: Option<nina_core::accessibility::Node>,
         frame: &PresentedFrame,
         layout: &nina_core::presentation::scene::PopupmenuSurface,
         external_grid: Option<u64>,
@@ -1213,6 +1214,7 @@ impl NinaWorkspaceView {
         };
         Some(crate::accessibility::completion(
             node,
+            accept,
             layout,
             generation,
             frame.editable.then_some(&invoke),
@@ -2141,7 +2143,7 @@ impl Render for NinaWorkspaceView {
             })
         });
         let mut workspace = div().id("workspace").role(gpui::Role::Application);
-        if let Some(tree) = tree {
+        if let Some(mut tree) = tree {
             let speech = self
                 .announcements
                 .update(
@@ -2182,12 +2184,19 @@ impl Render for NinaWorkspaceView {
                         view.after_sidebar_action(cx);
                     });
                 };
+            // The accept command is placed beside its option, outside the list.
+            let mut accept = tree
+                .children
+                .iter()
+                .position(|node| matches!(node.id, nina_core::accessibility::Id::Accept(_)))
+                .map(|index| tree.children.remove(index));
             workspace = workspace.child(live).aria_label(tree.name).children(
                 tree.children.into_iter().filter_map(|node| {
                     if node.id == nina_core::accessibility::Id::Completion {
                         let scene = self.scene.borrow();
                         Self::completion_accessibility(
                             node,
+                            accept.take(),
                             &frame,
                             scene.as_ref()?.popupmenu.as_ref()?,
                             None,
