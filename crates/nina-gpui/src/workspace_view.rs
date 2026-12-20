@@ -81,6 +81,13 @@ pub struct NinaWorkspaceView {
     deferred_since: Option<Instant>,
     /// When a draw first showed a flush after the last key.
     key_drawn_at: Option<Instant>,
+    /// Whether the pending deferral is a paced recovery.
+    recovery_pending: bool,
+    /// When the last paced recovery ended: its deferred paint fired, or the
+    /// next key or an undeferred paint took it over.
+    recovered_at: Option<Instant>,
+    /// No paced recovery before this; the backoff doubles per failed one.
+    recovery_off: Option<(Instant, u32)>,
     /// Refresh period observed at the last paint, if the platform reports one.
     refresh: Option<Duration>,
     wheel: WheelAccumulator,
@@ -312,6 +319,9 @@ impl NinaWorkspaceView {
             paced_at: None,
             deferred_since: None,
             key_drawn_at: None,
+            recovery_pending: false,
+            recovered_at: None,
+            recovery_off: None,
             refresh: None,
             wheel: WheelAccumulator::default(),
             capture_path,
@@ -406,7 +416,7 @@ impl NinaWorkspaceView {
             .map(|(drawn, period)| drawn + period)
             .filter(|until| *until > now)
         {
-            self.defer_paint(until, cx);
+            self.defer_paint(until, false, cx);
             return;
         }
         let Some((key, key_flush)) = self
@@ -446,6 +456,9 @@ impl NinaWorkspaceView {
         self.key_flush = Some(self.session.presented_frame().flush_index);
         self.key_drawn_at = None;
         if self.deferred_since.take().is_some() {
+            if std::mem::take(&mut self.recovery_pending) {
+                self.recovered_at = Some(now);
+            }
             self.hold_paint(None, now + KEY_FLUSH_WAIT, cx);
         }
     }
@@ -501,29 +514,63 @@ impl NinaWorkspaceView {
     /// is deferred (see [`Self::motion_tick`]); the deferred paint carries the
     /// advanced motion. A paced draw older than one refresh has had its callback: the loop is
     /// parked and a publication draws at once.
+    ///
+    /// Recovery only helps when a parked draw meets the deadline. When Nina
+    /// itself is slower than that, the draw after a recovery is paced again
+    /// and each recovery costs a second refresh. Then stay on the callback,
+    /// one refresh late, and retry after a backoff that doubles per failure
+    /// (from [`RECOVERY_BACKOFF`] to [`RECOVERY_BACKOFF_MAX`] refreshes) and
+    /// resets once a recovery holds.
     fn paint(&mut self, cx: &mut Context<'_, Self>) {
         self.paint_hold = None;
-        let period = self
-            .refresh
-            .filter(|period| self.paced_at.is_some_and(|at| at.elapsed() < *period));
-        let Some(period) = period else {
-            self.deferred_since = None;
-            self.notified_at.get_or_insert_with(Instant::now);
-            cx.notify();
+        let now = Instant::now();
+        let Some(period) = self.refresh else {
+            self.notify_paint(cx);
             return;
         };
-        self.defer_paint(Instant::now() + period, cx);
+        let paced = self.paced_at.is_some_and(|at| at.elapsed() < period);
+        let recovering = self
+            .recovered_at
+            .filter(|at| now.duration_since(*at) < period * RECOVERY_WINDOW);
+        if !paced {
+            if self.recovered_at.is_some() && recovering.is_none() {
+                self.recovered_at = None;
+                self.recovery_off = None;
+            }
+            self.notify_paint(cx);
+            return;
+        }
+        if recovering.is_some() {
+            let failures = self.recovery_off.map_or(0, |(_, n)| n + 1);
+            let refreshes = (RECOVERY_BACKOFF << failures.min(5)).min(RECOVERY_BACKOFF_MAX);
+            self.recovery_off = Some((now + period * refreshes, failures));
+            self.recovered_at = None;
+        }
+        if self.recovery_off.is_some_and(|(until, _)| now < until) {
+            self.notify_paint(cx);
+            return;
+        }
+        self.defer_paint(now + period, true, cx);
+    }
+
+    fn notify_paint(&mut self, cx: &mut Context<'_, Self>) {
+        if self.deferred_since.take().is_some() && std::mem::take(&mut self.recovery_pending) {
+            self.recovered_at = Some(Instant::now());
+        }
+        self.notified_at.get_or_insert_with(Instant::now);
+        cx.notify();
     }
 
     /// Paints at `until` unless a draw or an undeferred paint comes first;
     /// publications meanwhile join it. Motion ticks pause until then.
-    fn defer_paint(&mut self, until: Instant, cx: &mut Context<'_, Self>) {
+    fn defer_paint(&mut self, until: Instant, recovery: bool, cx: &mut Context<'_, Self>) {
         self.paint_hold = None;
         if self.deferred_since.is_some() {
             return;
         }
         let since = Instant::now();
         self.deferred_since = Some(since);
+        self.recovery_pending = recovery;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(until.saturating_duration_since(Instant::now()))
@@ -532,6 +579,9 @@ impl NinaWorkspaceView {
                 if view.deferred_since == Some(since) {
                     view.deferred_since = None;
                     view.paced_at = None;
+                    if std::mem::take(&mut view.recovery_pending) {
+                        view.recovered_at = Some(Instant::now());
+                    }
                     view.notified_at.get_or_insert_with(Instant::now);
                     cx.notify();
                 }
@@ -566,6 +616,8 @@ impl NinaWorkspaceView {
         self.paint_hold = None;
         self.deferred_since = None;
         self.key_drawn_at = None;
+        self.recovered_at = None;
+        self.recovery_off = None;
         self.notified_at = None;
         self.paced_at = None;
         self.motion_driver = None;
@@ -1769,6 +1821,15 @@ impl NinaWorkspaceView {
 const SETTLE_AFTER_KEY: Duration = Duration::from_millis(8);
 /// Recheck interval while a key's paint waits for window metadata.
 const METADATA_POLL: Duration = Duration::from_micros(100);
+/// Refreshes after a recovery in which a paced draw means it failed.
+const RECOVERY_WINDOW: u32 = 3;
+/// Refreshes without recovery after the first failed one (3.6 s at 144 Hz).
+/// Each retry under sustained overload costs one input a second refresh;
+/// spacing them out keeps that well under 1% of inputs, at the price of
+/// staying one refresh late that much longer once the overload ends.
+const RECOVERY_BACKOFF: u32 = 512;
+/// Longest backoff, in refreshes.
+const RECOVERY_BACKOFF_MAX: u32 = 4096;
 /// Delay after an invalidation that marks a draw as paced by a frame callback.
 const PACED_DRAW: Duration = Duration::from_millis(1);
 /// Longest a key's paint waits for window metadata after its first flush.
@@ -1828,7 +1889,9 @@ impl Render for NinaWorkspaceView {
             .set_window_environment(display_scale, cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
         self.paint_hold = None;
-        self.deferred_since = None;
+        if self.deferred_since.take().is_some() && std::mem::take(&mut self.recovery_pending) {
+            self.recovered_at = Some(Instant::now());
+        }
         self.refresh = window.refresh_interval(cx);
         // A parked frame loop draws within a fraction of a millisecond.
         self.paced_at = self
@@ -4919,8 +4982,14 @@ mod tests {
         expect(cx, false, "still within one refresh");
         cx.executor().advance_clock(Duration::from_millis(2));
         expect(cx, true, "the deferred paint lands within one refresh");
+        assert!(view.update(cx, |view, _| view.recovered_at.is_some()));
+        // The recovery held: no paced draw followed within its window.
+        view.update(cx, |view, _| {
+            view.recovered_at = Instant::now().checked_sub(period * (RECOVERY_WINDOW + 1));
+        });
         publish(cx, None);
         expect(cx, true, "the loop is parked again: paint at once");
+        assert!(view.update(cx, |view, _| view.recovered_at.is_none()));
 
         publish(cx, recent());
         expect(cx, false, "deferred again");
@@ -4930,6 +4999,9 @@ mod tests {
         expect(cx, false, "the superseded deferral paints nothing more");
 
         // Motion ticks pause during a deferral and resume after it.
+        view.update(cx, |view, _| {
+            view.recovered_at = Instant::now().checked_sub(period * (RECOVERY_WINDOW + 1));
+        });
         publish(cx, recent());
         expect(cx, false, "deferred once more");
         view.update(cx, NinaWorkspaceView::motion_tick);
@@ -4939,6 +5011,49 @@ mod tests {
         expect(cx, true, "the deferred paint draws once");
         view.update(cx, NinaWorkspaceView::motion_tick);
         expect(cx, true, "after recovery a motion tick draws again");
+
+        // A paced draw right after a recovery: Nina itself misses the
+        // deadline. Stay on the callback and retry after a doubling backoff.
+        let backoff = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, _| view.recovery_off.map(|(_, n)| n))
+        };
+        view.update(cx, |view, _| view.recovered_at = Some(Instant::now()));
+        publish(cx, recent());
+        expect(cx, true, "a failed recovery draws at the callback");
+        assert_eq!(backoff(cx), Some(0));
+        publish(cx, recent());
+        expect(cx, true, "no recovery during the backoff");
+        view.update(cx, |view, _| {
+            view.recovery_off = Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .map(|over| (over, 0));
+        });
+        publish(cx, recent());
+        expect(cx, false, "after the backoff, recover again");
+        cx.executor()
+            .advance_clock(period + Duration::from_millis(1));
+        expect(cx, true, "the recovery's paint");
+        publish(cx, recent());
+        expect(cx, true, "failed again");
+        assert_eq!(backoff(cx), Some(1), "the backoff doubles");
+        view.update(cx, |view, _| {
+            view.recovered_at = Instant::now().checked_sub(period * (RECOVERY_WINDOW + 1));
+        });
+        publish(cx, Some(None));
+        expect(cx, true, "an unpaced draw");
+        assert_eq!(backoff(cx), None, "a recovery that held resets the backoff");
+
+        // Under one input per refresh the next key takes a recovery over
+        // before its timer fires; that ends the recovery too. If the key's
+        // own paint is paced again, the recovery failed.
+        publish(cx, recent());
+        expect(cx, false, "a recovery");
+        view.update(cx, NinaWorkspaceView::note_key);
+        assert!(view.update(cx, |view, _| view.recovered_at.is_some()));
+        view.update(cx, |view, _| view.paced_at = Some(Instant::now()));
+        cx.executor().advance_clock(KEY_FLUSH_WAIT);
+        expect(cx, true, "the key's paint draws at the callback");
+        assert_eq!(backoff(cx), Some(0), "the taken-over recovery failed");
     }
 
     fn test_view(
