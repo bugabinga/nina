@@ -267,6 +267,52 @@ fn deleting_a_hidden_picker_target_cancels_without_another_editor_key() {
 }
 
 #[test]
+fn focus_request_without_a_sidebar_item_reports_it() {
+    let dir = temp_dir("no-item");
+    let mut session = start_owned(&dir.0, "");
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":help<CR>".into(),
+    });
+    // Help is unlisted, and with one tab 'showtabline'=1 hides the only card.
+    let no_item = |s: &LiveSession| {
+        let frame = s.presented_frame();
+        frame.mode == "normal"
+            && frame.tabline.current_buffer == 6
+            && frame
+                .tabline
+                .buffers
+                .iter()
+                .all(|buffer| buffer.buffer != frame.tabline.current_buffer)
+            && frame.sidebar_tabs().is_empty()
+    };
+    assert!(session.wait_until(WAIT, no_item), "precondition");
+    assert_eq!(lua(&session, "return vim.bo.buflisted"), Value::Bool(false));
+    assert_eq!(
+        lua(&session, "return require('nina').sidebar.focus()"),
+        Value::Bool(true)
+    );
+    assert!(stays_unfocused(&mut session));
+    let reported = "return vim.api.nvim_exec2('messages', {output=true}).output
+:find('No sidebar card for the current buffer or tab. Nothing focused.', 1, true) ~= nil";
+    assert!(wait_for_lua(&mut session, reported, &Value::Bool(true)));
+
+    // Once the current buffer has a row, the same request focuses it and reports nothing new.
+    lua(&session, "vim.cmd('buffer 1')");
+    assert!(session.wait_until(WAIT, |s| s.presented_frame().tabline.current_buffer == 1));
+    let before = lua(
+        &session,
+        "return vim.api.nvim_exec2('messages', {output=true}).output",
+    );
+    assert_eq!(
+        lua(&session, "return require('nina').sidebar.focus()"),
+        Value::Bool(true)
+    );
+    assert!(session.wait_until(WAIT, focused));
+    let history = "return vim.api.nvim_exec2('messages', {output=true}).output";
+    assert!(!session.wait_until(SETTLE, |s| lua(s, history) != before));
+}
+
+#[test]
 fn active_prompt_keeps_the_keyboard() {
     let dir = temp_dir("prompt");
     let mut session = start_owned(&dir.0, "");

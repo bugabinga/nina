@@ -24,8 +24,8 @@ use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOp
 use nina_core::replay::{Capture, Recorder};
 use nina_core::state::{
     AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, MetadataTarget,
-    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SplitBuffer, SystemBackground,
-    UserAction, WindowKind,
+    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SidebarFocusRefusal, SplitBuffer,
+    SystemBackground, UserAction, WindowKind,
 };
 
 use crate::msgpack::Value;
@@ -1080,6 +1080,28 @@ impl LiveSession {
                         vec![
                             Value::Str(include_str!("sidebar_guard.lua").into()),
                             Value::Array(vec![]),
+                        ],
+                    ));
+                }
+                CoreEffect::ReportSidebarFocusRefused { reason } => {
+                    // Same channel as a refused buffer or tab switch: the message area.
+                    let message = match reason {
+                        SidebarFocusRefusal::NoTarget => {
+                            "No sidebar card for the current buffer or tab. Nothing focused."
+                        }
+                        SidebarFocusRefusal::QuitPending => {
+                            "Neovim is answering a quit request. Nothing focused."
+                        }
+                    };
+                    staged.push(encode_notification(
+                        "nvim_echo",
+                        vec![
+                            Value::Array(vec![Value::Array(vec![
+                                Value::Str(message.into()),
+                                Value::Str("ErrorMsg".into()),
+                            ])]),
+                            Value::Bool(true),
+                            Value::Map(vec![]),
                         ],
                     ));
                 }

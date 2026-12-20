@@ -720,6 +720,20 @@ enum SidebarPrefix {
     G,
 }
 
+/// Why a [`UserAction::SidebarFocusRequest`] left the editor's keyboard alone.
+///
+/// Each reason is reported in the originating editor, like a refused buffer switch; a prompt
+/// keeps the keyboard and the message area silently, as the Nvim-side bridge already does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarFocusRefusal {
+    /// The current buffer is unlisted and the current tab has no card (`NINA-SPEC-YFWXLKEE`
+    /// L31 names no third target).
+    NoTarget,
+    /// Neovim is answering a quit request and the session is not accepting input.
+    QuitPending,
+}
+
 /// Logical picker input, independent of platform key names and editor mappings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SidebarKey {
@@ -1569,6 +1583,11 @@ pub enum CoreEffect {
     },
     /// Explain a refused sidebar switch if Nvim still has an operator pending.
     ReportPendingOperator,
+    /// Show in Nvim's message area why a sidebar focus request did nothing.
+    ReportSidebarFocusRefused {
+        /// Why the request was refused.
+        reason: SidebarFocusRefusal,
+    },
     /// Select a completion via `nvim_select_popupmenu_item`.
     SelectPopupmenuItem {
         /// Zero-based item index in the current menu.
@@ -3846,11 +3865,22 @@ impl SessionCore {
                     focused = self.presented.sidebar_focus.focused.is_some(),
                     "checking sidebar focus request"
                 );
-                if self.lifecycle != SessionLifecycle::Active
-                    || self.presented.sidebar_focus.focused.is_some()
-                    || self.presented.has_prompt()
-                    || self.pending.mode.starts_with("cmdline")
-                {
+                // A request, never a toggle: already focused means nothing to do or report.
+                if self.presented.sidebar_focus.focused.is_some() {
+                    return;
+                }
+                match self.lifecycle {
+                    SessionLifecycle::Active => {}
+                    SessionLifecycle::QuitPending => {
+                        effects.push(CoreEffect::ReportSidebarFocusRefused {
+                            reason: SidebarFocusRefusal::QuitPending,
+                        });
+                        return;
+                    }
+                    _ => return,
+                }
+                // Never take the keyboard or the message area from a prompt (frozen spec L22).
+                if self.presented.has_prompt() || self.pending.mode.starts_with("cmdline") {
                     return;
                 }
                 let line = &self.presented.tabline;
@@ -3864,7 +3894,12 @@ impl SessionCore {
                             .has_sidebar_tab(line.current_tab)
                             .then_some(SidebarTarget::Tab(line.current_tab))
                     });
-                self.set_sidebar_focus(target);
+                match target {
+                    Some(target) => self.set_sidebar_focus(Some(target)),
+                    None => effects.push(CoreEffect::ReportSidebarFocusRefused {
+                        reason: SidebarFocusRefusal::NoTarget,
+                    }),
+                }
             }
             UserAction::SidebarKey { key } => {
                 if self.lifecycle.accepts_input() {

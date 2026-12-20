@@ -2733,6 +2733,103 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_focus_request_reports_each_silent_outcome_except_a_prompt() {
+        use crate::protocol::{BufferEntry, TabEntry};
+        use crate::state::SidebarFocusRefusal;
+
+        let request = CoreInput::UserAction {
+            action: UserAction::SidebarFocusRequest,
+        };
+        let refused = |reason| vec![CoreEffect::ReportSidebarFocusRefused { reason }];
+        let mut core = active_core();
+        // No listed current buffer and no visible card: say so instead of guessing a target.
+        assert_eq!(
+            core.step(request.clone()),
+            refused(SidebarFocusRefusal::NoTarget)
+        );
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            None,
+            "a refusal must not invent a third target"
+        );
+        // A prompt or command line keeps the keyboard and the message area: nothing is said.
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::ModeChange {
+                    mode: "cmdline_normal".into(),
+                    mode_idx: 1,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        assert_eq!(core.step(request.clone()), Vec::new());
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::ModeChange {
+                    mode: "normal".into(),
+                    mode_idx: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        // The same request focuses once a row exists and is silent when already focused.
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: vec![TabEntry {
+                        tab: 1,
+                        name: "a".into(),
+                    }],
+                    current_buffer: 1,
+                    buffers: vec![BufferEntry {
+                        buffer: 1,
+                        name: "a".into(),
+                    }],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        assert_eq!(core.step(request.clone()), Vec::new());
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Buffer(1))
+        );
+        assert_eq!(core.step(request), Vec::new());
+
+        // While Nvim answers a quit, the request cannot be honoured and says why.
+        let mut core = active_core();
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::RequestClose
+            }),
+            [CoreEffect::RequestQuit]
+        );
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::SidebarFocusRequest
+            }),
+            refused(SidebarFocusRefusal::QuitPending)
+        );
+        // A disconnect reports nothing: there is no editor left to tell.
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::TransportLost {
+                cause: crate::state::DisconnectCause::ChildExited {
+                    executable: "nvim".into(),
+                    exit_code: Some(137),
+                    signal: Some(9),
+                },
+            },
+        });
+        assert_eq!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::SidebarFocusRequest
+            }),
+            Vec::new()
+        );
+    }
+
+    #[test]
     fn showtabline_alone_reflows_warm_sidebar_and_cancels_stale_actions() {
         use crate::accessibility::{Announcements, tree};
         use crate::protocol::{BufferEntry, TabEntry};
