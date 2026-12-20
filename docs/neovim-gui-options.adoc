@@ -115,8 +115,18 @@ After `BufAdd` or `BufDelete`, the shared bridge schedules one experimental `nvi
 The global buffer list moves up beneath the title and keeps Nvim's current buffer selected.
 `statusline.c:595` emits `tabline_update` before the internal visibility and format checks; `window.c:7373` reserves no grid rows under `ext_tabline`.
 Nina does not interpret the internal `'tabline'` format.
+Without `ext_tabline` the cards and the buffer list disappear, whatever `'showtabline'` says; see `ext_*` below.
 * `'belloff'`, `'visualbell'`: Nvim controls delivery of the `bell` and `visual_bell` events; Nina's feedback is separate from the generation of those events.
 * `ext_*` updates describe negotiated UI capabilities, not style preferences.
+Nvim intersects the capabilities requested by every attached UI (https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ui.c#L195-L221[`ui.c:195-221`]) and announces the result with `option_set`, so another UI on the same server, such as the TUI, withdraws a capability Nina requested.
+Nina does not send `ui_override`, which would change what the other UI receives.
+Without `ext_tabline`, Nvim draws the tabline in the default grid (https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/window.c#L7371-L7374[`window.c:7371`]) and sends no `tabline_update` (https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/statusline.c#L595-L598[`statusline.c:595`]); the UI protocol offers no other source for tabs and listed buffers.
+Nina therefore drops the tab cards and buffer list at that `option_set` instead of showing stale entries, and a focused card cancels sidebar navigation.
+Nvim sends a fresh `tabline_update` when it restores the capability, which fills the sidebar again.
+Without `ext_popupmenu`, Nvim sends no `popupmenu_hide` for the menu it stops externalizing; Nina hides its menu at that `option_set` and leaves completion to the grid.
+Without `ext_hlstate`, `hl_attr_define` carries no `info`, so sign-column cells join ordinary edit feedback.
+Nina has no fallback for a withdrawn `ext_multigrid` or `ext_linegrid`: it paints window grids only, never the default grid.
+Observed on v0.13.0: with a TUI attached, Nvim announces `ext_multigrid` as active yet sends every cell to the default grid without `win_pos`, so Nina shows an empty editor beside the terminal's view and does not refuse the session.
 Nina uses line-based events, not legacy `highlight_set`, `put` and `cursor_goto`; ui2 draws command and message surfaces as grids instead of Nina recreating them from raw message events.
 The terminal capabilities and stdin/stdout flags in `ui-ext-options` describe transport and terminal setup, not desktop appearance.
 

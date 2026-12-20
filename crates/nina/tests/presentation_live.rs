@@ -2805,6 +2805,142 @@ fn mousefocus_rechecks_visual_selection_and_tab_in_nvim_after_paint() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn negotiated_off_tabline_and_popupmenu_yield_to_nvims_own_surfaces() {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    use nina::rpc::RpcClient;
+    use nina_core::accessibility::{self, Id};
+
+    let dir = fresh_temp_dir("negotiated-off");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+            vim.cmd('badd beta.txt')
+            vim.cmd('tab split')
+        end })
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let timeout = Duration::from_secs(5);
+    assert!(session.wait_until(timeout, |s| {
+        let frame = s.presented_frame();
+        frame.tabline.tabs.len() == 2
+            && frame.tabline.buffers.len() == 2
+            && frame.options.get("ext_tabline") == Some(&OptionValue::Bool(true))
+    }));
+    session.send_user_action(UserAction::KeyInput {
+        keys: r"ggicalpha alphabeta alphagamma\<Esc>oalph\<C-N>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| s.presented_frame().popupmenu.is_some()));
+    let current_tab = session.presented_frame().tabline.current_tab;
+    session.send_user_action(UserAction::SidebarFocusToggle);
+    assert!(session.wait_until(timeout, |s| {
+        s.presented_frame().sidebar_focus.focused == Some(SidebarTarget::Tab(current_tab))
+    }));
+
+    // Nvim intersects UI capabilities across every attached UI and announces the result.
+    let address = session
+        .rpc_call_sync(
+            "nvim_get_vvar",
+            vec![Value::Str("servername".into())],
+            timeout,
+        )
+        .unwrap();
+    let socket = UnixStream::connect(address.as_str().unwrap()).unwrap();
+    let other = RpcClient::start(socket.try_clone().unwrap(), socket.try_clone().unwrap());
+    other
+        .call_sync(
+            "nvim_ui_attach",
+            vec![
+                Value::Uint(80),
+                Value::Uint(24),
+                Value::Map(vec![(
+                    Value::Str("ext_multigrid".into()),
+                    Value::Bool(true),
+                )]),
+            ],
+            timeout,
+        )
+        .unwrap();
+    let yielded = |s: &LiveSession| {
+        let frame = s.presented_frame();
+        frame.options.get("ext_tabline") == Some(&OptionValue::Bool(false))
+            && frame.options.get("ext_popupmenu") == Some(&OptionValue::Bool(false))
+            && frame.popupmenu.is_none()
+            && frame.sidebar_focus.focused.is_none()
+    };
+    assert!(session.wait_until(timeout, yielded));
+    // A vanished card ends navigation without activating another item.
+    assert_eq!(
+        session
+            .presented_frame()
+            .last_sidebar_cancellation
+            .map(|(_, target)| target),
+        Some(SidebarTarget::Tab(current_tab))
+    );
+    assert_eq!(session.presented_frame().tabline.current_tab, current_tab);
+    let check_yielded = |s: &LiveSession, label: &str| {
+        let frame = s.presented_frame();
+        let scene = PresentationScene::build(frame, &mut PresentationMemory::new(), scene_params());
+        let tree = accessibility::tree(frame, &scene, None);
+        assert!(frame.tabline.tabs.is_empty(), "{label}: tabs");
+        assert!(frame.tabline.buffers.is_empty(), "{label}: buffers");
+        assert!(scene.sidebar.tabs.is_empty(), "{label}: cards");
+        assert!(scene.sidebar.buffers.is_empty(), "{label}: rows");
+        assert!(
+            tree.children.iter().all(|node| node.id != Id::Tabs),
+            "{label}: tab cards remain accessible"
+        );
+        let list = tree
+            .children
+            .iter()
+            .find(|node| node.id == Id::Buffers)
+            .unwrap();
+        assert!(
+            list.children.is_empty(),
+            "{label}: buffer rows remain accessible"
+        );
+    };
+    check_yielded(&session, "after the other UI attached");
+
+    session.send_user_action(UserAction::KeyInput {
+        keys: r"\<Esc>:tabnew<CR>:badd gamma.txt<CR>".into(),
+    });
+    // Nvim's own state is the independent expectation; it draws both surfaces itself.
+    let nvim_state = |s: &LiveSession, expression: &str| {
+        s.rpc_call_sync("nvim_eval", vec![Value::Str(expression.into())], timeout)
+            .ok()
+            .and_then(|v| v.as_i64())
+    };
+    assert!(session.wait_until(timeout, |s| {
+        nvim_state(s, "tabpagenr('$')") == Some(3)
+            && nvim_state(s, "len(filter(getbufinfo(), 'v:val.listed'))") == Some(4)
+    }));
+    let _ = session.wait_event(Duration::from_millis(300));
+    session.poll();
+    check_yielded(&session, "after Nvim changed tabs and buffers");
+
+    other.call_sync("nvim_ui_detach", vec![], timeout).unwrap();
+    socket.shutdown(Shutdown::Both).unwrap();
+    assert!(session.wait_until(timeout, |s| {
+        let frame = s.presented_frame();
+        frame.options.get("ext_tabline") == Some(&OptionValue::Bool(true))
+            && frame.tabline.tabs.len() == 3
+            && frame.tabline.buffers.len() == 4
+    }));
+    let frame = session.presented_frame();
+    let scene = PresentationScene::build(frame, &mut PresentationMemory::new(), scene_params());
+    assert_eq!(scene.sidebar.tabs.len(), 3);
+    assert_eq!(scene.sidebar.buffers.len(), 4);
+}
+
 fn start_presentation_session(root: &Path, init: &Path) -> LiveSession {
     let mut session = LiveSession::start(
         presentation_config(init),

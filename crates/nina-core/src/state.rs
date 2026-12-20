@@ -2945,6 +2945,21 @@ impl SessionCore {
                 if name == "guifont" {
                     self.pending.inherited_guifont = false;
                 }
+                if name == "ext_tabline" && value != OptionValue::Bool(true) {
+                    // Nvim intersects UI capabilities across every attached UI and draws
+                    // the tabline itself while `ext_tabline` is off, so no `tabline_update`
+                    // follows and the last lists would only go stale.
+                    let tabline = Arc::make_mut(&mut self.pending.tabline);
+                    tabline.epoch = tabline.epoch.wrapping_add(1);
+                    tabline.tabs.clear();
+                    tabline.buffers.clear();
+                }
+                if name == "ext_popupmenu" && value != OptionValue::Bool(true) {
+                    // Likewise Nvim draws the completion menu in the grid without a
+                    // `popupmenu_hide` for the one it stopped externalizing.
+                    self.pending.popupmenu = None;
+                    self.menu_opened_pending = false;
+                }
                 Arc::make_mut(&mut self.pending.options).insert(name, value);
             }
             RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
