@@ -24,6 +24,7 @@ This fallback keeps the primary cursor for `:` even after Ctrl-^: https://github
 * `'mouse'`: apply `mouse_on` and `mouse_off`, not the option string; Nvim decides when click handling is active.
 Nina still finishes a drag started before `mouse_off`.
 Nvim interprets `'mousemodel'`, `'mousescroll'` and mouse mappings when it handles requests.
+Nina sends `press`, `drag` and `release` without click counts, so Nvim also times multi-clicks by `'mousetime'`, which is not in `option_set`.
 * `'mousemoveevent'`: Nina sends `nvim_input_mouse('move', …)` for cell changes without a pressed button, separately from the mouse click gate.
 `win_float_pos` carries the float's `mouse` flag, not its keyboard `focusable` setting.
 For ordinary floats with `mouse=false`, Nina passes pointer input through to the next eligible surface as specified by https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api.txt#L4024-L4026[`nvim_open_win`].
@@ -129,6 +130,30 @@ Nina has no fallback for a withdrawn `ext_multigrid` or `ext_linegrid`: it paint
 Observed on v0.13.0: with a TUI attached, Nvim announces `ext_multigrid` as active yet sends every cell to the default grid without `win_pos`, so Nina shows an empty editor beside the terminal's view and does not refuse the session.
 Nina uses line-based events, not legacy `highlight_set`, `put` and `cursor_goto`; ui2 draws command and message surfaces as grids instead of Nina recreating them from raw message events.
 The terminal capabilities and stdin/stdout flags in `ui-ext-options` describe transport and terminal setup, not desktop appearance.
+
+== Events Nina does not draw
+
+Nina decodes the v0.13.0 events it renders and records every other event name without its payload; none of them reaches the workspace.
+The live suites see `chdir`, `msg_set_pos`, `set_icon` and `update_menu` in eligible sessions, and `error_exit` when Nvim itself removes Nina's UI.
+
+* `chdir`: ignored.
+Nina takes buffer and window names from `tabline_update` and `nvim_buf_get_name`, never from the current directory.
+* `msg_set_pos`: ignored.
+Nvim positions its message grid only while `ext_messages` is off; ui2 keeps it on in every eligible session, so the event arrives at most once at attach, before ui2 enables, and never positions a message Nina should show.
+* `connect`: ignored.
+After `:connect {address}` Nvim detaches Nina's UI and expects a UI to attach to `{address}`; Nina stays on the old server instead.
+An owned Nvim then exits for lack of a UI, which Nina reports as a clean exit.
+An attached server without another UI closes the channel, and Nina offers a retry at the old endpoint, not at `{address}`.
+* `restart`: owned sessions follow the new server on Linux (see the manual).
+An attached session ignores the announcement and learns of the exit from its closed transport, offering a retry at the configured endpoint; after `:restart` an `nvim --listen` server listens on the same socket again.
+Nina does not read the event's `listen_addr`, so a server that restarts elsewhere needs a new attach.
+* `suspend`: ignored, as the event permits for clients that are not terminals.
+An owned Nvim kept answering requests after `:suspend`.
+* `update_menu`: ignored; it announces GUI menu mappings and Nina has no menu bar.
+* `ui_send`: never sent to Nina; Nvim emits it only to UIs attached with `stdout_tty`.
+* `win_extmark`: never sent; Nvim emits it only for extmarks carrying the `ui_watched` attribute, which Nina never sets.
+* `error_exit`: absent from the pinned `api-ui-events.txt`.
+It arrives when Nvim itself removes Nina's UI (`:detach`, `:connect`); Nina ignores it and observes the exit or detach through its channel.
 
 == Which float is the dialog?
 
