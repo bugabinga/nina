@@ -511,7 +511,7 @@ impl Announcements {
         }
         if frame.busy {
             messages.clear();
-        } else if self.busy {
+        } else if self.busy && frame.editable {
             messages.push("Ready".into());
         }
         self.busy = frame.busy;

@@ -3516,6 +3516,72 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_while_busy_is_announced_without_claiming_readiness() {
+        use crate::accessibility::{Announcements, tree};
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::BusyStart, RedrawEvent::Flush],
+        });
+        let announce = |core: &SessionCore, changes: &mut Announcements, eligible, banner| {
+            let frame = core.presented_frame();
+            let scene =
+                PresentationScene::build(frame, &mut PresentationMemory::new(), default_params());
+            changes.update(frame, &tree(frame, &scene, banner), eligible)
+        };
+        let mut changes = Announcements::default();
+        assert_eq!(
+            announce(&core, &mut changes, true, None),
+            Vec::<String>::new()
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::TransportLost {
+                cause: crate::state::DisconnectCause::ChildExited {
+                    executable: "nvim".into(),
+                    exit_code: Some(137),
+                    signal: Some(9),
+                },
+            },
+        });
+        // Busy is Nvim's state; the process that set it is gone.
+        assert!(!core.presented_frame().busy);
+        let speech = announce(&core, &mut changes, false, None);
+        assert_eq!(speech.len(), 1, "{speech:?}");
+        assert!(speech[0].starts_with("DISCONNECTED"), "{speech:?}");
+
+        // Refusal detaches from an Nvim that may still be busy.
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        core.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::BusyStart, RedrawEvent::Flush],
+        });
+        assert!(core.presented_frame().busy);
+        let mut changes = Announcements::default();
+        assert_eq!(
+            announce(&core, &mut changes, false, None),
+            Vec::<String>::new()
+        );
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 12, 0, false),
+                ui2: Ui2ProbeStatus::Active,
+            },
+        });
+        assert_eq!(
+            announce(&core, &mut changes, false, Some("REFUSED: old")),
+            ["REFUSED: old"]
+        );
+    }
+
+    #[test]
     fn command_entrance_lights_its_edge_without_moving_the_prompt() {
         let entry = |col| {
             let mut core = ui2_core(crate::state::Ui2Windows {

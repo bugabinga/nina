@@ -880,7 +880,7 @@ pub struct PresentedFrame {
     /// skip intermediate frames. This is historical, never an activation target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sidebar_cancellation: Option<(usize, SidebarTarget)>,
-    /// Whether Nvim is currently busy.
+    /// Whether Nvim asked to hide the cursor (`busy_start`). False once disconnected or refused.
     pub busy: bool,
     /// Non-`None` when the retained frame is visibly disconnected and read-only.
     pub disconnected: Option<DisconnectInfo>,
@@ -4397,6 +4397,9 @@ impl SessionCore {
                 let presented = Arc::make_mut(&mut self.presented);
                 presented.disconnected = Some(info);
                 presented.editable = false;
+                // busy_start hid the cursor of a process that no longer exists. Leaving it
+                // set would also mute the disconnect announcement indefinitely.
+                presented.busy = false;
                 presented.feedback.settle_geometry();
             }
         }
@@ -4416,6 +4419,8 @@ impl SessionCore {
     fn refuse(&mut self, reason: RefusalReason, effects: &mut Vec<CoreEffect>) {
         let presented = Arc::make_mut(&mut self.presented);
         presented.editable = false;
+        // Nina stops presenting this Nvim; its cursor-hide state must not mute the reason.
+        presented.busy = false;
         if let Some(mut info) = self.retrying.take() {
             tracing::warn!(reason = %reason, session = %info.session_id, "retry failed");
             info.retry_status = RetryStatus::Failed {
