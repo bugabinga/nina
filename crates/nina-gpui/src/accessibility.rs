@@ -64,15 +64,21 @@ fn apply_uniform_style(parent: &mut accesskit::Node, styles: &[nina_core::access
     if attrs.bold {
         parent.set_font_weight(700.0);
     }
-    let decoration = accesskit::TextDecoration {
-        style: accesskit::TextDecorationStyle::Solid,
+    // Colors stay RGB: AT-SPI defines fg-color and bg-color as "r,g,b", and UIA and macOS
+    // take color values. Screen readers name them; Nina has no named-color channel.
+    let decoration = |style| accesskit::TextDecoration {
+        style,
         color: color(attrs.special.or(attrs.foreground).unwrap_or_default()),
     };
-    if attrs.underline || attrs.undercurl {
-        parent.set_underline(decoration);
+    // UIA reports a curly underline; AccessKit reduces it to "single" on AT-SPI and to a
+    // plain underline on macOS.
+    if attrs.undercurl {
+        parent.set_underline(decoration(accesskit::TextDecorationStyle::Wavy));
+    } else if attrs.underline {
+        parent.set_underline(decoration(accesskit::TextDecorationStyle::Solid));
     }
     if attrs.strikethrough {
-        parent.set_strikethrough(decoration);
+        parent.set_strikethrough(decoration(accesskit::TextDecorationStyle::Solid));
     }
 }
 
@@ -407,5 +413,38 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
     match container {
         Some(parent) => parent.child(surface),
         None => surface,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undercurl_stays_wavy_and_plain_underline_stays_solid() {
+        let decoration = |underline, undercurl| {
+            let mut node = accesskit::Node::new(accesskit::Role::TextRun);
+            let style = nina_core::accessibility::Style {
+                bytes: 0..1,
+                highlight: 1,
+                attributes: nina_core::protocol::HlAttr {
+                    underline,
+                    undercurl,
+                    foreground: Some(0x0012_3456),
+                    ..Default::default()
+                },
+            };
+            apply_uniform_style(&mut node, &[style]);
+            node.underline().map(|d| d.style)
+        };
+        assert_eq!(decoration(false, false), None);
+        assert_eq!(
+            decoration(true, false),
+            Some(accesskit::TextDecorationStyle::Solid)
+        );
+        assert_eq!(
+            decoration(false, true),
+            Some(accesskit::TextDecorationStyle::Wavy)
+        );
     }
 }
