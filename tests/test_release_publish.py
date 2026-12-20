@@ -222,6 +222,14 @@ class AuthorizationTests(unittest.TestCase):
 REVISION = "c" * 40
 RUN = 209
 TAG = "v0.1.1"
+MAIN_RULESET = {"id": 1, "name": "Protect main", "enforcement": "active",
+                "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                "rules": [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}},
+                          {"type": "required_status_checks",
+                           "parameters": {"strict_required_status_checks_policy": True, "checks": []}}]}
+TAG_RULESET = {"id": 2, "name": "Prevent release tag changes", "enforcement": "active",
+               "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+               "rules": [{"type": "update", "parameters": None}, {"type": "deletion", "parameters": None}]}
 TRIPLES = {
     "nina-linux-x86_64.zip": "x86_64-unknown-linux-gnu",
     "nina-macos-aarch64.zip": "aarch64-apple-darwin",
@@ -246,6 +254,8 @@ class PublicationGitHub(release.GitHub):
                       "head_sha": REVISION, "status": "completed", "conclusion": "success"}
         self.runs = [self.build]
         self.gate = {"name": "authorize", "run_attempt": 1, "conclusion": "success"}
+        self.rulesets = {1: copy.deepcopy(MAIN_RULESET), 2: copy.deepcopy(TAG_RULESET)}
+        self.permission = "admin"
 
     def api(self, path, *, paginate=False):
         match path, paginate:
@@ -256,6 +266,12 @@ class PublicationGitHub(release.GitHub):
                 return {"protected": True, "commit": {"sha": "d" * 40}}
             case "immutable-releases", False:
                 return {"enabled": True}
+            case "rulesets", False:
+                return [{"id": key} for key in self.rulesets]
+            case path, False if path.startswith("rulesets/"):
+                return self.rulesets[int(path.removeprefix("rulesets/"))]
+            case "collaborators/publisher/permission", False:
+                return {"permission": self.permission, "role_name": self.permission}
             case path, True if path == (
                 f"actions/workflows/release-publish.yml/runs?event=push&branch=main&head_sha={REVISION}&per_page=100"
             ):
@@ -350,7 +366,7 @@ class PublicationTests(unittest.TestCase):
         def command(*args):
             return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
                     ("git", "branch"): "main", ("git", "rev-parse"): "d" * 40, ("git", "log"): REVISION,
-                    ("gh", "user"): '{"id":42,"type":"User"}',
+                    ("gh", "user"): '{"id":42,"type":"User","login":"publisher"}',
                     ("gh", "repos/bugabinga/nina"): '{"id":7}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
 
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py"]), \
@@ -434,6 +450,38 @@ class PublicationTests(unittest.TestCase):
                 release.publish_manual(self.gh, self.directory, dict(proof, version="0.1.0"))
             self.assertEqual(local("git", "rev-parse", "gh-pages"), published)
             self.assertEqual(local("git", "status", "--porcelain"), "")
+
+    def test_refuses_to_publish_without_up_to_date_protection_immutable_tags_or_admin(self):
+        def command(*args):
+            return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
+                    ("git", "branch"): "main", ("git", "rev-parse"): "d" * 40, ("git", "log"): REVISION,
+                    ("gh", "user"): '{"id":42,"type":"User","login":"publisher"}',
+                    ("gh", "repos/bugabinga/nina"): '{"id":7}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
+
+        def strict(value):
+            self.gh.rulesets[1]["rules"][1]["parameters"]["strict_required_status_checks_policy"] = value
+
+        cases = [
+            ("up to date", lambda: strict(False)),
+            ("refs/tags/v*", lambda: self.gh.rulesets[2]["rules"].pop()),
+            ("refs/tags/v*", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update({"include": ["refs/main/*"]})),
+            ("refs/tags/v*", lambda: self.gh.rulesets[2].update({"enforcement": "disabled"})),
+            ("administrator", lambda: setattr(self.gh, "permission", "write")),
+        ]
+        for message, break_setting in cases:
+            with self.subTest(message=message):
+                self.gh.rulesets = {1: copy.deepcopy(MAIN_RULESET), 2: copy.deepcopy(TAG_RULESET)}
+                self.gh.permission = "admin"
+                break_setting()
+                with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py"]), \
+                        patch.object(release, "GitHub", return_value=self.gh), patch.object(release, "command", command), \
+                        self.assertRaisesRegex(ValueError, message):
+                    release.main()
+                self.assertIsNone(self.gh.tag)
+        # The real repository configuration passes, and the publication that follows is unchanged.
+        self.gh.rulesets = {1: copy.deepcopy(MAIN_RULESET), 2: copy.deepcopy(TAG_RULESET)}
+        self.gh.permission = "admin"
+        release.verify_repository_settings(self.gh, "publisher")
 
     def test_refuses_another_publishers_draft(self):
         self.prepare()

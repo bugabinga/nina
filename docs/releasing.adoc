@@ -2,7 +2,8 @@
 
 . Review the bot's version, notes and migrations.
 Never merge a preview.
-. Mark the candidate ready and squash it once all required checks pass on its exact head.
+. Mark the candidate ready and squash it once all required checks pass on its exact head and GitHub no longer calls it out-of-date.
+After every merge to `main` the bot refreshes the candidate; wait for that refresh instead of updating the branch yourself.
 . Wait for *Release build* on that squash to succeed.
 . From a clean, up-to-date `main` checkout, signed into `gh` as an allowlisted administrator, publish once:
 
@@ -22,7 +23,8 @@ After the Pages build finishes, check the version on the https://bugabinga.githu
 * Missing candidate checks: reopen the same PR to trigger CI.
 * Candidate merged after `main` advanced: *Release build* refuses the squash and publishes nothing.
 Do not tag it by hand; its notes would omit the merges it skipped.
-*Release record* records nothing, and the *Release preview* that follows opens a fresh candidate listing those merges and auditing the stale squash.
+*Release record* records nothing; the *Release preview* that follows opens a fresh candidate
+that lists those merges and audits the stale squash.
 * Failed build: rerun only failed jobs in the original run.
 * Failed publication or manual refresh: repeat the command with the same account.
 If the release is already public, the publisher verifies it without replacing binaries and retries the manual refresh.
@@ -33,9 +35,14 @@ After a https://docs.github.com/en/rest/releases/assets[502], remove only a conf
 
 == Repository settings
 
-* Protect `main`: squash-only PRs, resolved reviews and required classification, Rust, Nushell, replay and three native checks.
-Restrict writes to workflows, release scripts, the managed branch and `refs/notes/nina-release`.
-* Allow only admins to create `v*` tags, forbid changes and deletions, and enable immutable releases.
+* Protect `main` with a ruleset: squash-only PRs, resolved reviews and required classification, Rust, Nushell,
+replay and three native checks.
+Enable *Require branches to be up to date before merging* there.
+Classification and target checks run on the candidate head, so without it GitHub lets a stale candidate merge (see above).
+* Add a ruleset for `refs/tags/v*` that forbids updating and deleting tags, and a second one that restricts tag creation to administrators.
+Enable immutable releases.
+* `release:publish` verifies these settings and that its account is a repository administrator, and names anything missing.
+* Restrict writes to workflows, release scripts, the managed branch and `refs/notes/nina-release`.
 * Set `RELEASE_MERGER_IDS` to comma-separated numeric GitHub user IDs without spaces, then `NINA_RELEASE_ENABLED=true`.
 The release build needs read access only.
 No App or stored publication key.

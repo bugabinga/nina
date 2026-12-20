@@ -351,6 +351,45 @@ def checked_main(gh):
     return head
 
 
+def rulesets(gh):
+    return [gh.api(f"rulesets/{identifier(rule['id'])}") for rule in gh.api("rulesets")]
+
+
+def covers(ruleset, ref):
+    """Whether an active ruleset applies to `ref`; GitHub's `**` spans `/`, `*` does not."""
+    if ruleset["enforcement"] != "active":
+        return False
+    names = ruleset.get("conditions", {}).get("ref_name", {})
+
+    def match(pattern):
+        if pattern in ("~ALL", "~DEFAULT_BRANCH") and ref.startswith("refs/heads/"):
+            return True
+        glob = re.escape(pattern).replace(r"\*\*", ".*").replace(r"\*", "[^/]*").replace(r"\?", ".")
+        return re.fullmatch(glob, ref) is not None
+
+    return not any(match(p) for p in names.get("exclude", [])) and any(match(p) for p in names.get("include", []))
+
+
+def rules(ruleset, kind):
+    return [rule for rule in ruleset["rules"] if rule["type"] == kind]
+
+
+def verify_repository_settings(gh, login):
+    """The release contract relies on settings only an administrator can change; refuse to publish without them."""
+    rulesets_ = rulesets(gh)
+    checks = [rule for ruleset in rulesets_ if covers(ruleset, "refs/heads/main")
+              for rule in rules(ruleset, "required_status_checks")]
+    # Classification and target checks run on the candidate head; only an up-to-date requirement reruns them
+    # after main moves, which is what keeps a stale candidate from merging (W_9 L28).
+    require(any(rule["parameters"]["strict_required_status_checks_policy"] for rule in checks),
+            "Enable 'Require branches to be up to date before merging' on main's required status checks")
+    tags = [ruleset for ruleset in rulesets_ if covers(ruleset, "refs/tags/v0.0.0")]
+    require(any({"update", "deletion"} <= {rule["type"] for rule in ruleset["rules"]} for ruleset in tags),
+            "Add an active ruleset for refs/tags/v* that forbids updating and deleting tags")
+    require(gh.api(f"collaborators/{login}/permission")["permission"] == "admin",
+            "Publish as a repository administrator")
+
+
 @contextmanager
 def detached_checkout(path, revision):
     command("git", "worktree", "add", "--detach", str(path), sha(revision))
@@ -399,6 +438,7 @@ def publish_local(expected_run):
     publisher_id = identifier(user["id"])
     require(user["type"] == "User" and str(publisher_id) in allowed.split(","), "Unapproved publisher")
     require(gh.api("immutable-releases")["enabled"] is True, "Enable immutable releases")
+    verify_repository_settings(gh, user["login"])
     repo_id = identifier(json.loads(command("gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}"))["id"])
     run_id = verified_build(gh, merged, repo_id)
     require(expected_run is None or expected_run == run_id, "Run ID does not match the release build")
