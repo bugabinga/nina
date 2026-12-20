@@ -775,8 +775,13 @@ pub struct PresentedFrame {
     /// Session-local presentation values in effect at this flush.
     #[serde(default)]
     pub tuning: crate::presentation::scene::Tuning,
-    /// Sequential flush number (`0` before the first flush).
+    /// Sequential flush number (`0` before the first flush). Monotonic across a retry or
+    /// restart, so host-side pins taken before a reset never compare equal afterwards.
     pub flush_index: usize,
+    /// Flushes published by the current editor (`0` until this session's first flush).
+    /// Motion treats `0` as an initial display, which settles without travel.
+    #[serde(default)]
+    pub editor_flush_index: usize,
     /// Deterministic map of copy-on-write live grids by handle (`Arc` avoids cloning unchanged grids).
     pub grids: Arc<BTreeMap<u64, Arc<Grid>>>,
     /// Deterministic map of visible window placements by grid handle.
@@ -1930,6 +1935,7 @@ impl SessionCore {
             high_contrast: false,
             tuning: crate::presentation::scene::Tuning::default(),
             flush_index: 0,
+            editor_flush_index: 0,
             grids: Arc::clone(&pending.grids),
             placements: Arc::clone(&pending.placements),
             cursor: None,
@@ -3152,6 +3158,7 @@ impl SessionCore {
                     }),
                     high_contrast,
                     flush_index: next_flush,
+                    editor_flush_index: self.presented.editor_flush_index + 1,
                     grids: Arc::clone(&self.pending.grids),
                     placements: Arc::clone(&self.pending.placements),
                     cursor: self.pending.cursor,

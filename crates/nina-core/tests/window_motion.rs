@@ -390,6 +390,105 @@ fn focus_reversal_keeps_both_windows_still_and_respects_host_preferences() {
     assert!(!core.motion_active());
 }
 
+fn reattached(core: &mut SessionCore, restart: bool) {
+    if restart {
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::RestartTransportReady,
+        });
+    } else {
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::TransportLost {
+                cause: nina_core::state::DisconnectCause::ChildStatusUnknown {
+                    executable: "nvim".into(),
+                    detail: "eof".into(),
+                },
+            },
+        });
+        assert!(matches!(
+            core.step(CoreInput::UserAction {
+                action: UserAction::RequestRetry,
+            })
+            .as_slice(),
+            [CoreEffect::RetrySession { .. }]
+        ));
+    }
+    assert!(matches!(
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        })
+        .as_slice(),
+        [CoreEffect::CheckEligibility]
+    ));
+    core.step(CoreInput::AsyncCompletion {
+        completion: AsyncCompletion::EligibilityChecked {
+            version: NvimVersion::new(0, 13, 0, false),
+            ui2: Ui2ProbeStatus::Active,
+        },
+    });
+    core.step(CoreInput::FramePainted);
+}
+
+/// After a retry or `:restart` the first frame is an initial display, which settles without
+/// travel (frozen spec: "Initial display, reattach ... settle without travel").
+#[test]
+fn first_frame_after_retry_or_restart_settles_without_focus_entry() {
+    // Nvim always resizes the root grid first, but nothing orders a plugin's
+    // win-pos or the cursor after it within the same flush. Model a first batch that
+    // carries only the tiled windows, tabline and caret as well.
+    for restart in [false, true] {
+        for root_resized in [true, false] {
+            let mut core = workspace(Axis::Across, false);
+            assert!(core.presented_frame().flush_index > 0);
+            reattached(&mut core, restart);
+            let mut events = root_resized
+                .then_some(RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 80,
+                    height: 24,
+                })
+                .into_iter()
+                .collect::<Vec<_>>();
+            events.extend(Axis::Across.rect(2, 0, 4, "L"));
+            events.extend(Axis::Across.rect(3, 5, 4, "R"));
+            events.extend([
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: vec![],
+                    current_buffer: 1,
+                    buffers: vec![],
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 1,
+                    col: 1,
+                },
+            ]);
+            publish(&mut core, events);
+            let case = format!("restart={restart} root_resized={root_resized}");
+            // A pulse starts at opacity 0 on its first frame, so look one tick ahead.
+            for _ in 0..2 {
+                core.step(CoreInput::FrameTick { delta_ms: 16 });
+            }
+            let frame = core.presented_frame();
+            assert_eq!(
+                [2, 3].map(|grid| frame.feedback.focus_emphasis(grid)),
+                [0.0; 2],
+                "{case}: a new session's first frame must not start a focus pulse"
+            );
+            assert!(
+                frame.feedback.float_edges.is_empty() && frame.feedback.float_moves.is_empty(),
+                "{case}: no float entry; edges={:?} moves={:?}",
+                frame.feedback.float_edges,
+                frame.feedback.float_moves
+            );
+            assert!(
+                !core.motion_active(),
+                "{case}: nothing to animate once attached"
+            );
+        }
+    }
+}
+
 #[test]
 fn completion_edge_acknowledges_entry_without_revealing_or_resetting_the_items() {
     let mut core = workspace(Axis::Across, true);

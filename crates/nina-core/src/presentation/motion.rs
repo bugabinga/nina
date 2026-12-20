@@ -161,7 +161,7 @@ impl TileMotion {
         interrupted: &BTreeSet<u64>,
         dragging: bool,
     ) -> Option<Self> {
-        if previous.flush_index == 0
+        if previous.editor_flush_index == 0
             || frame.tabline.current_tab != previous.tabline.current_tab
             || frame.busy
             || frame.popupmenu.is_some()

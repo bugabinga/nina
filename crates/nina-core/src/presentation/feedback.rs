@@ -218,7 +218,9 @@ impl FeedbackClock {
                     .filter(|(grid, _)| previous.placements.get(grid).is_some_and(same_identity))
                     .map(|(&grid, &pulse)| (grid, pulse)),
             );
-        } else if previous.flush_index != 0 && (tab_changed || prior.is_some_and(same_identity)) {
+        } else if previous.editor_flush_index != 0
+            && (tab_changed || prior.is_some_and(same_identity))
+        {
             let start = |grid| {
                 if tab_changed {
                     0.0
@@ -280,7 +282,7 @@ impl FeedbackClock {
             && !frame.high_contrast
             && clock.decorative(frame.tuning.motion_mode)
             && clock.backlog < super::scene::LOAD_SHED_BACKLOG_THRESHOLD
-            && previous.flush_index != 0
+            && previous.editor_flush_index != 0
             && previous.tabline.current_tab == frame.tabline.current_tab;
         let floats = frame.placements.values().filter(|p| p.floating);
         let order = |p: &GridPlacement| (p.zindex, p.compindex, p.grid);
