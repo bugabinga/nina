@@ -770,7 +770,14 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(timeout)).unwrap();
         let mut bytes = [0; 128];
-        assert!(std::io::Read::read(&mut peer, &mut bytes).unwrap() > 0);
+        // A bare read may be interrupted by a signal; that is not the peer's answer.
+        let received = loop {
+            match std::io::Read::read(&mut peer, &mut bytes) {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                result => break result.unwrap(),
+            }
+        };
+        assert!(received > 0);
         s2.poll();
         assert_eq!(s2.lifecycle(), &SessionLifecycle::Starting);
         drop(peer);
