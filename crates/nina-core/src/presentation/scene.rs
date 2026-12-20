@@ -2494,6 +2494,18 @@ fn layout_popupmenu(
 }
 
 impl PresentationScene {
+    /// Ink for depth below floating surfaces: their drop shadows and the backdrop that
+    /// dims the workspace behind a dialog.
+    ///
+    /// Borrowed from the active theme: the canvas at 60% brightness, the same dark ink as
+    /// tile seams. Under a light theme this is a tinted grey rather than black, keeping
+    /// the dialog edge in the theme's own family. Occlusion, not emphasis: callers do not
+    /// alter it for high contrast.
+    #[must_use]
+    pub fn depth_ink(&self) -> Rgb {
+        self.default_bg.mix(Rgb(0), 0.6)
+    }
+
     /// Completion attached to this grid, excluding unrelated native surfaces.
     pub fn completion_word(&self, grid: u64) -> Option<CompletionWord> {
         self.popupmenu
@@ -2831,6 +2843,50 @@ mod tests {
 
     fn default_params() -> SceneParams {
         SceneParams::baseline(1200.0, 700.0, CellMetrics::default())
+    }
+
+    #[test]
+    fn depth_ink_follows_the_active_theme_instead_of_fixed_black() {
+        use crate::presentation::sidebar::Rgb;
+
+        let scene_for = |bg: u32| {
+            let mut core = active_core();
+            core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::DefaultColorsSet {
+                        fg: 0xdd_dd_dd,
+                        bg,
+                        sp: 0xff_00_00,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            PresentationScene::build(
+                core.presented_frame(),
+                &mut PresentationMemory::default(),
+                default_params(),
+            )
+        };
+        let dark = scene_for(0x1f_24_30);
+        let light = scene_for(0xfa_f4_e8);
+        // Independent expectation: 60% of each canvas channel remains, as for tile seams.
+        let mixed = |bg: u32| {
+            let channel = |shift: u32| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a channel below 256 scaled by 0.6 stays in u8 range"
+                )]
+                let byte = (f64::from((bg >> shift) & 0xff_u32) * 0.6).round() as u32;
+                byte
+            };
+            Rgb((channel(16) << 16) | (channel(8) << 8) | channel(0))
+        };
+        assert_eq!(dark.depth_ink(), mixed(0x1f_24_30));
+        assert_eq!(light.depth_ink(), mixed(0xfa_f4_e8));
+        assert_ne!(dark.depth_ink(), light.depth_ink(), "must follow the theme");
+        assert_ne!(dark.depth_ink(), Rgb(0), "not fixed black");
+        assert_ne!(dark.depth_ink(), dark.default_bg, "not the canvas itself");
     }
 
     #[test]

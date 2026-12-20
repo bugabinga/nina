@@ -2565,14 +2565,14 @@ fn paint_scene(
                 };
                 window.paint_quad(fill(
                     rect_to_bounds(backdrop),
-                    gpui::hsla(0.0, 0.0, 0.0, 0.25 + 0.1 * fl.edge_emphasis),
+                    rgb_to_hsla(scene.depth_ink(), 0.25 + 0.1 * fl.edge_emphasis),
                 ));
             }
             if scene.feedback.elevation
                 && fl.inspection_clip.is_none()
                 && !(fl.role == FloatRole::Command && scene.command_area.cmdheight > 0)
             {
-                paint_shadow(window, fl.rect, 1.0);
+                paint_shadow(window, fl.rect, scene.depth_ink(), 1.0);
             }
             let panel_alpha = if !frame.high_contrast && fl.role == FloatRole::Pager && !fl.focused
             {
@@ -2715,7 +2715,12 @@ fn paint_scene(
         && let Some(menu) = &scene.popupmenu
         && menu.allows_elevation()
     {
-        paint_shadow(window, menu.reveal(frame.menu_alpha), frame.menu_alpha);
+        paint_shadow(
+            window,
+            menu.reveal(frame.menu_alpha),
+            scene.depth_ink(),
+            frame.menu_alpha,
+        );
     }
     paint_completion(
         window,
@@ -2841,13 +2846,13 @@ fn session_panel(
         )
 }
 
-fn paint_shadow(window: &mut Window, rect: Rect, opacity: f32) {
+fn paint_shadow(window: &mut Window, rect: Rect, ink: Rgb, opacity: f32) {
     if opacity > 0.0 && rect.width > 0.0 && rect.height > 0.0 {
         window.paint_drop_shadows(
             rect_to_bounds(rect),
             gpui::Corners::default(),
             &[
-                gpui::BoxShadow::new(px(2.0), px(5.0), gpui::hsla(0.0, 0.0, 0.0, 0.35 * opacity))
+                gpui::BoxShadow::new(px(2.0), px(5.0), rgb_to_hsla(ink, 0.35 * opacity))
                     .blur_radius(px(8.0)),
             ],
         );

@@ -292,6 +292,7 @@ impl Render for External {
         });
         let scene = refreshed.as_ref().unwrap_or(scene);
         let metrics = scene.metrics;
+        let depth_ink = scene.depth_ink();
         let font_resizing = view.font_changed_this_frame;
         if let Some(cells) = frame.grids.get(&grid) {
             let requested = grid_size(cells.width, cells.height, metrics);
@@ -555,6 +556,7 @@ impl Render for External {
                             super::paint_shadow(
                                 window,
                                 layout.reveal(frame.menu_alpha),
+                                depth_ink,
                                 frame.menu_alpha,
                             );
                         }
