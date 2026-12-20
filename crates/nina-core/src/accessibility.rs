@@ -373,24 +373,25 @@ pub fn external_window_with_cells(
 /// Derives the banner's short recovery line and full diagnostic, in reading order.
 /// Launch arguments are not exposed.
 pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> (&'static str, String) {
-    use crate::state::{DisconnectCause, RetryOffer};
+    use crate::state::{RetryOffer, RetryStatus};
     const NEW_SESSION: &str = "DISCONNECTED (read-only) · Ctrl+Shift+R: new session";
-    let recovery = match &info.retry {
-        RetryOffer::NewOwnedLaunch { .. } => NEW_SESSION,
-        RetryOffer::RetryServer { .. } => "DISCONNECTED (read-only) · Ctrl+Shift+R: reconnect",
-    };
-    let cause = match &info.cause {
-        DisconnectCause::ChildExited {
-            exit_code, signal, ..
-        } => format!("child exited (code {exit_code:?}, signal {signal:?})"),
-        DisconnectCause::ChildStatusUnknown { detail, .. } => {
-            format!("connection lost (child status unknown): {detail}")
+    const RECONNECT: &str = "DISCONNECTED (read-only) · Ctrl+Shift+R: reconnect";
+    let recovery = match (&info.retry_status, &info.retry) {
+        (RetryStatus::Pending, RetryOffer::NewOwnedLaunch { .. }) => {
+            "DISCONNECTED (read-only) · starting a new session…"
         }
-        DisconnectCause::ServerStateUnknown { detail, .. } => {
-            format!("server state unknown: {detail}")
+        (RetryStatus::Pending, RetryOffer::RetryServer { .. }) => {
+            "DISCONNECTED (read-only) · reconnecting…"
         }
+        (_, RetryOffer::NewOwnedLaunch { .. }) => NEW_SESSION,
+        (_, RetryOffer::RetryServer { .. }) => RECONNECT,
     };
-    (recovery, format!("{}: {cause}", info.session_id))
+    let mut detail = format!("{}: {}", info.session_id, info.cause);
+    if let RetryStatus::Failed { detail: failure } = &info.retry_status {
+        detail.push_str("; retry failed: ");
+        detail.push_str(failure);
+    }
+    (recovery, detail)
 }
 
 /// Tracks changes across presented frames, never pending redraw events.

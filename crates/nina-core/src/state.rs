@@ -81,6 +81,43 @@ pub struct DisconnectInfo {
     pub retry: RetryOffer,
     /// Number of input events dropped after disconnection began.
     pub dropped_inputs: u64,
+    /// Progress of the offered recovery.
+    #[serde(default)]
+    pub retry_status: RetryStatus,
+}
+
+/// Progress of the explicit recovery offered after an unexpected disconnect.
+///
+/// The original disconnect stays identified while a retry runs and after it fails.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum RetryStatus {
+    /// Recovery is offered and has not been attempted.
+    #[default]
+    Offered,
+    /// The user requested recovery; the replacement session is starting.
+    Pending,
+    /// The last recovery attempt failed; recovery is offered again.
+    Failed {
+        /// Why the replacement session did not become editable.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for DisconnectCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ChildExited {
+                exit_code, signal, ..
+            } => write!(f, "child exited (code {exit_code:?}, signal {signal:?})"),
+            Self::ChildStatusUnknown { detail, .. } => {
+                write!(f, "connection lost (child status unknown): {detail}")
+            }
+            Self::ServerStateUnknown { detail, .. } => {
+                write!(f, "server state unknown: {detail}")
+            }
+        }
+    }
 }
 
 /// High-level lifecycle state of a Nina session.
@@ -1843,6 +1880,8 @@ pub struct SessionCore {
     last_hit_target: Option<HitTarget>,
     next_request_id: u64,
     nvim_version: Option<NvimVersion>,
+    /// The disconnect being recovered from until the replacement becomes eligible.
+    retrying: Option<DisconnectInfo>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1956,6 +1995,7 @@ impl SessionCore {
             last_hit_target: None,
             next_request_id: 1,
             nvim_version: None,
+            retrying: None,
         }
     }
 
@@ -3928,13 +3968,18 @@ impl SessionCore {
             }
             UserAction::RequestRetry => {
                 if let SessionLifecycle::Disconnected { info } = &self.lifecycle {
-                    let offer = info.retry.clone();
+                    let mut info = info.clone();
                     tracing::info!(
                         session = %info.session_id,
                         dropped_inputs = info.dropped_inputs,
                         "retrying disconnected session cleanly"
                     );
                     self.reset_editor();
+                    // Keep explaining the lost session until the replacement draws.
+                    info.retry_status = RetryStatus::Pending;
+                    Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
+                    let offer = info.retry.clone();
+                    self.retrying = Some(info);
                     effects.push(CoreEffect::RetrySession { offer });
                 }
             }
@@ -4004,20 +4049,16 @@ impl SessionCore {
                         lifecycle = ?self.lifecycle.kind(),
                         "Neovim UI attached; starting eligibility check"
                     );
-                    Arc::make_mut(&mut self.presented).editable = self.lifecycle.accepts_input();
+                    // The replacement draws now; startup prompts must not sit under a banner.
+                    let presented = Arc::make_mut(&mut self.presented);
+                    presented.disconnected = None;
+                    presented.editable = self.lifecycle.accepts_input();
                     effects.push(CoreEffect::CheckEligibility);
                 }
             }
             AsyncCompletion::StartupFailed { reason } => {
                 tracing::error!(reason = %reason, "session startup failed");
-                self.lifecycle = SessionLifecycle::Refused {
-                    reason: reason.clone(),
-                };
-                Arc::make_mut(&mut self.presented).editable = false;
-                effects.push(CoreEffect::RefuseAndClose {
-                    reason,
-                    detach_only: matches!(self.launch_mode, LaunchMode::Attach { .. }),
-                });
+                self.refuse(reason, effects);
             }
             AsyncCompletion::EligibilityChecked { version, ui2 } => {
                 self.nvim_version = Some(version.clone());
@@ -4032,6 +4073,7 @@ impl SessionCore {
                 match ui2 {
                     Ui2ProbeStatus::Active => {
                         tracing::info!(version = %version, "session eligible with ui2 active");
+                        self.retrying = None;
                         self.lifecycle = SessionLifecycle::Active;
                         Arc::make_mut(&mut self.presented).editable = true;
                         effects.push(CoreEffect::ObserveUi2 { subscribe: true });
@@ -4296,11 +4338,21 @@ impl SessionCore {
                         },
                     ),
                 };
-                let info = DisconnectInfo {
-                    session_id,
-                    cause,
-                    retry,
-                    dropped_inputs: 0,
+                // A replacement lost before eligibility is a failed retry of the original loss.
+                let info = match self.retrying.take() {
+                    Some(mut info) => {
+                        info.retry_status = RetryStatus::Failed {
+                            detail: cause.to_string(),
+                        };
+                        info
+                    }
+                    None => DisconnectInfo {
+                        session_id,
+                        cause,
+                        retry,
+                        dropped_inputs: 0,
+                        retry_status: RetryStatus::Offered,
+                    },
                 };
                 // Cancel in-flight async work so late completions cannot leak across disconnects.
                 self.in_flight_metadata.clear();
@@ -4319,12 +4371,23 @@ impl SessionCore {
         }
     }
 
+    /// Refuses the session, or reports a failed retry while still offering recovery.
     fn refuse(&mut self, reason: RefusalReason, effects: &mut Vec<CoreEffect>) {
-        tracing::warn!(reason = %reason, "refusing ineligible session");
-        self.lifecycle = SessionLifecycle::Refused {
-            reason: reason.clone(),
-        };
-        Arc::make_mut(&mut self.presented).editable = false;
+        let presented = Arc::make_mut(&mut self.presented);
+        presented.editable = false;
+        if let Some(mut info) = self.retrying.take() {
+            tracing::warn!(reason = %reason, session = %info.session_id, "retry failed");
+            info.retry_status = RetryStatus::Failed {
+                detail: reason.to_string(),
+            };
+            presented.disconnected = Some(info.clone());
+            self.lifecycle = SessionLifecycle::Disconnected { info };
+        } else {
+            tracing::warn!(reason = %reason, "refusing session");
+            self.lifecycle = SessionLifecycle::Refused {
+                reason: reason.clone(),
+            };
+        }
         effects.push(CoreEffect::RefuseAndClose {
             reason,
             detach_only: matches!(self.launch_mode, LaunchMode::Attach { .. }),

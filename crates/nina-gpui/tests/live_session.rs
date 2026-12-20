@@ -20,7 +20,7 @@ use nina_core::replay::{
     Expectation, Recorder, verify_determinism_and_rebatch_invariance, verify_expectations,
 };
 use nina_core::state::{
-    CoreEffect, DisconnectCause, SessionLifecycle, SessionLifecycleKind, UserAction,
+    CoreEffect, DisconnectCause, RetryStatus, SessionLifecycle, SessionLifecycleKind, UserAction,
 };
 
 fn fresh_temp_dir(label: &str) -> PathBuf {
@@ -546,12 +546,23 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         assert_eq!(s2.lifecycle(), &SessionLifecycle::Starting);
         drop(peer);
         ready.recv_timeout(timeout).unwrap();
+        // A failed retry still explains the lost server and offers another retry.
+        let SessionLifecycle::Disconnected { info } = s2.wait_for_eligibility(timeout) else {
+            panic!("expected a failed retry, got {:?}", s2.lifecycle());
+        };
         assert!(matches!(
-            s2.wait_for_eligibility(timeout),
-            SessionLifecycle::Refused {
-                reason: RefusalReason::UnreachableEndpoint { .. }
-            }
+            info.cause,
+            DisconnectCause::ServerStateUnknown { .. }
         ));
+        assert!(matches!(&info.retry_status,
+            RetryStatus::Failed { detail } if detail.contains(&sock.display().to_string())));
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
+        let (mut last, _) = start_headless_server(&ui2_dir, Some(&init));
+        s2.send_user_action(UserAction::RequestRetry);
+        assert_eq!(s2.wait_for_eligibility(timeout), SessionLifecycle::Active);
+        last.child.kill().unwrap();
+        last.child.wait().unwrap();
     }
     drop(s2);
 

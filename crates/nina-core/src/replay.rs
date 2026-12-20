@@ -4270,6 +4270,145 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_retry_keeps_the_lost_session_explained_and_retry_offered() {
+        use crate::state::{DisconnectInfo, RetryStatus, SessionLifecycle};
+
+        let endpoint = "/tmp/lost.sock".to_string();
+        let mut core = SessionCore::new(
+            LaunchMode::Attach {
+                endpoint: endpoint.clone(),
+            },
+            80,
+            24,
+        );
+        let complete = |core: &mut SessionCore, completion| {
+            core.step(CoreInput::AsyncCompletion { completion })
+        };
+        let retry = |core: &mut SessionCore| {
+            core.step(CoreInput::UserAction {
+                action: UserAction::RequestRetry,
+            })
+        };
+        let disconnected = |core: &SessionCore| -> DisconnectInfo {
+            let SessionLifecycle::Disconnected { info } = core.lifecycle() else {
+                panic!("expected Disconnected, got {:?}", core.lifecycle());
+            };
+            assert_eq!(core.presented_frame().disconnected.as_ref(), Some(info));
+            assert!(!core.presented_frame().editable);
+            info.clone()
+        };
+        for input in active_owned_prefix() {
+            core.step(input);
+        }
+        let cause = DisconnectCause::ServerStateUnknown {
+            endpoint: endpoint.clone(),
+            detail: "EOF".into(),
+        };
+        complete(
+            &mut core,
+            AsyncCompletion::TransportLost {
+                cause: cause.clone(),
+            },
+        );
+        let lost = disconnected(&core);
+        assert_eq!(lost.retry_status, RetryStatus::Offered);
+
+        // While pending, the window still names the lost session.
+        let offer = RetryOffer::RetryServer {
+            endpoint: endpoint.clone(),
+        };
+        assert_eq!(
+            retry(&mut core),
+            vec![CoreEffect::RetrySession {
+                offer: offer.clone()
+            }]
+        );
+        assert_eq!(core.lifecycle(), &SessionLifecycle::Starting);
+        let pending = core.presented_frame().disconnected.clone().unwrap();
+        assert_eq!(pending.cause, cause);
+        assert_eq!(pending.retry_status, RetryStatus::Pending);
+
+        // Unreachable replacement: still disconnected from the original session.
+        complete(
+            &mut core,
+            AsyncCompletion::StartupFailed {
+                reason: crate::protocol::RefusalReason::UnreachableEndpoint {
+                    endpoint: endpoint.clone(),
+                    reason: "connection refused".into(),
+                },
+            },
+        );
+        let failed = disconnected(&core);
+        assert_eq!(failed.cause, cause);
+        assert!(matches!(&failed.retry_status,
+            RetryStatus::Failed { detail } if detail.contains("connection refused")));
+
+        // Ineligible replacement: refused, detached, and recovery is offered again.
+        assert_eq!(
+            retry(&mut core),
+            vec![CoreEffect::RetrySession {
+                offer: offer.clone()
+            }]
+        );
+        complete(&mut core, AsyncCompletion::TransportReady);
+        complete(&mut core, AsyncCompletion::UiAttached);
+        assert_eq!(core.presented_frame().disconnected, None);
+        let effects = complete(
+            &mut core,
+            AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: crate::protocol::Ui2ProbeStatus::Inactive {
+                    module_loaded: false,
+                    reason: "not loaded".into(),
+                },
+            },
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [CoreEffect::RefuseAndClose {
+                detach_only: true,
+                ..
+            }]
+        ));
+        let refused = disconnected(&core);
+        assert_eq!(refused.cause, cause);
+        assert!(matches!(&refused.retry_status,
+            RetryStatus::Failed { detail } if detail.contains("ui2 is inactive")));
+
+        // A replacement lost before eligibility is another failed retry.
+        retry(&mut core);
+        complete(&mut core, AsyncCompletion::TransportReady);
+        complete(
+            &mut core,
+            AsyncCompletion::TransportLost {
+                cause: DisconnectCause::ServerStateUnknown {
+                    endpoint: endpoint.clone(),
+                    detail: "reset".into(),
+                },
+            },
+        );
+        let dropped = disconnected(&core);
+        assert_eq!(dropped.cause, cause);
+        assert!(matches!(&dropped.retry_status,
+            RetryStatus::Failed { detail } if detail.contains("reset")));
+
+        // Success ends the recovery; a later loss is a new disconnect.
+        retry(&mut core);
+        for input in active_owned_prefix() {
+            core.step(input);
+        }
+        assert_eq!(core.lifecycle(), &SessionLifecycle::Active);
+        assert_eq!(core.presented_frame().disconnected, None);
+        complete(
+            &mut core,
+            AsyncCompletion::TransportLost {
+                cause: cause.clone(),
+            },
+        );
+        assert_eq!(disconnected(&core).retry_status, RetryStatus::Offered);
+    }
+
+    #[test]
     fn unsupported_version_refuses_and_marks_attach_detach_only() {
         let capture = Capture {
             schema_version: CAPTURE_SCHEMA_VERSION,
