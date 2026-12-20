@@ -2558,13 +2558,8 @@ fn paint_scene(
         let grid_font = for_window(fl.win, Some(fl.role));
         let mut paint = |window: &mut Window| {
             if fl.dim_workspace {
-                let backdrop = if fl.rect.x < scene.editor_rect.x {
-                    scene.viewport
-                } else {
-                    scene.editor_rect
-                };
                 window.paint_quad(fill(
-                    rect_to_bounds(backdrop),
+                    rect_to_bounds(scene.editor_rect),
                     rgb_to_hsla(scene.depth_ink(), 0.25 + 0.1 * fl.edge_emphasis),
                 ));
             }
@@ -2585,97 +2580,43 @@ fn paint_scene(
                 rgb_to_hsla(fl.background, panel_alpha),
             ));
             if let Some(grid) = frame.grids.get(&fl.grid) {
-                // One shared content rectangle: painting, cursor placement and hit-testing agree.
-                let metrics = fl.cell_metrics(scene.metrics);
-                let inset_rect = fl.content_rect(scene.command_area.cmdheight, metrics);
-                if fl.wrapped_rows.is_empty() {
-                    paint_grid(
-                        window,
-                        glyph_cache,
-                        grid,
-                        inset_rect,
-                        (fl.scroll_row_start, fl.scroll_col_start),
-                        None,
-                        metrics,
-                        grid_font,
-                        scene.default_fg,
-                        fl.background,
-                        if matches!(fl.role, FloatRole::PluginFloat | FloatRole::UnknownFloat) {
-                            GridPaint::Float {
-                                scene,
-                                frame,
-                                surface: fl,
-                                word: scene.completion_word(fl.grid),
-                            }
-                        } else {
-                            scene
-                                .completion_word(fl.grid)
-                                .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing)
-                        },
-                        &frame.hl_attrs,
-                    );
-                } else {
-                    let mut y = inset_rect.y;
-                    window.with_content_mask(
-                        Some(gpui::ContentMask {
-                            bounds: rect_to_bounds(inset_rect),
-                        }),
-                        |window| {
-                            for &(row, start, len) in
-                                fl.wrapped_rows.iter().skip(fl.scroll_row_start as usize)
-                            {
-                                if y >= inset_rect.y + inset_rect.height {
-                                    break;
-                                }
-                                crate::cell_painter::paint_grid_row(
-                                    window,
-                                    glyph_cache,
-                                    grid.row_slice(row).unwrap_or_default(),
-                                    inset_rect.x,
-                                    y,
-                                    start,
-                                    len,
-                                    metrics,
-                                    grid_font,
-                                    scene.default_fg,
-                                    fl.background,
-                                    GridPaint::Opacity(panel_alpha),
-                                    &frame.hl_attrs,
-                                );
-                                y += metrics.line_height;
-                            }
-                        },
-                    );
-                }
-            }
-            if fl.overflow_rows != 0 {
-                // A thin continuation track, not a synthetic command or an extra text cell.
-                let r = fl.rect;
-                let x = r.x + r.width - 3.0;
-                let shown = fl
-                    .content_rect(scene.command_area.cmdheight, scene.metrics)
-                    .height;
-                let remaining = f32::from(u16::try_from(fl.overflow_rows).unwrap_or(u16::MAX))
-                    * scene.metrics.line_height;
-                let thumb = (r.height * shown / (shown + remaining))
-                    .max(2.0)
-                    .min(r.height);
-                for (height, alpha) in [(r.height, 0.2), (thumb, 0.9)] {
-                    window.paint_quad(fill(
-                        rect_to_bounds(Rect::new(x, r.y, 2.0, height)),
-                        rgb_to_hsla(scene.default_fg, alpha),
-                    ));
-                }
+                // Reported cells only: painting, cursor placement and hit-testing agree.
+                paint_grid(
+                    window,
+                    glyph_cache,
+                    grid,
+                    fl.rect,
+                    (fl.scroll_row_start, fl.scroll_col_start),
+                    None,
+                    scene.metrics,
+                    grid_font,
+                    scene.default_fg,
+                    fl.background,
+                    if matches!(fl.role, FloatRole::PluginFloat | FloatRole::UnknownFloat) {
+                        GridPaint::Float {
+                            scene,
+                            frame,
+                            surface: fl,
+                            word: scene.completion_word(fl.grid),
+                        }
+                    } else {
+                        scene
+                            .completion_word(fl.grid)
+                            .map_or(GridPaint::Opacity(panel_alpha), GridPaint::Completing)
+                    },
+                    &frame.hl_attrs,
+                );
             }
             if fl.edge_emphasis > 0.0 {
                 crate::feedback::float_edge(window, scene, frame, fl);
             }
             if fl.role == FloatRole::Pager {
+                // ui2 docks the pager above the command line: its reported edge is the top.
                 let r = fl.rect;
                 let accent = scene.default_fg;
-                let (width, weight) = if fl.focused { (2.0, 0.85) } else { (1.0, 0.3) };
+                let (height, weight) = if fl.focused { (2.0, 0.85) } else { (1.0, 0.3) };
                 window.paint_quad(fill(
-                    rect_to_bounds(Rect::new(r.x, r.y, width, r.height)),
+                    rect_to_bounds(Rect::new(r.x, r.y, r.width, height)),
                     rgb_to_hsla(accent, weight),
                 ));
                 if fl.focused
@@ -2688,13 +2629,7 @@ fn paint_scene(
                     ));
                 }
             }
-            paint_preedit(
-                window,
-                cx,
-                fl.grid,
-                fl.content_rect(scene.command_area.cmdheight, scene.metrics),
-                fl.background,
-            );
+            paint_preedit(window, cx, fl.grid, fl.rect, fl.background);
         };
         if let Some(clip) = fl.inspection_clip {
             if clip.height > 0.0 {

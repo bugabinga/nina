@@ -25,21 +25,8 @@ use crate::state::{CursorPosition, GridPlacement, HitTarget, PresentedFrame};
 /// Maximum visible completion rows before scrolling (`NINA-SPEC-RUIBTQWT`).
 pub const MAX_PUM_ROWS: usize = 10;
 
-/// Maximum column width of the floating `cmdheight == 0` command box.
-pub const MAX_FLOATING_CMD_COLS: u32 = 84;
-
 /// Queued redraw-batch threshold above which nonessential decorative effects are shed first.
 pub const LOAD_SHED_BACKLOG_THRESHOLD: usize = 4;
-
-/// Horizontal padding between a padded float's outer rect and its first text cell.
-pub const FLOAT_CONTENT_INSET_X_PX: f32 = 12.0;
-
-/// Vertical padding between a padded float's outer rect and its first text line
-/// (dialog, message and pager surfaces).
-pub const FLOAT_CONTENT_INSET_Y_PX: f32 = 10.0;
-
-/// Vertical padding of the command surface when `'cmdheight'` is `0`.
-pub const COMMAND_CONTENT_INSET_Y_PX: f32 = 7.0;
 
 const DEFAULT_FG: u32 = 0x00d4_d4d4;
 const DEFAULT_BG: u32 = 0x0016_181d;
@@ -208,15 +195,18 @@ pub struct ActiveFeedback {
 }
 
 /// Classification of a floating window without transferring role identity blindly across replacements.
+///
+/// Every role keeps Nvim's reported position, cell dimensions and composition order;
+/// the role only selects emphasis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FloatRole {
-    /// Active `ui2` command surface.
+    /// `ui2` command line and the output routed there.
     Command,
-    /// Modal `ui2` dialog over dimmed workspace (cells left verbatim).
+    /// `ui2` modal prompt; the workspace beneath it dims (cells left verbatim).
     Dialog,
-    /// Transient `ui2` top-right message card clear of pager.
+    /// `ui2` message window.
     Message,
-    /// Right-docked full-height `ui2` pager (focused or peek).
+    /// `ui2` message history, focused or peeked.
     Pager,
     /// Plugin or LSP anchored float (`NormalFloat`/`FloatBorder`).
     PluginFloat,
@@ -711,19 +701,6 @@ pub struct FloatingSurface {
     pub role: FloatRole,
     /// Bounding rectangle in logical pixels (constrained within viewport).
     pub rect: Rect,
-    /// Unpadded dialog or dialog-associated prompt extent in pixels; padding yields to these cells.
-    #[serde(default)]
-    pub dialog_extent: Option<(f32, f32)>,
-    /// Tighter row pitch when a widened dialog needs to share height with its prompt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dialog_line_height: Option<f32>,
-    /// For wrapped floats, each visual row's original (row, column, cell count).
-    /// Empty when the protocol rows fit intact.
-    #[serde(default)]
-    pub wrapped_rows: Vec<(u32, u32, u32)>,
-    /// Additional visual rows hidden below the command output limit.
-    #[serde(default)]
-    pub overflow_rows: u32,
     /// First row visible after revealing the focused cell in a constrained float.
     #[serde(default)]
     pub scroll_row_start: u32,
@@ -749,52 +726,6 @@ impl FloatingSurface {
     /// Visible pixels; the text origin remains relative to the full rectangle.
     pub fn visible_rect(&self) -> Rect {
         self.inspection_clip.unwrap_or(self.rect)
-    }
-
-    /// Cell geometry shared by painting, accessibility and pointer mapping.
-    pub fn cell_metrics(&self, mut metrics: CellMetrics) -> CellMetrics {
-        metrics.line_height = self.dialog_line_height.unwrap_or(metrics.line_height);
-        metrics
-    }
-
-    fn visual_cell(&self, cursor: CursorPosition) -> (u32, u32) {
-        for (index, &(row, start, len)) in self.wrapped_rows.iter().enumerate() {
-            if row == cursor.row && (start..start + len).contains(&cursor.col) {
-                return (u32::try_from(index).unwrap_or(u32::MAX), cursor.col - start);
-            }
-        }
-        (cursor.row, cursor.col)
-    }
-
-    /// Rectangle of the text cells inside [`Self::rect`].
-    ///
-    /// Dialog, message and pager surfaces and the zero-`'cmdheight'` command surface are drawn
-    /// with padding, so painting, cursor placement and [`PresentationScene::hit_test_px`] must
-    /// all derive their cell geometry from this one rectangle; every other float fills `rect`.
-    /// Padding yields to the last visible cell before the viewport clips it.
-    pub fn content_rect(&self, cmdheight: u32, metrics: CellMetrics) -> Rect {
-        let (inset_x, inset_y) = match self.role {
-            FloatRole::Dialog | FloatRole::Message | FloatRole::Pager => {
-                (FLOAT_CONTENT_INSET_X_PX, FLOAT_CONTENT_INSET_Y_PX)
-            }
-            FloatRole::Command if cmdheight == 0 => {
-                (FLOAT_CONTENT_INSET_X_PX, COMMAND_CONTENT_INSET_Y_PX)
-            }
-            FloatRole::Command | FloatRole::PluginFloat | FloatRole::UnknownFloat => {
-                return self.rect;
-            }
-        };
-        let (width, height) = self
-            .dialog_extent
-            .unwrap_or((metrics.cell_width, metrics.line_height));
-        let inset_x = inset_x.min(((self.rect.width - width) * 0.5).max(0.0));
-        let inset_y = inset_y.min(((self.rect.height - height) * 0.5).max(0.0));
-        Rect::new(
-            self.rect.x + inset_x,
-            self.rect.y + inset_y,
-            self.rect.width - 2.0 * inset_x,
-            self.rect.height - 2.0 * inset_y,
-        )
     }
 }
 
@@ -1426,9 +1357,6 @@ impl PresentationScene {
         out.floats.clear();
         let mut active_cmd_rect: Option<Rect> = None;
         let mut active_cmd_grid: Option<u64> = None;
-        let mut wrapped_prompt_rect: Option<Rect> = None;
-        let mut wide_dialog = false;
-        let has_dialog;
 
         // Resolve panel colors from Neovim highlight groups.
         let panel_bg =
@@ -1532,205 +1460,21 @@ impl PresentationScene {
             }
 
             classified.sort_by_key(|(p, _)| (p.zindex, p.compindex, p.grid));
-            let pager_rect = classified
-                .iter()
-                .any(|&(_, role)| role == FloatRole::Pager)
-                .then(|| {
-                    let pw = (editor_width * 0.55).clamp(0.0, 620.0).min(editor_width);
-                    Rect::new(
-                        params.viewport_width_px - pw,
-                        0.0,
-                        pw,
-                        params.viewport_height_px,
-                    )
-                });
-
-            has_dialog = classified
-                .iter()
-                .any(|&(_, role)| role == FloatRole::Dialog);
+            // Every float, ui2 included, keeps Nvim's reported position, cell dimensions
+            // and composition order; roles only change emphasis.
             for &(p, role) in &classified {
-                let grid_data = frame.grids.get(&p.grid).map(AsRef::as_ref);
-                let cursor = frame.cursor.filter(|c| c.grid == p.grid);
-                let content_cols = grid_data
-                    .map_or(p.width.max(1), grid_content_cols)
-                    .max(cursor.map_or(0, |c| c.col.saturating_add(1)));
-                let grid_rows = grid_data.map_or(p.height.max(1), |g| g.height.max(1));
-
-                let mut dialog_extent = None;
-                let mut wrapped_rows = Vec::new();
-                let mut overflow_rows = 0;
-                let (rect, dim_workspace, bg) = match role {
-                    FloatRole::Pager => {
-                        let r = pager_rect.unwrap_or(editor_rect);
-                        let cols = px_to_index(
-                            r.width - 2.0 * FLOAT_CONTENT_INSET_X_PX,
-                            params.metrics.cell_width,
-                        );
-                        if content_cols > cols
-                            && let Some(grid) = grid_data
-                        {
-                            wrapped_rows = wrap_output(grid, cols, cursor);
-                        }
-                        (r, false, panel_bg)
-                    }
-                    FloatRole::Message => {
-                        let right_edge = pager_rect.map_or(params.viewport_width_px, |pr| pr.x);
-                        let avail_w =
-                            (right_edge - editor_x - 32.0).max(params.metrics.cell_width * 4.0);
-                        let desired_w = col_px(content_cols + 3, params.metrics.cell_width);
-                        let w = desired_w.min(520.0).min(avail_w);
-                        let h = (row_px(grid_rows, params.metrics.line_height) + 20.0).min(
-                            (params.viewport_height_px - 32.0).max(params.metrics.line_height),
-                        );
-                        let x = (right_edge - 16.0 - w).max(editor_x + 8.0);
-                        (Rect::new(x, 16.0, w, h), false, panel_bg)
-                    }
-                    FloatRole::Dialog => {
-                        let metrics = params.metrics;
-                        let mut text_w = col_px(content_cols, metrics.cell_width);
-                        let mut bounds = editor_rect;
-                        if text_w > editor_width
-                            && let Some(grid) = grid_data
-                        {
-                            let editor_cols = px_to_index(editor_width, metrics.cell_width);
-                            wrapped_rows = wrap_output(grid, editor_cols, cursor);
-                            // Extra wraps must not make Nina's page shorter than Nvim's
-                            // paging step. Borrow width from the sidebar before clipping.
-                            let full_cols = px_to_index(viewport.width, metrics.cell_width);
-                            let fit_rows = px_to_index(viewport.height, metrics.line_height);
-                            if wrapped_rows.len() > fit_rows as usize && full_cols > editor_cols {
-                                wide_dialog = true;
-                                bounds = viewport;
-                                wrapped_rows = wrap_output(grid, full_cols, cursor);
-                                text_w = col_px(wrapped_cols(&wrapped_rows), metrics.cell_width);
-                            }
-                        }
-                        let height = if wrapped_rows.is_empty() {
-                            grid_rows
-                        } else {
-                            u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX)
-                        };
-                        let text_h = row_px(height, metrics.line_height);
-                        dialog_extent = Some((text_w, text_h));
-                        let w = (text_w + 4.0 * metrics.cell_width).min(bounds.width);
-                        let h = (text_h + 28.0).min(bounds.height);
-                        let x = bounds.x + (bounds.width - w) * 0.5;
-                        let y = ((params.viewport_height_px - h) * 0.5).max(0.0);
-                        (Rect::new(x, y, w, h), true, panel_bg)
-                    }
-                    FloatRole::Command => {
-                        let editing = frame.mode.starts_with("cmdline");
-                        if !editing
-                            && cmdheight == 0
-                            && !grid_data.is_some_and(grid_has_non_blank_text)
-                        {
-                            continue;
-                        }
-                        let layout = |rows| {
-                            layout_command_box(frame, rows, cmdheight, editor_rect, params.metrics)
-                        };
-                        let mut r = layout(grid_rows);
-                        let padding = if cmdheight == 0 {
-                            2.0 * FLOAT_CONTENT_INSET_X_PX
-                        } else {
-                            0.0
-                        };
-                        let cols = px_to_index(r.width - padding, params.metrics.cell_width);
-                        // ui2 can split a modal interaction across the dialog and the command
-                        // grid. A fixed prompt prefix can't be reached by moving the caret.
-                        // Use the companion dialog as a layout hint, not as a control parser.
-                        // Standalone command input still scrolls horizontally.
-                        let prompt = wide_dialog || (editing && has_dialog && cursor.is_some());
-                        if (wide_dialog || ((!editing || prompt) && content_cols > cols))
-                            && let Some(grid) = grid_data
-                        {
-                            let width = if wide_dialog {
-                                viewport
-                                    .width
-                                    .min(col_px(MAX_FLOATING_CMD_COLS, params.metrics.cell_width))
-                            } else if prompt && cmdheight == 0 {
-                                editor_width
-                                    .min(col_px(MAX_FLOATING_CMD_COLS, params.metrics.cell_width))
-                            } else {
-                                r.width
-                            };
-                            let columns = if prompt {
-                                px_to_index(width, params.metrics.cell_width)
-                            } else {
-                                cols
-                            };
-                            wrapped_rows = wrap_output(grid, columns, cursor);
-                            let n = u32::try_from(wrapped_rows.len()).unwrap_or(u32::MAX);
-                            let inset = if cmdheight == 0 && !wide_dialog {
-                                2.0 * COMMAND_CONTENT_INSET_Y_PX
-                            } else {
-                                0.0
-                            };
-                            let visible_height = if prompt {
-                                let text_h = row_px(n, params.metrics.line_height);
-                                let max_cols = wrapped_cols(&wrapped_rows);
-                                dialog_extent =
-                                    Some((col_px(max_cols, params.metrics.cell_width), text_h));
-                                // Stack the surfaces rather than growing over the choices.
-                                let max_height = (editor_rect.height - params.metrics.line_height)
-                                    .max(params.metrics.line_height)
-                                    .min(editor_rect.height);
-                                let height =
-                                    (text_h.max(reserved_bottom_px) + inset).min(max_height);
-                                let bounds = if wide_dialog { viewport } else { editor_rect };
-                                r = Rect::new(
-                                    bounds.x + (bounds.width - width) * 0.5,
-                                    bounds.height - height,
-                                    width,
-                                    height,
-                                );
-                                wrapped_prompt_rect = Some(r);
-                                height
-                            } else {
-                                let limit = command_output_limit(
-                                    frame,
-                                    px_to_index(editor_rect.height, params.metrics.line_height),
-                                );
-                                let upstream_capped =
-                                    frame.viewports.get(&p.grid).is_some_and(|v| {
-                                        v.win == p.win
-                                            && v.line_count.is_some_and(|lines| v.botline < lines)
-                                    });
-                                // Neovim has already limited the source rows. Their local
-                                // wrapping must not hide the end of that preview a second time.
-                                let rows = if upstream_capped {
-                                    n
-                                } else {
-                                    n.min(limit.max(grid_rows))
-                                };
-                                r = layout(rows);
-                                let available = r.height - inset;
-                                let shown =
-                                    px_to_index(available, params.metrics.line_height) as usize;
-                                if upstream_capped && shown > 1 && shown < wrapped_rows.len() {
-                                    // If the screen itself is too short, keep the beginning
-                                    // and end of the published preview in source order.
-                                    let end = wrapped_rows.len() - 1;
-                                    wrapped_rows.drain(shown - 1..end);
-                                }
-                                available
-                            };
-                            overflow_rows = n.saturating_sub(px_to_index(
-                                visible_height,
-                                params.metrics.line_height,
-                            ));
-                        }
-                        active_cmd_rect = Some(r);
-                        active_cmd_grid = Some(p.grid);
-                        (r, false, panel_bg)
-                    }
-                    FloatRole::PluginFloat | FloatRole::UnknownFloat => (
-                        plugin_bounds(p, editor_rect, params.metrics),
-                        false,
-                        float_bg,
-                    ),
+                let rect = plugin_bounds(p, editor_rect, params.metrics);
+                let bg = match role {
+                    FloatRole::PluginFloat | FloatRole::UnknownFloat => float_bg,
+                    FloatRole::Command
+                    | FloatRole::Dialog
+                    | FloatRole::Message
+                    | FloatRole::Pager => panel_bg,
                 };
-
+                if role == FloatRole::Command {
+                    active_cmd_rect = Some(rect);
+                    active_cmd_grid = Some(p.grid);
+                }
                 out.floats.push(FloatingSurface {
                     grid: p.grid,
                     win: p.win,
@@ -1740,11 +1484,7 @@ impl PresentationScene {
                     scroll_row_start: 0,
                     edge_emphasis: 0.0,
                     inspection_clip: None,
-                    dialog_extent,
-                    dialog_line_height: None,
-                    wrapped_rows,
-                    overflow_rows,
-                    dim_workspace,
+                    dim_workspace: role == FloatRole::Dialog,
                     focused: active_grid == Some(p.grid),
                     background: bg,
                     zindex: p.zindex,
@@ -1752,77 +1492,7 @@ impl PresentationScene {
             }
         }
 
-        // Starting another command can move the preceding output into a dialog.
-        // Keep even a one-cell prompt clear of it. Prefer moving the dialog
-        // over moving the prompt away from the editor cursor.
-        if wrapped_prompt_rect.is_none()
-            && let Some(prompt) = active_cmd_rect
-            && let Some(dialog) = out.floats.iter_mut().find(|f| f.role == FloatRole::Dialog)
-            && dialog.rect.y < prompt.y + prompt.height
-            && dialog.rect.y + dialog.rect.height > prompt.y
-        {
-            if dialog.rect.height <= prompt.y {
-                dialog.rect.y = prompt.y - dialog.rect.height;
-            } else if prompt.y + prompt.height + dialog.rect.height <= editor_rect.height {
-                dialog.rect.y = prompt.y + prompt.height;
-            } else if let Some(cmd) = out.floats.iter_mut().find(|f| f.role == FloatRole::Command) {
-                cmd.rect.y = editor_rect.height - prompt.height;
-                active_cmd_rect = Some(cmd.rect);
-                wrapped_prompt_rect = Some(cmd.rect);
-            }
-        }
-
-        // A dialog without a cursor cannot scroll to rows we crop locally.
-        // If stacking would hide choices, borrow the sidebar for the prompt
-        // instead. Keep the dialog's entire Nvim viewport and scrolling intact.
-        if !wide_dialog
-            && let Some(prompt) = wrapped_prompt_rect
-            && out.floats.iter().any(|f| {
-                f.role == FloatRole::Dialog && f.dialog_extent.is_some_and(|(_, h)| h > prompt.y)
-            })
-            && let Some(cmd) = out.floats.iter_mut().find(|f| f.role == FloatRole::Command)
-            && let Some(grid) = frame.grids.get(&cmd.grid)
-        {
-            let cols = px_to_index(editor_x, params.metrics.cell_width).max(1);
-            cmd.wrapped_rows = wrap_output(grid, cols, frame.cursor.filter(|c| c.grid == cmd.grid));
-            let rows = u32::try_from(cmd.wrapped_rows.len()).unwrap_or(u32::MAX);
-            let height = row_px(rows, params.metrics.line_height).min(editor_rect.height);
-            cmd.rect = Rect::new(0.0, editor_rect.height - height, editor_x, height);
-            cmd.dialog_extent = Some((editor_x, height));
-            cmd.overflow_rows =
-                rows.saturating_sub(px_to_index(height, params.metrics.line_height));
-            active_cmd_rect = Some(cmd.rect);
-            wrapped_prompt_rect = Some(cmd.rect);
-        }
-
         for surface in &mut out.floats {
-            if surface.role == FloatRole::Dialog {
-                let height = wrapped_prompt_rect
-                    .filter(|prompt| wide_dialog || prompt.x >= editor_x)
-                    .map_or(viewport.height, |prompt| prompt.y);
-                if wide_dialog
-                    && let Some((w, nominal)) = surface.dialog_extent
-                    && nominal > height
-                    && height >= nominal * 0.9
-                {
-                    // Give back leading, not a row of text. Round down so the last
-                    // row fits both pixel clipping and integer hit-testing.
-                    let pitch = (params.metrics.line_height * height / nominal)
-                        .floor()
-                        .max(1.0);
-                    let rows = u32::try_from(surface.wrapped_rows.len()).unwrap_or(u32::MAX);
-                    surface.dialog_line_height = Some(pitch);
-                    surface.dialog_extent = Some((w, row_px(rows, pitch)));
-                }
-                surface.rect.height = surface.rect.height.min(height);
-                surface.rect.y = surface.rect.y.min(height - surface.rect.height);
-            }
-            if surface.role == FloatRole::Pager && cmdheight > 0 {
-                surface.rect.height = active_cmd_rect.map_or_else(
-                    || (editor_rect.height - reserved_bottom_px).max(0.0),
-                    |cmd| cmd.y,
-                );
-            }
             if out.feedback.decorative_motion
                 && !out.feedback.effects_shed
                 && !params.font_resizing
@@ -1847,14 +1517,12 @@ impl PresentationScene {
                     );
                 }
             }
+            // A grid cropped by the editor edge still reveals its cursor cell.
             if let Some(cursor) = frame.cursor.filter(|c| c.grid == surface.grid) {
-                let metrics = surface.cell_metrics(params.metrics);
-                let content = surface.content_rect(cmdheight, metrics);
-                let cols = px_to_index(content.width, metrics.cell_width);
-                let rows = px_to_index(content.height, metrics.line_height);
-                let (row, col) = surface.visual_cell(cursor);
-                surface.scroll_col_start = col.saturating_sub(cols.saturating_sub(1));
-                surface.scroll_row_start = row.saturating_sub(rows.saturating_sub(1));
+                let cols = px_to_index(surface.rect.width, params.metrics.cell_width);
+                let rows = px_to_index(surface.rect.height, params.metrics.line_height);
+                surface.scroll_col_start = cursor.col.saturating_sub(cols.saturating_sub(1));
+                surface.scroll_row_start = cursor.row.saturating_sub(rows.saturating_sub(1));
             } else if surface.role == FloatRole::Pager
                 && let Some(origin) = frame
                     .feedback
@@ -1863,16 +1531,10 @@ impl PresentationScene {
                     .find(|c| c.grid == surface.grid)
                 && let Some(grid) = frame.grids.get(&surface.grid)
             {
-                let content = surface.content_rect(cmdheight, params.metrics);
-                let cols = px_to_index(content.width, params.metrics.cell_width).max(1);
-                let rows = px_to_index(content.height, params.metrics.line_height).max(1);
-                if surface.wrapped_rows.is_empty() {
-                    surface.scroll_row_start = origin.row.min(grid.height.saturating_sub(rows));
-                    surface.scroll_col_start = origin.col.min(grid.width.saturating_sub(cols));
-                } else {
-                    let height = u32::try_from(surface.wrapped_rows.len()).unwrap_or(u32::MAX);
-                    surface.scroll_row_start = origin.row.min(height.saturating_sub(rows));
-                }
+                let cols = px_to_index(surface.rect.width, params.metrics.cell_width).max(1);
+                let rows = px_to_index(surface.rect.height, params.metrics.line_height).max(1);
+                surface.scroll_row_start = origin.row.min(grid.height.saturating_sub(rows));
+                surface.scroll_col_start = origin.col.min(grid.width.saturating_sub(cols));
             }
         }
 
@@ -1923,7 +1585,6 @@ impl PresentationScene {
                 &out.floats,
                 menu_bounds.x,
                 params.metrics,
-                cmdheight,
             )
         });
         let anchor_pane = frame.popupmenu.as_ref().and_then(|menu| {
@@ -1952,14 +1613,7 @@ impl PresentationScene {
             None
         } else {
             frame.cursor.map(|c| {
-                compute_cursor_rect(
-                    c,
-                    &out.windows,
-                    &out.floats,
-                    editor_x,
-                    params.metrics,
-                    command_area.cmdheight,
-                )
+                compute_cursor_rect(c, &out.windows, &out.floats, editor_x, params.metrics)
             })
         };
 
@@ -2009,9 +1663,7 @@ impl PresentationScene {
         {
             return Some(hit);
         }
-        // Front-to-back check over visible floats first. The padding band belongs to the float
-        // (a click there must never fall through to the window behind it) and resolves to the
-        // nearest edge cell; cell geometry starts at the shared content rectangle.
+        // Front-to-back check over visible floats first, in their reported cell geometry.
         for float_surf in self.floats.iter().rev() {
             if float_surf.visible_rect().contains(x, y)
                 && let Some(grid) = frame.grids.get(&float_surf.grid)
@@ -2023,25 +1675,13 @@ impl PresentationScene {
                 {
                     continue;
                 }
-                let metrics = float_surf.cell_metrics(self.metrics);
-                let content = float_surf.content_rect(self.command_area.cmdheight, metrics);
-                let col = px_to_index(x - content.x, metrics.cell_width)
+                let content = float_surf.rect;
+                let col = px_to_index(x - content.x, self.metrics.cell_width)
                     .saturating_add(float_surf.scroll_col_start)
                     .min(grid.width.saturating_sub(1));
-                let row = px_to_index(y - content.y, metrics.line_height)
+                let row = px_to_index(y - content.y, self.metrics.line_height)
                     .saturating_add(float_surf.scroll_row_start)
                     .min(grid.height.saturating_sub(1));
-                let (row, col) = if float_surf.wrapped_rows.is_empty() {
-                    (row, col)
-                } else {
-                    let visual = px_to_index(y - content.y, metrics.line_height)
-                        .saturating_add(float_surf.scroll_row_start);
-                    let &(original, start, len) = float_surf
-                        .wrapped_rows
-                        .get(visual as usize)
-                        .or_else(|| float_surf.wrapped_rows.last())?;
-                    (original, start + col.min(len - 1))
-                };
                 if let Some(cell) = grid.cell(row, col) {
                     let is_wide_continuation = cell.text.is_empty()
                         && col > 0
@@ -2151,46 +1791,6 @@ fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut 
         decorative && params.tuning.unwrap_or_default().effects.bell_ripple && bell_fired;
     out.typing_ghost =
         decorative && params.tuning.unwrap_or_default().effects.typing_ghost && is_insert;
-}
-
-fn layout_command_box(
-    frame: &PresentedFrame,
-    grid_rows: u32,
-    cmdheight: u32,
-    editor_rect: Rect,
-    metrics: CellMetrics,
-) -> Rect {
-    if cmdheight > 0 {
-        let h = (row_px(grid_rows.max(cmdheight), metrics.line_height)).min(editor_rect.height);
-        let y = (editor_rect.height - h).max(0.0);
-        return Rect::new(editor_rect.x, y, editor_rect.width, h);
-    }
-
-    // cmdheight == 0: centered on last editor cursor line, <= 84 columns.
-    let max_w = (editor_rect.width - 48.0).max(metrics.cell_width * 8.0);
-    let w = col_px(MAX_FLOATING_CMD_COLS, metrics.cell_width)
-        .min(max_w)
-        .min(editor_rect.width);
-    let h = (row_px(grid_rows, metrics.line_height) + 2.0 * COMMAND_CONTENT_INSET_Y_PX)
-        .min((editor_rect.height - 16.0).max(metrics.line_height))
-        .min(editor_rect.height);
-
-    let anchor_y = frame
-        .last_editor_cursor
-        .and_then(|c| {
-            let p = frame.placements.get(&c.grid)?;
-            Some(row_px(
-                p.screen_row.saturating_add(c.row),
-                metrics.line_height,
-            ))
-        })
-        .unwrap_or(editor_rect.height * 0.5);
-
-    let x = editor_rect.x + ((editor_rect.width - w) * 0.5).max(0.0);
-    let free = editor_rect.height - h;
-    let margin = (free * 0.5).min(8.0);
-    let y = (anchor_y - COMMAND_CONTENT_INSET_Y_PX).clamp(margin, free - margin);
-    Rect::new(x, y, w, h)
 }
 
 /// Where a popupmenu is laid out: the editor it is anchored in and the cell geometry of its
@@ -2530,16 +2130,19 @@ fn compute_cursor_rect(
     floats: &[FloatingSurface],
     editor_x: f32,
     metrics: CellMetrics,
-    cmdheight: u32,
 ) -> Rect {
     if let Some(f) = floats.iter().find(|f| f.grid == cursor.grid) {
-        let metrics = f.cell_metrics(metrics);
-        let (row, col) = f.visual_cell(cursor);
-        let rel_col = col.saturating_sub(f.scroll_col_start);
-        let content = f.content_rect(cmdheight, metrics);
         return Rect::new(
-            content.x + col_px(rel_col, metrics.cell_width),
-            content.y + row_px(row.saturating_sub(f.scroll_row_start), metrics.line_height),
+            f.rect.x
+                + col_px(
+                    cursor.col.saturating_sub(f.scroll_col_start),
+                    metrics.cell_width,
+                ),
+            f.rect.y
+                + row_px(
+                    cursor.row.saturating_sub(f.scroll_row_start),
+                    metrics.line_height,
+                ),
             metrics.cell_width,
             metrics.line_height,
         );
@@ -2553,25 +2156,6 @@ fn compute_cursor_rect(
         metrics.cell_width,
         metrics.line_height,
     )
-}
-
-fn command_output_limit(frame: &PresentedFrame, fallback_rows: u32) -> u32 {
-    let percent = frame
-        .options
-        .get("messagesopt")
-        .and_then(OptionValue::as_str)
-        .and_then(|options| {
-            options
-                .split(',')
-                .find_map(|s| s.strip_prefix("maxheight:")?.parse::<u32>().ok())
-        })
-        .unwrap_or(50)
-        .clamp(1, 100);
-    let lines = frame
-        .grids
-        .get(&1)
-        .map_or(fallback_rows, |grid| grid.height);
-    lines.saturating_mul(percent).div_ceil(100).max(1)
 }
 
 fn extract_cmdheight(frame: &PresentedFrame) -> u32 {
@@ -2679,68 +2263,6 @@ fn resolve_cached_sidebar(
     ));
     memory.cached_sidebar = Some((key, Arc::clone(&built)));
     built
-}
-
-fn grid_has_non_blank_text(grid: &crate::state::Grid) -> bool {
-    grid.cells
-        .iter()
-        .any(|c| !c.text.is_empty() && c.text != " ")
-}
-
-fn row_content_cols(row: &[crate::state::GridCell]) -> u32 {
-    // A wide continuation is part of the preceding glyph, not padding.
-    let len = row
-        .iter()
-        .rposition(|cell| cell.text != " ")
-        .map_or(1, |i| i + 1);
-    u32::try_from(len).unwrap_or(u32::MAX)
-}
-
-fn grid_content_cols(grid: &crate::state::Grid) -> u32 {
-    grid.rows_iter().map(row_content_cols).max().unwrap_or(1)
-}
-
-fn wrapped_cols(rows: &[(u32, u32, u32)]) -> u32 {
-    rows.iter().map(|&(_, _, len)| len).max().unwrap_or(1)
-}
-
-fn wrap_output(
-    grid: &crate::state::Grid,
-    columns: u32,
-    cursor: Option<CursorPosition>,
-) -> Vec<(u32, u32, u32)> {
-    let mut lines = Vec::new();
-    for row in 0..grid.height {
-        let cells = grid.row_slice(row).unwrap_or_default();
-        let width = row_content_cols(cells)
-            .max(
-                cursor
-                    .filter(|c| c.row == row)
-                    .map_or(0, |c| c.col.saturating_add(1)),
-            )
-            .min(grid.width);
-        let mut start = 0u32;
-        while start < width {
-            let mut end = start.saturating_add(columns.max(2)).min(width);
-            if cells
-                .get(end as usize)
-                .is_some_and(|cell| cell.text.is_empty())
-            {
-                end -= 1;
-            }
-            // Prefer a nearby cell boundary after whitespace without dropping any cells.
-            if end < width
-                && let Some(split) = (start + (end - start) / 2..end)
-                    .rev()
-                    .find(|&col| cells[col as usize].text == " ")
-            {
-                end = split + 1;
-            }
-            lines.push((row, start, end - start));
-            start = end;
-        }
-    }
-    lines
 }
 
 pub(super) fn col_px(cols: u32, cell_width: f32) -> f32 {
@@ -3984,7 +3506,7 @@ mod tests {
             let first = build(&core);
             let surface = &first.floats[0];
             assert!(surface.edge_emphasis > 0.0);
-            let start = surface.content_rect(0, first.metrics);
+            let start = surface.rect;
             assert!(start.width >= 2.0 * first.metrics.cell_width);
             core.step(CoreInput::FrameTick { delta_ms: 60 });
             let middle = build(&core);
@@ -4169,9 +3691,16 @@ mod tests {
         let s0 = PresentationScene::build(core.presented_frame(), &mut memory, default_params());
         assert_eq!(s0.command_area.cmdheight, 0);
         assert!(s0.command_area.reserved_bottom_px.abs() < f32::EPSILON);
-        let cmd_rect = s0.command_area.active_rect.unwrap();
-        assert!(
-            cmd_rect.width <= col_px(MAX_FLOATING_CMD_COLS, default_params().metrics.cell_width)
+        // The command grid keeps Nvim's reported row and width (frozen spec L33, L36).
+        let metrics = default_params().metrics;
+        assert_eq!(
+            s0.command_area.active_rect,
+            Some(Rect::new(
+                s0.editor_rect.x,
+                row_px(23, metrics.line_height),
+                col_px(80, metrics.cell_width),
+                metrics.line_height,
+            ))
         );
         let pum0 = s0.popupmenu.as_ref().unwrap();
         assert!(pum0.joined_to_command);
@@ -4249,19 +3778,11 @@ mod tests {
                 RedrawEvent::Flush,
             ],
         });
-        let params = SceneParams::baseline(
-            440.0,
-            440.0,
-            CellMetrics {
-                cell_width: 10.0,
-                line_height: 22.0,
-            },
-        );
-        let expanded = PresentationScene::build(core.presented_frame(), &mut memory, params);
-        let output = &expanded.floats[0];
-        assert_eq!(output.wrapped_rows.len(), 5);
-        assert_eq!(output.overflow_rows, 3);
-        assert_eq!(output.rect.height, 44.0);
+        // Long output stays in its reported cells; Nina neither rewraps nor clips it
+        // to a preferred height (frozen spec L37, L39).
+        let output =
+            PresentationScene::build(core.presented_frame(), &mut memory, default_params());
+        assert_eq!(output.floats[0].rect, s0.command_area.active_rect.unwrap());
     }
 
     fn command_output_resize_session() -> SessionCore {
@@ -4342,7 +3863,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_command_preview_keeps_the_end_of_an_upstream_capped_row() {
+    fn command_preview_cells_are_hit_at_their_reported_columns() {
         let mut core = command_output_resize_session();
         let text = "Manual header with a long title [+81]";
         core.step(CoreInput::RedrawBatch {
@@ -4382,30 +3903,25 @@ mod tests {
             cell_width: 10.0,
             line_height: 22.0,
         };
+        // Both ends of the published row stay at their reported cells (frozen spec L36-L37).
         let frame = core.presented_frame();
-        for (height, omitted) in [(440.0, false), (44.0, true)] {
-            let scene = PresentationScene::build(
-                frame,
-                &mut PresentationMemory::new(),
-                SceneParams::baseline(440.0, height, metrics),
+        let scene = PresentationScene::build(
+            frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(1200.0, 880.0, metrics),
+        );
+        let preview = &scene.floats[0];
+        let last = u32::try_from(text.chars().count()).unwrap() - 1;
+        for (col, expected) in [(0, "M"), (last, "]")] {
+            let x = preview.rect.x + col_px(col, metrics.cell_width) + 1.0;
+            let y = preview.rect.y + 1.0;
+            let Some(SceneHit::EditorCell(hit)) = scene.hit_test_px(frame, x, y) else {
+                panic!("expected preview cell");
+            };
+            assert_eq!(
+                (hit.grid, hit.row, hit.col, hit.cell_text.as_str()),
+                (20, 0, col, expected)
             );
-            let preview = &scene.floats[0];
-            let content = preview.content_rect(1, metrics);
-            let tail = preview.wrapped_rows.len() - 1;
-            for (row, col, expected) in [(0, 0, "M"), (tail, preview.wrapped_rows[tail].2 - 1, "]")]
-            {
-                let x = content.x + col_px(col, metrics.cell_width) + 1.0;
-                let y = content.y + row_px(u32::try_from(row).unwrap(), metrics.line_height) + 1.0;
-                assert!(
-                    content.contains(x, y),
-                    "published preview cells must be in frame"
-                );
-                let Some(SceneHit::EditorCell(hit)) = scene.hit_test_px(frame, x, y) else {
-                    panic!("expected preview cell");
-                };
-                assert_eq!((hit.grid, hit.cell_text.as_str()), (20, expected));
-            }
-            assert_eq!(preview.overflow_rows != 0, omitted);
         }
     }
 
@@ -4469,7 +3985,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_prompt_preserves_instructions_choices_and_cursor_target() {
+    fn narrow_prompt_keeps_reported_instructions_choices_and_cursor_target() {
         use crate::accessibility::{Id, tree};
 
         let mut core = ui2_core(crate::state::Ui2Windows {
@@ -4477,19 +3993,22 @@ mod tests {
             dialog: Some(112),
             ..Default::default()
         });
+        // Nvim's own layout on a 30-column, 10-row editor: the dialog above, and the
+        // prompt wrapped by Nvim into the two command rows below it.
         let prompt = "Type number and <Enter> (q or empty cancels):";
+        let (first, second) = prompt.split_at(30);
         let choices = ["", "Choose color", "1: red", "2: green", "3: blue", ""];
-        let placement = |grid, win, zindex| RedrawEvent::WinFloatPos {
+        let placement = |grid, win, zindex, row| RedrawEvent::WinFloatPos {
             grid,
             win,
             anchor: "NW".into(),
             anchor_grid: 1,
-            anchor_row: 9.0,
+            anchor_row: f64::from(row),
             anchor_col: 0.0,
             focusable: false,
             zindex,
             compindex: Some(1),
-            screen_row: Some(9),
+            screen_row: Some(row),
             screen_col: Some(0),
         };
         let line = |grid, row, text: &str| RedrawEvent::GridLine {
@@ -4506,7 +4025,7 @@ mod tests {
                 .collect(),
             wrap: false,
         };
-        let caret = u32::try_from(prompt.len()).unwrap();
+        let caret = u32::try_from(second.len()).unwrap();
         let mut events = vec![
             RedrawEvent::OptionSet {
                 name: "ext_messages".into(),
@@ -4518,20 +4037,21 @@ mod tests {
             },
             RedrawEvent::GridResize {
                 grid: 12,
-                width: 80,
+                width: 30,
                 height: u32::try_from(choices.len()).unwrap(),
             },
-            placement(12, 112, 199),
+            placement(12, 112, 199, 2),
             RedrawEvent::GridResize {
                 grid: 20,
-                width: 80,
-                height: 1,
+                width: 30,
+                height: 2,
             },
-            placement(20, 120, 200),
-            line(20, 0, prompt),
+            placement(20, 120, 200, 8),
+            line(20, 0, first),
+            line(20, 1, second),
             RedrawEvent::GridCursorGoto {
                 grid: 20,
-                row: 0,
+                row: 1,
                 col: caret,
             },
         ];
@@ -4543,8 +4063,9 @@ mod tests {
             cell_width: 10.0,
             line_height: 22.0,
         };
-        let params = SceneParams::baseline(400.0, 240.0, metrics);
+        let params = SceneParams::baseline(1200.0, 220.0, metrics);
         let mut memory = PresentationMemory::new();
+        // The bottom reservation does not move either surface (frozen spec L35-L37).
         for cmdheight in [0, 1] {
             core.step(CoreInput::RedrawBatch {
                 events: vec![
@@ -4557,101 +4078,39 @@ mod tests {
             });
             let frame = core.presented_frame();
             let scene = PresentationScene::build(frame, &mut memory, params);
+            let x = scene.editor_rect.x;
             let [dialog, command] = scene.floats.as_slice() else {
                 panic!("expected one dialog and one command surface");
             };
-            assert!(dialog.rect.y + dialog.rect.height <= command.rect.y);
-            assert!(command.rect.y + command.rect.height <= 240.0);
+            assert_eq!(dialog.rect, Rect::new(x, 44.0, 300.0, 132.0));
+            assert_eq!(command.rect, Rect::new(x, 176.0, 300.0, 44.0));
+            assert!(dialog.dim_workspace);
             let accessibility = tree(frame, &scene, None);
-            let content = |win| {
+            let node = |win| {
                 accessibility
                     .children
                     .iter()
                     .find(|node| node.id == Id::Window(win))
                     .unwrap()
-                    .value
-                    .as_str()
             };
-            assert_eq!(content(120).trim_end(), prompt);
+            // Every reported prompt and choice cell is visible (frozen spec L46).
+            assert_eq!(node(120).omitted_cells, 0);
+            assert_eq!(node(112).omitted_cells, 0);
+            assert_eq!(node(120).value.trim_end(), format!("{first}\n{second}"));
             for choice in choices.into_iter().filter(|s| !s.is_empty()) {
-                assert!(content(112).contains(choice));
+                assert!(node(112).value.contains(choice));
             }
             let cursor = scene.cursor_rect.unwrap();
             let hit = scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0);
             let Some(SceneHit::EditorCell(cell)) = hit else {
                 panic!("prompt cursor must target an editor cell");
             };
-            assert_eq!((cell.grid, cell.row, cell.col), (20, 0, caret));
+            assert_eq!((cell.grid, cell.row, cell.col), (20, 1, caret));
         }
-
-        // A shorter viewport still fits all six dialog rows by themselves,
-        // but stacking the prompt would hide the last choice.
-        let frame = core.presented_frame();
-        let short = SceneParams::baseline(400.0, 180.0, metrics);
-        let scene = PresentationScene::build(frame, &mut memory, short);
-        let [dialog, command] = scene.floats.as_slice() else {
-            panic!("expected both surfaces");
-        };
-        assert!(command.rect.x + command.rect.width <= dialog.rect.x);
-        let root = tree(frame, &scene, None);
-        assert!(root.children.iter().any(|n| n.value.contains("3: blue")));
-        assert!(root.children.iter().any(|n| n.value.trim_end() == prompt));
-        let cursor = scene.cursor_rect.unwrap();
-        let hit = scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0);
-        assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if t.grid == 20 && t.col == caret));
-
-        let command = ":call setline(1, 'a command long enough to scroll')";
-        core.step(CoreInput::RedrawBatch {
-            events: vec![
-                RedrawEvent::WinHide { grid: 12 },
-                line(20, 0, command),
-                RedrawEvent::GridCursorGoto {
-                    grid: 20,
-                    row: 0,
-                    col: u32::try_from(command.len()).unwrap(),
-                },
-                RedrawEvent::Flush,
-            ],
-        });
-        let frame = core.presented_frame();
-        let scene = PresentationScene::build(frame, &mut memory, params);
-        let command_text = |frame: &PresentedFrame, scene: &PresentationScene| {
-            tree(frame, scene, None)
-                .children
-                .into_iter()
-                .find(|n| n.id == Id::Window(120))
-                .unwrap()
-                .value
-        };
-        let value = command_text(frame, &scene);
-        assert!(!value.contains(":call"));
-        assert!(value.trim_end().ends_with("scroll')"));
-        assert_eq!(value.lines().count(), 1);
-
-        core.step(CoreInput::RedrawBatch {
-            events: vec![
-                RedrawEvent::GridCursorGoto {
-                    grid: 20,
-                    row: 0,
-                    col: 0,
-                },
-                RedrawEvent::Flush,
-            ],
-        });
-        let frame = core.presented_frame();
-        let scene = PresentationScene::build(frame, &mut memory, params);
-        let value = command_text(frame, &scene);
-        assert!(value.starts_with(":call"));
-        assert_eq!(value.lines().count(), 1);
-        let cursor = scene.cursor_rect.unwrap();
-        let hit = scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0);
-        assert!(
-            matches!(hit, Some(SceneHit::EditorCell(t)) if (t.grid, t.row, t.col) == (20, 0, 0))
-        );
     }
 
     #[test]
-    fn constrained_dialog_keeps_the_last_column_visible_and_clickable() {
+    fn dialog_keeps_reported_cells_clickable_and_crops_without_rewrapping() {
         let mut core = ui2_core(crate::state::Ui2Windows {
             dialog: Some(112),
             ..Default::default()
@@ -4702,7 +4161,7 @@ mod tests {
         params.viewport_width_px = full.editor_rect.x + m.cell_width * 40.0;
         params.viewport_height_px = m.line_height * 2.0;
         let scene = PresentationScene::build(frame, &mut memory, params);
-        let content = scene.floats[0].content_rect(0, m);
+        let content = scene.floats[0].rect;
         assert!(content.width >= m.cell_width * 40.0 && content.height >= m.line_height * 2.0);
         let hit = scene.hit_test_px(
             frame,
@@ -4713,21 +4172,22 @@ mod tests {
         let tree = crate::accessibility::tree(frame, &scene, None);
         assert!(tree.children.iter().any(|node| node.value.ends_with('?')));
 
-        // A protocol row may exceed the viewport even with all padding removed.
+        // While the editor is narrower than the reported grid (a resize in flight), the
+        // grid is cropped, never rewrapped: cells keep their reported columns (frozen
+        // spec L37).
         params.viewport_width_px = full.editor_rect.x + m.cell_width * 20.0;
         params.viewport_height_px = m.line_height * 6.0;
         let scene = PresentationScene::build(frame, &mut memory, params);
-        let content = scene.floats[0].content_rect(0, m);
+        let content = scene.floats[0].rect;
+        assert_eq!(content.height, m.line_height * 2.0);
         let hit = scene.hit_test_px(
             frame,
             content.x + 19.5 * m.cell_width,
-            content.y + 2.5 * m.line_height,
+            content.y + 1.5 * m.line_height,
         );
-        assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if (t.grid,t.row,t.col)==(12,1,39)));
-        let tree = crate::accessibility::tree(frame, &scene, None);
-        assert!(tree.children.iter().any(|node| node.value.ends_with('?')));
+        assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if (t.grid,t.row,t.col)==(12,1,19)));
 
-        // A cursor on trailing whitespace still owns a cell on its visual row.
+        // A cursor beyond the crop is still revealed and owns its cell.
         core.step(CoreInput::RedrawBatch {
             events: vec![
                 RedrawEvent::GridCursorGoto {
@@ -4741,13 +4201,13 @@ mod tests {
         let frame = core.presented_frame();
         let scene = PresentationScene::build(frame, &mut memory, params);
         let cursor = scene.cursor_rect.unwrap();
-        assert_eq!(scene.floats[0].scroll_col_start, 0);
+        assert_eq!(scene.floats[0].scroll_col_start, 10);
         let hit = scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0);
         assert!(matches!(hit,Some(SceneHit::EditorCell(t)) if (t.row,t.col)==(0,29)));
     }
 
     #[test]
-    fn padded_float_content_rect_drives_painting_geometry_cursor_and_hit_test() {
+    fn reported_command_cells_drive_painting_geometry_cursor_and_hit_test() {
         let mut core = ui2_core(crate::state::Ui2Windows {
             command: Some(2000),
             ..Default::default()
@@ -4811,11 +4271,19 @@ mod tests {
             .iter()
             .find(|f| f.grid == 20)
             .expect("zero-cmdheight command surface");
-        let content = float.content_rect(scene.command_area.cmdheight, metrics);
+        let content = float.rect;
 
-        // Painting geometry: the first text cell sits inside the padded content rectangle.
-        assert!((content.x - (float.rect.x + FLOAT_CONTENT_INSET_X_PX)).abs() < f32::EPSILON);
-        assert!((content.y - (float.rect.y + COMMAND_CONTENT_INSET_Y_PX)).abs() < f32::EPSILON);
+        // Painting geometry: the first text cell sits at the reported screen cell, with no
+        // padding (frozen spec L36, L46).
+        assert_eq!(
+            content,
+            Rect::new(
+                scene.editor_rect.x,
+                row_px(23, metrics.line_height),
+                col_px(80, metrics.cell_width),
+                metrics.line_height,
+            )
+        );
         // Cursor: the cursor for (0, 0) starts exactly at the first text cell.
         let cursor = scene.cursor_rect.expect("cursor on the command surface");
         assert!((cursor.x - content.x).abs() < f32::EPSILON);
@@ -4830,14 +4298,6 @@ mod tests {
             panic!("expected an editor cell, got {hit:?}");
         };
         assert_eq!((target.grid, target.row, target.col), (20, 0, 0));
-        // The padding band belongs to the float instead of falling through to the window behind.
-        let pad = scene
-            .hit_test_px(core.presented_frame(), float.rect.x + 1.0, y)
-            .expect("padding still belongs to the float");
-        assert!(
-            matches!(&pad, SceneHit::EditorCell(t) if t.grid == 20),
-            "{pad:?}"
-        );
 
         // Forwarding: the presenter-resolved cell reaches the command grid. The same cell sent
         // as screen coordinates is re-resolved by the core against its own placements and never
@@ -5794,7 +5254,7 @@ mod tests {
     }
 
     #[test]
-    fn replaced_ui2_window_does_not_inherit_role_by_zindex_and_message_clears_pager() {
+    fn replaced_ui2_window_does_not_inherit_role_by_zindex_and_message_stacks_over_pager() {
         let mut core = ui2_core(crate::state::Ui2Windows {
             pager: Some(3001),
             message: Some(3002),
@@ -5858,9 +5318,31 @@ mod tests {
             .iter()
             .find(|f| f.role == FloatRole::Message)
             .unwrap();
+        // Both stay at their reported cells, message composed above the pager
+        // (frozen spec L36, L41).
+        let m = s1.metrics;
+        let x = s1.editor_rect.x;
+        assert_eq!(
+            pager.rect,
+            Rect::new(
+                x + 40.0 * m.cell_width,
+                0.0,
+                40.0 * m.cell_width,
+                10.0 * m.line_height
+            )
+        );
+        assert_eq!(
+            msg.rect,
+            Rect::new(
+                x + 50.0 * m.cell_width,
+                0.0,
+                30.0 * m.cell_width,
+                2.0 * m.line_height
+            )
+        );
         assert!(
-            msg.rect.x + msg.rect.width <= pager.rect.x,
-            "message toast must stay clear of pager"
+            s1.floats.iter().position(|f| f.role == FloatRole::Pager)
+                < s1.floats.iter().position(|f| f.role == FloatRole::Message)
         );
 
         core.step(CoreInput::RedrawBatch {
@@ -6323,7 +5805,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_pager_wraps_manual_cells_without_changing_their_target() {
+    fn cropped_pager_reveals_its_caret_cell_without_rewrapping() {
         let mut core = ui2_core(crate::state::Ui2Windows {
             pager: Some(3001),
             ..Default::default()
@@ -6384,17 +5866,12 @@ mod tests {
             &mut PresentationMemory::new(),
             SceneParams::baseline(560.0, 110.0, CellMetrics::default()),
         );
+        // Nvim wraps at the width it reports. A grid wider than the editor is cropped and
+        // panned to its caret, never rewrapped (frozen spec L37).
         let pager = &scene.floats[0];
-        assert_eq!(
-            pager.scroll_col_start, 0,
-            "manual text should wrap, not pan horizontally"
-        );
+        assert!(pager.scroll_col_start > 0);
         let cursor = scene.cursor_rect.unwrap();
-        assert!(
-            pager
-                .content_rect(scene.command_area.cmdheight, scene.metrics)
-                .contains(cursor.x + 1.0, cursor.y + 1.0)
-        );
+        assert!(pager.rect.contains(cursor.x + 1.0, cursor.y + 1.0));
         let Some(SceneHit::EditorCell(hit)) =
             scene.hit_test_px(frame, cursor.x + 1.0, cursor.y + 1.0)
         else {
@@ -6453,7 +5930,7 @@ mod tests {
         assert!(core.motion_active());
         core.step(CoreInput::FrameTick { delta_ms: 60 });
         let mid = build(&core);
-        let r = mid.floats[0].content_rect(0, mid.metrics);
+        let r = mid.floats[0].rect;
         let hit = mid.hit_test_px(core.presented_frame(), r.x + 1.0, r.y + 1.0);
         assert!(matches!(hit, Some(SceneHit::EditorCell(t)) if (t.grid,t.row,t.col)==(21,0,0)));
         core.step(redraw(vec![RedrawEvent::Flush]));

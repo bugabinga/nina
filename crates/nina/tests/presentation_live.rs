@@ -1508,7 +1508,8 @@ fn command_reopens_after_dismissing_expanded_output() {
             session.wait_until(Duration::from_secs(5), |s| {
                 let frame = s.presented_frame();
                 let metrics = CellMetrics::default();
-                let params = SceneParams::baseline(1000.0, 500.0, metrics);
+                // Big enough for Nvim's 80x24 screen, so nothing is cropped.
+                let params = SceneParams::baseline(1200.0, 24.0 * metrics.line_height, metrics);
                 let scene = PresentationScene::build(frame, &mut memory, params);
                 let Some(cmd) = scene.command_area.active_rect else {
                     return false;
@@ -1521,8 +1522,28 @@ fn command_reopens_after_dismissing_expanded_output() {
                 {
                     return false;
                 }
-                // The final colon moves the previous output to ui2's dialog.
-                // Keep the command on row 12 without covering any of the list.
+                // The command keeps Nvim's reported cells (frozen spec L33-L37), not the
+                // editor cursor row.
+                let Some((p, grid)) = frame
+                    .placements
+                    .values()
+                    .find(|p| frame.ui2_windows.command == Some(p.win))
+                    .and_then(|p| Some((p, frame.grids.get(&p.grid)?)))
+                else {
+                    return false;
+                };
+                let cells = |n: u32| f32::from(u16::try_from(n).unwrap());
+                let reported = nina_core::presentation::scene::Rect::new(
+                    scene.editor_rect.x + cells(p.screen_col) * metrics.cell_width,
+                    cells(p.screen_row) * metrics.line_height,
+                    cells(grid.width) * metrics.cell_width,
+                    cells(grid.height) * metrics.line_height,
+                );
+                if cmd != reported {
+                    return false;
+                }
+                // The final colon moves the previous output to ui2's dialog, which Nvim
+                // places clear of the command line.
                 if keys == ":" {
                     let Some(dialog) = scene.floats.iter().find(|f| f.role == FloatRole::Dialog)
                     else {
@@ -1534,8 +1555,7 @@ fn command_reopens_after_dismissing_expanded_output() {
                         return false;
                     }
                 }
-                let cursor_y = 11.5 * metrics.line_height;
-                cmd.y <= cursor_y && cursor_y < cmd.y + cmd.height
+                true
             }),
             "missing or misplaced command: {expected}"
         );
@@ -1880,6 +1900,9 @@ fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
                 Box::new(move |f| {
                     rows(f, FloatRole::Dialog)
                         .is_some_and(|(w, r)| w == 60 && r.ends_with(&wrapped("p")))
+                        && rows(f, FloatRole::Command)
+                            .is_some_and(|(_, r)| r.first().is_some_and(|l| l.starts_with("[Y]es")))
+                        && f.cursor.is_some_and(|c| (c.row, c.col) == (0, 13))
                 }),
             ),
             ("n".into(), Box::new(|f| f.mode == "normal")),
@@ -1901,6 +1924,61 @@ fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
                 [FloatRole::Command, FloatRole::Dialog, FloatRole::Pager]
                     .map(|role| rows(session.presented_frame(), role))
             );
+            // Nina draws each ui2 window at its reported cells, unpanned: Nvim does the
+            // wrapping and input scrolling, so the caret stays inside the window.
+            let frame = session.presented_frame();
+            let metrics = CellMetrics::default();
+            let sized = |width| SceneParams::baseline(width, 20.0 * metrics.line_height, metrics);
+            let editor_x =
+                PresentationScene::build(frame, &mut PresentationMemory::new(), sized(2000.0))
+                    .editor_rect
+                    .x;
+            let scene = PresentationScene::build(
+                frame,
+                &mut PresentationMemory::new(),
+                sized(editor_x + 60.0 * metrics.cell_width),
+            );
+            let cells = |n: u32| f32::from(u16::try_from(n).unwrap());
+            for float in scene
+                .floats
+                .iter()
+                .filter(|f| f.role != FloatRole::PluginFloat)
+            {
+                let p = &frame.placements[&float.grid];
+                let grid = &frame.grids[&float.grid];
+                assert_eq!(
+                    float.rect,
+                    nina_core::presentation::scene::Rect::new(
+                        editor_x + cells(p.screen_col) * metrics.cell_width,
+                        cells(p.screen_row) * metrics.line_height,
+                        cells(grid.width) * metrics.cell_width,
+                        cells(grid.height) * metrics.line_height,
+                    ),
+                    "{:?} after {keys}",
+                    float.role
+                );
+                assert_eq!(
+                    (float.scroll_row_start, float.scroll_col_start),
+                    (0, 0),
+                    "{:?} after {keys}: {:?} {:?}",
+                    float.role,
+                    frame.cursor,
+                    float.rect
+                );
+            }
+            if let Some(cursor) = scene.cursor_rect
+                && let Some(float) = scene
+                    .floats
+                    .iter()
+                    .find(|f| frame.cursor.is_some_and(|c| c.grid == f.grid))
+            {
+                assert!(
+                    float.rect.contains(cursor.x, cursor.y)
+                        && cursor.x + cursor.width <= float.rect.x + float.rect.width,
+                    "caret {cursor:?} outside {:?} after {keys}",
+                    float.role
+                );
+            }
             // Count each ui2 grid's placement and size updates for this input.
             let capture = session.snapshot_capture().unwrap();
             let roles = full_width_ui2_grids(&capture);

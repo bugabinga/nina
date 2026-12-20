@@ -358,15 +358,11 @@ pub(crate) fn surface<F: Fn(SidebarTarget, accesskit::Action, &mut App) + Clone 
         if let (Some(scene), Id::Window(win)) = (scene, node.id)
             && let Some(panel) = scene.floats.iter().find(|f| f.win == win)
         {
-            let cells = panel.content_rect(
-                scene.command_area.cmdheight,
-                panel.cell_metrics(scene.metrics),
-            );
             text = text
-                .left(px(cells.x - panel.rect.x))
-                .top(px(cells.y - panel.rect.y))
-                .w(px(cells.width))
-                .h(px(cells.height));
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(panel.rect.width))
+                .h(px(panel.rect.height));
         }
         Some(std::mem::replace(&mut surface, text))
     } else {

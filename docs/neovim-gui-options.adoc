@@ -91,9 +91,9 @@ An isolated `:highlight` edit without a theme or border change waits until the n
 * `'winborder'`, `'winhighlight'`, `'fillchars'`, `'laststatus'`, `'statusline'`, `'winbar'`, `'number'`, `'signcolumn'` and `'foldcolumn'`: Nvim applies these to its grid layout, cells and highlights.
 Nina receives float placement and cells, not a separate styling command to fabricate a buffer border; Nina-owned overlays and shadows are separate.
 * `'cmdheight'` and `'messagesopt'`: Nina observes both at attach and on `OptionSet`.
-Zero reserves no rows and puts the command box near the editor cursor; a positive height reserves that many rows at the bottom.
-`maxheight` limits expanded output.
-Nvim owns message routing, timeout, pager keys and dismissal.
+A positive height reserves that many rows at the bottom; zero reserves none.
+Either way, ui2's windows appear where Nvim reports them, with Nvim's dimensions and wrapping.
+Nvim owns message routing, expansion, timeout, pager keys and dismissal.
 * ui2 window width: ui2 opens its windows 10000 columns wide, and Nvim clamps floats to the screen only when no multigrid UI is attached (https://github.com/neovim/neovim/issues/33909[neovim#33909]).
 Nina's ui2 observer therefore narrows the `cmd`, `dialog` and `pager` windows to `'columns'` inside Nvim when ui2 opens them and on `VimResized`, changing nothing but their width.
 The `msg` window is left as ui2 sizes it, so a message line longer than the screen is cropped at the editor edge.
@@ -125,7 +125,7 @@ The terminal capabilities and stdin/stdout flags in `ui-ext-options` describe tr
 A plugin can open a float at z-index 199 and call its filetype `dialog`.
 Neither makes it a modal prompt.
 Nina joins `win_float_pos` to the window handles in https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/_core/ui2.lua#L77-L145[ui2] and verifies each window still shows its corresponding buffer when observed.
-Only the four verified roles get command, dialog, message card or pager layout.
+Only the four verified roles get command, dialog, message or pager emphasis; their geometry stays as reported.
 For example, output routed to `cmd` stays in the command area instead of becoming a notification.
 
 After eligibility succeeds, `nvim_exec_lua` installs a per-channel observer and takes an initial snapshot, including hidden windows.

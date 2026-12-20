@@ -145,7 +145,7 @@ impl Node {
             .get(&role)
             .filter(|font| !font.families.is_empty())
             .map_or(scene.grid_face, |font| font.face);
-        let metrics = float.map_or(scene.metrics, |f| f.cell_metrics(scene.metrics));
+        let metrics = scene.metrics;
         let tile = scene.windows.iter().find(|tile| tile.grid == grid);
         let viewport = if let Some(tile) = tile {
             tile.visible_bounds()
@@ -155,20 +155,14 @@ impl Node {
                 crate::presentation::scene::FloatingSurface::visible_rect,
             )
         };
-        let wrapped = float.filter(|f| !f.wrapped_rows.is_empty());
-        let height = wrapped.map_or(cells.height, |f| {
-            u32::try_from(f.wrapped_rows.len()).unwrap_or(u32::MAX)
-        });
         let rows = visible_cells(clip.rect.height, metrics.line_height)
-            .min(height.saturating_sub(clip.row));
+            .min(cells.height.saturating_sub(clip.row));
         // Backing grids include unused trailing spaces, especially on ui2 surfaces.
         // Count through each row's last content cell, including wide continuations.
         self.omitted_cells = cells.rows_iter().map(|row| content_cols(row) as u64).sum();
         let word = scene.completion_word(grid);
         for row in 0..rows {
-            let (source, start, len) = wrapped.map_or((clip.row + row, clip.start, cols), |f| {
-                f.wrapped_rows[(clip.row + row) as usize]
-            });
+            let (source, start, len) = (clip.row + row, clip.start, cols);
             let source_cells = cells.row_slice(source).unwrap_or_default();
             let first_column = start;
             let content = content_cols(source_cells);
@@ -176,7 +170,7 @@ impl Node {
             self.omitted_cells = self.omitted_cells.saturating_sub(visible as u64);
             let span = word.filter(|w| w.row == source);
             let mut previous_background = None;
-            if row != 0 && start == clip.start {
+            if row != 0 {
                 self.value.push('\n');
             }
             for (col, cell) in source_cells
@@ -810,8 +804,8 @@ pub fn tree_with_cells(
             ),
         };
         let mut node = Node::new(Id::Window(f.win), role, name);
-        let metrics = f.cell_metrics(scene.metrics);
-        let mut content = f.content_rect(scene.command_area.cmdheight, metrics);
+        let metrics = scene.metrics;
+        let mut content = f.rect;
         let mut row = f.scroll_row_start;
         if let Some(clip) = f.inspection_clip {
             let skipped =
@@ -983,15 +977,21 @@ mod tests {
             ..clip
         };
         assert_eq!(project(&frame, &scene, scrolled).omitted_cells, 8);
+        // Cells keep their reported columns; a wide glyph covers both of its cells.
+        let all = GridClip {
+            rect: Rect {
+                width: 60.0,
+                height: 20.0,
+                ..clip.rect
+            },
+            ..clip
+        };
+        assert_eq!(project(&frame, &scene, all).omitted_cells, 0);
         scene.floats.push(FloatingSurface {
             grid: 42,
             win: 42,
             role: FloatRole::Pager,
-            rect: clip.rect,
-            dialog_extent: None,
-            dialog_line_height: None,
-            wrapped_rows: vec![(0, 0, 3), (0, 3, 3), (1, 0, 2)],
-            overflow_rows: 2,
+            rect: all.rect,
             scroll_row_start: 0,
             scroll_col_start: 0,
             edge_emphasis: 0.0,
@@ -1001,24 +1001,12 @@ mod tests {
             background: scene.default_bg,
             zindex: 0,
         });
-        assert_eq!(project(&frame, &scene, clip).omitted_cells, 5);
-        let wrapped_scrolled = GridClip { row: 1, ..clip };
-        assert_eq!(project(&frame, &scene, wrapped_scrolled).omitted_cells, 5);
-        let all_wrapped = GridClip {
-            rect: Rect {
-                height: 30.0,
-                ..clip.rect
-            },
-            ..clip
-        };
-        assert_eq!(project(&frame, &scene, all_wrapped).omitted_cells, 0);
         let mut node = Node::new(Id::Window(42), Role::Log, "Pager");
         let mut cells = Vec::new();
-        scene.floats[0].rect = all_wrapped.rect;
-        node.grid(&frame, &scene, 42, 42, all_wrapped, Some(&mut cells));
+        node.grid(&frame, &scene, 42, 42, all, Some(&mut cells));
         assert_eq!(&node.value[cells[3].bytes.clone()], "界");
-        assert_eq!(cells[3].bounds, Rect::new(0.0, 10.0, 20.0, 10.0));
+        assert_eq!(cells[3].bounds, Rect::new(30.0, 0.0, 20.0, 10.0));
         assert_eq!(&node.value[cells[4].bytes.clone()], "c");
-        assert_eq!(cells[4].bounds, Rect::new(20.0, 10.0, 10.0, 10.0));
+        assert_eq!(cells[4].bounds, Rect::new(50.0, 0.0, 10.0, 10.0));
     }
 }

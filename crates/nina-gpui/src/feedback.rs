@@ -29,14 +29,13 @@ pub(crate) fn float_edge(
             color,
             gpui::BorderStyle::default(),
         )),
-        FloatRole::Pager => window.paint_quad(fill(
-            rect_to_bounds(Rect::new(r.x, r.y, 2.0, r.height)),
-            color,
-        )),
-        FloatRole::Dialog | FloatRole::Message | FloatRole::Command => window.paint_quad(fill(
-            rect_to_bounds(Rect::new(r.x, r.y, r.width, 2.0)),
-            color,
-        )),
+        // ui2 windows sit on the bottom rows; their reported edge is the top one.
+        FloatRole::Pager | FloatRole::Dialog | FloatRole::Message | FloatRole::Command => {
+            window.paint_quad(fill(
+                rect_to_bounds(Rect::new(r.x, r.y, r.width, 2.0)),
+                color,
+            ));
+        }
     }
 }
 
