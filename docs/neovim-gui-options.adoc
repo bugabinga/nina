@@ -53,6 +53,11 @@ Missing glyph fallback must not move Nvim's cell origins.
 Nina selects the first installed family, falls back to its own default for a missing primary family, and applies the wide face only to existing two-cell spans.
 `option_set` reports Nvim's stock `'guifont'` as a string just like a font chosen in the config, so the eligibility probe additionally reads `nvim_get_option_info2('guifont')` (recorded for replay as `AsyncCompletion::InheritedGuifont`).
 While `'guifont'` was never set and `option_set` still reports that default, Nina presents the font as unset and uses its own default family; the next `option_set` for `'guifont'` applies Neovim's choice.
+* `nvim_ui_try_resize_grid`: a window whose typography role has its own cell metrics is sized to the cells that fit Nvim's frame, so Nvim keeps wrapping text and placing cursors in the cells Nina paints.
+Nina keeps the frame, status lines and the default grid at the editor's cells, asks again when the frame changes, and requests `(0, 0)` to hand a grid back once the role inherits the editor again.
+Floats keep Nvim's cells unless they would exceed the workspace at their own face.
+Verified against v0.13.0 `src/nvim/ui.c` (`ui_grid_resize`) and `runtime/doc/api-ui-events.txt` (ui-multigrid).
+Nvim 0.13 skips a terminal's pty resize when a request changes the current window's height under the default `'splitkeep'`=cursor (`win_set_inner_size` bails out of its recursive call before `terminal_check_size`), so Nina repeats a confirmed size once.
 The candidate parser accepts escaped commas, underscores for spaces, height, bold and italic.
 Win32-specific width, underline, strikeout and character-set modifiers are not applied.
 * `'ambiwidth'`, `'emoji'`, `'arabicshape'`: Nvim determines the grid cells, their continuations and shaped text.

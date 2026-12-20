@@ -57,6 +57,46 @@ mod tests {
     }
 
     #[test]
+    fn pinned_backend_instances_variable_faces_only_at_their_default_weight() {
+        // Why Nina registers the static faces (NINA-SPEC-QBPHA3YR L52-L53): GPUI 0.3 with
+        // cosmic-text 0.19 shapes a registered variable face at the weight fontdb reports
+        // for it, whatever weight is requested, so a `wght` request can only select among
+        // static faces and no other axis reaches the shaper. When this fails, the backend
+        // grew variation support and the manual's axis notes must change with it.
+        let platform = Arc::new(CosmicTextSystem::new_without_system_fonts("Nugu Code"));
+        platform
+            .add_fonts(
+                FACES
+                    .iter()
+                    .filter(|face| face.variable)
+                    .map(|face| face.bytes().into())
+                    .collect(),
+            )
+            .unwrap();
+        let text = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let shape = |weight: FontWeight| {
+            let mut font = make_font("Nugu Code", false, false);
+            font.weight = weight;
+            let run = TextRun {
+                len: 1,
+                font,
+                color: gpui::white(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = text.shape_line("M".into(), px(32.0), &[run], None);
+            (
+                line.runs[0].font_id,
+                line.runs[0].glyphs[0].id,
+                f32::from(line.width),
+            )
+        };
+        assert_eq!(shape(FontWeight::NORMAL), shape(FontWeight::BOLD));
+        assert_eq!(shape(FontWeight(100.0)), shape(FontWeight(900.0)));
+    }
+
+    #[test]
     fn released_faces_resolve_without_installed_fonts() {
         let platform = Arc::new(CosmicTextSystem::new_without_system_fonts("Nugu Code"));
         let system = Arc::new(TextSystem::new(platform.clone()));

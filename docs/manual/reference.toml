@@ -141,7 +141,12 @@ text = [
   "This changes the whole editor font, not just Arabic.",
   "Guifontwide applies only to Neovim's two-cell spans and never sets grid metrics; choose a wide face with matching height and twice the advance.",
   "If the protocol supplies a highlight font, Nina uses the family when installed, but still fits its glyphs to the grid span rather than moving later cells.",
-  "Arbitrary variable-font axes are not supported.",
+  "A window whose typography role has its own family or size is drawn with that face’s cells: Nvim wraps its text and places its cursor in the cells Nina paints.",
+  "A terminal at 80% therefore shows more columns and rows in its split; the split frame, status lines and the default grid keep the editor’s cells.",
+  "Floats, including the command line, messages, dialogs and the pager, take their role’s cells too; one that would not fit the workspace is resized to fit.",
+  "Removing a role’s rule hands its grids back to Nvim’s own size.",
+  "Only wght has an effect among variable axes: Nina passes it to the host’s weight matcher, which selects the nearest installed face.",
+  "Other axis requests survive capture, appear as unsupported in the Frame lab and never change the rendering.",
 ]
 
 [[section]]
@@ -157,7 +162,8 @@ text = [
   "The editor inherits guifont and linespace; only the editor rule can override linespace.",
   "Other roles inherit the effective editor settings, including live changes.",
   "An explicit sidebar size or scale overrides compact-sidebar.",
-  "Smaller terminal text still occupies the same cells.",
+  "A role with its own size or family gets its own cell metrics, so a terminal at 80% is denser rather than merely smaller ink in the same cells.",
+  "Grids return to Nvim’s size when the role inherits the editor again, for example after replacing a terminal with source.",
   "Available roles: editor, terminal, sidebar, completion, hover, signature, diagnostic, command, message, dialog and pager.",
 ]
 example = '''
@@ -180,14 +186,14 @@ text = [
   "Later rules override individual face names, feature tags, axis tags and fallback scales.",
   "Add a fallback to families before setting its percentage in fallback-scales (1 to 400).",
   "Only grid runs identified as that fallback receive the scale.",
-  "Nina fits the ink inside the original cells, so 150% is a ceiling, not a promise.",
+  "Fallback ink is fitted inside its cell, so a fallback scale is a ceiling for that face, not a promise.",
   "Use four-character OpenType tags in features.",
   "Try ss01 on a lowercase a in Nugu Code.",
   "Grid shaping stays within each cell, so enabling liga cannot join adjacent cells.",
   "The axes key accepts integer coordinates.",
-  "Nina passes wght from 1 to 1000 to the host weight matcher unless the text is bold.",
-  "Bundled Nugu uses static faces, not interpolation.",
-  "Other axis requests survive capture but do not change the rendering.",
+  "Nina passes wght from 1 to 1000 to the host weight matcher unless the text is bold; bold selects the bold face and the request is reported as ignored.",
+  "Bundled Nugu uses static faces, not interpolation: the pinned text backend shapes a variable face only at its default weight and exposes no other axis.",
+  "The Frame lab lists the reasons a face differs from the request: unavailable families and faces, dropped fallback scales, unsupported axes, wght under bold and fitted ink.",
 ]
 example = '''
 typography #"""
