@@ -1682,19 +1682,13 @@ fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
             ),
         )
         .unwrap();
-        for (keys, context, code, reason) in [
+        for (keys, code, reason) in [
             (
                 "A changed<Esc>:w ~/blocker/out<CR>",
-                "blocker/out",
                 "E212",
                 "not a directory",
             ),
-            (
-                ":source ~/broken.lua<CR>",
-                "broken.lua",
-                "E5112",
-                "unexpected",
-            ),
+            (":source ~/broken.lua<CR>", "E5112", "unexpected"),
         ] {
             // A second command typed while ui2's zero-height output is expanded
             // is intentionally routed to its pager. Exercise each initial frame.
@@ -1710,42 +1704,64 @@ fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
             }));
             let mut memory = PresentationMemory::new();
             session.send_user_action(UserAction::KeyInput { keys: keys.into() });
-            let mut expanded = false;
-            assert!(
-                session.wait_until(Duration::from_secs(5), |s| {
+            let node_has =
+                |s: &LiveSession, memory: &mut PresentationMemory, name, all: &[&str]| {
                     let frame = s.presented_frame();
-                    let scene = PresentationScene::build(frame, &mut memory, scene_params());
+                    let scene = PresentationScene::build(frame, memory, scene_params());
                     scene.command_area.cmdheight == cmdheight
                         && nina_core::accessibility::tree(frame, &scene, None)
                             .children
                             .iter()
                             .any(|node| {
-                                if node.name != "Command" {
-                                    return false;
-                                }
-                                // ui2 may emit just the diagnostic rather than a
-                                // separate context line when messages arrive apart.
-                                expanded = node.value.contains(context);
-                                node.value.contains(code) && node.value.contains(reason)
+                                node.name == name
+                                    && all.iter().all(|text| node.value.contains(text))
                             })
-                }),
-                "missing {code} at cmdheight={cmdheight}"
-            );
-            assert_eq!(std::fs::read(&original).unwrap(), b"Original\n");
-            if cmdheight > 0 && expanded {
-                session.send_user_action(UserAction::KeyInput { keys: "0".into() });
+                };
+            if cmdheight == 0 {
+                // ui2 expands output that exceeds a zero-height command area itself.
                 assert!(
                     session.wait_until(Duration::from_secs(5), |s| {
-                        let frame = s.presented_frame();
-                        let scene = PresentationScene::build(frame, &mut memory, scene_params());
-                        !nina_core::accessibility::tree(frame, &scene, None)
-                            .children
-                            .iter()
-                            .any(|node| node.name == "Command" && node.value.contains(code))
+                        node_has(s, &mut memory, "Command", &[code, reason])
                     }),
-                    "next key must dismiss expanded output"
+                    "missing {code} at cmdheight={cmdheight}"
                 );
+            } else {
+                // At positive height ui2 keeps errors collapsed behind its spill
+                // indicator (runtime/lua/vim/_core/ui2/messages.lua:378-382).
+                // Nina follows that height; the whole error stays in ui2's pager.
+                let command_rows = |s: &LiveSession| {
+                    let frame = s.presented_frame();
+                    frame
+                        .placements
+                        .values()
+                        .find(|p| frame.ui2_windows.command == Some(p.win))
+                        .and_then(|p| frame.grids.get(&p.grid))
+                        .map(|grid| grid.height)
+                };
+                assert!(
+                    session.wait_until(Duration::from_secs(5), |s| {
+                        // Either the whole error fits, or ui2 shows its first line
+                        // followed by the spill indicator.
+                        node_has(s, &mut memory, "Command", &[code])
+                            || node_has(s, &mut memory, "Command", &["[+"])
+                    }),
+                    "missing {code} output at cmdheight={cmdheight}"
+                );
+                // Give a forced expansion time to arrive before checking it did not.
+                session.wait_until(Duration::from_millis(300), |_| false);
+                assert_eq!(command_rows(&session), Some(cmdheight));
+                session.send_user_action(UserAction::KeyInput {
+                    keys: "g<lt>".into(),
+                });
+                assert!(
+                    session.wait_until(Duration::from_secs(5), |s| {
+                        node_has(s, &mut memory, "Pager", &[code, reason])
+                    }),
+                    "missing {code} in the pager at cmdheight={cmdheight}"
+                );
+                session.send_user_action(UserAction::KeyInput { keys: "q".into() });
             }
+            assert_eq!(std::fs::read(&original).unwrap(), b"Original\n");
             if code == "E212" {
                 session.send_user_action(UserAction::KeyInput {
                     keys: ":w<CR>".into(),

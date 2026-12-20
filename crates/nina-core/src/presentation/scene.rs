@@ -2555,33 +2555,6 @@ fn compute_cursor_rect(
     )
 }
 
-/// ui2 leaves multiline errors collapsed at positive cmdheight. Request its own
-/// temporary expansion so Nvim owns the spill indicator and next-key dismissal.
-pub(crate) fn command_overflow(frame: &PresentedFrame) -> Option<crate::state::CoreEffect> {
-    let rows = extract_cmdheight(frame).max(1);
-    if !frame.editable
-        || frame.mode.starts_with("cmdline")
-        || command_output_limit(frame, rows) <= rows
-    {
-        return None;
-    }
-    frame
-        .placements
-        .values()
-        .filter(|p| p.floating && frame.ui2_windows.command == Some(p.win))
-        .find_map(|p| {
-            let viewport = frame.viewports.get(&p.grid).filter(|v| v.win == p.win)?;
-            let lines = u32::try_from(viewport.line_count?).ok()?;
-            (frame.grids.get(&p.grid)?.height == rows && lines > rows).then_some(
-                crate::state::CoreEffect::ExpandCommandOutput {
-                    win: p.win,
-                    rows,
-                    lines,
-                },
-            )
-        })
-}
-
 fn command_output_limit(frame: &PresentedFrame, fallback_rows: u32) -> u32 {
     let percent = frame
         .options
@@ -4474,21 +4447,25 @@ mod tests {
     }
 
     #[test]
-    fn request_ui2_expansion_once_per_overflow_and_never_while_expanded() {
+    fn collapsed_ui2_command_output_is_left_to_ui2() {
+        // ui2 deliberately keeps errors collapsed at positive cmdheight with a
+        // spill indicator (messages.lua:378-382). Follow its reported height.
         let mut core = command_output_resize_session();
         for lines in [19, 20] {
-            assert_eq!(
-                observe_command_output(&mut core, 1, lines),
-                [CoreEffect::ExpandCommandOutput {
-                    win: 2000,
-                    rows: 1,
-                    lines
-                }]
-            );
             assert_eq!(observe_command_output(&mut core, 1, lines), Vec::new());
         }
-        assert_eq!(observe_command_output(&mut core, 18, 20), Vec::new());
-        assert_eq!(observe_command_output(&mut core, 1, 1), Vec::new());
+        // Re-registering the command window must not trigger a request either.
+        for command in [Some(2001), Some(2000)] {
+            let effects = core.step(CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Ui2Windows {
+                    windows: crate::state::Ui2Windows {
+                        command,
+                        ..Default::default()
+                    },
+                },
+            });
+            assert_eq!(effects, Vec::new());
+        }
     }
 
     #[test]
