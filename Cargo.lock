@@ -3458,6 +3458,7 @@ dependencies = [
  "miette",
  "nina",
  "nina-core",
+ "objc2-app-kit 0.3.2",
  "profiling",
  "raw-window-handle",
  "serde_json",
@@ -3466,6 +3467,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tracing",
+ "windows 0.62.2",
  "x11rb",
 ]
 

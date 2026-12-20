@@ -349,11 +349,12 @@ impl NinaWorkspaceView {
         view
     }
 
-    /// Starts observing the desktop appearance for this native workspace window.
+    /// Starts observing the desktop appearance and reduced-motion preference for this native
+    /// workspace window.
     ///
     /// Keep OS subscriptions out of [`Self::new`] so deterministic view tests never query the
     /// desktop or schedule work from platform I/O threads.
-    pub fn follow_desktop_appearance(&mut self, window: &mut Window, cx: &Context<'_, Self>) {
+    pub fn follow_desktop_appearance(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.appearance_observer = Some(appearance::observe(&mut self.session, window, cx));
     }
 
@@ -4791,6 +4792,29 @@ mod tests {
                     && row_texts(frame, 0).iter().any(|row| row.trim() == "aXYZLb")
             }));
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn desktop_reduced_motion_reaches_the_session_live(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
+        let (_dir, session) = ui2_session(None);
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        for reduce_motion in [true, false] {
+            let desktop = appearance::portal::Desktop {
+                background: None,
+                reduce_motion,
+            };
+            view.update(cx, |view, cx| appearance::apply(view, desktop, cx));
+            cx.run_until_parked();
+            view.update(cx, |view, _| {
+                assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                    session.core().environment().reduce_motion == reduce_motion
+                }));
+            });
+        }
     }
 
     #[gpui::test]
