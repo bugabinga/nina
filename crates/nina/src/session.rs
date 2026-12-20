@@ -154,6 +154,7 @@ pub struct SpawnEnv {
 enum PendingRpc {
     SeedInitSettings,
     ObserveExit,
+    NvimPid,
     InitSettings,
     UiAttach,
     ApiInfo,
@@ -200,6 +201,8 @@ pub struct LiveSession {
     channel: Option<u64>,
     restart_args: Option<Vec<Value>>,
     nvim_leaving: Option<(bool, bool)>,
+    /// Process ID reported by the owned child's Nvim, to recognise its exit status.
+    nvim_pid: Option<u32>,
     restart_count: u64,
     pending_rpcs: HashMap<u64, PendingRpc>,
     pending_ui2_recheck: Option<(NvimVersion, Instant)>,
@@ -226,6 +229,7 @@ impl LiveSession {
             channel: None,
             restart_args: None,
             nvim_leaving: None,
+            nvim_pid: None,
             restart_count: 0,
             pending_rpcs: HashMap::new(),
             pending_ui2_recheck: None,
@@ -522,6 +526,7 @@ impl LiveSession {
         self.channel = None;
         self.restart_args = None;
         self.nvim_leaving = None;
+        self.nvim_pid = None;
         self.pending_rpcs.clear();
         self.held_metadata_replies.clear();
         self.pending_ui2_recheck = None;
@@ -836,6 +841,14 @@ impl LiveSession {
                                 msgid,
                                 "nvim_create_autocmd",
                                 observe_exit_args(1),
+                            ));
+                            // Extra API call: whether the child is Nvim itself or a launcher.
+                            let msgid = rpc.alloc_msgid();
+                            self.pending_rpcs.insert(msgid, PendingRpc::NvimPid);
+                            staged.push(encode_request(
+                                msgid,
+                                "nvim_call_function",
+                                vec![Value::Str("getpid".into()), Value::Array(vec![])],
                             ));
                         }
                         let msgid = rpc.alloc_msgid();
@@ -1220,8 +1233,9 @@ impl LiveSession {
                 });
             }
             RpcEvent::Restart { args } => {
-                if cfg!(target_os = "linux") && self.is_owned() {
+                if self.is_owned() {
                     // The announcement precedes QuitPre and may still be canceled.
+                    // Only Linux follows it; elsewhere it still marks an exit as a restart.
                     self.restart_args = Some(args);
                 }
             }
@@ -1251,6 +1265,12 @@ impl LiveSession {
                         if result.is_err() {
                             tracing::warn!("could not observe owned Neovim exit intent");
                         }
+                    }
+                    PendingRpc::NvimPid => {
+                        self.nvim_pid = result
+                            .ok()
+                            .and_then(|pid| pid.as_u64())
+                            .and_then(|pid| u32::try_from(pid).ok());
                     }
                     PendingRpc::InitSettings => self.apply_init_settings(result.as_ref().ok()),
                     PendingRpc::UiAttach => match result {
@@ -1471,12 +1491,17 @@ impl LiveSession {
     fn transport_closed(&mut self, eof: bool, detail: String) {
         let leaving = self.nvim_leaving.take();
         let mut child_succeeded = false;
+        let mut child_is_nvim = false;
         let cause = match &mut self.transport {
             TransportHandle::Owned {
                 executable, child, ..
             } => match wait_child_bounded(child, Duration::from_millis(500)) {
                 Some(status) => {
                     child_succeeded = status.success();
+                    // Read while the unreaped child was alive, so the PID was not reused.
+                    // Assumes one PID namespace: a launcher that unshares it (bwrap
+                    // --unshare-pid) could report a small PID equal to the child's.
+                    child_is_nvim = self.nvim_pid == Some(child.id());
                     DisconnectCause::ChildExited {
                         executable: executable.clone(),
                         exit_code: status.code(),
@@ -1510,10 +1535,17 @@ impl LiveSession {
             }
             // A launcher can exit zero even when its Neovim died. Require Neovim's own
             // non-restart exit observation, as for an owned editor reached through a socket.
-            if leaving == Some((true, false))
-                && (!is_child || child_succeeded)
-                && self.lifecycle().accepts_input()
-            {
+            // 'eventignore' or :noautocmd can suppress both exit autocmds. getout() sets
+            // v:exiting to the status it passes to os_exit(), which only raises it, so Nvim's
+            // own zero status is what VimLeave would have reported, except v:exitreason:
+            // a restart is recognised by its announcement, even a refused one left over.
+            // Deadly signals and a lost stdio channel go through preserve_exit: status 1.
+            let quit = match leaving {
+                Some((true, false)) => !is_child || child_succeeded,
+                None => child_is_nvim && child_succeeded && self.restart_args.is_none(),
+                Some(_) => false,
+            };
+            if quit && self.lifecycle().accepts_input() {
                 self.feed_core_input(CoreInput::AsyncCompletion {
                     completion: AsyncCompletion::QuitResult {
                         ok: true,

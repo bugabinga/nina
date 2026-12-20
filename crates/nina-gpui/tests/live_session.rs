@@ -2009,6 +2009,175 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Exit autocmds can be suppressed. Nvim's own zero exit status still confirms a quit;
+/// a launcher's cannot, because it may exit zero whatever happened to Nvim.
+#[test]
+fn owned_quit_with_exit_autocmds_ignored_is_clean_only_when_nvim_reports_it() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("quit-eventignore");
+    let init = write_ui2_init(&dir, "");
+    let mut executables = vec![(None, SessionLifecycleKind::ExitedCleanly)];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let launcher = dir.join("nvim-launcher");
+        std::fs::write(&launcher, "#!/bin/sh\nnvim \"$@\"\nexit 0\n").unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executables.push((
+            Some(launcher.display().to_string()),
+            SessionLifecycleKind::Disconnected,
+        ));
+    }
+    for (nvim, expected) in executables {
+        let cfg = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                nvim: nvim.clone(),
+                nvim_args: Some(vec![
+                    "--clean".into(),
+                    "-u".into(),
+                    init.display().to_string(),
+                ]),
+                ..Default::default()
+            },
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(5);
+        let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session
+            .rpc_call_sync(
+                "nvim_set_option_value",
+                vec![
+                    Value::Str("eventignore".into()),
+                    Value::Str("VimLeavePre,VimLeave".into()),
+                    Value::Map(vec![]),
+                ],
+                timeout,
+            )
+            .unwrap();
+        session.send_user_action(UserAction::RequestClose);
+        assert!(
+            session.wait_until(timeout, |s| s.lifecycle().kind() == expected),
+            "{nvim:?}: expected {expected:?}, got {:?}",
+            session.lifecycle()
+        );
+        if let SessionLifecycle::Disconnected { info } = session.lifecycle() {
+            assert!(matches!(
+                info.cause,
+                DisconnectCause::ChildExited {
+                    exit_code: Some(0),
+                    ..
+                }
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The other direction: Nvim itself dying with its exit autocmds suppressed must not read as
+/// a quit, including after an error message, where `getout()` may wait for a key.
+#[cfg(unix)]
+#[test]
+fn owned_signal_death_with_exit_autocmds_ignored_is_a_disconnect() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("term-eventignore");
+    let init = write_ui2_init(&dir, "");
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    for (signal, before) in [
+        ("-TERM", ""),
+        ("-HUP", ""),
+        ("-TERM", ":call NoSuchFunction()<CR>"),
+    ] {
+        let mut session = LiveSession::start(cfg.clone(), isolated_spawn_env(&dir, None), None);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session
+            .rpc_call_sync(
+                "nvim_set_option_value",
+                vec![
+                    Value::Str("eventignore".into()),
+                    Value::Str("VimLeavePre,VimLeave".into()),
+                    Value::Map(vec![]),
+                ],
+                timeout,
+            )
+            .unwrap();
+        if !before.is_empty() {
+            session.send_user_action(UserAction::KeyInput {
+                keys: before.into(),
+            });
+            assert!(session.wait_until(timeout, |s| {
+                matches!(
+                    s.rpc_call_sync("nvim_get_vvar", vec![Value::Str("errmsg".into())], timeout),
+                    Ok(Value::Str(err)) if err.contains("E117")
+                )
+            }));
+        }
+        let pid = session
+            .rpc_call_sync(
+                "nvim_call_function",
+                vec![Value::Str("getpid".into()), Value::Array(vec![])],
+                timeout,
+            )
+            .unwrap()
+            .as_u64()
+            .unwrap();
+        assert!(
+            Command::new("kill")
+                .args([signal, &pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            session.wait_until(timeout, |s| matches!(
+                s.lifecycle(),
+                SessionLifecycle::Disconnected { .. } | SessionLifecycle::ExitedCleanly
+            )),
+            "{signal} {before:?}: still {:?}",
+            session.lifecycle()
+        );
+        let SessionLifecycle::Disconnected { info } = session.lifecycle() else {
+            panic!(
+                "{signal} {before:?}: a signal death read as {:?}",
+                session.lifecycle()
+            );
+        };
+        assert!(
+            matches!(
+                info.cause,
+                DisconnectCause::ChildExited {
+                    exit_code: Some(1),
+                    ..
+                }
+            ),
+            "{signal} {before:?}: {:?}",
+            info.cause
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn owned_restart_reattaches_to_nvim_successor_and_can_edit_then_quit() {
@@ -2197,8 +2366,8 @@ fn owned_restart_refused_for_unsaved_edits_does_not_intercept_a_later_quit() {
         s.lifecycle(),
         SessionLifecycle::ExitedCleanly | SessionLifecycle::Disconnected { .. }
     )));
-    // Both exit hooks were intentionally silenced. The zero status is known, but cannot
-    // confirm a quit or turn the earlier refused restart into a handoff.
+    // Both exit hooks were intentionally silenced, so only the zero status remains. With the
+    // refused restart's announcement still on record, it cannot tell a quit from a restart.
     let SessionLifecycle::Disconnected { info } = session.lifecycle() else {
         panic!("expected unconfirmed exit, got {:?}", session.lifecycle());
     };

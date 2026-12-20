@@ -137,9 +137,9 @@ jobs:
       - name: Exercise native startup, editing and clean quit
         if: *native_session
         run: mise run --skip-tools test:rust -p nina --test-file profiles clean_profile_verifies_config_dependent_features_under_effective_settings
-      - name: Attach through Nvim's default server address
+      - name: Attach through Nvim's default server address and confirm quits without exit hooks
         if: *native_session
-        run: mise run --skip-tools test:rust -p nina-gpui --test-file live_session attach_detach_and_reattach_through_nvims_default_server_address
+        run: mise run --skip-tools test:rust -p nina-gpui --test-file live_session attach_detach_and_reattach_through_nvims_default_server_address owned_quit_with_exit_autocmds_ignored_is_clean_only_when_nvim_reports_it
       - name: Check offline resources and manual examples
         if: *build
         run: mise run --skip-tools test:manual
