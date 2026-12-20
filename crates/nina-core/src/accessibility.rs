@@ -547,12 +547,17 @@ pub struct Announcements {
     banner: Option<String>,
     flush: Option<usize>,
     vanished: Option<SidebarTarget>,
+    bell: u64,
+    visual_bell: u64,
 }
 
 impl Announcements {
     /// Returns at most one utterance per newly visible surface or newly known buffer.
     /// Busy frames are silent and keep the baseline, so changes still present when busy
     /// ends are announced then; cursor motion alone is always silent.
+    /// Each bell received since the last announcement is spoken by name, whatever the
+    /// presentation: without decorative motion, under high contrast or under load shedding
+    /// the cursor ripple is the one piece of bell feedback that is missing.
     pub fn update(&mut self, frame: &PresentedFrame, root: &Node, eligible: bool) -> Vec<String> {
         let Some(ready) = self.leave_busy(frame) else {
             return Vec::new();
@@ -573,6 +578,14 @@ impl Announcements {
             messages.push("Editor ready".into());
         }
         self.eligible = eligible;
+        if frame.bell_count > self.bell {
+            messages.push("Bell".into());
+        }
+        if frame.visual_bell_count > self.visual_bell {
+            messages.push("Visual bell".into());
+        }
+        self.bell = frame.bell_count;
+        self.visual_bell = frame.visual_bell_count;
         let new_flush = self.flush != Some(frame.flush_index);
         if new_flush {
             // Do not lose a cancellation to a second flush in the same RPC drain,

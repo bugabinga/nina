@@ -6452,4 +6452,143 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn bells_are_announced_without_decorative_motion_contrast_or_load_shed() {
+        use crate::accessibility::{Announcements, tree};
+        struct Case {
+            label: &'static str,
+            tuning: Tuning,
+            high_contrast: bool,
+            backlog: usize,
+            events: Vec<RedrawEvent>,
+            expected: Vec<&'static str>,
+        }
+        let bell = |events: Vec<RedrawEvent>, expected: Vec<&'static str>| Case {
+            label: "",
+            tuning: Tuning::default(),
+            high_contrast: false,
+            backlog: 0,
+            events,
+            expected,
+        };
+        let cases = [
+            Case {
+                label: "decorative motion keeps the ripple and still speaks",
+                expected: vec!["Bell"],
+                ..bell(vec![RedrawEvent::Bell], vec![])
+            },
+            Case {
+                label: "no motion",
+                tuning: Tuning {
+                    motion_mode: MotionMode::None,
+                    ..Tuning::default()
+                },
+                ..bell(vec![RedrawEvent::VisualBell], vec!["Visual bell"])
+            },
+            Case {
+                label: "reduced motion",
+                tuning: Tuning {
+                    motion_mode: MotionMode::Reduced,
+                    ..Tuning::default()
+                },
+                ..bell(
+                    vec![RedrawEvent::Bell, RedrawEvent::VisualBell],
+                    vec!["Bell", "Visual bell"],
+                )
+            },
+            Case {
+                label: "high contrast",
+                high_contrast: true,
+                ..bell(vec![RedrawEvent::Bell], vec!["Bell"])
+            },
+            Case {
+                label: "load shed",
+                backlog: LOAD_SHED_BACKLOG_THRESHOLD,
+                ..bell(vec![RedrawEvent::Bell], vec!["Bell"])
+            },
+            Case {
+                label: "busy defers",
+                ..bell(vec![RedrawEvent::BusyStart, RedrawEvent::Bell], vec![])
+            },
+            Case {
+                label: "busy end",
+                ..bell(vec![RedrawEvent::BusyStop], vec!["Bell", "Ready"])
+            },
+        ];
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 1000,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 2,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let mut memory = PresentationMemory::new();
+        let mut announcements = Announcements::default();
+        let mut params = default_params();
+        for Case {
+            label,
+            tuning,
+            high_contrast,
+            backlog,
+            mut events,
+            expected,
+        } in cases
+        {
+            if core.presented_frame().high_contrast != high_contrast {
+                core.step(CoreInput::HighContrast {
+                    enabled: high_contrast,
+                });
+            }
+            core.step(CoreInput::Tuning { value: tuning });
+            events.push(RedrawEvent::Flush);
+            core.step(CoreInput::RedrawBatch { events });
+            params.tuning = Some(tuning);
+            params.pending_redraw_backlog = backlog;
+            let frame = core.presented_frame();
+            let scene = PresentationScene::build(frame, &mut memory, params);
+            let root = tree(frame, &scene, None);
+            assert_eq!(
+                scene.feedback.bell_ripple,
+                label.starts_with("decorative"),
+                "{label}"
+            );
+            assert_eq!(
+                announcements.update(frame, &root, false),
+                expected,
+                "{label}"
+            );
+        }
+        core.step(CoreInput::RedrawBatch {
+            events: vec![RedrawEvent::Flush],
+        });
+        params.pending_redraw_backlog = 0;
+        let frame = core.presented_frame();
+        let root = tree(
+            frame,
+            &PresentationScene::build(frame, &mut memory, params),
+            None,
+        );
+        assert_eq!(
+            announcements.update(frame, &root, false),
+            Vec::<String>::new()
+        );
+    }
 }
