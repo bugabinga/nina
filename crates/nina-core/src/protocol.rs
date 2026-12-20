@@ -107,12 +107,15 @@ pub enum RefusalReason {
         reason: String,
     },
     /// Connected Nvim is older than `0.13.0`.
-    #[error("unsupported Nvim version {observed}: Nina requires Nvim >= {minimum}")]
+    #[error("unsupported Nvim version {observed} at `{session}`: Nina requires Nvim >= {minimum}")]
     #[diagnostic(
         code(nina::session::unsupported_version),
         help("install or point Nina at Neovim {minimum} or newer")
     )]
     UnsupportedVersion {
+        /// Checked executable or server endpoint.
+        #[serde(default)]
+        session: String,
         /// Version reported by Nvim.
         observed: NvimVersion,
         /// Minimum required version string.
@@ -120,7 +123,7 @@ pub enum RefusalReason {
     },
     /// Connected Nvim does not have `ui2` active; Nina never enables it automatically.
     #[error(
-        "Nvim ui2 is inactive ({}): {detail}. \
+        "Nvim ui2 is inactive at `{session}` ({}): {detail}. \
          Nina verifies ui2 and never enables it automatically.",
         if *.module_loaded {
             "module loaded but not active"
@@ -133,6 +136,9 @@ pub enum RefusalReason {
         help("enable ui2 in your Neovim config via `require('vim._core.ui2').enable({{}})`")
     )]
     Ui2Inactive {
+        /// Checked executable or server endpoint.
+        #[serde(default)]
+        session: String,
         /// Whether `vim._core.ui2` was loaded in `package.loaded`.
         module_loaded: bool,
         /// Explanation of the inactive state.
@@ -140,13 +146,17 @@ pub enum RefusalReason {
     },
     /// Nina could not verify whether `ui2` is active; refuses rather than guessing or enabling.
     #[error(
-        "Nvim ui2 activation is unverifiable: {detail}. Refusing session rather than enabling ui2."
+        "Nvim ui2 activation is unverifiable at `{session}`: {detail}. \
+         Refusing session rather than enabling ui2."
     )]
     #[diagnostic(
         code(nina::session::ui2_unverifiable),
         help("ensure Neovim exposes `vim._core.ui2` and `option_set(ext_messages)` cleanly")
     )]
     Ui2Unverifiable {
+        /// Checked executable or server endpoint.
+        #[serde(default)]
+        session: String,
         /// Explanation of why verification failed.
         detail: String,
     },

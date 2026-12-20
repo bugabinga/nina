@@ -162,8 +162,12 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
     let mut s1 = LiveSession::start(cfg_unloaded, isolated_spawn_env(&dir, None), None);
     match s1.wait_for_eligibility(Duration::from_secs(5)) {
         SessionLifecycle::Refused {
-            reason: RefusalReason::Ui2Inactive { module_loaded, .. },
-        } => assert!(!module_loaded, "ui2 should not be loaded"),
+            reason: reason @ RefusalReason::Ui2Inactive { module_loaded, .. },
+        } => {
+            assert!(!module_loaded, "ui2 should not be loaded");
+            // The refusal names what was checked: the PATH-resolved executable.
+            assert!(reason.to_string().contains("`nvim`"), "{reason}");
+        }
         other => panic!("expected Ui2Inactive(loaded=false), got {other:?}"),
     }
     // The refused session must reject input, and that drop must leave a trace: this is the
@@ -223,8 +227,8 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
     let mut s3 = LiveSession::start(cfg_unv, isolated_spawn_env(&dir, None), None);
     match s3.wait_for_eligibility(Duration::from_secs(5)) {
         SessionLifecycle::Refused {
-            reason: RefusalReason::Ui2Unverifiable { .. },
-        } => {}
+            reason: reason @ RefusalReason::Ui2Unverifiable { .. },
+        } => assert!(reason.to_string().contains("`nvim`"), "{reason}"),
         other => panic!("expected Ui2Unverifiable, got {other:?}"),
     }
     drop(s3);
@@ -316,8 +320,11 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
         LiveSession::start(cfg_plain, isolated_spawn_env(&dir, Some("")), None);
     match refused_attach.wait_for_eligibility(Duration::from_secs(5)) {
         SessionLifecycle::Refused {
-            reason: RefusalReason::Ui2Inactive { .. },
-        } => {}
+            reason: reason @ RefusalReason::Ui2Inactive { .. },
+        } => {
+            let endpoint = plain_sock.display().to_string();
+            assert!(reason.to_string().contains(&endpoint), "{reason}");
+        }
         other => panic!("expected Ui2Inactive refusal on plain server, got {other:?}"),
     }
     drop(refused_attach);

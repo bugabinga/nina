@@ -4439,6 +4439,7 @@ mod tests {
             run.all_effects,
             vec![CoreEffect::RefuseAndClose {
                 reason: crate::protocol::RefusalReason::UnsupportedVersion {
+                    session: "/tmp/old.sock".into(),
                     observed: NvimVersion::new(0, 12, 9, false),
                     minimum: "0.13.0".into(),
                 },

@@ -4064,6 +4064,7 @@ impl SessionCore {
                 self.nvim_version = Some(version.clone());
                 if !version.is_supported() {
                     let reason = RefusalReason::UnsupportedVersion {
+                        session: self.session_id(),
                         observed: version,
                         minimum: "0.13.0".to_string(),
                     };
@@ -4088,6 +4089,7 @@ impl SessionCore {
                     } => {
                         self.refuse(
                             RefusalReason::Ui2Inactive {
+                                session: self.session_id(),
                                 module_loaded,
                                 detail: reason,
                             },
@@ -4095,7 +4097,13 @@ impl SessionCore {
                         );
                     }
                     Ui2ProbeStatus::Unverifiable { reason } => {
-                        self.refuse(RefusalReason::Ui2Unverifiable { detail: reason }, effects);
+                        self.refuse(
+                            RefusalReason::Ui2Unverifiable {
+                                session: self.session_id(),
+                                detail: reason,
+                            },
+                            effects,
+                        );
                     }
                 }
             }
@@ -4323,20 +4331,15 @@ impl SessionCore {
                 ) {
                     return;
                 }
-                let (session_id, retry) = match &self.launch_mode {
-                    LaunchMode::Attach { endpoint } => (
-                        endpoint.clone(),
-                        RetryOffer::RetryServer {
-                            endpoint: endpoint.clone(),
-                        },
-                    ),
-                    LaunchMode::Owned { executable, args } => (
-                        executable.clone().unwrap_or_else(|| "nvim".to_string()),
-                        RetryOffer::NewOwnedLaunch {
-                            executable: executable.clone(),
-                            args: args.clone(),
-                        },
-                    ),
+                let session_id = self.session_id();
+                let retry = match &self.launch_mode {
+                    LaunchMode::Attach { endpoint } => RetryOffer::RetryServer {
+                        endpoint: endpoint.clone(),
+                    },
+                    LaunchMode::Owned { executable, args } => RetryOffer::NewOwnedLaunch {
+                        executable: executable.clone(),
+                        args: args.clone(),
+                    },
                 };
                 // A replacement lost before eligibility is a failed retry of the original loss.
                 let info = match self.retrying.take() {
@@ -4367,6 +4370,16 @@ impl SessionCore {
                 presented.disconnected = Some(info);
                 presented.editable = false;
                 presented.feedback.settle_geometry();
+            }
+        }
+    }
+
+    /// The selected executable (`nvim` for a `PATH` lookup) or server endpoint.
+    fn session_id(&self) -> String {
+        match &self.launch_mode {
+            LaunchMode::Attach { endpoint } => endpoint.clone(),
+            LaunchMode::Owned { executable, .. } => {
+                executable.clone().unwrap_or_else(|| "nvim".to_string())
             }
         }
     }
