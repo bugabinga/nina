@@ -264,6 +264,17 @@ pub enum Expectation {
         /// Expected role, identity, state and complete subtree.
         expected: Box<crate::accessibility::Node>,
     },
+    /// Like [`Expectation::AccessibleNode`], after a one-based input step. Includes observations
+    /// applied to the retained frame between flushes, such as buffer metadata or a disconnect,
+    /// exactly as the live view projects them.
+    AccessibleNodeAfterStep {
+        /// One-based input step.
+        step: usize,
+        /// Child indices starting at the application root (empty for root).
+        path: Vec<usize>,
+        /// Expected role, identity, state and complete subtree.
+        expected: Box<crate::accessibility::Node>,
+    },
     /// Assert cell text at a specific 1-based flush index, grid, row, and column.
     CellEquals {
         /// 1-based flush number.
@@ -604,6 +615,29 @@ pub fn verify_expectations(
                     .iter()
                     .try_fold(&root, |parent, &index| parent.children.get(index));
                 compare_node(*flush, &mut path.clone(), Some(expected), actual)?;
+            }
+            Expectation::AccessibleNodeAfterStep {
+                step,
+                path,
+                expected,
+            } => {
+                let missing = || FirstDivergence {
+                    step_index: step.checked_sub(1),
+                    flush_index: None,
+                    subject: "published frame after step".to_string(),
+                    expected: format!("a frame after step {step}"),
+                    actual: format!("{} steps, first publication later", run.steps.len()),
+                };
+                let (frame, scene, _) = scenes_at_step(run, *step).ok_or_else(missing)?;
+                let root = crate::accessibility::tree(frame, &scene, None);
+                let actual = path
+                    .iter()
+                    .try_fold(&root, |parent, &index| parent.children.get(index));
+                compare_node(frame.flush_index, &mut path.clone(), Some(expected), actual)
+                    .map_err(|err| FirstDivergence {
+                        step_index: step.checked_sub(1),
+                        ..err
+                    })?;
             }
             Expectation::CellEquals {
                 flush,
@@ -1046,6 +1080,20 @@ pub fn accessible_tree(
         None,
     );
     Ok(crate::accessibility::tree(frame, &scene, None))
+}
+
+/// Rebuilds the semantic tree the live view projects after a one-based input step.
+///
+/// Unlike [`accessible_tree`], this includes observations that repaint the retained frame
+/// without a flush, such as buffer metadata, split buffers or a disconnect. Returns `None`
+/// before the first publication or for a step outside the run.
+#[must_use]
+pub fn accessible_tree_after_step(
+    run: &ReplayRun,
+    step: usize,
+) -> Option<crate::accessibility::Node> {
+    let (frame, scene, _) = scenes_at_step(run, step)?;
+    Some(crate::accessibility::tree(frame, &scene, None))
 }
 
 fn get_flush(run: &ReplayRun, flush: usize) -> Result<&PresentedFrame, FirstDivergence> {
@@ -3767,6 +3815,32 @@ mod tests {
                 assert_eq!(split.name, name, "window {win} at flush {flush}");
             }
         }
+        // The live view projects the retained frame as soon as the reply repaints it.
+        let after_reply = run.steps.len() - 2;
+        let live = accessible_tree_after_step(&run, after_reply).unwrap();
+        let left = live.children.iter().position(|n| n.id == Id::Window(1000));
+        let left = left.unwrap();
+        assert_eq!(live.children[left].name, "new.txt");
+        let mut wrong = live.children[left].clone();
+        wrong.name = "old.txt".into();
+        let err = verify_expectations(
+            &run,
+            &[Expectation::AccessibleNodeAfterStep {
+                step: after_reply,
+                path: vec![left],
+                expected: Box::new(wrong),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.step_index, err.flush_index),
+            (Some(after_reply - 1), Some(3))
+        );
+        assert!(
+            err.subject.ends_with("Window(1000)): name"),
+            "{}",
+            err.subject
+        );
         assert_eq!(
             run.all_effects
                 .iter()
