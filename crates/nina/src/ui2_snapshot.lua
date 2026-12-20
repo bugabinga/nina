@@ -13,5 +13,5 @@ local function publish()
   local ui = package.loaded['vim._core.ui2']
   return pcall(vim.rpcnotify, channel, 'nina_ui2',
     handle(ui, 'cmd'), handle(ui, 'dialog'), handle(ui, 'msg'), handle(ui, 'pager'),
-    vim.o.cmdheight, vim.o.messagesopt)
+    vim.o.cmdheight, vim.o.messagesopt, vim.o.laststatus)
 end

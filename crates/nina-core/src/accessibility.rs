@@ -225,39 +225,27 @@ impl Node {
                         }
                     }
                 }
-                if let Some(last) = self.styles.last_mut()
-                    && previous_background == Some(background)
-                    && last.highlight == cell.hl_id
-                    && last.bytes.end == start
-                {
-                    last.bytes.end = self.value.len();
-                } else {
-                    let mut attributes =
-                        frame.hl_attrs.get(&cell.hl_id).cloned().unwrap_or_default();
-                    let face = base_face.highlighted(Some(&attributes));
-                    attributes.bold = face.bold;
-                    attributes.italic = face.italic;
-                    attributes.foreground.get_or_insert(scene.default_fg.0);
-                    previous_background = Some(background);
-                    attributes.background.get_or_insert(clip.background.0);
-                    if attributes.reverse {
-                        std::mem::swap(&mut attributes.foreground, &mut attributes.background);
-                        attributes.reverse = false;
-                    } else if let Some(bg) = background {
-                        attributes.background = Some(bg.0);
-                    }
-                    if clip.dimmed {
-                        let dim = |rgb| Rgb(rgb).inactive(scene.default_bg).0;
-                        attributes.foreground = attributes.foreground.map(dim);
-                        attributes.background = attributes.background.map(dim);
-                        attributes.special = attributes.special.map(dim);
-                    }
-                    self.styles.push(Style {
-                        attributes,
-                        bytes: start..self.value.len(),
-                        highlight: cell.hl_id,
-                    });
-                }
+                let mergeable = previous_background.replace(background) == Some(background);
+                self.style(
+                    frame,
+                    scene,
+                    (base_face, cell.hl_id, start, mergeable),
+                    |attributes| {
+                        attributes.background.get_or_insert(clip.background.0);
+                        if attributes.reverse {
+                            std::mem::swap(&mut attributes.foreground, &mut attributes.background);
+                            attributes.reverse = false;
+                        } else if let Some(bg) = background {
+                            attributes.background = Some(bg.0);
+                        }
+                        if clip.dimmed {
+                            let dim = |rgb| Rgb(rgb).inactive(scene.default_bg).0;
+                            attributes.foreground = attributes.foreground.map(dim);
+                            attributes.background = attributes.background.map(dim);
+                            attributes.special = attributes.special.map(dim);
+                        }
+                    },
+                );
             }
         }
         if let Some(c) = frame.cursor.filter(|c| c.grid == grid) {
@@ -273,6 +261,145 @@ impl Node {
             ));
         }
     }
+
+    /// Extends the last style over `start..` when `mergeable` and contiguous with the same
+    /// highlight, else resolves the highlight against `face` and the default foreground.
+    fn style(
+        &mut self,
+        frame: &PresentedFrame,
+        scene: &PresentationScene,
+        (face, highlight, start, mergeable): (crate::font::GridFace, u64, usize, bool),
+        adjust: impl FnOnce(&mut crate::protocol::HlAttr),
+    ) {
+        if let Some(last) = self.styles.last_mut()
+            && mergeable
+            && last.highlight == highlight
+            && last.bytes.end == start
+        {
+            last.bytes.end = self.value.len();
+            return;
+        }
+        let mut attributes = frame.hl_attrs.get(&highlight).cloned().unwrap_or_default();
+        let face = face.highlighted(Some(&attributes));
+        attributes.bold = face.bold;
+        attributes.italic = face.italic;
+        attributes.foreground.get_or_insert(scene.default_fg.0);
+        adjust(&mut attributes);
+        self.styles.push(Style {
+            attributes,
+            bytes: start..self.value.len(),
+            highlight,
+        });
+    }
+
+    /// Appends the default-grid cells Nvim drew for this window as one more row.
+    fn status_row(
+        &mut self,
+        frame: &PresentedFrame,
+        scene: &PresentationScene,
+        (row, columns): (u32, std::ops::Range<u32>),
+        mut geometry: Option<&mut Vec<TextCell>>,
+    ) {
+        let Some(cells) = frame.grids.get(&1).and_then(|grid| grid.row_slice(row)) else {
+            return;
+        };
+        let mut separated = self.value.is_empty();
+        let metrics = scene.metrics;
+        let columns = columns.start as usize..(columns.end as usize).min(cells.len());
+        for col in columns {
+            let cell = &cells[col];
+            if cell.text.is_empty() {
+                continue;
+            }
+            if !std::mem::replace(&mut separated, true) {
+                self.value.push('\n');
+            }
+            let start = self.value.len();
+            self.value.push_str(&cell.text);
+            if let Some(output) = geometry.as_mut() {
+                let column = u32::try_from(col).unwrap_or(u32::MAX);
+                let mut bounds = Rect::new(
+                    scene.editor_rect.x
+                        + crate::presentation::scene::row_px(column, metrics.cell_width),
+                    scene.editor_rect.y
+                        + crate::presentation::scene::row_px(row, metrics.line_height),
+                    metrics.cell_width,
+                    metrics.line_height,
+                );
+                if cells.get(col + 1).is_some_and(|c| c.text.is_empty()) {
+                    bounds.width *= 2.0;
+                }
+                output.push(TextCell {
+                    bytes: start..self.value.len(),
+                    bounds,
+                });
+            }
+            // Grid 1 is painted undimmed in the grid face over the default background.
+            self.style(
+                frame,
+                scene,
+                (scene.grid_face, cell.hl_id, start, true),
+                |attributes| {
+                    attributes.background.get_or_insert(scene.default_bg.0);
+                    if attributes.reverse {
+                        std::mem::swap(&mut attributes.foreground, &mut attributes.background);
+                        attributes.reverse = false;
+                    }
+                },
+            );
+        }
+    }
+}
+
+/// Default-grid rows Nvim draws as a window's status line, as `(window, row, columns)`.
+///
+/// Nvim reports no status placement, so this applies v0.13 layout rules to Nvim's own
+/// `win_pos` placements, `'laststatus'` and `'cmdheight'`: a status line sits at
+/// `W_ENDROW` unless the window reaches the command line (statusline.c, window.c
+/// `last_status_rec`), and a global one belongs to the current window. Vertical and
+/// horizontal separators only repeat `'fillchars'` and are not attributed. Returns nothing
+/// while `'laststatus'` is unknown. Both options arrive through `OptionSet`, so a change
+/// made with `:noautocmd` or `'eventignore'` leaves them stale until the next report, and a
+/// stale low `'cmdheight'` can attribute a command-line row to a bottom window.
+fn status_rows(frame: &PresentedFrame, cmdheight: u32) -> Vec<(i64, u32, std::ops::Range<u32>)> {
+    use crate::protocol::OptionValue;
+    let (Some(OptionValue::Int(laststatus)), Some(grid)) =
+        (frame.options.get("laststatus"), frame.grids.get(&1))
+    else {
+        return Vec::new();
+    };
+    let Some(command_row) = grid.height.checked_sub(cmdheight) else {
+        return Vec::new();
+    };
+    let window = |grid: u64| {
+        frame
+            .placements
+            .get(&grid)
+            .map(|p| p.win)
+            .filter(|&win| frame.ui2_windows.role(win).is_none())
+    };
+    if *laststatus == 3 {
+        // statusline.c draws the global status line for curwin, which the command line
+        // does not change.
+        let current = frame
+            .cursor
+            .and_then(|c| window(c.grid))
+            .or_else(|| frame.last_editor_cursor.and_then(|c| window(c.grid)));
+        return current
+            .zip(command_row.checked_sub(1))
+            .map(|(win, row)| (win, row, 0..grid.width))
+            .into_iter()
+            .collect();
+    }
+    frame
+        .placements
+        .values()
+        .filter(|p| !p.floating && !frame.external_windows.contains_key(&p.grid))
+        .filter_map(|p| {
+            let row = p.screen_row + p.height;
+            (row < command_row).then(|| (p.win, row, p.screen_col..p.screen_col + p.width))
+        })
+        .collect()
 }
 
 fn content_cols(row: &[crate::state::GridCell]) -> usize {
@@ -708,6 +835,12 @@ pub fn tree_with_cells(
             geometry.as_mut().map(|map| map.entry(f.win).or_default()),
         );
         root.children.push(node);
+    }
+    for (win, row, columns) in status_rows(frame, scene.command_area.cmdheight) {
+        if let Some(node) = root.children.iter_mut().find(|n| n.id == Id::Window(win)) {
+            let cells = geometry.as_mut().map(|map| map.entry(win).or_default());
+            node.status_row(frame, scene, (row, columns), cells);
+        }
     }
     if let Some(list) = completion(frame, scene.popupmenu.as_ref()) {
         let accept = completion_accept(frame, &list);

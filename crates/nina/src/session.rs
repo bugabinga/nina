@@ -1199,11 +1199,13 @@ impl LiveSession {
                 windows,
                 cmdheight,
                 messagesopt,
+                laststatus,
             } => {
                 use nina_core::protocol::OptionValue;
                 for (name, value) in [
                     ("cmdheight", OptionValue::Int(cmdheight)),
                     ("messagesopt", OptionValue::String(messagesopt)),
+                    ("laststatus", OptionValue::Int(laststatus)),
                 ] {
                     if self.presented_frame().options.get(name) != Some(&value) {
                         self.feed_core_input(CoreInput::AsyncCompletion {

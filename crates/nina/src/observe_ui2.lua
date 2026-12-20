@@ -47,7 +47,7 @@ api.nvim_create_autocmd('FileType', {
 })
 api.nvim_create_autocmd('OptionSet', {
   group = group,
-  pattern = { 'cmdheight', 'messagesopt' },
+  pattern = { 'cmdheight', 'messagesopt', 'laststatus' },
   callback = changed,
 })
 -- ext_popupmenu doesn't include layout options. Opening reads cover startup

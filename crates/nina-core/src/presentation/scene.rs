@@ -3549,6 +3549,151 @@ mod tests {
     }
 
     #[test]
+    fn default_grid_status_lines_belong_to_the_split_nvim_drew_them_for() {
+        use crate::accessibility::{Id, tree};
+        // Each case: 'laststatus', tiled (grid, win, row, col, width, height), cursor grid,
+        // and the status text each window must end with (None: no status row).
+        type Case = (
+            Option<i64>,
+            [(u64, i64, u32, u32, u32, u32); 2],
+            u64,
+            [Option<&'static str>; 2],
+        );
+        let stacked = [(2, 1000, 0, 0, 20, 4), (3, 1001, 5, 0, 20, 3)];
+        let side = [(2, 1000, 0, 0, 9, 8), (3, 1001, 0, 10, 10, 8)];
+        let cases: [Case; 5] = [
+            // Unknown 'laststatus': ownership cannot be established, so nothing is attached.
+            (None, stacked, 2, [None, None]),
+            // Rows 4 and 8 are per-window status lines; row 9 is the command line.
+            (
+                Some(2),
+                stacked,
+                2,
+                [Some("row 4 row 4 row 4 ro"), Some("row 8 row 8 row 8 ro")],
+            ),
+            // The cell under the vertical separator belongs to neither window.
+            (Some(2), side, 3, [Some("row 8 row"), Some("8 row 8 ro")]),
+            // A global status line belongs to the current window only.
+            (Some(3), side, 3, [None, Some("row 8 row 8 row 8 ro")]),
+            // A bottom window without a status line reaches the command line.
+            (
+                Some(1),
+                [(2, 1000, 0, 0, 20, 4), (3, 1001, 5, 0, 20, 4)],
+                2,
+                [Some("row 4 row 4 row 4 ro"), None],
+            ),
+        ];
+        for (laststatus, windows, cursor, expected) in cases {
+            let mut core = active_core();
+            if let Some(value) = laststatus {
+                core.step(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::OptionValue {
+                        name: "laststatus".into(),
+                        value: OptionValue::Int(value),
+                    },
+                });
+            }
+            let mut events = vec![RedrawEvent::GridResize {
+                grid: 1,
+                width: 20,
+                height: 10,
+            }];
+            for row in 0..10 {
+                let text = format!("row {row} ").repeat(4);
+                events.push(RedrawEvent::GridLine {
+                    grid: 1,
+                    row,
+                    col_start: 0,
+                    wrap: false,
+                    cells: text
+                        .chars()
+                        .take(20)
+                        .map(|c| GridLineCell {
+                            text: c.to_string(),
+                            hl_id: Some(0),
+                            repeat: 1,
+                        })
+                        .collect(),
+                });
+            }
+            for (grid, win, start_row, start_col, width, height) in windows {
+                events.extend([
+                    RedrawEvent::GridResize {
+                        grid,
+                        width,
+                        height,
+                    },
+                    RedrawEvent::WinPos {
+                        grid,
+                        win,
+                        start_row,
+                        start_col,
+                        width,
+                        height,
+                    },
+                ]);
+            }
+            events.extend([
+                RedrawEvent::GridCursorGoto {
+                    grid: cursor,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ]);
+            core.step(CoreInput::RedrawBatch { events });
+            let frame = core.presented_frame();
+            let scene =
+                PresentationScene::build(frame, &mut PresentationMemory::new(), default_params());
+            let root = tree(frame, &scene, None);
+            for ((_, win, .., height), expected) in windows.into_iter().zip(expected) {
+                let split = root
+                    .children
+                    .iter()
+                    .find(|node| node.id == Id::Window(win))
+                    .unwrap();
+                let lines: Vec<_> = split.value.split('\n').collect();
+                let status = (lines.len() > height as usize).then(|| lines[height as usize].trim());
+                assert_eq!(
+                    (lines.len() <= height as usize + 1, status),
+                    (true, expected),
+                    "laststatus {laststatus:?}, window {win}: {:?}",
+                    split.value
+                );
+                let end = split.styles.last().map_or(0, |style| style.bytes.end);
+                assert_eq!(end, split.value.len(), "status text carries its styles");
+            }
+            // Native text ranges must point at the grid-1 cells as painted.
+            if laststatus == Some(2) && windows == side {
+                let mut cells = crate::accessibility::TextCells::new();
+                let root =
+                    crate::accessibility::tree_with_cells(frame, &scene, None, Some(&mut cells));
+                let right = root
+                    .children
+                    .iter()
+                    .find(|n| n.id == Id::Window(1001))
+                    .unwrap();
+                let status = right.value.rfind('\n').unwrap() + 1;
+                let first = cells[&1001]
+                    .iter()
+                    .find(|c| c.bytes.start == status)
+                    .unwrap();
+                let metrics = scene.metrics;
+                assert_eq!(
+                    first.bounds,
+                    Rect::new(
+                        scene.editor_rect.x + 10.0 * metrics.cell_width,
+                        scene.editor_rect.y + 8.0 * metrics.line_height,
+                        metrics.cell_width,
+                        metrics.line_height,
+                    )
+                );
+                assert_eq!(&right.value[first.bytes.clone()], "8");
+            }
+        }
+    }
+
+    #[test]
     fn completion_accept_command_is_part_of_the_shared_tree_only_while_editable() {
         let mut core = active_core();
         let show = |selected| RedrawEvent::PopupmenuShow {

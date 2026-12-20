@@ -494,6 +494,138 @@ fn bounded_config_fuzz_variations_do_not_crash() {
     }
 }
 
+// Statusline ownership is derived from layout rules; check it against Nvim's own
+// per-window status_height (getwininfo) and the current window, not Nina's model.
+#[test]
+fn status_lines_reach_only_the_split_nvim_drew_them_for() {
+    use nina_core::accessibility::{Id, tree};
+    use nina_core::presentation::scene::{
+        CellMetrics, PresentationMemory, PresentationScene, SceneParams,
+    };
+    let TempDir(ref dir) = fresh_temp_dir("status-lines");
+    let init = dir.join("init.lua");
+    std::fs::write(
+        &init,
+        "vim.o.statusline = 'MARK%{win_getid()}MARK'\n\
+         vim.api.nvim_create_autocmd('UIEnter', {\n\
+           once = true,\n\
+           callback = function() require('vim._core.ui2').enable({}) end,\n\
+         })\n",
+    )
+    .unwrap();
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(dir, None), None);
+    assert_eq!(session.wait_for_eligibility(WAIT), SessionLifecycle::Active);
+    keys(&mut session, ":vsplit<CR>:split<CR>");
+
+    // Each tiled window: (handle, whether Nvim draws its own status line).
+    let expected = |session: &LiveSession| -> Vec<(i64, bool)> {
+        let value = observe(
+            session,
+            "local tab, cur, out = vim.fn.tabpagenr(), vim.api.nvim_get_current_win(), {}
+             for _, info in ipairs(vim.fn.getwininfo()) do
+               if info.tabnr == tab and vim.api.nvim_win_get_config(info.winid).relative == '' then
+                 local own = vim.o.laststatus == 3 and info.winid == cur or info.status_height == 1
+                 out[#out + 1] = { info.winid, own }
+               end
+             end
+             return out",
+        );
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| {
+                let pair = pair.as_array().unwrap();
+                (pair[0].as_i64().unwrap(), pair[1].as_bool().unwrap())
+            })
+            .collect()
+    };
+    // Each split must contain exactly its own marker, as one extra final row, or nothing.
+    let check = |session: &mut LiveSession, step: &str| {
+        let windows = expected(session);
+        assert_eq!(windows.len(), 3, "{step}");
+        let mut last = String::new();
+        let settled = session.wait_until(WAIT, |s| {
+            let frame = s.presented_frame();
+            let scene = PresentationScene::build(
+                frame,
+                &mut PresentationMemory::new(),
+                SceneParams::baseline(2400.0, 1400.0, CellMetrics::default()),
+            );
+            let root = tree(frame, &scene, None);
+            let actual: Vec<_> = windows
+                .iter()
+                .map(|&(win, _)| {
+                    let node = root.children.iter().find(|n| n.id == Id::Window(win));
+                    let height = frame
+                        .placements
+                        .values()
+                        .find(|p| p.win == win)
+                        .map(|p| p.height as usize);
+                    node.zip(height).map(|(node, height)| {
+                        let marks: Vec<_> = node.value.matches("MARK").collect();
+                        let own = node.value.lines().last().unwrap_or_default().trim()
+                            == format!("MARK{win}MARK");
+                        (
+                            marks.len() / 2,
+                            own,
+                            node.value.split('\n').count() - height,
+                        )
+                    })
+                })
+                .collect();
+            let wanted: Vec<_> = windows
+                .iter()
+                .map(|&(_, own)| Some((usize::from(own), own, usize::from(own))))
+                .collect();
+            last = format!("{actual:?} != {wanted:?}");
+            actual == wanted
+        });
+        assert!(settled, "{step}: (marks, own last row, extra rows) {last}");
+    };
+    for (laststatus, cmdheight) in [(0, 1), (1, 1), (2, 1), (3, 1), (3, 0), (2, 0), (0, 0)] {
+        keys(
+            &mut session,
+            &format!(":set laststatus={laststatus} cmdheight={cmdheight}<CR>"),
+        );
+        check(
+            &mut session,
+            &format!("laststatus={laststatus} cmdheight={cmdheight}"),
+        );
+    }
+    // 'cmdheight' is tabpage-local: returning to a taller command area must not
+    // attach its rows to the bottom windows as status text.
+    keys(&mut session, ":set laststatus=0 cmdheight=3<CR>");
+    check(&mut session, "laststatus=0 cmdheight=3");
+    keys(
+        &mut session,
+        ":tabnew<CR>:set cmdheight=1<CR>:tabprevious<CR>",
+    );
+    assert!(session.wait_until(WAIT, |s| {
+        s.presented_frame().tabline.tabs.len() == 2
+            && observe(s, "return vim.fn.tabpagenr()").as_i64() == Some(1)
+    }));
+    assert_eq!(
+        observe(&session, "return vim.o.cmdheight").as_i64(),
+        Some(3)
+    );
+    check(&mut session, "back in a cmdheight=3 tab");
+    quit_cleanly(&mut session);
+}
+
 fn assert_clean_options(
     session: &mut LiveSession,
     completeopt: &str,

@@ -124,6 +124,26 @@ def run(s, high_contrast=False):
             run=run,
         )
 
+    s.step("the split's status line is its last text row, with its own style")
+    # One window, default 'laststatus': Nvim draws its status line on grid 1 below it.
+    status = content.split("\n")[-1]
+    s.check(
+        "alpha.txt" in status and content.count("alpha.txt") == 1,
+        "status line is not the split's last text row",
+        last=status,
+    )
+    offset = len(content) - len(status) + status.index("alpha.txt")
+    run = s.styles(offset, role="entry", name="alpha.txt")
+    s.check(run["start"] <= offset < run["end"], "status style run misses its text", run=run)
+    if not high_contrast:
+        body = s.styles(content.index("second"), role="entry", name="alpha.txt")
+        s.check(
+            run["attributes"].get("bg-color") != body["attributes"].get("bg-color"),
+            "status line lost its StatusLine background",
+            status=run,
+            body=body,
+        )
+
     checkpoint("alpha")
 
     s.step("buffer activation returns to the recent beta view without replacing alpha")

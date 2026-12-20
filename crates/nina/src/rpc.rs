@@ -76,6 +76,8 @@ pub enum RpcEvent {
         cmdheight: i64,
         /// Effective message presentation policy.
         messagesopt: String,
+        /// Effective `'laststatus'`, which decides who owns default-grid status rows.
+        laststatus: i64,
     },
     /// Ordered terminal metadata from the attachment's Nvim subscription.
     Terminal {
@@ -379,7 +381,16 @@ fn notify_waker(waker: &Arc<Mutex<Option<RpcWaker>>>) {
 }
 
 fn parse_ui2(params: &[Value]) -> Option<RpcEvent> {
-    let [cmd, dialog, msg, pager, height, Value::Str(options)] = params else {
+    let [
+        cmd,
+        dialog,
+        msg,
+        pager,
+        height,
+        Value::Str(options),
+        laststatus,
+    ] = params
+    else {
         return None;
     };
     let handles = [
@@ -403,6 +414,9 @@ fn parse_ui2(params: &[Value]) -> Option<RpcEvent> {
         },
         cmdheight: i64::from(height.as_u32()?),
         messagesopt: options.clone(),
+        laststatus: laststatus
+            .as_i64()
+            .filter(|value| (0..=3).contains(value))?,
     })
 }
 
@@ -513,6 +527,7 @@ fn invalid_ui2_observations_cannot_steal_a_role_or_clear_the_registry() {
         Value::Uint(0),
         Value::Uint(1),
         Value::Str(String::new()),
+        Value::Uint(3),
     ];
     assert!(
         matches!(parse_ui2(&fields), Some(RpcEvent::Ui2 { windows, .. })
