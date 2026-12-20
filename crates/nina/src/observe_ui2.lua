@@ -29,7 +29,50 @@ local function cleanup()
   package.loaded[key] = nil
   api.nvim_del_augroup_by_id(group)
 end
+-- Nvim clamps a float to the screen only when no multigrid UI is attached
+-- (src/nvim/winfloat.c: `if (!ui_has(kUIMultigrid))`). ui2 opens its windows
+-- 10000 columns wide, so under Nina it would lay out, wrap and measure text at
+-- 10000 columns. Apply the terminal's clamp, width only: remember the width
+-- that was asked for and use min(asked, screen) whenever the window is
+-- (re)opened or the screen resizes. Remove once Nvim clamps for multigrid UIs:
+-- https://github.com/neovim/neovim/issues/33909
+-- The msg window is excluded: ui2 sizes it to its text on every message and
+-- keeps that width in private state, so a clamp would only be undone.
+local asked = {}
+local function fit_width()
+  for win in pairs(asked) do
+    if not api.nvim_win_is_valid(win) then asked[win] = nil end
+  end
+  local ui = package.loaded['vim._core.ui2']
+  for _, role in ipairs({ 'cmd', 'dialog', 'pager' }) do
+    local win = handle(ui, role)
+    local config = win ~= 0 and api.nvim_win_get_config(win)
+    if config and config.relative ~= '' then
+      local border = type(config.border) == 'table' and config.border or {}
+      local edges = 0
+      for _, i in ipairs({ 4, 8 }) do
+        local edge = border[i]
+        if type(edge) == 'table' then edge = edge[1] end
+        if edge ~= nil and edge ~= '' then edges = edges + 1 end
+      end
+      local screen = math.max(1, vim.o.columns - edges)
+      local width = api.nvim_win_get_width(win)
+      local seen = asked[win]
+      if not seen or seen.set ~= width then
+        -- Opened, recreated or resized by someone else: that is the new request.
+        seen = { asked = width }
+        asked[win] = seen
+      end
+      local fit = math.min(seen.asked, screen)
+      if fit ~= width then
+        api.nvim_win_set_config(win, { width = fit })
+      end
+      seen.set = fit
+    end
+  end
+end
 local function changed()
+  fit_width()
   if not publish() then cleanup() end
 end
 api.nvim_create_autocmd('UILeave', {
@@ -50,6 +93,7 @@ api.nvim_create_autocmd('OptionSet', {
   pattern = { 'cmdheight', 'messagesopt', 'laststatus' },
   callback = changed,
 })
+api.nvim_create_autocmd('VimResized', { group = group, callback = fit_width })
 -- ext_popupmenu doesn't include layout options. Opening reads cover startup
 -- and missed events; send changes without closing or reopening the menu.
 local function popup_option(name)

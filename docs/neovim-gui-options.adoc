@@ -94,6 +94,9 @@ Nina receives float placement and cells, not a separate styling command to fabri
 Zero reserves no rows and puts the command box near the editor cursor; a positive height reserves that many rows at the bottom.
 `maxheight` limits expanded output.
 Nvim owns message routing, timeout, pager keys and dismissal.
+* ui2 window width: ui2 opens its windows 10000 columns wide, and Nvim clamps floats to the screen only when no multigrid UI is attached (https://github.com/neovim/neovim/issues/33909[neovim#33909]).
+Nina's ui2 observer therefore narrows the `cmd`, `dialog` and `pager` windows to `'columns'` inside Nvim when ui2 opens them and on `VimResized`, changing nothing but their width.
+The `msg` window is left as ui2 sizes it, so a message line longer than the screen is cropped at the editor edge.
 * `'title'`, `'titlestring'`, `'titlelen'`, `'titleold'`: Nvim computes title text; Nina applies `set_title` to the workspace title and main native window.
 External native windows keep their distinct labels.
 Nina does not apply `set_icon`: it is the minimized-window label, not a request to change the app icon, and `ui-global` permits ignoring it on platforms without a separate label.

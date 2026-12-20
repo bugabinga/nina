@@ -13,7 +13,7 @@ use nina::msgpack::Value;
 use nina::session::LiveSession;
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
 use nina_core::presentation::scene::{
-    CellMetrics, PresentationMemory, PresentationScene, SceneHit, SceneParams,
+    CellMetrics, FloatRole, PresentationMemory, PresentationScene, SceneHit, SceneParams,
 };
 use nina_core::presentation::sidebar::{
     BUFFER_ROW_HEIGHT_PX, MIN_CONTRAST_BASE, MIN_CONTRAST_DISTINGUISHING, MIN_CONTRAST_REMAINING,
@@ -1404,7 +1404,6 @@ fn window_labels_follow_nvim_metadata_in_live_inspection_accessibility_and_repla
 
 #[test]
 fn ui2_ownership_beats_colliding_filetype_and_zindex_and_follows_live_options() {
-    use nina_core::presentation::scene::FloatRole;
     let dir = fresh_temp_dir("ui2-identity");
     let init = dir.0.join("init.lua");
     std::fs::write(
@@ -1525,10 +1524,7 @@ fn command_reopens_after_dismissing_expanded_output() {
                 // The final colon moves the previous output to ui2's dialog.
                 // Keep the command on row 12 without covering any of the list.
                 if keys == ":" {
-                    let Some(dialog) = scene
-                        .floats
-                        .iter()
-                        .find(|f| f.role == nina_core::presentation::scene::FloatRole::Dialog)
+                    let Some(dialog) = scene.floats.iter().find(|f| f.role == FloatRole::Dialog)
                     else {
                         return false;
                     };
@@ -1594,11 +1590,7 @@ fn paged_dialog_keeps_all_published_choices_readable() {
             session.wait_until(Duration::from_secs(5), |s| {
                 let frame = s.presented_frame();
                 let scene = PresentationScene::build(frame, &mut memory, params);
-                let Some(dialog) = scene
-                    .floats
-                    .iter()
-                    .find(|f| f.role == nina_core::presentation::scene::FloatRole::Dialog)
-                else {
+                let Some(dialog) = scene.floats.iter().find(|f| f.role == FloatRole::Dialog) else {
                     return false;
                 };
                 let Some(viewport) = frame.viewports.get(&dialog.grid) else {
@@ -1624,8 +1616,10 @@ fn paged_dialog_keeps_all_published_choices_readable() {
                     viewport.topline
                 );
                 assert!(dialog.rect.y + dialog.rect.height <= prompt.y);
+                // Nvim wraps the prompt at the 35-column editor width.
                 assert!(tree.children.iter().any(|node| {
-                    node.name == "Command" && node.value.contains("or empty cancels):")
+                    node.name == "Command"
+                        && node.value.replace('\n', "").contains("or empty cancels):")
                 }));
                 page = Some((viewport.topline, body.value.clone()));
                 true
@@ -1659,6 +1653,307 @@ fn paged_dialog_keeps_all_published_choices_readable() {
     assert!(session.wait_until(Duration::from_secs(5), |_| {
         std::fs::read_to_string(&result).is_ok_and(|text| text == expected)
     }));
+}
+
+/// ui2 windows reported by Nvim that are not the size-to-text msg window.
+fn full_width_ui2_grids(capture: &nina_core::replay::Capture) -> BTreeMap<u64, FloatRole> {
+    use nina_core::protocol::RedrawEvent;
+    use nina_core::state::{AsyncCompletion, CoreInput};
+    let mut roles = BTreeMap::new();
+    let mut grids = BTreeMap::new();
+    for input in &capture.inputs {
+        match input {
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Ui2Windows { windows },
+            } => {
+                for (win, role) in [
+                    (windows.command, FloatRole::Command),
+                    (windows.dialog, FloatRole::Dialog),
+                    (windows.pager, FloatRole::Pager),
+                ] {
+                    if let Some(win) = win {
+                        roles.insert(win, role);
+                    }
+                }
+            }
+            CoreInput::RedrawBatch { events } => {
+                for event in events {
+                    if let RedrawEvent::WinFloatPos { grid, win, .. } = event {
+                        grids.insert(*grid, *win);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    grids
+        .into_iter()
+        .filter_map(|(grid, win)| roles.get(&win).map(|&role| (grid, role)))
+        .collect()
+}
+
+/// Nina narrows ui2's windows only because Nvim skips its float clamp for multigrid UIs.
+/// Attach a bare multigrid UI to stock Nvim, without Nina's observer, and check that
+/// this is still true. Fails as soon as stock Nvim reports a screen-wide window.
+#[test]
+fn stock_nvim_still_reports_ui2_wider_than_a_multigrid_screen() {
+    use nina::rpc::{RpcClient, RpcEvent};
+    use nina_core::protocol::RedrawEvent;
+    use std::process::{Command, Stdio};
+
+    let dir = fresh_temp_dir("ui2-upstream-width");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        "vim.o.cmdheight = 1\n\
+         vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()\n\
+           require('vim._core.ui2').enable({})\n\
+         end })",
+    )
+    .unwrap();
+    let env = isolated_spawn_env(&dir.0, None);
+    let mut child = Command::new(test_nvim::resolve_real_nvim_path())
+        .args(["--embed", "--clean", "-u"])
+        .arg(&init)
+        .env_clear()
+        .envs(&env.vars)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let rpc = RpcClient::start(child.stdout.take().unwrap(), child.stdin.take().unwrap());
+    let timeout = Duration::from_secs(5);
+    let option = |name: &str| (Value::Str(name.into()), Value::Bool(true));
+    rpc.call_sync(
+        "nvim_ui_attach",
+        vec![
+            Value::Uint(60),
+            Value::Uint(20),
+            Value::Map(vec![
+                option("rgb"),
+                option("ext_linegrid"),
+                option("ext_multigrid"),
+            ]),
+        ],
+        timeout,
+    )
+    .unwrap();
+    let lua = |code: &str| {
+        rpc.call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(code.into()), Value::Array(vec![])],
+            timeout,
+        )
+    };
+    // ui2 creates its windows on the first cmdline or message event.
+    rpc.call_sync("nvim_input", vec![Value::Str(":".into())], timeout)
+        .unwrap();
+    let deadline = std::time::Instant::now() + timeout;
+    let command = loop {
+        let win = lua("local ui = package.loaded['vim._core.ui2'] return ui and ui.wins.cmd or -1")
+            .unwrap()
+            .as_i64()
+            .unwrap();
+        if win > 0 {
+            break win;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ui2 did not open its windows"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let columns = lua("return vim.o.columns").unwrap().as_u64().unwrap();
+    assert_eq!(columns, 60);
+    let (mut grid, mut width, mut sizes) = (None, None, BTreeMap::new());
+    while width.is_none() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let Some(event) = rpc.recv_event_timeout(remaining) else {
+            panic!("no grid reported for ui2's command window {command}");
+        };
+        let RpcEvent::Redraw(events) = event else {
+            continue;
+        };
+        for event in events {
+            match event {
+                RedrawEvent::GridResize { grid, width, .. } => {
+                    sizes.insert(grid, width);
+                }
+                RedrawEvent::WinFloatPos { grid: g, win, .. } if win == command => {
+                    grid = Some(g);
+                }
+                _ => {}
+            }
+        }
+        width = grid.and_then(|g| sizes.get(&g).copied());
+    }
+    let width = u64::from(width.unwrap());
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        width > columns,
+        "upstream behavior changed (neovim#33909): stock Nvim now reports ui2's command \
+         window {width} columns wide on a {columns}-column multigrid screen. Remove or \
+         revisit the ui2 width clamp in crates/nina/src/observe_ui2.lua (fit_width)."
+    );
+}
+
+#[test]
+fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
+    use nina_core::protocol::RedrawEvent;
+    use nina_core::state::{CoreInput, PresentedFrame};
+    type Settled = Box<dyn Fn(&PresentedFrame) -> bool>;
+
+    for cmdheight in [0, 1] {
+        let dir = fresh_temp_dir("ui2-width");
+        let init = dir.0.join("init.lua");
+        std::fs::write(
+            &init,
+            format!(
+                "vim.o.cmdheight = {cmdheight}\n\
+                 vim.api.nvim_create_autocmd('UIEnter', {{ once = true, callback = function()\n\
+                   require('vim._core.ui2').enable({{}})\n\
+                 end }})"
+            ),
+        )
+        .unwrap();
+        let config = presentation_config(&init);
+        let recorder = Recorder::new(config.launch_mode(), 80, 24, "clean+ui2", "ui2 width");
+        let mut session =
+            LiveSession::start(config, isolated_spawn_env(&dir.0, None), Some(recorder));
+        assert_eq!(
+            session.wait_for_eligibility(Duration::from_secs(5)),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::Resize {
+            columns: 60,
+            lines: 20,
+        });
+        assert!(session.wait_until(Duration::from_secs(5), |s| {
+            s.presented_frame()
+                .grids
+                .get(&1)
+                .is_some_and(|g| (g.width, g.height) == (60, 20))
+        }));
+        let rows = |f: &PresentedFrame, role: FloatRole| -> Option<(u32, Vec<String>)> {
+            let p = f
+                .placements
+                .values()
+                .find(|p| f.ui2_windows.role(p.win) == Some(role))?;
+            let grid = f.grids.get(&p.grid)?;
+            let text = (0..grid.height)
+                .map(|row| {
+                    (0..grid.width)
+                        .filter_map(|col| grid.cell(row, col).map(|c| c.text.as_str()))
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect();
+            Some((grid.width, text))
+        };
+        // Nvim wraps 100 cells at the 60-column editor, as it does in a terminal.
+        let wrapped = |fill: &str| vec![fill.repeat(60), fill.repeat(40)];
+        let steps: [(String, Settled); 6] = [
+            (
+                ":echo repeat('e', 100)<CR>".into(),
+                Box::new(move |f| {
+                    rows(f, FloatRole::Command)
+                        .is_some_and(|(w, r)| w == 60 && r.ends_with(&wrapped("e")))
+                }),
+            ),
+            (
+                format!("<Esc>:{}", "x".repeat(99)),
+                Box::new(move |f| {
+                    f.cursor.is_some_and(|c| (c.row, c.col) == (1, 40))
+                        && rows(f, FloatRole::Command).is_some_and(|(w, r)| {
+                            w == 60 && r == [format!(":{}", "x".repeat(59)), "x".repeat(40)]
+                        })
+                }),
+            ),
+            (
+                format!(
+                    "<Esc>:call confirm('{}', \"&Yes\\n&No\")<CR>",
+                    "p".repeat(100)
+                ),
+                Box::new(move |f| {
+                    rows(f, FloatRole::Dialog)
+                        .is_some_and(|(w, r)| w == 60 && r.ends_with(&wrapped("p")))
+                }),
+            ),
+            ("n".into(), Box::new(|f| f.mode == "normal")),
+            (
+                ":echomsg repeat('h', 100)<CR>g<lt>".into(),
+                Box::new(move |f| {
+                    rows(f, FloatRole::Pager)
+                        .is_some_and(|(w, r)| w == 60 && r.ends_with(&wrapped("h")))
+                }),
+            ),
+            ("q".into(), Box::new(|f| f.mode == "normal")),
+        ];
+        let mut from = session.snapshot_capture().unwrap().inputs.len();
+        for (keys, settled) in steps {
+            session.send_user_action(UserAction::KeyInput { keys: keys.clone() });
+            assert!(
+                session.wait_until(Duration::from_secs(5), |s| settled(s.presented_frame())),
+                "{keys} at cmdheight={cmdheight}: {:?}",
+                [FloatRole::Command, FloatRole::Dialog, FloatRole::Pager]
+                    .map(|role| rows(session.presented_frame(), role))
+            );
+            // Count each ui2 grid's placement and size updates for this input.
+            let capture = session.snapshot_capture().unwrap();
+            let roles = full_width_ui2_grids(&capture);
+            let mut updates = BTreeMap::<u64, (u32, u32)>::new();
+            for input in &capture.inputs[from..] {
+                let CoreInput::RedrawBatch { events } = input else {
+                    continue;
+                };
+                for event in events {
+                    match *event {
+                        RedrawEvent::WinFloatPos { grid, .. } if roles.contains_key(&grid) => {
+                            updates.entry(grid).or_default().0 += 1;
+                        }
+                        RedrawEvent::GridResize { grid, width, .. }
+                            if roles.contains_key(&grid) =>
+                        {
+                            assert!(
+                                width <= 60,
+                                "{:?} grid {grid} reported {width} columns after {keys}",
+                                roles[&grid]
+                            );
+                            updates.entry(grid).or_default().1 += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Widths never exceed the editor, so no clamp is being undone. Guard against a
+            // runaway loop too: typing a wrapped command line legitimately moves the
+            // window once per added row (≤ 6 observed, ≤ 4 without the clamp).
+            assert!(
+                updates.values().all(|&(pos, size)| pos <= 8 && size <= 8),
+                "{keys} at cmdheight={cmdheight}: {updates:?}"
+            );
+            from = capture.inputs.len();
+        }
+        // A wider screen widens the windows again, up to the width ui2 asked for.
+        session.send_user_action(UserAction::Resize {
+            columns: 70,
+            lines: 20,
+        });
+        session.send_user_action(UserAction::KeyInput {
+            keys: ":echo repeat('w', 100)<CR>".into(),
+        });
+        assert!(
+            session.wait_until(Duration::from_secs(5), |s| {
+                rows(s.presented_frame(), FloatRole::Command)
+                    .is_some_and(|(w, r)| w == 70 && r.ends_with(&["w".repeat(70), "w".repeat(30)]))
+            }),
+            "after widening at cmdheight={cmdheight}: {:?}",
+            rows(session.presented_frame(), FloatRole::Command)
+        );
+    }
 }
 
 #[test]
