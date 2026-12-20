@@ -675,6 +675,11 @@ impl LiveSession {
                 },
             },
             Ok(mut probe) => {
+                if let Some((columns, lines)) = probe.size {
+                    self.feed_core_input(CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::ServerSize { columns, lines },
+                    });
+                }
                 self.transport = std::mem::replace(&mut probe.transport, TransportHandle::None);
                 if let Some(rpc) = self.transport.rpc() {
                     if let Some(waker) = &self.waker {
@@ -1752,6 +1757,8 @@ type AttachedConnection = (RpcClient, Box<dyn FnOnce() + Send>);
 struct ServerProbe {
     transport: TransportHandle,
     version: NvimVersion,
+    /// Server screen size before Nina attaches, if it could be read.
+    size: Option<(u16, u16)>,
 }
 
 impl Drop for ServerProbe {
@@ -1789,19 +1796,48 @@ fn probe_server(endpoint: String) -> Result<ServerProbe, RefusalReason> {
         .map_err(|e| e.to_string())
         .and_then(|value| parse_api_info_version(&value));
     match result {
-        Ok(version) => Ok(ServerProbe {
-            transport: TransportHandle::Socket {
-                endpoint,
-                rpc,
-                shutdown,
-            },
-            version,
-        }),
+        Ok(version) => {
+            let size = read_server_size(&rpc, deadline);
+            Ok(ServerProbe {
+                transport: TransportHandle::Socket {
+                    endpoint,
+                    rpc,
+                    shutdown,
+                },
+                version,
+                size,
+            })
+        }
         Err(reason) => {
             shutdown();
             Err(unavailable(reason))
         }
     }
+}
+
+/// Reads `[&columns, &lines]` with one extra API call, before any UI attach.
+///
+/// Attaching at this size leaves the server's screen unchanged: Nvim sizes its screen to the
+/// smallest attached UI and keeps the last size once no UI remains. `None` falls back to
+/// attaching at Nina's own size.
+fn read_server_size(rpc: &RpcClient, deadline: Instant) -> Option<(u16, u16)> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let size = rpc
+        .call_sync(
+            "nvim_eval",
+            vec![Value::Str("[&columns, &lines]".into())],
+            remaining,
+        )
+        .ok();
+    let dimension = |index: usize| {
+        let value = size.as_ref()?.as_array()?.get(index)?.as_u64()?;
+        u16::try_from(value).ok().filter(|value| *value > 0)
+    };
+    let read = dimension(0).zip(dimension(1));
+    if read.is_none() {
+        tracing::debug!("could not read the server's screen size; attaching at Nina's size");
+    }
+    read
 }
 
 fn observe_exit_args(channel: u64) -> Vec<Value> {

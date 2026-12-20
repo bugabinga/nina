@@ -20,7 +20,8 @@ use nina_core::replay::{
     Expectation, Recorder, verify_determinism_and_rebatch_invariance, verify_expectations,
 };
 use nina_core::state::{
-    CoreEffect, DisconnectCause, RetryStatus, SessionLifecycle, SessionLifecycleKind, UserAction,
+    AsyncCompletion, CoreEffect, CoreInput, DisconnectCause, RetryStatus, SessionLifecycle,
+    SessionLifecycleKind, UserAction,
 };
 
 fn fresh_temp_dir(label: &str) -> PathBuf {
@@ -347,6 +348,113 @@ fn attach_detach_and_reattach_through_nvims_default_server_address() {
     assert!(owner.wait_until(timeout, |s| {
         *s.lifecycle() == SessionLifecycle::ExitedCleanly
     }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A refused attach leaves the server's screen size alone; an eligible one takes Nina's size.
+#[test]
+fn attach_keeps_a_refused_servers_size_and_resizes_an_eligible_one() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("attach-size");
+    // Read independently of Nina, through Nvim's own RPC client (not a UI).
+    let server_size = |sock: &Path| {
+        let out = Command::new(resolve_real_nvim_path())
+            .args(["--clean", "--headless", "-i", "NONE", "--server"])
+            .arg(sock)
+            .args(["--remote-expr", "&columns .. 'x' .. &lines"])
+            .env("HOME", &dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        text.trim().to_owned()
+    };
+
+    let (_plain, plain_sock) = start_headless_server(&dir.join("plain"), None);
+    assert_eq!(server_size(&plain_sock), "80x24");
+    let check = Command::new(env!("CARGO_BIN_EXE_nina"))
+        .env_clear()
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env("PATH", "")
+        .args(["--check", "--columns", "132", "--lines", "40", "--server"])
+        .arg(&plain_sock)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert_eq!(check.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("ui2 is inactive"), "{stderr}");
+    assert_eq!(
+        server_size(&plain_sock),
+        "80x24",
+        "a refused attach resized the server"
+    );
+
+    let ui2_dir = dir.join("ui2");
+    std::fs::create_dir_all(&ui2_dir).unwrap();
+    let init = write_ui2_init(&ui2_dir, "");
+    let (_ui2, ui2_sock) = start_headless_server(&ui2_dir, Some(&init));
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(ui2_sock.display().to_string()),
+            columns: Some("132".into()),
+            lines: Some("40".into()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    let recorder = Recorder::new(cfg.launch_mode(), 132, 40, "clean+ui2", "attach size");
+    let mut session =
+        LiveSession::start(cfg, isolated_spawn_env(&ui2_dir, Some("")), Some(recorder));
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    assert!(
+        session.wait_until(timeout, |_| server_size(&ui2_sock) == "132x40"),
+        "an eligible attach stayed at {}",
+        server_size(&ui2_sock)
+    );
+    // The capture holds the observed size before the attach, and replays the same sizing.
+    let capture = session.finish_capture().unwrap();
+    let completions: Vec<_> =
+        capture
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                CoreInput::AsyncCompletion {
+                    completion:
+                        completion @ (AsyncCompletion::ServerSize { .. }
+                        | AsyncCompletion::TransportReady),
+                } => Some(completion.clone()),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(
+        completions,
+        [
+            AsyncCompletion::ServerSize {
+                columns: 80,
+                lines: 24
+            },
+            AsyncCompletion::TransportReady
+        ]
+    );
+    let sizing: Vec<_> = verify_determinism_and_rebatch_invariance(&capture)
+        .unwrap()
+        .all_effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            CoreEffect::AttachUi { width, height, .. } => Some(("attach", width, height)),
+            CoreEffect::ResizeUi { width, height } => Some(("resize", width, height)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizing, [("attach", 80, 24), ("resize", 132, 40)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

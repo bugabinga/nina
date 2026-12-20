@@ -4409,6 +4409,71 @@ mod tests {
     }
 
     #[test]
+    fn attach_uses_the_servers_size_until_eligible_and_without_it_nina_size() {
+        let attach = |server_size: Option<(u16, u16)>, ui2| {
+            let mut inputs = Vec::new();
+            if let Some((columns, lines)) = server_size {
+                inputs.push(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::ServerSize { columns, lines },
+                });
+            }
+            inputs.extend([
+                CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::TransportReady,
+                },
+                CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::UiAttached,
+                },
+                CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::EligibilityChecked {
+                        version: NvimVersion::new(0, 13, 0, false),
+                        ui2,
+                    },
+                },
+            ]);
+            let capture = Capture {
+                schema_version: CAPTURE_SCHEMA_VERSION,
+                nina_version: crate::VERSION.to_string(),
+                nvim_version: Some(NvimVersion::new(0, 13, 0, false)),
+                config_identity: "attach-size".to_string(),
+                fixture_provenance: "unit:attach-size".to_string(),
+                launch_mode: LaunchMode::Attach {
+                    endpoint: "/tmp/size.sock".into(),
+                },
+                initial_columns: 132,
+                initial_lines: 40,
+                emit_initial_attach: false,
+                inputs,
+            };
+            // Through JSON, as a recorded capture would be.
+            let json = serde_json::to_string(&capture).unwrap();
+            let run = replay_capture(&serde_json::from_str(&json).unwrap());
+            run.all_effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    CoreEffect::AttachUi { width, height, .. } => Some(("attach", width, height)),
+                    CoreEffect::ResizeUi { width, height } => Some(("resize", width, height)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let inactive = || crate::protocol::Ui2ProbeStatus::Inactive {
+            module_loaded: false,
+            reason: "not loaded".into(),
+        };
+        let active = || crate::protocol::Ui2ProbeStatus::Active;
+
+        assert_eq!(
+            attach(Some((80, 24)), active()),
+            [("attach", 80, 24), ("resize", 132, 40)]
+        );
+        assert_eq!(attach(Some((80, 24)), inactive()), [("attach", 80, 24)]);
+        assert_eq!(attach(Some((132, 40)), active()), [("attach", 132, 40)]);
+        // Captures recorded before the server size was observed replay as before.
+        assert_eq!(attach(None, active()), [("attach", 132, 40)]);
+    }
+
+    #[test]
     fn unsupported_version_refuses_and_marks_attach_detach_only() {
         let capture = Capture {
             schema_version: CAPTURE_SCHEMA_VERSION,

@@ -1300,6 +1300,16 @@ pub enum AsyncCompletion {
         /// True while language mappings are active.
         active: bool,
     },
+    /// An attached server's screen size, read before Nina's UI attaches to it.
+    ///
+    /// The UI attaches at this size, so a refused attach leaves the server's screen as it was;
+    /// Nina resizes to its own size only once the session is eligible.
+    ServerSize {
+        /// Server `&columns` before attaching.
+        columns: u16,
+        /// Server `&lines` before attaching.
+        lines: u16,
+    },
     /// A new transport is ready for UI attachment, including after an explicit retry.
     TransportReady,
     /// Nvim's own restart succeeded and its successor transport is ready for UI attachment.
@@ -1882,6 +1892,8 @@ pub struct SessionCore {
     nvim_version: Option<NvimVersion>,
     /// The disconnect being recovered from until the replacement becomes eligible.
     retrying: Option<DisconnectInfo>,
+    /// Attached server's own size, used to attach until the session is eligible.
+    attach_size: Option<(u16, u16)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1996,6 +2008,7 @@ impl SessionCore {
             next_request_id: 1,
             nvim_version: None,
             retrying: None,
+            attach_size: None,
         }
     }
 
@@ -2006,9 +2019,12 @@ impl SessionCore {
             lines = self.environment.lines,
             "requesting initial Neovim UI attach"
         );
+        let (width, height) = self
+            .attach_size
+            .unwrap_or((self.environment.columns, self.environment.lines));
         vec![CoreEffect::AttachUi {
-            width: self.environment.columns,
-            height: self.environment.lines,
+            width,
+            height,
             options: UiAttachOptions::default(),
         }]
     }
@@ -4026,6 +4042,11 @@ impl SessionCore {
             return;
         }
         match completion {
+            AsyncCompletion::ServerSize { columns, lines } => {
+                if self.lifecycle == SessionLifecycle::Starting {
+                    self.attach_size = Some((columns, lines));
+                }
+            }
             AsyncCompletion::TransportReady => {
                 if self.lifecycle == SessionLifecycle::Starting {
                     effects.extend(self.begin_launch());
@@ -4076,6 +4097,13 @@ impl SessionCore {
                         tracing::info!(version = %version, "session eligible with ui2 active");
                         self.retrying = None;
                         self.lifecycle = SessionLifecycle::Active;
+                        let own = (self.environment.columns, self.environment.lines);
+                        if self.attach_size.take().is_some_and(|size| size != own) {
+                            effects.push(CoreEffect::ResizeUi {
+                                width: own.0,
+                                height: own.1,
+                            });
+                        }
                         Arc::make_mut(&mut self.presented).editable = true;
                         effects.push(CoreEffect::ObserveUi2 { subscribe: true });
                         self.query_split_buffers(effects);
