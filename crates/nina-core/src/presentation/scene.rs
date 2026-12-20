@@ -4021,6 +4021,43 @@ mod tests {
     }
 
     #[test]
+    fn float_resized_after_its_position_is_hit_across_the_reported_grid() {
+        // Nvim reports a float's new position before reallocating its grid,
+        // so the placement must follow the later grid_resize.
+        let mut core = command_output_resize_session();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::WinFloatPos {
+                    grid: 20,
+                    win: 2000,
+                    anchor: "NW".into(),
+                    anchor_grid: 1,
+                    anchor_row: 26.0,
+                    anchor_col: 0.0,
+                    focusable: true,
+                    zindex: 200,
+                    compindex: Some(1),
+                    screen_row: Some(26),
+                    screen_col: Some(0),
+                },
+                RedrawEvent::GridResize {
+                    grid: 20,
+                    width: 80,
+                    height: 10,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        assert_eq!(
+            frame.placements.get(&20).map(|p| (p.width, p.height)),
+            Some((80, 10))
+        );
+        let hit = frame.hit_test(3, 35).unwrap();
+        assert_eq!((hit.grid, hit.row, hit.col), (20, 9, 3));
+    }
+
+    #[test]
     fn request_ui2_expansion_once_per_overflow_and_never_while_expanded() {
         let mut core = command_output_resize_session();
         for lines in [19, 20] {
