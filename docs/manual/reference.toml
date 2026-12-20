@@ -34,6 +34,7 @@ text = [
   "Nina leaves Ctrl+Shift+Tab to Neovim and installs no mapping.",
   "For a shortcut of your own, add a mapping like the one below to your init.lua.",
   "If several Nina windows are attached to the same server, Nina refuses to guess which sidebar you meant.",
+  "If the current buffer is not listed and the current tab has no card, nothing gets focus and the message area says so.",
   "Use :set showtabline=0 to hide tab cards, 1 to show them only with multiple tabs, or 2 to keep them visible.",
   "The buffer list stays available in all three cases.",
 ]
