@@ -3079,6 +3079,10 @@ fn paint_completion(
     });
 }
 
+/// Opacity of the completion word, kind and menu over the row background.
+/// Emphasis descends word > kind > menu, as in the presentation mockup.
+const COMPLETION_FIELD_EMPHASIS: [f32; 3] = [1.0, 0.6, 0.38];
+
 /// Budget shaped advances in priority order, positioning metadata from the right.
 fn completion_field_rects(row: Rect, gap: f32, [word, kind, menu]: [f32; 3]) -> [Rect; 3] {
     let mut remaining = row.width - word.min(row.width);
@@ -3219,11 +3223,12 @@ fn paint_completion_rows(
                 word.width -= trunc.width;
                 trunc.x -= trunc.width;
             }
+            let [word_emphasis, kind_emphasis, menu_emphasis] = COMPLETION_FIELD_EMPHASIS;
             for (text, rect, opacity) in [
-                (fields[0], word, 1.0),
-                (fields[1], kind, 0.65),
-                (fields[2], menu, 0.65),
-                (marker, trunc, 1.0),
+                (fields[0], word, word_emphasis),
+                (fields[1], kind, kind_emphasis),
+                (fields[2], menu, menu_emphasis),
+                (marker, trunc, word_emphasis),
             ] {
                 if rect.width <= 0.0 || text.is_empty() {
                     continue;
@@ -4533,6 +4538,15 @@ mod tests {
         assert_eq!(
             fit_terminal_label(&system, title, &face, 13.8, 160.0),
             title
+        );
+    }
+
+    #[test]
+    fn completion_emphasis_descends_from_word_to_kind_to_menu() {
+        let [word, kind, menu] = COMPLETION_FIELD_EMPHASIS;
+        assert!(
+            word > kind && kind > menu && menu > 0.0,
+            "{COMPLETION_FIELD_EMPHASIS:?}"
         );
     }
 
