@@ -164,7 +164,11 @@ api.nvim_create_autocmd('TermRequest', {
         if (tail == '' or percent) and (not percent or percent <= 100) and (state ~= 1 or percent) then
           progress(buf, state, percent)
         end
-      elseif not payload:match('^%d+;') and payload ~= '' then notified(buf, terminal) end
+      elseif payload ~= '' and not payload:match('^%d+;') and not payload:match('^%d+$') then
+        -- Only a text payload is a notification. ConEmu's OSC 9;n controls carry numeric
+        -- subcodes (9;12 marks a prompt) and must not fabricate attention.
+        notified(buf, terminal)
+      end
     elseif osc == '777' and payload:match('^notify;[^;]+') then
       notified(buf, terminal)
     elseif osc == '99' then

@@ -282,6 +282,22 @@ return {buf, job}"#,
         joined.presented_frame().terminals[&existing].command,
         ShellCommand::Unknown
     );
+    // ConEmu's OSC 9;12 marks a prompt: a numeric control, never a message. The directory
+    // update fences it; a text payload is the positive control.
+    shell(
+        &session,
+        other,
+        r"printf '\033]9;12\007\033]7;file:///controls\007'",
+    );
+    assert!(session.wait_until(WAIT, |s| {
+        s.presented_frame().terminals[&existing]
+            .directory
+            .as_deref()
+            == Some("/controls")
+    }));
+    assert!(!session.presented_frame().terminals[&existing].unread);
+    shell(&session, other, r"printf '\033]9;review needs a visit\007'");
+    assert!(session.wait_until(WAIT, |s| s.presented_frame().terminals[&existing].unread));
     shell(
         &session,
         job,
