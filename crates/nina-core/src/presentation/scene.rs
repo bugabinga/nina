@@ -3476,11 +3476,38 @@ mod tests {
         assert_eq!(completion.active, Some(Id::Item(0)));
         assert_eq!(completion.children[0].name, "open, f, io");
         assert_eq!(changes.update(&frame, &root, false), Vec::<String>::new());
+        // Busy defers announcements; it never loses them (spec XA8JNXMP L33, L48).
         frame.busy = true;
         let mut muted = Announcements::default();
         assert_eq!(muted.update(&frame, &root, true), Vec::<String>::new());
+        frame.flush_index += 1;
+        assert_eq!(muted.update(&frame, &root, true), Vec::<String>::new());
         frame.busy = false;
-        assert_eq!(muted.update(&frame, &root, true), ["Ready"]);
+        frame.flush_index += 1;
+        assert_eq!(
+            muted.update(&frame, &root, true),
+            [
+                "Editor ready",
+                "Message",
+                "Dialog",
+                "Completion, 1 items",
+                "Ready"
+            ]
+        );
+        assert_eq!(muted.update(&frame, &root, true), Vec::<String>::new());
+        // A surface that opened and closed while busy is gone by its end; skip it.
+        let mut closed = root.clone();
+        closed.children.retain(|node| node.id != Id::Completion);
+        frame.flush_index += 1;
+        assert_eq!(muted.update(&frame, &closed, true), Vec::<String>::new());
+        frame.busy = true;
+        for state in [&root, &closed] {
+            frame.flush_index += 1;
+            assert_eq!(muted.update(&frame, state, true), Vec::<String>::new());
+        }
+        frame.busy = false;
+        frame.flush_index += 1;
+        assert_eq!(muted.update(&frame, &closed, true), ["Ready"]);
 
         let mut delayed = Announcements::default();
         let mut unknown = root.clone();
@@ -3750,7 +3777,8 @@ mod tests {
             });
             let speech = paint(core.presented_frame(), Some(true));
             if busy {
-                assert_eq!(speech, ["Ready"]);
+                // Deferred to busy end, not lost (spec XA8JNXMP L31, L33).
+                assert_eq!(speech, ["notes.txt: modified", "Ready"]);
             } else {
                 assert_eq!(speech, Vec::<String>::new());
             }

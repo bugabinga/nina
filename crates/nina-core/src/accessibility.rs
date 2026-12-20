@@ -409,8 +409,12 @@ pub struct Announcements {
 
 impl Announcements {
     /// Returns at most one utterance per newly visible surface or newly known buffer.
-    /// Busy frames advance the baseline silently; cursor motion alone is always silent.
+    /// Busy frames are silent and keep the baseline, so changes still present when busy
+    /// ends are announced then; cursor motion alone is always silent.
     pub fn update(&mut self, frame: &PresentedFrame, root: &Node, eligible: bool) -> Vec<String> {
+        let Some(ready) = self.leave_busy(frame) else {
+            return Vec::new();
+        };
         let mut messages = Vec::new();
         let banner = root
             .children
@@ -469,23 +473,42 @@ impl Announcements {
             }
             self.known = known;
         }
-        self.update_surfaces(frame, root.children.iter(), new_flush, messages)
+        self.update_surfaces(root.children.iter(), new_flush, &mut messages);
+        if ready {
+            messages.push("Ready".into());
+        }
+        messages
     }
 
     /// Announce only the completion menu belonging to this native window.
     /// Use one tracker per window and pass `None` on paints without a menu.
     pub fn external(&mut self, frame: &PresentedFrame, menu: Option<&Node>) -> Vec<String> {
+        let Some(ready) = self.leave_busy(frame) else {
+            return Vec::new();
+        };
+        let mut messages = Vec::new();
         let new_flush = self.flush.replace(frame.flush_index) != Some(frame.flush_index);
-        self.update_surfaces(frame, menu.into_iter(), new_flush, Vec::new())
+        self.update_surfaces(menu.into_iter(), new_flush, &mut messages);
+        if ready {
+            messages.push("Ready".into());
+        }
+        messages
+    }
+
+    /// `None` while busy: `busy_start` only hides the cursor, so every baseline is held and
+    /// what changed meanwhile is deferred, never dropped. Otherwise whether busy just ended
+    /// on a frame that still accepts editing.
+    fn leave_busy(&mut self, frame: &PresentedFrame) -> Option<bool> {
+        let was_busy = std::mem::replace(&mut self.busy, frame.busy);
+        (!frame.busy).then_some(was_busy && frame.editable)
     }
 
     fn update_surfaces<'a>(
         &mut self,
-        frame: &PresentedFrame,
         nodes: impl Iterator<Item = &'a Node> + Clone,
         new_flush: bool,
-        mut messages: Vec<String>,
-    ) -> Vec<String> {
+        messages: &mut Vec<String>,
+    ) {
         // A late ui2 observation can identify a dialog after its first paint.
         // Retain already spoken identities through the flush, even across a
         // transient reclassification, but forget closed surfaces on the next one.
@@ -509,13 +532,6 @@ impl Announcements {
                 }
             }
         }
-        if frame.busy {
-            messages.clear();
-        } else if self.busy && frame.editable {
-            messages.push("Ready".into());
-        }
-        self.busy = frame.busy;
-        messages
     }
 }
 
