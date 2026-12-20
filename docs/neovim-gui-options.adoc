@@ -51,6 +51,8 @@ Replay records the resulting focus observations, not the native timer.
 * `'guifont'`, `'guifontwide'`, `'linespace'`: font candidates, dedicated wide-cell faces and row spacing are UI duties delivered via `option_set`.
 Missing glyph fallback must not move Nvim's cell origins.
 Nina selects the first installed family, falls back to its own default for a missing primary family, and applies the wide face only to existing two-cell spans.
+`option_set` reports Nvim's stock `'guifont'` as a string just like a font chosen in the config, so the eligibility probe additionally reads `nvim_get_option_info2('guifont')` (recorded for replay as `AsyncCompletion::InheritedGuifont`).
+While `'guifont'` was never set and `option_set` still reports that default, Nina presents the font as unset and uses its own default family; the next `option_set` for `'guifont'` applies Neovim's choice.
 The candidate parser accepts escaped commas, underscores for spaces, height, bold and italic.
 Win32-specific width, underline, strikeout and character-set modifiers are not applied.
 * `'ambiwidth'`, `'emoji'`, `'arabicshape'`: Nvim determines the grid cells, their continuations and shaped text.
