@@ -45,6 +45,7 @@ Budgets apply to Nina misses only.
 The miss budget compares fall-behind rates: onsets (Nina misses whose previous input was on time) divided by chances (the first input and every input after an on-time one), pooled over seven pairs, in percentage points.
 A build that never recovers after one late frame contributes one onset per run, not every later miss, so its luck cannot decide the verdict; staying behind already raises its p95 and p99.
 Exceeding the budget also needs more than five candidate onsets beyond what the reference rate predicts for the candidate's chances: same-binary runs differ by about two.
+Compare rates only when the reference has at least 300 pooled chances; a reference behind from its first input has no measurable rate, and p95 and p99 alone decide that population.
 A Nina miss caused by waiting for a frame callback a compositor slip delayed still counts; it is rare and affects both builds.
 The probe's stalled-paint control must attribute itself to the compositor, and undisturbed controls must present at the intended refresh.
 Stop if the input, outcome, timestamps or refresh counters cannot be correlated.

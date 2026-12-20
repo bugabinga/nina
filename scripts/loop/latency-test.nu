@@ -92,6 +92,11 @@ def check [dir: path] {
     assert equal (assess (do $none_ref 5)).exceeded [] 'five extra events sit on the noise floor'
     assert equal (assess (do $none_ref 6)).exceeded [2] 'six extra events are a regression'
 
+    # A reference behind from its first input has no rate to compare.
+    let stuck_ref = {|n| 0..6 | each {|i| {reference: {times: $tails missed: 299 onsets: 0 chances: 1 slips: $none} candidate: {times: $tails missed: $n onsets: $n chances: 290 slips: $none}} } }
+    assert equal (assess (do $stuck_ref 2)).exceeded [] 'events against an unmeasured rate'
+    assert equal (assess (do $stuck_ref 2)).unstable false 'dropping the pair without a reference event changes nothing'
+
     let sig = ('test' | hash sha256)
     let ref = '99a64bdf4b5959382f4d0632593564eb71474998'
     let sha = (^git rev-parse HEAD | str trim)

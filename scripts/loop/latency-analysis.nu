@@ -4,6 +4,9 @@ const budgets = [3 5 0.2]
 # Same-binary runs differ by up to about two fall-behind events; a
 # regression needs more extra events than this noise floor.
 const fall_behind_floor = 5
+# A reference behind from its first input offers one or two chances per run;
+# below about one clean run's worth its rate is undefined.
+const fall_behind_min_chances = 300
 const labels = ['Worst p95 regression' 'Worst p99 regression' 'Worst missed refresh increase']
 
 export def populations [] {
@@ -188,7 +191,7 @@ def compare [runs: list] {
     # Events beyond what the reference's rate predicts for the candidate's chances.
     let excess = ($b.6 - $a.6 / $a.7 * $b.7)
     let exceeded = (0..2 | where {|i|
-        ($delta | get $i) > ($budgets | get $i) and ($i != 2 or $excess > $fall_behind_floor)
+        ($delta | get $i) > ($budgets | get $i) and ($i != 2 or ($a.7 >= $fall_behind_min_chances and $excess > $fall_behind_floor))
     })
     {a: $a b: $b delta: $delta excess: $excess exceeded: $exceeded}
 }
