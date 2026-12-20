@@ -3058,6 +3058,30 @@ fn completion_field_rects(row: Rect, gap: f32, [word, kind, menu]: [f32; 3]) -> 
     ]
 }
 
+/// The `'fillchars'` `trunc` field as Nvim's own popupmenu draws it, `>` when unset or empty.
+fn trunc_marker(options: &std::collections::BTreeMap<String, OptionValue>) -> &str {
+    options
+        .get("fillchars")
+        .and_then(OptionValue::as_str)
+        .and_then(|s| s.split(',').find_map(|part| part.strip_prefix("trunc:")))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(">")
+}
+
+/// Word, kind, menu and truncation-marker rects for one completion row from shaped advances.
+/// Metadata yields to the word first; a word wider than its rect then ends one cell early and
+/// that last cell holds the marker.
+fn completion_row_rects(row: Rect, gap: f32, cell_width: f32, widths: [f32; 3]) -> [Rect; 4] {
+    let [mut word, kind, menu] = completion_field_rects(row, gap, widths);
+    let mut trunc = Rect::new(word.x + word.width, row.y, 0.0, row.height);
+    if widths[0] > word.width {
+        trunc.width = cell_width.min(word.width);
+        word.width -= trunc.width;
+        trunc.x -= trunc.width;
+    }
+    [word, kind, menu, trunc]
+}
+
 fn paint_completion_rows(
     window: &mut Window,
     cx: &mut App,
@@ -3109,13 +3133,7 @@ fn paint_completion_rows(
                 normal_bg,
             );
         }
-        let marker = frame
-            .options
-            .get("fillchars")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.split(',').find_map(|part| part.strip_prefix("trunc:")))
-            .filter(|s| !s.is_empty())
-            .unwrap_or(">");
+        let marker = trunc_marker(&frame.options);
         let inset = if pum_surf.border.is_some() {
             0.0
         } else {
@@ -3163,14 +3181,8 @@ fn paint_completion_rows(
                 panel.width - inset - gutter,
                 row_height,
             );
-            let [mut word, kind, menu] =
-                completion_field_rects(row, pum_surf.cell_width_px, widths);
-            let mut trunc = Rect::new(row.x + row.width, row_y, 0.0, row_height);
-            if widths[0] > word.width {
-                trunc.width = pum_surf.cell_width_px.min(word.width);
-                word.width -= trunc.width;
-                trunc.x -= trunc.width;
-            }
+            let [word, kind, menu, trunc] =
+                completion_row_rects(row, pum_surf.cell_width_px, pum_surf.cell_width_px, widths);
             let [word_emphasis, kind_emphasis, menu_emphasis] = COMPLETION_FIELD_EMPHASIS;
             for (text, rect, opacity) in [
                 (fields[0], word, word_emphasis),
@@ -4514,6 +4526,39 @@ mod tests {
         let [word, kind, menu] = completion_field_rects(row, 10.0, [120.0, 20.0, 20.0]);
         assert_eq!(word, row);
         assert!(kind.width <= 0.0 && menu.width <= 0.0);
+    }
+
+    #[test]
+    fn clipped_completion_words_end_in_the_fillchars_marker_without_metadata() {
+        let marker = |fillchars: Option<&str>| {
+            let options = fillchars.map_or_else(std::collections::BTreeMap::new, |value| {
+                std::collections::BTreeMap::from([(
+                    "fillchars".to_string(),
+                    OptionValue::String(value.into()),
+                )])
+            });
+            trunc_marker(&options).to_string()
+        };
+        assert_eq!(marker(None), ">");
+        assert_eq!(marker(Some("vert:|,fold:.,eol:\u{21b5}")), ">");
+        assert_eq!(marker(Some("vert:|,trunc:\u{d7},eol:\u{21b5}")), "\u{d7}");
+        assert_eq!(marker(Some("trunc:\u{2026}")), "\u{2026}");
+        assert_eq!(marker(Some("trunc:")), ">");
+
+        let row = Rect::new(12.0, 0.0, 100.0, 20.0);
+        // Wider than 'pummaxwidth' allows: kind and menu go, the last cell holds the marker.
+        let [word, kind, menu, trunc] = completion_row_rects(row, 10.0, 10.0, [120.0, 20.0, 20.0]);
+        assert_eq!(word, Rect::new(12.0, 0.0, 90.0, 20.0));
+        assert_eq!(trunc, Rect::new(102.0, 0.0, 10.0, 20.0));
+        assert!(kind.width <= 0.0 && menu.width <= 0.0);
+        let [word, _, _, trunc] = completion_row_rects(row, 10.0, 10.0, [100.5, 0.0, 0.0]);
+        assert_eq!((word.width, trunc.x, trunc.width), (90.0, 102.0, 10.0));
+        // A word that fits keeps its metadata and paints no marker.
+        let [word, kind, menu, trunc] = completion_row_rects(row, 10.0, 10.0, [40.0, 20.0, 20.0]);
+        assert_eq!(word, Rect::new(12.0, 0.0, 50.0, 20.0));
+        assert_eq!(kind, Rect::new(62.0, 0.0, 20.0, 20.0));
+        assert_eq!(menu, Rect::new(92.0, 0.0, 20.0, 20.0));
+        assert!(trunc.width <= 0.0);
     }
 
     #[cfg(target_os = "linux")]
