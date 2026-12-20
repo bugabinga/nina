@@ -70,6 +70,18 @@ pub enum Emphasis {
     BoldItalic,
 }
 
+impl Emphasis {
+    /// Lowercase name for inspection.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Bold => "bold",
+            Self::Italic => "italic",
+            Self::BoldItalic => "bold-italic",
+        }
+    }
+}
+
 impl From<GridFace> for Emphasis {
     fn from(face: GridFace) -> Self {
         match (face.bold, face.italic) {
@@ -100,6 +112,98 @@ pub struct Ink {
     pub features: BTreeMap<String, bool>,
     /// Requested integer axis coordinates. Unsupported axes remain requests only.
     pub axes: BTreeMap<String, i32>,
+    /// Why the effective ink differs from the request, in resolution order. Painted
+    /// cells add their own fitting and weight notes; the inspector lists both.
+    pub reasons: Vec<Reason>,
+}
+
+/// Why an effective face differs from the request, or why a request has no effect.
+///
+/// Resolution reasons are recorded with the role so replay and the inspector explain
+/// the same choices; fitting notes come from the painter, which alone sees the ink.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reason {
+    /// A requested family is not installed; later families apply.
+    FamilyUnavailable {
+        /// Requested name, in the user's spelling.
+        family: String,
+    },
+    /// A requested emphasis face is not installed; the role's family list applies.
+    FaceUnavailable {
+        /// Emphasis slot the face was asked for.
+        emphasis: Emphasis,
+        /// Requested name, in the user's spelling.
+        family: String,
+    },
+    /// A fallback scale names a family that is not installed.
+    FallbackScaleUnavailable {
+        /// Requested name, in the user's spelling.
+        family: String,
+        /// Requested percentage.
+        percent: u16,
+    },
+    /// `wght` is ignored under bold emphasis: bold selects the bold face.
+    WeightUnderBold,
+    /// `wght` reaches the host only as a weight request, which selects the nearest
+    /// installed face; the pinned text backend does not instance variable fonts.
+    WeightFaceMatch {
+        /// Requested weight.
+        weight: u16,
+    },
+    /// The pinned text backend exposes no variation axis other than `wght`.
+    AxisUnsupported {
+        /// Four-character OpenType tag.
+        axis: String,
+        /// Requested coordinate.
+        value: i32,
+    },
+    /// Ink was scaled down to stay inside its cell.
+    Fitted {
+        /// Applied percentage of the requested size, below 100.
+        percent: u16,
+        /// The row height, rather than the span width, was the limit.
+        taller_than_row: bool,
+    },
+}
+
+impl Reason {
+    /// One sentence for the inspector, never containing buffer text.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::FamilyUnavailable { family } => {
+                format!("family {family:?} is not installed; later families apply")
+            }
+            Self::FaceUnavailable { emphasis, family } => format!(
+                "{} face {family:?} is not installed; the role's families apply",
+                emphasis.label()
+            ),
+            Self::FallbackScaleUnavailable { family, percent } => {
+                format!("fallback scale {percent}% for {family:?} dropped: family not installed")
+            }
+            Self::WeightUnderBold => {
+                "wght ignored under bold emphasis: bold selects the bold face".into()
+            }
+            Self::WeightFaceMatch { weight } => format!(
+                "wght {weight} is a weight request: the host selects the nearest installed face"
+            ),
+            Self::AxisUnsupported { axis, value } => {
+                format!("axis {axis}={value} is not supported by the text backend")
+            }
+            Self::Fitted {
+                percent,
+                taller_than_row,
+            } => format!(
+                "ink fitted to {percent}%: {}",
+                if *taller_than_row {
+                    "taller than the row"
+                } else {
+                    "wider than the cell"
+                }
+            ),
+        }
+    }
 }
 
 impl Ink {
@@ -181,6 +285,11 @@ impl Declaration {
         for (name, &scale) in &self.fallback_scales {
             if let Some(family) = installed.iter().find(|f| f.eq_ignore_ascii_case(name)) {
                 ink.fallback_scales.insert(family.clone(), scale);
+            } else {
+                ink.reasons.push(Reason::FallbackScaleUnavailable {
+                    family: name.clone(),
+                    percent: scale,
+                });
             }
         }
         for (&slot, name) in &self.faces {
@@ -189,6 +298,10 @@ impl Declaration {
                 ink.faces.insert(slot, family.clone());
             } else {
                 ink.faces.remove(&slot);
+                ink.reasons.push(Reason::FaceUnavailable {
+                    emphasis: slot,
+                    family: name.clone(),
+                });
             }
         }
         if let Some(requested) = &self.families {
@@ -199,11 +312,41 @@ impl Declaration {
                     && !available.contains(canonical)
                 {
                     available.push(canonical.clone());
+                } else if !installed.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+                    ink.reasons.push(Reason::FamilyUnavailable {
+                        family: name.clone(),
+                    });
                 }
             }
             if !available.is_empty() {
                 font.families = available;
             }
+        }
+        font.face.bold = self.bold.unwrap_or(base.face.bold);
+        // Axis notes depend on the final emphasis, so inherited ones are stated again.
+        ink.reasons.retain(|reason| {
+            !matches!(
+                reason,
+                Reason::WeightUnderBold
+                    | Reason::WeightFaceMatch { .. }
+                    | Reason::AxisUnsupported { .. }
+            )
+        });
+        for (axis, &value) in &ink.axes {
+            let reason = match (axis.as_str(), u16::try_from(value)) {
+                ("wght", Ok(weight)) if (1..=1000).contains(&weight) => {
+                    if font.face.bold {
+                        Reason::WeightUnderBold
+                    } else {
+                        Reason::WeightFaceMatch { weight }
+                    }
+                }
+                _ => Reason::AxisUnsupported {
+                    axis: axis.clone(),
+                    value,
+                },
+            };
+            ink.reasons.push(reason);
         }
         font.explicit_size = self.size.is_some() || self.scale.is_some();
         font.size_px = self.size.map_or_else(
@@ -213,7 +356,6 @@ impl Declaration {
             },
             f32::from,
         );
-        font.face.bold = self.bold.unwrap_or(base.face.bold);
         font.face.italic = self.italic.unwrap_or(base.face.italic);
         font.linespace_px = self.linespace.map_or(base.linespace_px, f32::from);
         font
@@ -599,6 +741,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reasons_explain_unavailable_ink_axes_and_weights() {
+        let config = Typography::parse(
+            r#"[
+            {"role":"editor","families":["missing","nugu code"],
+             "faces":{"bold":"missing","italic":"Nugu Mono"},
+             "features":{"ss01":true},"axes":{"wght":500,"XXXX":99},
+             "fallback-scales":{"Missing":110,"Nugu Sans Arabic":140}},
+            {"role":"signature","bold":true,"axes":{"wght":600,"wdth":75}}
+        ]"#,
+        )
+        .unwrap();
+        let installed = ["Nugu Code", "Nugu Mono", "Nugu Sans Arabic"].map(String::from);
+        let fonts = config.resolve(&EffectiveFont::default_with_scale(1.0), &installed);
+        let editor = &fonts[&Role::Editor].ink;
+        // In resolution order: scales, faces, families, then axes by tag.
+        assert_eq!(
+            editor.reasons,
+            [
+                Reason::FallbackScaleUnavailable {
+                    family: "Missing".into(),
+                    percent: 110
+                },
+                Reason::FaceUnavailable {
+                    emphasis: Emphasis::Bold,
+                    family: "missing".into()
+                },
+                Reason::FamilyUnavailable {
+                    family: "missing".into()
+                },
+                Reason::AxisUnsupported {
+                    axis: "XXXX".into(),
+                    value: 99
+                },
+                Reason::WeightFaceMatch { weight: 500 },
+            ]
+        );
+        // A later rule inherits the editor's reasons; under its bold emphasis the
+        // inherited weight is reported as ignored, and its own axis as unsupported.
+        let signature = &fonts[&Role::Signature].ink;
+        assert_eq!(
+            signature.reasons,
+            [
+                editor.reasons[0].clone(),
+                editor.reasons[1].clone(),
+                editor.reasons[2].clone(),
+                Reason::AxisUnsupported {
+                    axis: "XXXX".into(),
+                    value: 99
+                },
+                Reason::AxisUnsupported {
+                    axis: "wdth".into(),
+                    value: 75
+                },
+                Reason::WeightUnderBold,
+            ]
+        );
+        assert_eq!(
+            Reason::FaceUnavailable {
+                emphasis: Emphasis::BoldItalic,
+                family: "Gone".into()
+            }
+            .describe(),
+            "bold-italic face \"Gone\" is not installed; the role's families apply"
+        );
+        // Features and sizes that apply leave no reason.
+        assert!(!editor.reasons.iter().any(|reason| matches!(
+            reason,
+            Reason::AxisUnsupported { axis, .. } if axis == "ss01"
+        )));
     }
 
     #[test]

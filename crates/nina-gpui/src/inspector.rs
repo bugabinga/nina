@@ -16,6 +16,7 @@ use nina_core::replay::{
     Capture, CompletionReveal, PopupmenuReceipt, replay_with_completion_duration,
 };
 use nina_core::state::{CoreInput, CursorPosition, HitTarget, PresentedFrame};
+use nina_core::typography::Reason;
 
 use crate::cell_painter::{
     CellEvidence, ChromeSample, FontEvidence, GridFont, resolve_cell_colors,
@@ -350,6 +351,8 @@ struct Run {
     resolved: Option<(Rgb, Rgb)>,
     font_request: String,
     font_evidence: FontEvidence,
+    /// Resolution reasons of the role's ink plus the painted ink's own notes.
+    reasons: Vec<String>,
     styles: String,
 }
 
@@ -450,6 +453,11 @@ impl Sample {
                 .map(|f| f.role),
         );
         let font = font.for_role(frame, role, None);
+        let role_reasons: Vec<String> = font
+            .ink
+            .iter()
+            .flat_map(|ink| ink.reasons.iter().map(Reason::describe))
+            .collect();
         let request_at = |col: usize| {
             let is_wide = if row[col].text.is_empty() {
                 col > 0 && !row[col - 1].text.is_empty()
@@ -516,6 +524,15 @@ impl Sample {
                 }
             }
             let font = attr.and_then(|a| a.font.as_deref()).unwrap_or(family);
+            let mut reasons = role_reasons.clone();
+            if let FontEvidence::Shaped {
+                reasons: painted, ..
+            } = &seen.font
+            {
+                reasons.extend(painted.iter().map(Reason::describe));
+            }
+            reasons.sort();
+            reasons.dedup();
             sample.runs.push(Run {
                 first,
                 last: end - 1,
@@ -524,6 +541,7 @@ impl Sample {
                 resolved: seen.colors,
                 font_request: format!("{font} · {size:.1} px"),
                 font_evidence: seen.font.clone(),
+                reasons,
                 styles: if styles.is_empty() {
                     "Regular".into()
                 } else {
@@ -800,7 +818,7 @@ fn font_evidence_text(evidence: &FontEvidence) -> String {
     match evidence {
         FontEvidence::Unknown => "Resolved font · unknown (no shaped glyph observed)".into(),
         FontEvidence::MissingGlyph => "Resolved font · none (missing-glyph marker)".into(),
-        FontEvidence::Shaped { faces } => {
+        FontEvidence::Shaped { faces, reasons } => {
             let faces = faces
                 .iter()
                 .map(|(id, family, size, percent)| {
@@ -813,7 +831,16 @@ fn font_evidence_text(evidence: &FontEvidence) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(" + ");
-            format!("Resolved font · {faces}")
+            let reasons = reasons
+                .iter()
+                .map(Reason::describe)
+                .collect::<Vec<_>>()
+                .join("; ");
+            if reasons.is_empty() {
+                format!("Resolved font · {faces}")
+            } else {
+                format!("Resolved font · {faces} · {reasons}")
+            }
         }
     }
 }
@@ -1961,6 +1988,14 @@ impl Inspector {
                     format!("Requested font · {}", run.font_request),
                 ))
                 .child(label("font", font_evidence_text(&run.font_evidence)))
+                .child(label(
+                    "fallback-reasons",
+                    if run.reasons.is_empty() {
+                        "Fallback reasons · none".to_owned()
+                    } else {
+                        format!("Fallback reasons · {}", run.reasons.join("; "))
+                    },
+                ))
                 .child(
                     div()
                         .text_color(rgb(MUTED))
@@ -2252,6 +2287,177 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
         frame: core.presented_frame_arc(),
         checked: checked.clone(),
     });
+    cx.run_until_parked();
+    assert!(checked.get(), "the sampled row must have been painted");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn inspector_lists_fallback_reasons_from_resolution_and_paint() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use crate::cell_painter::{
+        DEFAULT_FONT_FAMILY, GlyphCache, GridPaint, install_fonts, paint_grid,
+    };
+    use nina_core::config::LaunchMode;
+    use nina_core::presentation::scene::{CellMetrics, PresentationMemory, SceneParams};
+    use nina_core::protocol::{GridLineCell, OptionValue, RedrawEvent};
+    use nina_core::state::{CoreInput, SessionCore};
+    use nina_core::typography::{Ink, Reason};
+
+    struct Checked(Rc<Cell<bool>>);
+    impl Render for Checked {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            let checked = self.0.clone();
+            let ink = INK.with(Arc::clone);
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    let frame = FRAME
+                        .with(|frame| frame.borrow().clone())
+                        .expect("the frame is set before the view exists");
+                    let font = GridFont {
+                        ink: Some(&ink),
+                        fallbacks: None,
+                        family: DEFAULT_FONT_FAMILY,
+                        size_px: 15.0,
+                        face: nina_core::font::GridFace::default(),
+                        wide: None,
+                    };
+                    // Rows of 12 px cannot hold 15 px ink: the shared grid clamps it.
+                    let metrics = CellMetrics {
+                        cell_width: 20.0,
+                        line_height: 12.0,
+                    };
+                    let scene = PresentationScene::build(
+                        &frame,
+                        &mut PresentationMemory::new(),
+                        SceneParams::baseline(400.0, 100.0, metrics),
+                    );
+                    let mut cache = GlyphCache::new();
+                    cache.sample_row(&frame, frame.cursor.unwrap());
+                    paint_grid(
+                        window,
+                        &mut cache,
+                        &frame.grids[&1],
+                        scene.editor_rect,
+                        (0, 0),
+                        None,
+                        metrics,
+                        font,
+                        scene.default_fg,
+                        scene.default_bg,
+                        GridPaint::Opacity(1.0),
+                        &frame.hl_attrs,
+                    );
+                    let sample =
+                        Sample::painted(&frame, &scene, font, &cache.take_row_sample(), None);
+                    let run = |col: usize| {
+                        sample
+                            .runs
+                            .iter()
+                            .find(|run| run.first == col)
+                            .unwrap_or_else(|| panic!("no run at {col}"))
+                    };
+                    // Bold: the requested weight is ignored; the ink is still fitted.
+                    assert!(
+                        run(0)
+                            .reasons
+                            .iter()
+                            .any(|r| r.starts_with("wght ignored under bold")),
+                        "{:?}",
+                        run(0).reasons
+                    );
+                    assert!(
+                        run(0).reasons.iter().any(|r| r.starts_with("ink fitted to")
+                            && r.ends_with("taller than the row")),
+                        "{:?}",
+                        run(0).reasons
+                    );
+                    // Regular text keeps its weight request: only the fitting note applies,
+                    // and the role's resolution reasons travel with every run.
+                    assert_eq!(run(1).last, 2);
+                    assert_eq!(
+                        run(1).reasons,
+                        [
+                            "axis wdth=75 is not supported by the text backend",
+                            "ink fitted to 62%: taller than the row"
+                        ]
+                    );
+                    checked.set(true);
+                },
+            )
+            .size_full()
+        }
+    }
+    thread_local! {
+        static FRAME: RefCell<Option<Arc<PresentedFrame>>> = const { RefCell::new(None) };
+        static INK: Arc<Ink> = Arc::new(Ink {
+            axes: [("wght".to_string(), 550), ("wdth".to_string(), 75)]
+                .into_iter()
+                .collect(),
+            reasons: vec![Reason::AxisUnsupported {
+                axis: "wdth".into(),
+                value: 75,
+            }],
+            ..Ink::default()
+        });
+    }
+    let mut core = SessionCore::new(
+        LaunchMode::Owned {
+            executable: None,
+            args: vec![],
+        },
+        3,
+        1,
+    );
+    core.step(CoreInput::RedrawBatch {
+        events: vec![
+            RedrawEvent::HlAttrDefine {
+                id: 7,
+                sign_column: false,
+                rgb_attr: [("bold".into(), OptionValue::Bool(true))].into(),
+            },
+            RedrawEvent::GridResize {
+                grid: 1,
+                width: 3,
+                height: 1,
+            },
+            RedrawEvent::GridLine {
+                grid: 1,
+                row: 0,
+                col_start: 0,
+                wrap: false,
+                cells: [(Some(7), "A"), (None, "B"), (None, "C")]
+                    .map(|(hl_id, text)| GridLineCell {
+                        text: text.into(),
+                        hl_id: hl_id.or(Some(0)),
+                        repeat: 1,
+                    })
+                    .into(),
+            },
+            RedrawEvent::GridCursorGoto {
+                grid: 1,
+                row: 0,
+                col: 1,
+            },
+            RedrawEvent::Flush,
+        ],
+    });
+    FRAME.with(|frame| *frame.borrow_mut() = Some(core.presented_frame_arc()));
+
+    let backend =
+        gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
+    let mut cx = gpui::TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        Arc::new(backend),
+    );
+    install_fonts(cx.text_system());
+    let checked = Rc::new(Cell::new(false));
+    let (_, cx) = cx.add_window_view(|_, _| Checked(checked.clone()));
     cx.run_until_parked();
     assert!(checked.get(), "the sampled row must have been painted");
 }

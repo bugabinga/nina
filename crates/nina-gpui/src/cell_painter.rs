@@ -87,6 +87,9 @@ pub(crate) enum FontEvidence {
     MissingGlyph,
     Shaped {
         faces: Vec<(FontId, Option<SharedString>, Pixels, u16)>,
+        /// Why the painted ink differs from the request: fitted to the cell, a weight
+        /// that the host rounded to another installed face, `wght` under bold.
+        reasons: Vec<nina_core::typography::Reason>,
     },
 }
 
@@ -335,6 +338,16 @@ fn ink_raster_bounds(
     // Linux retains the bitmap until consumed; sizing probes are not atlas lookups.
     rasterizer.rasterize_glyph(params, bounds).ok()?;
     Some(bounds)
+}
+
+/// A ratio at or below one as whole percent, for the inspector's fitting note.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a ratio in 0..=1 rounded to a whole percent"
+)]
+fn whole_percent(ratio: f32) -> u16 {
+    (ratio.clamp(0.0, 1.0) * 100.0).round() as u16
 }
 
 fn run_percent(scales: &[(FontId, u16)], id: FontId) -> u16 {
@@ -1069,10 +1082,10 @@ pub fn paint_grid_row(
         // Fit fallback ink to its protocol span without changing cell geometry.
         let advance = f32::from(shaped.width);
         let height = f32::from(shaped.ascent + shaped.descent);
-        let scale = 1.0_f32
-            .min(span_w / advance)
-            .min(metrics.line_height / height);
-        let mut glyph_size = shaped.font_size * scale;
+        let by_width = span_w / advance;
+        let by_height = metrics.line_height / height;
+        let clamp = 1.0_f32.min(by_width).min(by_height);
+        let mut glyph_size = shaped.font_size * clamp;
         let mut fitted_origin = None;
         let icon = cell
             .text
@@ -1110,6 +1123,7 @@ pub fn paint_grid_row(
         };
         let scale = f32::from(glyph_size) / f32::from(shaped.font_size);
         if let Some(sample) = &mut sample {
+            use nina_core::typography::Reason;
             let mut faces = Vec::new();
             for run in shaped.runs.iter().filter(|run| !run.glyphs.is_empty()) {
                 let id = run.font_id;
@@ -1121,7 +1135,27 @@ pub fn paint_grid_row(
                     faces.push((id, family, size_for(id), run_percent(&glyph.scales, id)));
                 }
             }
-            sample.record(start_idx + rel_idx, is_wide, FontEvidence::Shaped { faces });
+            let mut reasons = Vec::new();
+            if clamp < 1.0 - 1.0 / 256.0 {
+                reasons.push(Reason::Fitted {
+                    percent: whole_percent(clamp),
+                    taller_than_row: by_height <= by_width,
+                });
+            }
+            if let Some(ink) = grid_font.ink
+                && ink
+                    .axes
+                    .get("wght")
+                    .is_some_and(|weight| (1..=1000).contains(weight))
+                && grid_font.for_span(is_wide, attr).2.bold
+            {
+                reasons.push(Reason::WeightUnderBold);
+            }
+            sample.record(
+                start_idx + rel_idx,
+                is_wide,
+                FontEvidence::Shaped { faces, reasons },
+            );
         }
         let extra_x = if is_wide {
             ((span_w - advance * scale) * 0.5).max(0.0)
@@ -1454,7 +1488,10 @@ pub(crate) fn paint_label_line(
             font: if faces.is_empty() {
                 FontEvidence::Unknown
             } else {
-                FontEvidence::Shaped { faces }
+                FontEvidence::Shaped {
+                    faces,
+                    reasons: Vec::new(),
+                }
             },
             active,
             colors: (fg, bg),
