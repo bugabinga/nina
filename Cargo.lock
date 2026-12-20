@@ -3424,6 +3424,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "tracing-tracy",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

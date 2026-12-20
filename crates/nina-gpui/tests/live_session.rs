@@ -236,6 +236,120 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Attaches through the address Nvim listens on by default: a named pipe on Windows
+/// (`\\.\pipe\nvim.<pid>.0`), a Unix socket elsewhere.
+#[test]
+fn attach_detach_and_reattach_through_nvims_default_server_address() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("default-address");
+    let init = write_ui2_init(&dir, "");
+    let owned_cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    let mut owner = LiveSession::start(owned_cfg, isolated_spawn_env(&dir, None), None);
+    assert_eq!(
+        owner.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    let Value::Str(address) = owner
+        .rpc_call_sync(
+            "nvim_get_vvar",
+            vec![Value::Str("servername".into())],
+            timeout,
+        )
+        .unwrap()
+    else {
+        panic!("v:servername is not a string");
+    };
+    if cfg!(windows) {
+        assert!(address.starts_with(r"\\.\pipe\"), "{address}");
+    }
+    let attach_cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(address.clone()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let attach =
+        || LiveSession::start(attach_cfg.clone(), isolated_spawn_env(&dir, Some("")), None);
+    let channels = |s: &LiveSession| {
+        s.rpc_call_sync("nvim_list_chans", vec![], timeout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = channels(&owner);
+
+    // Eligibility needs several request/reply round trips while the reader waits.
+    let mut viewer = attach();
+    assert_eq!(
+        viewer.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    viewer.send_user_action(UserAction::KeyInput {
+        keys: "iover the pipe<Esc>".into(),
+    });
+    assert!(viewer.wait_until(timeout, |s| {
+        s.rpc_call_sync("nvim_get_current_line", vec![], timeout)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .as_deref()
+            == Some("over the pipe")
+    }));
+    assert_eq!(channels(&owner), before + 1);
+
+    // Detaching closes the client's channel and leaves the server editing.
+    viewer.send_user_action(UserAction::RequestClose);
+    assert_eq!(viewer.lifecycle(), &SessionLifecycle::Detached);
+    drop(viewer);
+    assert!(
+        owner.wait_until(timeout, |s| channels(s) == before),
+        "the detached client's channel stayed open"
+    );
+    assert_eq!(owner.lifecycle(), &SessionLifecycle::Active);
+
+    let mut again = attach();
+    assert_eq!(
+        again.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    assert_eq!(
+        again
+            .rpc_call_sync("nvim_get_current_line", vec![], timeout)
+            .unwrap(),
+        Value::Str("over the pipe".into())
+    );
+    again.send_user_action(UserAction::RequestClose);
+    drop(again);
+    owner
+        .rpc_call_sync(
+            "nvim_command",
+            vec![Value::Str("set nomodified".into())],
+            timeout,
+        )
+        .unwrap();
+    owner.send_user_action(UserAction::RequestClose);
+    assert!(owner.wait_until(timeout, |s| {
+        *s.lifecycle() == SessionLifecycle::ExitedCleanly
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn first_attach_returns_before_the_server_answers_and_wakes_a_late_waker() {
     let _ = nina::test_logging::init_test_logging();

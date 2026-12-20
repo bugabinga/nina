@@ -1842,8 +1842,20 @@ fn connect_restarted_nvim(
     }
 }
 
-/// Connects to a server endpoint; a TCP connect gives up at `deadline`.
+/// Connects to a server endpoint; a TCP connect or busy named pipe gives up at `deadline`.
 fn connect_endpoint(endpoint: &str, deadline: Instant) -> io::Result<AttachedConnection> {
+    if is_named_pipe(endpoint) {
+        #[cfg(windows)]
+        {
+            let (reader, writer, shutdown) = crate::named_pipe::connect(endpoint, deadline)?;
+            return Ok((RpcClient::start(reader, writer), shutdown));
+        }
+        #[cfg(not(windows))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows named pipes are only available on Windows",
+        ));
+    }
     #[cfg(unix)]
     {
         if Path::new(endpoint).exists() || endpoint.starts_with('/') || endpoint.starts_with('.') {
@@ -1875,6 +1887,26 @@ fn connect_endpoint(endpoint: &str, deadline: Instant) -> io::Result<AttachedCon
             let _ = stream.shutdown(Shutdown::Both);
         }),
     ))
+}
+
+/// Whether `endpoint` names a Windows named pipe, like Nvim's default `\\.\pipe\nvim.<pid>.0`.
+///
+/// Either slash may separate the prefix, as in `//./pipe/name` from `:help serverstart()`.
+fn is_named_pipe(endpoint: &str) -> bool {
+    let separator = |byte: &u8| matches!(byte, b'\\' | b'/');
+    let [a, b, host, c, rest @ ..] = endpoint.as_bytes() else {
+        return false;
+    };
+    // A pipe needs a non-empty name after `pipe` and its separator.
+    let Some((word, [d, _, ..])) = rest.split_at_checked(4) else {
+        return false;
+    };
+    separator(a)
+        && separator(b)
+        && matches!(host, b'.' | b'?')
+        && separator(c)
+        && word.eq_ignore_ascii_case(b"pipe")
+        && separator(d)
 }
 
 /// Bounds connecting to a server and reading its API version, together.
@@ -2100,4 +2132,33 @@ fn parse_atomic_buffer_metadata(result: Result<Value, String>) -> Result<BufferM
         modified,
         full_name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_named_pipe;
+
+    #[test]
+    fn named_pipe_addresses_are_recognized_on_every_platform() {
+        for pipe in [
+            r"\\.\pipe\nvim.4242.0",
+            "//./pipe/nvim-pipe-1234",
+            r"\\?\PIPE\x",
+            r"\\./pipe/mixed",
+        ] {
+            assert!(is_named_pipe(pipe), "{pipe}");
+        }
+        for other in [
+            r"\\.\pipe\",
+            r"\\server\share\nvim",
+            r".\pipe\nvim",
+            "/run/user/1000/nvim.4242.0",
+            "./nvim.sock",
+            "127.0.0.1:6666",
+            "[::1]:6666",
+            "pipe",
+        ] {
+            assert!(!is_named_pipe(other), "{other}");
+        }
+    }
 }
