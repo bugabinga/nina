@@ -2437,6 +2437,70 @@ fn owned_restart_reattaches_to_nvim_successor_and_can_edit_then_quit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Nina may still be writing to the successor's socket when Neovim exits, e.g. metadata
+/// queries prompted by a final redraw. Neovim closing with those bytes unread resets the
+/// connection instead of ending it, but the announced exit is still a clean quit.
+#[cfg(target_os = "linux")]
+#[test]
+fn owned_restart_quit_stays_clean_when_requests_are_unread_at_exit() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("restart-unread-exit");
+    let init = write_ui2_init(&dir, "");
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut session = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":restart<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        s.restart_count() == 1 && s.lifecycle() == &SessionLifecycle::Active
+    }));
+    // Show Nina a new tab, then stop reading while it asks about it.
+    session
+        .rpc_call_sync(
+            "nvim_exec_lua",
+            vec![
+                Value::Str(
+                    "vim.api.nvim_create_autocmd('VimLeavePre', { once = true, callback = function()
+                       vim.cmd.tabnew()
+                       vim.api.nvim__redraw({ flush = true, tabline = true })
+                       vim.uv.sleep(500)
+                     end })"
+                        .into(),
+                ),
+                Value::Array(vec![]),
+            ],
+            timeout,
+        )
+        .unwrap();
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":qa<CR>".into(),
+    });
+    assert!(
+        session.wait_until(timeout, |s| s.lifecycle()
+            == &SessionLifecycle::ExitedCleanly),
+        "{:?}",
+        session.lifecycle()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn owned_restart_refused_for_unsaved_edits_does_not_intercept_a_later_quit() {

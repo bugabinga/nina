@@ -1494,7 +1494,10 @@ impl LiveSession {
             },
             TransportHandle::None => return,
         };
-        if eof && self.is_owned() {
+        // Neovim can exit with Nina's last requests still unread, which resets the
+        // connection rather than ending it. After its own exit announcement either is
+        // the exit.
+        if (eof || leaving.is_some()) && self.is_owned() {
             let is_child = matches!(self.transport, TransportHandle::Owned { .. });
             // VimLeave distinguishes a canceled restart followed by a normal quit.
             // The original child additionally has an independently observable exit status.
