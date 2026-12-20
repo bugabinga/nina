@@ -123,7 +123,11 @@ def sync [repo: string, head: string, range: record, candidate: record, initial:
         fail 'Reserved branch or PR is not the expected bot-owned PR.'
     }
     let pr = if $open_pr == null {
-        if $remote == '' or ($range.prior != '' and (same-tree $remote_sha $range.prior)) { null } else {
+        # A merged candidate leaves its notes on main as a stale squash; its branch head needs no recovery.
+        let superseded = if $remote == '' { false } else {
+            $range.superseded | any {|sha| (git rev-parse $'($sha):($MANAGED)') == (git rev-parse $'($remote_sha):($MANAGED)') }
+        }
+        if $remote == '' or $superseded or ($range.prior != '' and (same-tree $remote_sha $range.prior)) { null } else {
             recover $repo $head $remote_sha null $initial $range.prior
         }
     } else if (pr-metadata $open_pr) == (committed-metadata $remote_sha) { $open_pr } else {

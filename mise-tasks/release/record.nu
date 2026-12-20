@@ -2,7 +2,7 @@
 #MISE description="Classify a PR or capture its reviewed merge record"
 
 use ../../scripts/release-entry.nu public-entry
-use ../../scripts/release-candidate.nu [NOTES enabled exact-commit first-parents managed-head verify-candidate verify-pr-identity verify-pr]
+use ../../scripts/release-candidate.nu [NOTES enabled exact-commit first-parents managed-head reviewed-main verify-candidate verify-pr-identity verify-pr]
 const CONTEXT = 'nina/release-classification'
 
 def fail [message: string] { error make {msg: $message} }
@@ -129,6 +129,15 @@ export def capture-candidate [event: record] {
     let repo = $event.repository.full_name
     let merged = ($pr.merge_commit_sha? | default '')
     if $event.action? != 'closed' or not ($merged =~ '^[0-9a-f]{40}$') { fail 'Expected a merged candidate event.' }
+    verify-pr-identity $pr $repo $pr.head.sha $merged
+    git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' | ignore
+    git fetch --no-tags origin $'refs/pull/($pr.number)/head' | ignore
+    if (git rev-parse FETCH_HEAD) != $pr.head.sha { fail 'Managed PR head changed.' }
+    # A candidate merged after main advanced is not a release: the publisher refuses that squash. Record
+    # nothing and succeed so the Release preview that follows this job supersedes it with a fresh candidate.
+    if $merged in (first-parents refs/remotes/origin/main) and (git rev-parse $'($merged)^1') != (reviewed-main $pr.head.sha) {
+        return 'Candidate squash was merged after main advanced; it is not a release. The next Release preview supersedes it; no changelog entry recorded.'
+    }
     let proof = (candidate-proof $pr $repo $merged)
     let live = (read-pr $repo $pr.number)
     verify-pr-identity $live $repo $pr.head.sha $merged

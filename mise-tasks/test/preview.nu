@@ -206,7 +206,7 @@ def --wrapped main [...args: string] {
         if not ($env.FAKE_PUBLISHED | path exists) { print -e 'HTTP 404'; exit 1 }
         {tag_name: ($path | split row '/' | last), draft: false, prerelease: false, published_at: '2026-01-01'} | to json -r | print
     } else if $method == "GET" {
-        if $state == null { print "[]" } else {
+        if $state == null or ($state | get -o state | default '') == 'closed' { print "[]" } else {
             let sha = (^git ls-remote --heads origin refs/heads/automation/nina-release-preview | split row "\t" | first)
             [($state | upsert head.sha $sha)] | to json -r | print
         }
@@ -317,7 +317,8 @@ def --wrapped main [...args: string] {
             g reset --hard $merged | ignore
             g push -q origin main | ignore
             let stale = (run-record $temp stale preview $base 'true' $pr)
-            check ($stale.exit_code != 0 and ($stale.stderr | str contains 'supplied main base')) 'Candidate kept classification against a stale base.'
+            # W_9 L28: current candidate checks are required, so a candidate whose reviewed main moved is refused.
+            check ($stale.exit_code != 0 and ($stale.stderr | str contains 'main advanced') and ($stale.stderr | str contains 'refresh it')) 'Candidate kept classification against a stale base.'
             let closed = ($pr | upsert state closed | upsert merged true | upsert merge_commit_sha $merged)
             let edited_closed = ($closed | update body {|r| $'($r.body) edited' })
             $edited_closed | to json -r | save -f $env.FAKE_STATE
@@ -389,6 +390,44 @@ def --wrapped main [...args: string] {
             let recovered = (verify $verifier $base $latest $refreshed_head)
             check ($recovered.exit_code == 0) $recovered.stderr
             check (($recovered.stdout | from json | get public_notes) | str contains '/pull/52') 'Recovered candidate omitted changes on current main.'
+
+            # A candidate merged after main advanced squashes onto the wrong base. Nothing may treat that
+            # squash as a release; the next sync rebuilds the candidate with the commits it would drop.
+            let late = (commit 'merged while the candidate was open')
+            note $late 53 'Late fix merged before the candidate' fix
+            g push -q origin main | ignore
+            let stale_squash = (g commit-tree (g rev-parse $'($refreshed_head)^{tree}') -p $late -m 'Squash of a stale candidate')
+            let after = (g commit-tree (g rev-parse $'($stale_squash)^{tree}') -p $stale_squash -m 'Merged after the stale squash')
+            note $after 54 'Fix merged after the stale squash' fix
+            g push -q origin $'($after):refs/heads/main' | ignore
+            g reset --hard $after | ignore
+            let stale_pr = ($pr | upsert state closed | upsert merged true | upsert merge_commit_sha $stale_squash | upsert head.sha $refreshed_head)
+            $stale_pr | to json -r | save -f $env.FAKE_STATE
+            g push -q origin $'($refreshed_head):refs/pull/1/head' refs/notes/nina-release | ignore
+            let stale_verify = (verify $verifier $base $late $refreshed_head --merged $stale_squash)
+            check ($stale_verify.exit_code != 0 and ($stale_verify.stderr | str contains 'main advanced') and ($stale_verify.stderr | str contains 'supersedes')) $'Stale squash accepted as a release: ($stale_verify.stderr)'
+            # The record job records nothing, succeeds, and lets the following Release preview supersede the squash.
+            let stale_capture = (run-record $temp stale-capture capture $base 'true' $stale_pr)
+            check ($stale_capture.exit_code == 0 and ($stale_capture.stdout | str contains 'supersedes')) $'Stale squash capture must hand over to the preview: ($stale_capture.stderr) ($stale_capture.stdout)'
+            check ((^git notes --ref=refs/notes/nina-release show $stale_squash | complete).exit_code != 0) 'Stale squash created an ordinary merge note.'
+            let superseded = (enabled-preview $script $base --sync)
+            check ($superseded.exit_code == 0) $superseded.stderr
+            let rebuilt = (g ls-remote origin $branch | split row (char tab) | first)
+            g fetch -q origin $rebuilt | ignore
+            let rebuilt_parents = (g show -s --format=%P $rebuilt | split row ' ')
+            check ($refreshed_head in $rebuilt_parents and $after in $rebuilt_parents) 'Rebuilt candidate must continue the merged branch head on current main.'
+            let rebuilt_notes = (g show $'($rebuilt):.github/nina-release.md')
+            check (($rebuilt_notes | str contains '/pull/53') and ($rebuilt_notes | str contains '/pull/54')) 'Rebuilt candidate omitted a change the stale squash would have dropped.'
+            check ($rebuilt_notes | str contains $stale_squash) 'Rebuilt candidate did not audit the superseded squash.'
+            check ((g diff --name-only $after $rebuilt) == '.github/nina-release.md') 'Rebuilt candidate must keep the version the stale squash already set on main.'
+            let rebuilt_proof = (verify $verifier $base $after $rebuilt)
+            check ($rebuilt_proof.exit_code == 0) $rebuilt_proof.stderr
+            let rebuilt_release = ($rebuilt_proof.stdout | from json)
+            check ($rebuilt_release.version == '2.0.1' and ($rebuilt_release.public_notes | str contains '/pull/54')) 'Rebuilt candidate lost the version or a late fix.'
+            let rebuilt_pr = (open $env.FAKE_STATE)
+            check ($rebuilt_pr.title == 'Release v2.0.1' and $rebuilt_pr.draft) 'Rebuilt candidate must reopen as a draft.'
+            check ((enabled-preview $script $base --sync).exit_code == 0) 'A repeated sync after recovery must be a no-op.'
+            check ((g ls-remote origin $branch | split row (char tab) | first) == $rebuilt) 'Repeated sync changed the rebuilt candidate.'
         }
         note $duplicate 10 'Conflict' fix
         check ((invoke $script $base --head $duplicate).exit_code != 0) 'Conflicting snapshot accepted.'

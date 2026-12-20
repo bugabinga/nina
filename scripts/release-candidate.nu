@@ -15,7 +15,7 @@ export def checked [result: record] {
 
 export def --wrapped git [...args: string] { checked (^git ...$args | complete) }
 
-def assemble [base: string, base_version: string, head: string, repo: string] {
+def assemble [base: string, base_version: string, head: string, repo: string, superseded: list<string>] {
     if not ($base =~ '^[0-9a-f]{40}$') { error make {msg: 'Baseline must be a full lowercase commit SHA.'} }
     if not ($base_version =~ '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { error make {msg: 'Base version must be plain semver.'} }
     if not ($repo =~ '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { error make {msg: 'Invalid GitHub repository.'} }
@@ -34,6 +34,8 @@ def assemble [base: string, base_version: string, head: string, repo: string] {
     }
     mut setup = []
     for commit in $commits {
+        # A candidate squash merged after main advanced was never a release; it is neither a change nor a gap.
+        if $commit in $superseded { continue }
         if $commit not-in $notes {
             if $repo == 'bugabinga/nina' and $commit in $bootstrap {
                 $setup = ($setup | append {sha: $commit, number: ($bootstrap | get $commit)})
@@ -57,7 +59,7 @@ def assemble [base: string, base_version: string, head: string, repo: string] {
     let parts = ($base_version | split row '.' | each {|v| $v | into int })
     let kinds = ($records | get -o kind | default [])
     let version = if 'breaking' in $kinds { $'(($parts | get 0) + 1).0.0' } else if 'feature' in $kinds { $'($parts | get 0).(($parts | get 1) + 1).0' } else if 'fix' in $kinds { $'($parts | get 0).($parts | get 1).(($parts | get 2) + 1)' } else { $base_version }
-    {version: $version, records: $records, setup: $setup, gaps: $gaps, baseline: $base, base_version: $base_version}
+    {version: $version, records: $records, setup: $setup, gaps: $gaps, baseline: $base, base_version: $base_version, superseded: $superseded}
 }
 
 export def render [range: record, head: string, repo: string, candidate: bool] {
@@ -73,7 +75,7 @@ export def render [range: record, head: string, repo: string, candidate: bool] {
     let public = (render-public $range.records $repo false)
     let audit = ($range.records | where kind == internal | each {|r| $"- [#($r.number)]\(https://github.com/($repo)/pull/($r.number)\)" })
     let setup = ($range.setup | each {|r| $"- [#($r.number)]\(https://github.com/($repo)/pull/($r.number)\) · internal setup before capture: `($r.sha)`" })
-    let audit = ($audit | append $setup)
+    let audit = ($audit | append $setup | append ($range.superseded? | default [] | each {|sha| $"- Stale candidate squash, superseded and never published: `($sha)`" }))
     let gaps = ($range.gaps | each {|sha| $'- `($sha)`' })
     let audit_md = if ($audit | is-empty) { 'None.' } else { $audit | str join "\n" }
     let gaps_md = if ($gaps | is-empty) { 'None.' } else {
@@ -123,16 +125,33 @@ export def initial-pair [] {
     if $base == '' and $version == '' { [$DEFAULT_BASE '0.0.0'] } else { [$base $version] }
 }
 
+# The last release is the newest notes commit that is the squash of its own candidate, i.e. its parent is the
+# main commit named in its notes. A candidate merged after main advanced names an older main; that squash
+# was never published and the next candidate supersedes it, so it must not become the next baseline.
 export def release-range [head: string, repo: string, initial: list<string>] {
-    let prior = (git log --first-parent -1 --format=%H $head -- $MANAGED)
+    mut prior = (git log --first-parent -1 --format=%H $head -- $MANAGED)
+    mut superseded = []
+    while $prior != '' and (git rev-parse $'($prior)^1') != (reviewed-main $prior) {
+        $superseded = ($superseded | append $prior)
+        $prior = (git log --first-parent -1 --format=%H $'($prior)^1' -- $MANAGED)
+    }
     let pair = if $prior == '' { $initial } else {
         let metadata = (git-text $prior $MANAGED | lines | first | parse --regex '^<!-- nina-release-candidate:v1 (?P<version>\d+\.\d+\.\d+) -->$')
         if ($metadata | length) != 1 { fail 'Invalid prior release notes on main.' }
         [$prior $metadata.0.version]
     }
     if $pair.0 == '' or $pair.1 == '' { fail 'Baseline and base version overrides must be provided together.' }
-    let range = (assemble $pair.0 $pair.1 $head $repo)
+    let range = (assemble $pair.0 $pair.1 $head $repo $superseded)
     $range | insert prior $prior
+}
+
+# The main commit a candidate's notes record as reviewed on.
+export def reviewed-main [sha: string] {
+    let body = (git-text $sha $MANAGED | lines | first 10)
+    if ($body | first) !~ '^<!-- nina-release-candidate:v1 \d+\.\d+\.\d+ -->$' { fail 'Invalid prior release notes on main.' }
+    let main = ($body | parse --regex '^Main: `(?P<sha>[0-9a-f]{40})`$' | get -o 0.sha)
+    if $main == null { fail 'Candidate notes do not name the reviewed main commit.' }
+    $main
 }
 
 export def eligible [range: record] {
@@ -156,13 +175,8 @@ export def candidate-files [base: string, candidate: record] {
         if $package.version.workspace? != true { fail 'All workspace packages must inherit the workspace version.' }
         $package.name
     })
-    if ($names | is-empty) or ($names | uniq | length) != ($names | length) or $old == $candidate.version {
+    if ($names | is-empty) or ($names | uniq | length) != ($names | length) {
         fail 'Cannot bump workspace package versions.'
-    }
-    let pattern = '(?m)^\[workspace\.package\]\n((?:[^\n]*\n)*?)version = "[^"\n]+"$'
-    let workspace = ($raw | str replace --regex $pattern $'[workspace.package](char nl)${1}version = "($candidate.version)"')
-    if $workspace == $raw or ($workspace | from toml) != ($manifest | update workspace.package.version $candidate.version) {
-        fail 'Cannot update the workspace version without changing other manifest data.'
     }
     let lock = (git-text $base Cargo.lock)
     let packages = ($lock | from toml | get package)
@@ -171,6 +185,13 @@ export def candidate-files [base: string, candidate: record] {
         if ($matches | length) != 1 or $matches.0.version != $old or $matches.0.source? != null {
             fail $'Unexpected Cargo.lock entry for ($name).'
         }
+    }
+    # A superseded squash already set this version on main; the candidate only replaces its notes.
+    if $old == $candidate.version { return {$MANAGED: $candidate.body} }
+    let pattern = '(?m)^\[workspace\.package\]\n((?:[^\n]*\n)*?)version = "[^"\n]+"$'
+    let workspace = ($raw | str replace --regex $pattern $'[workspace.package](char nl)${1}version = "($candidate.version)"')
+    if $workspace == $raw or ($workspace | from toml) != ($manifest | update workspace.package.version $candidate.version) {
+        fail 'Cannot update the workspace version without changing other manifest data.'
     }
     let separator = "\n[[package]]\n"
     let updated = ($lock | split row $separator | each {|block|
@@ -215,6 +236,11 @@ export def verify-candidate [base: string, head: string, repo: string, merged?: 
     if not (enabled) { fail 'Release candidates require NINA_RELEASE_ENABLED=true.' }
     exact-commit $base
     exact-commit $head
+    let reviewed = (reviewed-main $head)
+    if $reviewed != $base {
+        if $merged == null { fail $'Candidate was reviewed on `($reviewed)` but main advanced to `($base)`; refresh it before merging.' }
+        fail $'Candidate was reviewed on `($reviewed)` but main advanced to `($base)` before the squash; this squash is not a release and the next preview supersedes it.'
+    }
     if (^git merge-base --is-ancestor $base $head | complete).exit_code != 0 { fail 'Candidate does not contain the supplied main base.' }
     let range = (release-range $base $repo (initial-pair))
     if not (eligible $range) { fail 'Candidate requires complete history and at least one reviewed change.' }

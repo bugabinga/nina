@@ -20,6 +20,9 @@ After the Pages build finishes, check the version on the https://bugabinga.githu
 == If interrupted
 
 * Missing candidate checks: reopen the same PR to trigger CI.
+* Candidate merged after `main` advanced: *Release build* refuses the squash and publishes nothing.
+Do not tag it by hand; its notes would omit the merges it skipped.
+*Release record* records nothing, and the *Release preview* that follows opens a fresh candidate listing those merges and auditing the stale squash.
 * Failed build: rerun only failed jobs in the original run.
 * Failed publication or manual refresh: repeat the command with the same account.
 If the release is already public, the publisher verifies it without replacing binaries and retries the manual refresh.
