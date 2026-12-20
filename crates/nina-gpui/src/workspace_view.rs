@@ -6619,6 +6619,381 @@ mod tests {
         });
     }
 
+    fn rpc_lua(s: &LiveSession, code: &str, timeout: Duration) -> nina::msgpack::Value {
+        s.rpc_call_sync(
+            "nvim_exec_lua",
+            vec![
+                nina::msgpack::Value::Str(code.into()),
+                nina::msgpack::Value::Array(vec![]),
+            ],
+            timeout,
+        )
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn split_navigation_after_picker_exit_still_reaches_nvim(cx: &mut TestAppContext) {
+        let timeout = Duration::from_secs(10);
+        let (_dir, mut session) = ui2_session(None);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: ":vsplit | enew<CR>".into(),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame.mode == "normal" && frame.placements.values().filter(|p| !p.floating).count() == 2
+        }));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        let eval = |s: &LiveSession, code: &str| rpc_lua(s, code, timeout);
+        for exit in ["q", "enter"] {
+            // Each round enters the picker from the right window; Ctrl+w h must then move left.
+            let left = view.update(cx, |view, cx| {
+                rpc_lua(&view.session, "vim.cmd('wincmd l')", timeout);
+                let right = eval(&view.session, "return vim.api.nvim_get_current_win()");
+                let left = eval(
+                    &view.session,
+                    concat!(
+                        "local left = vim.fn.win_getid(vim.fn.winnr('h')) ",
+                        "return {left, vim.api.nvim_win_get_buf(left)}"
+                    ),
+                );
+                assert_ne!(left.as_array().unwrap()[0], right, "no split to the left");
+                // Enter would activate the row Nina starts on; make it the current buffer.
+                let right_buffer =
+                    eval(&view.session, "return vim.api.nvim_get_current_buf()").as_i64();
+                assert!(
+                    view.session.wait_until(timeout, |s| {
+                        Some(s.presented_frame().tabline.current_buffer) == right_buffer
+                    }),
+                    "{exit}: tabline did not follow the right window"
+                );
+                view.session
+                    .send_user_action(UserAction::SidebarFocusRequest);
+                view.after_sidebar_action(cx);
+                assert!(
+                    view.session
+                        .presented_frame()
+                        .sidebar_focus
+                        .focused
+                        .is_some()
+                );
+                left
+            });
+            cx.simulate_keystrokes(&format!("{exit} ctrl-w h"));
+            view.update(cx, |view, _| {
+                let here =
+                    "return {vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()}";
+                assert!(
+                    view.session.wait_until(timeout, |s| {
+                        s.presented_frame().sidebar_focus.focused.is_none() && eval(s, here) == left
+                    }),
+                    "{exit}: Ctrl+w h did not reach Nvim"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn picker_navigation_on_a_dirty_buffer_changes_no_editor_state(cx: &mut TestAppContext) {
+        use nina::msgpack::Value;
+        let timeout = Duration::from_secs(10);
+        let (_dir, mut session) = ui2_session(None);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        // Three lines and the cursor in the middle one, so every leaked motion would move it.
+        session.send_user_action(UserAction::KeyInput {
+            keys: concat!(
+                ":call setline(1, ['alpha', 'beta', 'gamma'])",
+                " | badd other.txt | badd third.txt<CR>",
+                ":2<CR>ihello<Esc>"
+            )
+            .into(),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame.mode == "normal" && frame.tabline.buffers.len() == 3
+        }));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        // Editor facts the picker has no business touching (frozen spec L32).
+        let facts = |s: &LiveSession| {
+            rpc_lua(
+                s,
+                "local api = vim.api
+local cursor = api.nvim_win_get_cursor(0)
+local flags = {}
+for _, buf in ipairs(api.nvim_list_bufs()) do
+  if vim.bo[buf].buflisted then flags[buf] = vim.bo[buf].modified end
+end
+return {api.nvim_get_current_buf(), cursor[1], cursor[2], flags,
+  #api.nvim_list_wins(), api.nvim_buf_get_lines(0, 0, -1, false)}",
+                timeout,
+            )
+        };
+        let sidebar_flags = |frame: &PresentedFrame| {
+            nina_core::presentation::sidebar::SidebarLayout::build(frame, 750.0, 0.0, 14.0)
+                .buffers
+                .iter()
+                .map(|row| (row.buffer, row.modified))
+                .collect::<Vec<_>>()
+        };
+        // Buffer metadata arrives on its own; the sidebar must show the dirty row as dirty.
+        assert!(view.update(cx, |view, _| {
+            view.session.wait_until(timeout, |s| {
+                let flags = sidebar_flags(s.presented_frame());
+                flags.len() == 3
+                    && flags.iter().all(|(_, modified)| modified.is_some())
+                    && flags
+                        .iter()
+                        .filter(|(_, modified)| *modified == Some(true))
+                        .count()
+                        == 1
+            })
+        }));
+        let (dirty, flags) = view.read_with(cx, |view, _| {
+            (
+                facts(&view.session),
+                sidebar_flags(view.session.presented_frame()),
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.session
+                .send_user_action(UserAction::SidebarFocusRequest);
+            view.after_sidebar_action(cx);
+        });
+        for keys in ["2 j", "g g", "G", "home", "end", "up", "down", "k", "2 k"] {
+            cx.simulate_keystrokes(keys);
+            view.read_with(cx, |view, _| {
+                let frame = view.session.presented_frame();
+                let layout =
+                    nina_core::presentation::sidebar::SidebarLayout::build(frame, 750.0, 0.0, 14.0);
+                assert!(
+                    frame
+                        .sidebar_focus
+                        .focused
+                        .is_some_and(|target| layout.index_of(&target).is_some()),
+                    "{keys}: focus left the sidebar"
+                );
+                assert_eq!(facts(&view.session), dirty, "{keys}: editor state changed");
+                assert_eq!(sidebar_flags(frame), flags, "{keys}");
+            });
+        }
+        cx.simulate_keystrokes("q");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session.presented_frame().sidebar_focus.focused, None);
+            assert_eq!(facts(&view.session), dirty, "q: editor state changed");
+        });
+        // The next editor key arrives once, without a leaked count or motion (frozen spec L43):
+        // "hellobeta" loses exactly the 'o' under the cursor.
+        cx.simulate_keystrokes("x");
+        let erased = "return vim.api.nvim_buf_get_lines(0, 1, 2, false)[1] == 'hellbeta'";
+        view.update(cx, |view, _| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| rpc_lua(s, erased, timeout)
+                        == Value::Bool(true)),
+                "x after q did not edit exactly once"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn keyboard_and_pointer_activation_agree_for_tab_duplicate_and_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        use nina::msgpack::Value;
+        let timeout = Duration::from_secs(10);
+        let (_dir, mut session) = ui2_session(None);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        // Tab 1: a.txt twice (left, right-top) and a live shell (right-bottom). Tab 2: b.txt.
+        let handles = rpc_lua(
+            &session,
+            "local api = vim.api
+-- Non-empty, so the terminal below cannot take this buffer over.
+local a = api.nvim_get_current_buf()
+api.nvim_buf_set_name(a, 'a.txt'); api.nvim_buf_set_lines(a, 0, -1, false, {'alpha'})
+local b = api.nvim_create_buf(true, false); api.nvim_buf_set_name(b, 'b.txt')
+vim.cmd('vsplit'); api.nvim_set_current_buf(a); local duplicate = api.nvim_get_current_win()
+vim.cmd('split'); vim.cmd('enew'); vim.fn.jobstart({'/bin/sh'}, {term = true})
+local terminal = api.nvim_get_current_buf(); local shell = api.nvim_get_current_win()
+vim.cmd('tabnew'); local scratch = api.nvim_get_current_buf()
+api.nvim_set_current_buf(b); api.nvim_buf_delete(scratch, {force = true})
+local tab = api.nvim_get_current_tabpage()
+vim.cmd('tabfirst'); local first = api.nvim_get_current_win()
+return {a, b, terminal, first, duplicate, shell, tab}",
+            timeout,
+        );
+        let field = |index: usize| handles.as_array().unwrap()[index].as_i64().unwrap();
+        let (a, b, terminal, first, duplicate, shell, tab) = (
+            field(0),
+            field(1),
+            field(2),
+            field(3),
+            field(4),
+            field(5),
+            field(6),
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: ":set showtabline=2<CR>".into(),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame.mode == "normal"
+                && frame.sidebar_tabs().len() == 2
+                && frame.tabline.buffers.len() == 3
+                && frame.terminals.contains_key(&terminal)
+        }));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        let _ = painted_window_rect(&view, cx);
+        // What Nvim ended up showing and what Nina presents after an activation.
+        let outcome = |s: &LiveSession| {
+            (
+                rpc_lua(
+                    s,
+                    "return {vim.api.nvim_tabpage_get_number(0), vim.api.nvim_get_current_win(),
+                      vim.api.nvim_get_current_buf()}",
+                    timeout,
+                ),
+                (
+                    s.presented_frame().tabline.current_tab,
+                    s.presented_frame().tabline.current_buffer,
+                ),
+            )
+        };
+        // The same starting point before each attempt of a target: tab 1, cursor in `start`.
+        let reset = |cx: &mut gpui::VisualTestContext, start: i64| {
+            view.update(cx, |view, _| {
+                rpc_lua(
+                    &view.session,
+                    &format!("vim.cmd('tabfirst'); vim.api.nvim_set_current_win({start})"),
+                    timeout,
+                );
+                let start_buffer = rpc_lua(
+                    &view.session,
+                    "return vim.api.nvim_get_current_buf()",
+                    timeout,
+                )
+                .as_i64()
+                .unwrap();
+                assert!(view.session.wait_until(timeout, |s| {
+                    s.presented_frame().tabline.current_buffer == start_buffer
+                        && s.presented_frame().tabline.current_tab != tab
+                }));
+            });
+        };
+        // Nvim answers a request after the switch queued before it; then drain its redraw.
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, _| {
+                rpc_lua(&view.session, "return 1", timeout);
+                view.session.poll();
+            });
+            view.read_with(cx, |view, _| outcome(&view.session))
+        };
+        let keyboard = |cx: &mut gpui::VisualTestContext, keys: &str| {
+            view.update(cx, |view, cx| {
+                view.session
+                    .send_user_action(UserAction::SidebarFocusRequest);
+                view.after_sidebar_action(cx);
+                assert!(
+                    view.session
+                        .presented_frame()
+                        .sidebar_focus
+                        .focused
+                        .is_some()
+                );
+            });
+            cx.simulate_keystrokes(keys);
+            view.update(cx, |view, _| {
+                assert!(
+                    view.session
+                        .presented_frame()
+                        .sidebar_focus
+                        .focused
+                        .is_none(),
+                    "{keys}: Enter did not leave the picker"
+                );
+            });
+            settle(cx)
+        };
+        let pointer = |cx: &mut gpui::VisualTestContext, target: SidebarTarget| {
+            let at = cx.update(|_, cx| {
+                let view = view.read(cx);
+                let scene = view.scene.borrow();
+                let sidebar = &scene.as_ref().unwrap().sidebar;
+                let (_, y, height) = sidebar
+                    .items()
+                    .find(|(item, _, _)| *item == target)
+                    .unwrap();
+                point(px(30.0), px(y + height / 2.0 - sidebar.scroll_offset_px))
+            });
+            let modifiers = gpui::Modifiers::default();
+            cx.simulate_mouse_down(at, MouseButton::Left, modifiers);
+            cx.simulate_mouse_up(at, MouseButton::Left, modifiers);
+            settle(cx)
+        };
+
+        // Tab card: the sidebar lists tab cards first, so gg j reaches the second tab.
+        reset(cx, shell);
+        let by_key = keyboard(cx, "g g j enter");
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                rpc_lua(
+                    &view.session,
+                    "return {vim.api.nvim_tabpage_get_number(0), vim.api.nvim_get_current_buf()}",
+                    timeout,
+                )
+            }),
+            Value::Array(vec![Value::Uint(2), Value::Uint(u64::try_from(b).unwrap())]),
+            "{by_key:?}"
+        );
+        reset(cx, shell);
+        assert_eq!(pointer(cx, SidebarTarget::Tab(tab)), by_key);
+
+        // Duplicate view: Enter resolves to the most recent view of a.txt, as a click does.
+        reset(cx, shell);
+        let by_key = keyboard(cx, "k k enter");
+        assert_eq!(
+            by_key.0.as_array().unwrap()[1].as_i64(),
+            Some(duplicate),
+            "{by_key:?}"
+        );
+        reset(cx, shell);
+        assert_eq!(pointer(cx, SidebarTarget::Buffer(a)), by_key);
+
+        // Terminal: G moves to the terminal row; Enter visits it in its own window, in
+        // Normal mode (NINA-SPEC-XDZTGSKY: no automatic terminal-mode entry).
+        reset(cx, first);
+        let by_key = keyboard(cx, "G enter");
+        assert_eq!(
+            by_key.0.as_array().unwrap()[1].as_i64(),
+            Some(shell),
+            "terminal must open in its own window: {by_key:?}"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                rpc_lua(
+                    &view.session,
+                    "return vim.api.nvim_get_mode().mode",
+                    timeout,
+                )
+            }),
+            Value::Str("nt".into()),
+            "visiting a terminal must not enter Terminal mode"
+        );
+        reset(cx, first);
+        assert_eq!(pointer(cx, SidebarTarget::Buffer(terminal)), by_key);
+    }
+
     #[gpui::test]
     fn window_deactivation_ends_drag_and_composition(cx: &mut TestAppContext) {
         let (_dir, mut session) = ui2_session(None);
