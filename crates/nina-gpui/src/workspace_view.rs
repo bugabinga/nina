@@ -96,6 +96,8 @@ pub struct NinaWorkspaceView {
     completion_press: Option<(Option<u64>, usize, u64)>,
     hovered_split: Option<i64>,
     hovered_tab: Option<i64>,
+    /// Key that just left the picker; its platform auto-repeats stay the picker's.
+    sidebar_exit_key: Option<gpui::Keystroke>,
     #[cfg(target_os = "linux")]
     warp: pointer_warp::PointerWarp,
     pointer_hover: Option<(u64, Option<i64>, u32, u32)>,
@@ -329,6 +331,7 @@ impl NinaWorkspaceView {
             completion_press: None,
             hovered_split: None,
             hovered_tab: None,
+            sidebar_exit_key: None,
             #[cfg(target_os = "linux")]
             warp: pointer_warp::PointerWarp::default(),
             pointer_hover: None,
@@ -944,6 +947,13 @@ impl NinaWorkspaceView {
     ) {
         self.hovered_split = None;
         let ks = &event.keystroke;
+        if event.is_held && self.sidebar_exit_key.as_ref() == Some(ks) {
+            // The repeats of the key that left the picker complete that press; they are not
+            // the editor's next key (a held q would otherwise start a macro recording).
+            cx.stop_propagation();
+            return;
+        }
+        self.sidebar_exit_key = None;
         if matches!(
             self.session.lifecycle(),
             SessionLifecycle::Disconnected { .. }
@@ -1038,6 +1048,9 @@ impl NinaWorkspaceView {
             }
             _ => SidebarKey::Unbound,
         };
+        if matches!(key, SidebarKey::Cancel | SidebarKey::Enter) {
+            self.sidebar_exit_key = Some(ks.clone());
+        }
         self.session
             .send_user_action(UserAction::SidebarKey { key });
         self.after_sidebar_action(cx);
@@ -6485,6 +6498,124 @@ mod tests {
                     .iter()
                     .any(|row| row.trim() == "ab")
             );
+        });
+    }
+
+    /// Acts as the platform's auto-repeat of a held key: the same keystroke, `is_held`.
+    fn repeat_held_key(cx: &mut gpui::VisualTestContext, key: &'static str) {
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap().with_simulated_ime(),
+                    is_held: true,
+                    prefer_character_input: false,
+                }),
+                cx,
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn picker_exit_key_auto_repeat_stays_out_of_the_editor(cx: &mut TestAppContext) {
+        use nina::msgpack::Value;
+        let timeout = Duration::from_secs(10);
+        let (_dir, mut session) = ui2_session(None);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: ":call setline(1, ['a', 'b', 'c'])<CR>".into(),
+        });
+        assert!(session.wait_until(timeout, |s| s.presented_frame().mode == "normal"));
+        let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
+        cx.run_until_parked();
+        let eval = |s: &LiveSession, code: &str| {
+            s.rpc_call_sync("nvim_eval", vec![Value::Str(code.into())], timeout)
+                .unwrap()
+        };
+        let row = |s: &LiveSession| s.presented_frame().cursor.map(|c| c.row);
+        let focus_picker = |view: &gpui::Entity<NinaWorkspaceView>,
+                            cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.session
+                    .send_user_action(UserAction::SidebarFocusRequest);
+                view.after_sidebar_action(cx);
+                assert!(
+                    view.session
+                        .presented_frame()
+                        .sidebar_focus
+                        .focused
+                        .is_some()
+                );
+            });
+        };
+        // Nvim answers requests after the input queued before them; the reply fences the keys.
+        let settled = |view: &gpui::Entity<NinaWorkspaceView>, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, _| {
+                view.session
+                    .rpc_call_sync("nvim_eval", vec![Value::Str("1".into())], timeout)
+                    .unwrap();
+                view.session.poll();
+            });
+        };
+
+        // q leaves the picker; the platform's repeats of the held key belong to that press.
+        focus_picker(&view, cx);
+        cx.simulate_keystrokes("q");
+        view.update(cx, |view, _| {
+            assert_eq!(view.session.presented_frame().sidebar_focus.focused, None);
+        });
+        repeat_held_key(cx, "q");
+        repeat_held_key(cx, "q");
+        view.update(cx, |view, _| {
+            assert_eq!(
+                eval(&view.session, "reg_recording()"),
+                Value::Str(String::new()),
+                "auto-repeat of q started a macro recording"
+            );
+        });
+        // A fresh press of the same key is the editor's again, repeats included.
+        cx.simulate_keystrokes("q");
+        repeat_held_key(cx, "q");
+        view.update(cx, |view, _| {
+            let recording = |s: &LiveSession| eval(s, "reg_recording()");
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| recording(s) == Value::Str("q".into())),
+                "a held q after a fresh q must still reach Nvim"
+            );
+        });
+        cx.simulate_keystrokes("q");
+        view.update(cx, |view, _| {
+            let recording = |s: &LiveSession| eval(s, "reg_recording()");
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| recording(s) == Value::Str(String::new()))
+            );
+        });
+
+        // Enter activates once; its repeats must not walk the editor's cursor.
+        focus_picker(&view, cx);
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame().sidebar_focus.focused.is_none()
+                    && s.presented_frame().mode == "normal"
+            }));
+            assert_eq!(row(&view.session), Some(0));
+        });
+        repeat_held_key(cx, "enter");
+        repeat_held_key(cx, "enter");
+        settled(&view, cx);
+        assert_eq!(
+            cx.update(|_, cx| row(&view.read(cx).session)),
+            Some(0),
+            "auto-repeat of Enter reached Nvim"
+        );
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(timeout, |s| row(s) == Some(1)));
         });
     }
 
