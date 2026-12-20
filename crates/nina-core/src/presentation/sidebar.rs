@@ -732,6 +732,26 @@ fn middle_ellipsize(
     (format!("{left}…{right}{ext}"), true)
 }
 
+impl DisambiguatedLabel {
+    /// Basename, then directory or scheme segments, as the path-label painter draws them
+    /// before any renderer clipping. Terminal rows paint title and context instead.
+    #[must_use]
+    pub fn visible_text(&self) -> String {
+        let mut text = self.basename.clone();
+        if !self.segments.is_empty() {
+            text.push(' ');
+            text.extend(self.segments.iter().map(|segment| segment.text.as_str()));
+        }
+        text
+    }
+
+    /// The name this label was built from, when the painted text elides part of it.
+    #[must_use]
+    pub fn elided_name(&self) -> Option<&str> {
+        self.truncated.then_some(self.full_name.as_str())
+    }
+}
+
 // A character budget alone can leave a wide basename covering the directory
 // or clipping its own suffix. Fit the original, not an already elided string.
 impl DisambiguatedLabel {

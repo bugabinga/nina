@@ -2093,9 +2093,15 @@ fn restarted_sidebar_explains_missing_preview_until_tab_is_drawn() {
     let beta = restored.sidebar.tabs[1].tab;
     let tree = nina_core::accessibility::tree(frame, &restored, None);
     let tabs = &tree.children[0].children;
-    assert_eq!(tabs[0].description.as_deref(), Some("No preview yet"));
+    // A temporary path may be elided on the card; its full name then precedes the status.
+    let status = |tab: &nina_core::accessibility::Node| {
+        tab.description
+            .as_deref()
+            .is_some_and(|d| d.ends_with("No preview yet"))
+    };
+    assert!(status(&tabs[0]), "{:?}", tabs[0].description);
     assert_eq!(tabs[0].selected, Some(false));
-    assert_eq!(tabs[1].description, None);
+    assert!(!status(&tabs[1]), "{:?}", tabs[1].description);
     assert_eq!(tabs[1].selected, Some(true));
 
     for (tab, active) in [(alpha, 0), (beta, 1)] {
@@ -2109,12 +2115,7 @@ fn restarted_sidebar_explains_missing_preview_until_tab_is_drawn() {
         let frame = session.presented_frame();
         let scene = PresentationScene::build(frame, &mut memory, params);
         let tree = nina_core::accessibility::tree(frame, &scene, None);
-        assert!(
-            tree.children[0]
-                .children
-                .iter()
-                .all(|tab| tab.description.is_none())
-        );
+        assert!(!tree.children[0].children.iter().any(status));
     }
     session.send_user_action(UserAction::KeyInput {
         keys: ":qa<CR>".into(),

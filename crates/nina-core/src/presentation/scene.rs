@@ -3543,6 +3543,58 @@ mod tests {
     }
 
     #[test]
+    fn tab_names_are_the_painted_labels_with_elided_paths_described() {
+        use crate::accessibility::{Id, tree};
+        let mut core = active_core();
+        let long = "very/long/directory/structure/that/keeps/going/deeper/file_with_a_long_name.rs";
+        let tabs = ["src/a/mod.rs", "src/b/mod.rs", long];
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::OptionSet {
+                    name: "showtabline".into(),
+                    value: OptionValue::Int(2),
+                },
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: (1..)
+                        .zip(tabs)
+                        .map(|(tab, name)| crate::protocol::TabEntry {
+                            tab,
+                            name: name.into(),
+                        })
+                        .collect(),
+                    current_buffer: 0,
+                    buffers: vec![],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let scene =
+            PresentationScene::build(frame, &mut PresentationMemory::new(), default_params());
+        let root = tree(frame, &scene, None);
+        let list = &root.children[0];
+        assert_eq!(list.id, Id::Tabs);
+        let names: Vec<_> = list
+            .children
+            .iter()
+            .map(|tab| (tab.name.as_str(), tab.description.as_deref()))
+            .collect();
+        let described = format!("{long}, No preview yet");
+        assert_eq!(
+            names,
+            [
+                ("mod.rs src/a/", None),
+                ("mod.rs src/b/", Some("No preview yet")),
+                (
+                    "file_with_a_long_name.rs …/that/keeps/going/deeper/",
+                    Some(described.as_str())
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn disconnect_while_busy_is_announced_without_claiming_readiness() {
         use crate::accessibility::{Announcements, tree};
         let mut core = active_core();

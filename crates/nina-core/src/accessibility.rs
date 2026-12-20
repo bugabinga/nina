@@ -579,9 +579,12 @@ pub fn tree_with_cells(
     let mut tabs = Node::new(Id::Tabs, Role::TabList, "Tabs");
     let mut buffers = Node::new(Id::Buffers, Role::ListBox, "Buffers");
     for t in &scene.sidebar.tabs {
-        let mut tab = Node::new(Id::Tab(t.tab), Role::Tab, &t.label.full_name);
+        // Name what the card paints; keep an elided path reachable as a description.
+        let mut tab = Node::new(Id::Tab(t.tab), Role::Tab, t.label.visible_text());
         tab.selected = Some(t.active);
-        tab.description = t.preview_status().map(str::to_owned);
+        let description = [t.label.elided_name(), t.preview_status()];
+        let description: Vec<_> = description.into_iter().flatten().collect();
+        tab.description = (!description.is_empty()).then(|| description.join(", "));
         if frame.sidebar_focus.focused == Some(SidebarTarget::Tab(t.tab)) {
             tabs.active = Some(tab.id);
         }
