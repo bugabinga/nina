@@ -310,6 +310,11 @@ impl LiveSession {
         self.core.lifecycle()
     }
 
+    /// Whether a requested grid size has not been confirmed by Nvim's `grid_resize` yet.
+    pub fn grid_resize_pending(&self) -> bool {
+        self.core.grid_resize_pending()
+    }
+
     /// Returns the latest published [`PresentedFrame`].
     pub fn presented_frame(&self) -> &PresentedFrame {
         self.core.presented_frame()
@@ -971,6 +976,20 @@ impl LiveSession {
                     staged.push(encode_notification(
                         "nvim_ui_try_resize",
                         vec![
+                            Value::Uint(u64::from(width)),
+                            Value::Uint(u64::from(height)),
+                        ],
+                    ));
+                }
+                CoreEffect::ResizeGrid {
+                    grid,
+                    width,
+                    height,
+                } => {
+                    staged.push(encode_notification(
+                        "nvim_ui_try_resize_grid",
+                        vec![
+                            Value::Uint(grid),
                             Value::Uint(u64::from(width)),
                             Value::Uint(u64::from(height)),
                         ],

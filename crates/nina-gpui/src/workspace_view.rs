@@ -1583,8 +1583,9 @@ impl NinaWorkspaceView {
             tuning: Some(frame.tuning),
             os_reduce_motion: frame.feedback.reduce_motion,
             pending_redraw_backlog: frame.feedback.backlog,
-            // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT).
-            font_resizing: self.font_changed_this_frame,
+            // Font-driven grid resizes never animate (NINA-SPEC-RUIBTQWT); a grid waiting
+            // for Nvim to confirm its new cells is still resizing (NINA-SPEC-QBPHA3YR L39).
+            font_resizing: self.font_changed_this_frame || self.session.grid_resize_pending(),
         }
     }
 

@@ -1645,6 +1645,17 @@ pub enum CoreEffect {
         /// New height in lines.
         height: u16,
     },
+    /// Size one window grid to the cells its role's face fits into, via
+    /// `nvim_ui_try_resize_grid`. Nvim keeps wrapping text and placing the cursor in
+    /// the reported cells; a `(0, 0)` request hands the size back to Nvim.
+    ResizeGrid {
+        /// Grid handle, never the default grid.
+        grid: u64,
+        /// View columns, or `0` to let Nvim follow the window frame again.
+        width: u32,
+        /// View rows, or `0` to let Nvim follow the window frame again.
+        height: u32,
+    },
     /// Issue a non-blocking, direct-object metadata query to Nvim.
     QueryMetadata {
         /// Unique request ID used to correlate the reply and reject stale results.
@@ -1732,6 +1743,83 @@ struct PendingMetadataRequest {
 }
 
 const MAX_POOLED_GRIDS: usize = 8;
+
+/// Whole cells of size `to` that fit in `frame` cells of size `from`.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to exact non-negative finite f32 range below u32::MAX above"
+)]
+fn fitting_cells(frame: u32, from: f32, to: f32) -> u32 {
+    if to <= 0.0 {
+        return 0;
+    }
+    let whole = ((frame as f32) * from / to).floor();
+    if !whole.is_finite() || whole < 0.0 {
+        return 0;
+    }
+    // Float-to-integer casts saturate in Rust, so a huge frame yields `u32::MAX`.
+    whole as u32
+}
+
+/// View cells inside a reported grid: winbar rows and border cells are not part of the view.
+fn view_cells(reported: (u32, u32), margins: ViewportMargins) -> (u32, u32) {
+    (
+        reported
+            .0
+            .saturating_sub(margins.left)
+            .saturating_sub(margins.right),
+        reported
+            .1
+            .saturating_sub(margins.top)
+            .saturating_sub(margins.bottom),
+    )
+}
+
+/// View cells of a grid at its role's own `metrics` that fit where Nvim placed it.
+///
+/// A tiled window keeps Nvim's frame, measured in default-grid cells. A float keeps its
+/// reported cells unless, at its own face, they would exceed the editor canvas (`canvas`,
+/// in default-grid cells). Winbar rows and border cells stay in the grid, so they are
+/// subtracted from the requested view size (`nvim_ui_try_resize_grid`).
+fn desired_grid_size(
+    placement: &GridPlacement,
+    reported: (u32, u32),
+    margins: ViewportMargins,
+    canvas: (u32, u32),
+    editor: crate::presentation::scene::CellMetrics,
+    own: crate::presentation::scene::CellMetrics,
+) -> (u32, u32) {
+    let within = |cells: u32, bounds: u32, from: f32, to: f32| {
+        if bounds == u32::MAX {
+            cells
+        } else {
+            cells.min(fitting_cells(bounds, from, to).max(1))
+        }
+    };
+    let (frame_width, frame_height) = if placement.floating {
+        (
+            within(reported.0, canvas.0, editor.cell_width, own.cell_width),
+            within(reported.1, canvas.1, editor.line_height, own.line_height),
+        )
+    } else {
+        (
+            fitting_cells(placement.width, editor.cell_width, own.cell_width),
+            fitting_cells(placement.height, editor.line_height, own.line_height),
+        )
+    };
+    (
+        frame_width
+            .saturating_sub(margins.left)
+            .saturating_sub(margins.right)
+            .max(1),
+        frame_height
+            .saturating_sub(margins.top)
+            .saturating_sub(margins.bottom)
+            .max(1),
+    )
+}
 
 #[derive(Debug, Clone)]
 struct PendingWorkspace {
@@ -1926,6 +2014,12 @@ pub struct SessionCore {
     seen_floats: BTreeMap<u64, i64>,
     interrupted_geometry: BTreeSet<u64>,
     settle_next_geometry: bool,
+    /// Grids whose cell count Nina controls because their role's face has its own metrics:
+    /// the last requested `(columns, rows)`, `None` once Nvim reported exactly that size
+    /// or after the size was handed back with `(0, 0)`.
+    grid_requests: BTreeMap<u64, Option<(u32, u32)>>,
+    /// Whether the host has measured a layout yet; until then no grid size is derived.
+    layout_reported: bool,
     left_button_held: bool,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
@@ -2044,6 +2138,8 @@ impl SessionCore {
             seen_floats: BTreeMap::new(),
             interrupted_geometry: BTreeSet::new(),
             settle_next_geometry: false,
+            grid_requests: BTreeMap::new(),
+            layout_reported: false,
             left_button_held: false,
             resources: BTreeMap::new(),
             pending,
@@ -2383,6 +2479,7 @@ impl SessionCore {
             }
             CoreInput::Presentation { layout } => {
                 self.environment.layout = layout;
+                self.layout_reported = true;
             }
             CoreInput::HighContrast { enabled } => {
                 self.environment.high_contrast = enabled;
@@ -2447,7 +2544,116 @@ impl SessionCore {
         {
             effects.push(CoreEffect::SyncBackground { background });
         }
+        self.sync_grid_sizes(&mut effects);
         effects
+    }
+
+    /// Requests the cell count each role-sized grid fits into, so Nvim wraps text and places
+    /// the cursor in the cells Nina paints (NINA-SPEC-QBPHA3YR L37, L39).
+    ///
+    /// Only grids whose role's measured face differs from the editor's take independent
+    /// metrics: a tiled window keeps Nvim's frame and asks for the view cells that fit; a
+    /// float keeps its reported cells unless they exceed the editor canvas. One request per
+    /// change: Nvim's `grid_resize` confirms it, an outer resize or a reverted role asks
+    /// again, and `(0, 0)` returns a grid to Nvim's own handling.
+    fn sync_grid_sizes(&mut self, effects: &mut Vec<CoreEffect>) {
+        if !self.layout_reported || !self.lifecycle.accepts_input() {
+            return;
+        }
+        let editor = self.environment.layout.metrics;
+        // Without a reported default grid nothing bounds a float.
+        let canvas = self
+            .presented
+            .grids
+            .get(&1)
+            .map_or((u32::MAX, u32::MAX), |grid| (grid.width, grid.height));
+        let mut changed = false;
+        let grids: Vec<u64> = self.presented.placements.keys().copied().collect();
+        for grid in grids {
+            let (placement, cells, margins) = {
+                let frame = &self.presented;
+                let Some(placement) = frame.placements.get(&grid) else {
+                    continue;
+                };
+                let Some(cells) = frame.grids.get(&grid) else {
+                    continue;
+                };
+                let margins = frame
+                    .viewport_margins
+                    .get(&grid)
+                    .copied()
+                    .unwrap_or_default();
+                (placement.clone(), (cells.width, cells.height), margins)
+            };
+            let own = self
+                .presented
+                .grid_metrics_for(self.presented.grid_role(grid), editor);
+            let fit = (own != editor)
+                .then(|| desired_grid_size(&placement, cells, margins, canvas, editor, own));
+            // A tabline redraw drops split metadata until the re-read answers; an owned
+            // grid keeps its requested cells rather than bouncing back and forth.
+            if fit.is_none()
+                && self.grid_requests.contains_key(&grid)
+                && !placement.floating
+                && !self.presented.split_buffers.contains_key(&placement.win)
+            {
+                continue;
+            }
+            match fit {
+                None => {
+                    // Back on the editor's cells: Nvim follows the window frame again.
+                    if self.grid_requests.remove(&grid).is_some() {
+                        effects.push(CoreEffect::ResizeGrid {
+                            grid,
+                            width: 0,
+                            height: 0,
+                        });
+                        changed = true;
+                    }
+                }
+                Some(desired) => {
+                    if desired == view_cells(cells, margins) {
+                        // A grid that already fits is never owned; a pending request is confirmed.
+                        if let Some(request) = self.grid_requests.get_mut(&grid)
+                            && request.take().is_some()
+                        {
+                            // Nvim 0.13 resizes a terminal's pty from `terminal_check_size` at
+                            // the end of `win_set_inner_size`, but bails out of a recursive call
+                            // before that when the request changed the current window's height
+                            // under 'splitkeep'=cursor (`w_view_height != prev_height`). The
+                            // unchanged repeat reaches the check; elsewhere it is a no-op.
+                            effects.push(CoreEffect::ResizeGrid {
+                                grid,
+                                width: desired.0,
+                                height: desired.1,
+                            });
+                        }
+                    } else if self.grid_requests.get(&grid) != Some(&Some(desired)) {
+                        self.grid_requests.insert(grid, Some(desired));
+                        effects.push(CoreEffect::ResizeGrid {
+                            grid,
+                            width: desired.0,
+                            height: desired.1,
+                        });
+                        changed = true;
+                    }
+                }
+            }
+        }
+        self.grid_requests
+            .retain(|grid, _| self.presented.grids.contains_key(grid));
+        if changed {
+            Arc::make_mut(&mut self.presented)
+                .feedback
+                .settle_geometry();
+            self.settle_next_geometry = true;
+        }
+    }
+
+    /// Whether a requested grid size has not been confirmed by a `grid_resize` yet.
+    #[must_use]
+    pub fn grid_resize_pending(&self) -> bool {
+        self.grid_requests.values().any(Option::is_some)
     }
 
     /// Advances by one input while returning every [`PresentedFrame`] published by `Flush`
@@ -3335,7 +3541,9 @@ impl SessionCore {
                     |frame: &PresentedFrame| frame.grids.get(&1).map(|g| (g.width, g.height));
                 let settle_geometry = std::mem::take(&mut self.settle_next_geometry)
                     || root_size(&self.presented) != root_size(&next_frame)
-                    || self.presented.options.get("guifont") != next_frame.options.get("guifont");
+                    || self.presented.options.get("guifont") != next_frame.options.get("guifont")
+                    // A grid reflow is never animated (NINA-SPEC-QBPHA3YR L39).
+                    || self.grid_requests.values().any(Option::is_some);
                 FeedbackClock::publish(
                     &self.presented,
                     self.painted.as_deref(),
