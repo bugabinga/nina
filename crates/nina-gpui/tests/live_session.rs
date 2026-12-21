@@ -240,7 +240,7 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
 }
 
 /// Attaches through the address Nvim listens on by default: a named pipe on Windows
-/// (`\\.\pipe\nvim.<pid>.0`), a Unix socket elsewhere.
+/// (e.g. `//./pipe/nvim.<pid>.0`), a Unix socket elsewhere.
 #[test]
 fn attach_detach_and_reattach_through_nvims_default_server_address() {
     let _ = nina::test_logging::init_test_logging();
@@ -276,7 +276,10 @@ fn attach_detach_and_reattach_through_nvims_default_server_address() {
         panic!("v:servername is not a string");
     };
     if cfg!(windows) {
-        assert!(address.starts_with(r"\\.\pipe\"), "{address}");
+        assert!(
+            address.replace('\\', "/").starts_with("//./pipe/"),
+            "{address}"
+        );
     }
     let attach_cfg = resolve_launch_config_from_parts(
         &CliConfigOverrides {
