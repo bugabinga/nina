@@ -542,6 +542,35 @@ fn restart_reuses_the_host_measurement_without_another_layout_event() {
 }
 
 #[test]
+fn external_window_metadata_follows_the_window_not_the_grid() {
+    let mut core = eligible_core();
+    let external = |win| CoreInput::RedrawBatch {
+        events: vec![
+            RedrawEvent::WinExternalPos { grid: 5, win },
+            RedrawEvent::Flush,
+        ],
+    };
+    let effects = core.step(external(TERMINAL_WIN));
+    assert!(effects.iter().any(|effect| matches!(effect,
+        CoreEffect::QuerySplitBuffers { windows, .. } if windows == &[TERMINAL_WIN]
+    )));
+    terminal_kind(&mut core, Some(WindowKind::Terminal));
+    core.step(external(TERMINAL_WIN));
+    assert_eq!(core.presented_frame().grid_role(5), Role::Terminal);
+    let effects = core.step(external(101));
+    assert_eq!(core.presented_frame().grid_role(5), Role::Editor);
+    assert!(
+        !core
+            .presented_frame()
+            .split_buffers
+            .contains_key(&TERMINAL_WIN)
+    );
+    assert!(effects.iter().any(|effect| matches!(effect,
+        CoreEffect::QuerySplitBuffers { windows, .. } if windows == &[101]
+    )));
+}
+
+#[test]
 fn a_pending_grid_resize_settles_motion_like_a_font_change() {
     let hover = |row: u32| {
         vec![

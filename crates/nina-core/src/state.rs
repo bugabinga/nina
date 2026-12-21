@@ -2725,7 +2725,9 @@ impl SessionCore {
     fn split_metadata_invalidated(&self) -> bool {
         // Tabline redraws can signal buffer changes even when the payload is
         // unchanged (e.g. replacing the buffer of an inactive window).
-        self.split_topology_dirty || !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline)
+        self.split_topology_dirty
+            || self.pending.external_windows != self.presented.external_windows
+            || !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline)
     }
 
     fn retained_window_buffers(&self) -> Arc<BTreeMap<i64, SplitBuffer>> {
@@ -2767,6 +2769,11 @@ impl SessionCore {
                 }
             }
         }
+        for (grid, win) in self.presented.external_windows.iter() {
+            if self.pending.external_windows.get(grid) != Some(win) && buffers.contains_key(win) {
+                Arc::make_mut(&mut buffers).remove(win);
+            }
+        }
         buffers
     }
 
@@ -2803,6 +2810,13 @@ impl SessionCore {
                     && (!p.floating || self.presented.ui2_windows.role(p.win).is_none())
             })
             .map(|p| p.win)
+            .chain(
+                self.presented
+                    .external_windows
+                    .values()
+                    .copied()
+                    .filter(|win| *win > 0 && !self.presented.split_buffers.contains_key(win)),
+            )
             .collect();
         if !windows.is_empty() {
             let epoch = self.split_buffers_epoch;
