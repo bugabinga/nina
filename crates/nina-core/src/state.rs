@@ -4314,6 +4314,7 @@ impl SessionCore {
             self.environment.lines,
         );
         fresh.environment = self.environment.clone();
+        fresh.layout_reported = self.layout_reported;
         fresh.system_background = self.system_background;
         fresh.editor_focused = self.editor_focused;
         fresh.virtual_time_ms = self.virtual_time_ms;

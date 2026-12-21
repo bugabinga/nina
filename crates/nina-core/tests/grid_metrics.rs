@@ -521,6 +521,27 @@ fn grid_sizes_are_derived_only_from_a_reported_layout_and_an_active_session() {
 }
 
 #[test]
+fn restart_reuses_the_host_measurement_without_another_layout_event() {
+    let mut core = eligible_core();
+    core.step(CoreInput::Typography {
+        fonts: fonts(Some(TERMINAL), None, None),
+    });
+    for completion in [
+        AsyncCompletion::RestartTransportReady,
+        AsyncCompletion::UiAttached,
+        AsyncCompletion::EligibilityChecked {
+            version: NvimVersion::new(0, 13, 0, false),
+            ui2: Ui2ProbeStatus::Active,
+        },
+    ] {
+        core.step(CoreInput::AsyncCompletion { completion });
+    }
+    layout(&mut core, (80, 20));
+    let effects = terminal_kind(&mut core, Some(WindowKind::Terminal));
+    assert!(confirmed(&effects, 5, (106, 25)));
+}
+
+#[test]
 fn a_pending_grid_resize_settles_motion_like_a_font_change() {
     let hover = |row: u32| {
         vec![
