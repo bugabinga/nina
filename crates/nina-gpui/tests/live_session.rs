@@ -19,8 +19,10 @@ use nina_core::protocol::RefusalReason;
 use nina_core::replay::{
     Expectation, Recorder, verify_determinism_and_rebatch_invariance, verify_expectations,
 };
+#[cfg(unix)]
+use nina_core::state::RetryStatus;
 use nina_core::state::{
-    AsyncCompletion, CoreEffect, CoreInput, DisconnectCause, RetryStatus, SessionLifecycle,
+    AsyncCompletion, CoreEffect, CoreInput, DisconnectCause, SessionLifecycle,
     SessionLifecycleKind, UserAction,
 };
 
@@ -2131,18 +2133,20 @@ fn owned_quit_with_exit_autocmds_ignored_is_clean_only_when_nvim_reports_it() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("quit-eventignore");
     let init = write_ui2_init(&dir, "");
-    let mut executables = vec![(None, SessionLifecycleKind::ExitedCleanly)];
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let launcher = dir.join("nvim-launcher");
-        std::fs::write(&launcher, "#!/bin/sh\nnvim \"$@\"\nexit 0\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
-        executables.push((
-            Some(launcher.display().to_string()),
-            SessionLifecycleKind::Disconnected,
-        ));
-    }
+    let executables = [
+        (None, SessionLifecycleKind::ExitedCleanly),
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let launcher = dir.join("nvim-launcher");
+            std::fs::write(&launcher, "#!/bin/sh\nnvim \"$@\"\nexit 0\n").unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+            (
+                Some(launcher.display().to_string()),
+                SessionLifecycleKind::Disconnected,
+            )
+        },
+    ];
     for (nvim, expected) in executables {
         let cfg = resolve_launch_config_from_parts(
             &CliConfigOverrides {
