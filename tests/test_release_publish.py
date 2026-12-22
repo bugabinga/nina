@@ -222,14 +222,30 @@ class AuthorizationTests(unittest.TestCase):
 REVISION = "c" * 40
 RUN = 209
 TAG = "v0.1.1"
-MAIN_RULESET = {"id": 1, "name": "Protect main", "enforcement": "active",
+CHECK_CONTEXTS = ("nina/release-classification", "rust", "nushell", "Replay / offline CLI",
+                  "Native / Linux", "Native / macOS", "Native / Windows")
+MAIN_RULESET = {"id": 1, "name": "Protect main", "enforcement": "active", "target": "branch", "bypass_actors": [],
                 "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-                "rules": [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}},
+                "rules": [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"],
+                                                                  "required_review_thread_resolution": True}},
                           {"type": "required_status_checks",
-                           "parameters": {"strict_required_status_checks_policy": True, "checks": []}}]}
+                           "parameters": {"strict_required_status_checks_policy": True,
+                                          "required_status_checks": [{"context": name, "integration_id": 15368}
+                                                                     for name in CHECK_CONTEXTS]}}]}
 TAG_RULESET = {"id": 2, "name": "Prevent release tag changes", "enforcement": "active",
+               "target": "tag", "bypass_actors": [],
                "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
                "rules": [{"type": "update", "parameters": None}, {"type": "deletion", "parameters": None}]}
+CREATION_RULESET = {"id": 3, "target": "tag", "enforcement": "active",
+                    "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+                    "bypass_actors": [{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}],
+                    "rules": [{"type": "creation"}]}
+
+
+def protected_repository():
+    return {rs["id"]: copy.deepcopy(rs) for rs in (MAIN_RULESET, TAG_RULESET, CREATION_RULESET)}
+
+
 TRIPLES = {
     "nina-linux-x86_64.zip": "x86_64-unknown-linux-gnu",
     "nina-macos-aarch64.zip": "aarch64-apple-darwin",
@@ -254,7 +270,7 @@ class PublicationGitHub(release.GitHub):
                       "head_sha": REVISION, "status": "completed", "conclusion": "success"}
         self.runs = [self.build]
         self.gate = {"name": "authorize", "run_attempt": 1, "conclusion": "success"}
-        self.rulesets = {1: copy.deepcopy(MAIN_RULESET), 2: copy.deepcopy(TAG_RULESET)}
+        self.rulesets = protected_repository()
         self.permission = "admin"
 
     def api(self, path, *, paginate=False):
@@ -266,8 +282,9 @@ class PublicationGitHub(release.GitHub):
                 return {"protected": True, "commit": {"sha": "d" * 40}}
             case "immutable-releases", False:
                 return {"enabled": True}
-            case "rulesets", False:
-                return [{"id": key} for key in self.rulesets]
+            case "rulesets?per_page=100", True:
+                entries = [{"id": key} for key in self.rulesets]
+                return [entries[:2], entries[2:]]
             case path, False if path.startswith("rulesets/"):
                 return self.rulesets[int(path.removeprefix("rulesets/"))]
             case "collaborators/publisher/permission", False:
@@ -367,7 +384,7 @@ class PublicationTests(unittest.TestCase):
             return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
                     ("git", "branch"): "main", ("git", "rev-parse"): "d" * 40, ("git", "log"): REVISION,
                     ("gh", "user"): '{"id":42,"type":"User","login":"publisher"}',
-                    ("gh", "repos/bugabinga/nina"): '{"id":7}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
+                    ("gh", "repos/bugabinga/nina"): '{"id":7,"default_branch":"main"}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
 
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py"]), \
                 patch.object(release, "GitHub", return_value=self.gh), patch.object(release, "command", command), \
@@ -456,7 +473,7 @@ class PublicationTests(unittest.TestCase):
             return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
                     ("git", "branch"): "main", ("git", "rev-parse"): "d" * 40, ("git", "log"): REVISION,
                     ("gh", "user"): '{"id":42,"type":"User","login":"publisher"}',
-                    ("gh", "repos/bugabinga/nina"): '{"id":7}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
+                    ("gh", "repos/bugabinga/nina"): '{"id":7,"default_branch":"main"}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
 
         def strict(value):
             self.gh.rulesets[1]["rules"][1]["parameters"]["strict_required_status_checks_policy"] = value
@@ -467,10 +484,21 @@ class PublicationTests(unittest.TestCase):
             ("refs/tags/v*", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update({"include": ["refs/main/*"]})),
             ("refs/tags/v*", lambda: self.gh.rulesets[2].update({"enforcement": "disabled"})),
             ("administrator", lambda: setattr(self.gh, "permission", "write")),
+            ("creation restriction", lambda: self.gh.rulesets.pop(3)),
+            ("creation restriction", lambda: self.gh.rulesets[3]["bypass_actors"][0].update(actor_id=2)),
+            ("creation restriction", lambda: self.gh.rulesets[3]["bypass_actors"].append({"actor_type": "Team"})),
+            ("without bypass", lambda: self.gh.rulesets[2].pop("bypass_actors")),
+            ("without bypass", lambda: self.gh.rulesets[2].update(bypass_actors=CREATION_RULESET["bypass_actors"])),
+            ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(include=["refs/tags/v0.0.0"])),
+            ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(exclude=["refs/tags/v0.1.1"])),
+            ("squash-only", lambda: self.gh.rulesets[1]["rules"][0]["parameters"]["allowed_merge_methods"].append("merge")),
+            ("resolved review", lambda: self.gh.rulesets[1]["rules"][0]["parameters"].pop("required_review_thread_resolution")),
+            ("GitHub Actions", lambda: self.gh.rulesets[1]["rules"][1]["parameters"]["required_status_checks"].pop()),
+            ("GitHub Actions", lambda: self.gh.rulesets[1]["rules"][1]["parameters"]["required_status_checks"][0].update(integration_id=7)),
         ]
         for message, break_setting in cases:
             with self.subTest(message=message):
-                self.gh.rulesets = {1: copy.deepcopy(MAIN_RULESET), 2: copy.deepcopy(TAG_RULESET)}
+                self.gh.rulesets = protected_repository()
                 self.gh.permission = "admin"
                 break_setting()
                 with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py"]), \
@@ -478,10 +506,12 @@ class PublicationTests(unittest.TestCase):
                         self.assertRaisesRegex(ValueError, message):
                     release.main()
                 self.assertIsNone(self.gh.tag)
-        # The real repository configuration passes, and the publication that follows is unchanged.
-        self.gh.rulesets = {1: copy.deepcopy(MAIN_RULESET), 2: copy.deepcopy(TAG_RULESET)}
+        # The documented configuration passes only when main is the default branch.
+        self.gh.rulesets = protected_repository()
         self.gh.permission = "admin"
-        release.verify_repository_settings(self.gh, "publisher")
+        with self.assertRaisesRegex(ValueError, "covering main"):
+            release.verify_repository_settings(self.gh, "publisher", default_branch="other")
+        release.verify_repository_settings(self.gh, "publisher", default_branch="main")
 
     def test_refuses_another_publishers_draft(self):
         self.prepare()

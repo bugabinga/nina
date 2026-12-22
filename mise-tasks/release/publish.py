@@ -21,6 +21,9 @@ MANAGED_BRANCH = "automation/nina-release-preview"
 BOT_ID = 41898282
 TARGET_CHECKS = ("Replay / offline CLI", "Native / Linux", "Native / macOS", "Native / Windows")
 TARGET_WORKFLOW = ".github/workflows/targets.yml"
+REQUIRED_MAIN_CHECKS = ("nina/release-classification", "rust", "nushell", *TARGET_CHECKS)
+GITHUB_ACTIONS_APP_ID = 15368  # Ruleset integration ID, not the bot user's ID.
+REPOSITORY_ADMIN_ROLE_ID = 5
 PACKAGES = {
     "nina-linux-x86_64.zip": "x86_64-unknown-linux-gnu",
     "nina-macos-aarch64.zip": "aarch64-apple-darwin",
@@ -352,40 +355,70 @@ def checked_main(gh):
 
 
 def rulesets(gh):
-    return [gh.api(f"rulesets/{identifier(rule['id'])}") for rule in gh.api("rulesets")]
+    return [gh.api(f"rulesets/{identifier(rule['id'])}") for rule in gh.list("rulesets")]
 
 
-def covers(ruleset, ref):
-    """Whether an active ruleset applies to `ref`; GitHub's `**` spans `/`, `*` does not."""
-    if ruleset["enforcement"] != "active":
+def covers(ruleset, target, selectors):
+    # Accept only the documented selectors, with no exclusions. A match for one
+    # example tag cannot establish coverage of the entire release tag pattern.
+    if ruleset.get("enforcement") != "active" or ruleset.get("target") != target:
         return False
     names = ruleset.get("conditions", {}).get("ref_name", {})
-
-    def match(pattern):
-        if pattern in ("~ALL", "~DEFAULT_BRANCH") and ref.startswith("refs/heads/"):
-            return True
-        glob = re.escape(pattern).replace(r"\*\*", ".*").replace(r"\*", "[^/]*").replace(r"\?", ".")
-        return re.fullmatch(glob, ref) is not None
-
-    return not any(match(p) for p in names.get("exclude", [])) and any(match(p) for p in names.get("include", []))
+    include = names.get("include")
+    return (names.get("exclude") == [] and isinstance(include, list)
+            and any(selector in include for selector in selectors))
 
 
 def rules(ruleset, kind):
     return [rule for rule in ruleset["rules"] if rule["type"] == kind]
 
 
-def verify_repository_settings(gh, login):
-    """The release contract relies on settings only an administrator can change; refuse to publish without them."""
+def verifies_main_checks(parameters):
+    if parameters.get("strict_required_status_checks_policy") is not True:
+        return False
+    checks = parameters.get("required_status_checks")
+    if not isinstance(checks, list):
+        return False
+    actions_contexts = {check["context"] for check in checks
+                        if type(check.get("integration_id")) is int
+                        and check["integration_id"] == GITHUB_ACTIONS_APP_ID}
+    return actions_contexts.issuperset(REQUIRED_MAIN_CHECKS)
+
+
+def admin_creation_bypass(actors):
+    if not isinstance(actors, list) or len(actors) != 1:
+        return False
+    actor = actors[0]
+    return (actor.get("actor_type") == "RepositoryRole" and type(actor.get("actor_id")) is int
+            and actor["actor_id"] == REPOSITORY_ADMIN_ROLE_ID and actor.get("bypass_mode") == "always")
+
+
+def verify_repository_settings(gh, login, *, default_branch=None):
+    """Require the documented rulesets and admin permission before release writes."""
     rulesets_ = rulesets(gh)
-    checks = [rule for ruleset in rulesets_ if covers(ruleset, "refs/heads/main")
-              for rule in rules(ruleset, "required_status_checks")]
-    # Classification and target checks run on the candidate head; only an up-to-date requirement reruns them
-    # after main moves, which is what keeps a stale candidate from merging (W_9 L28).
-    require(any(rule["parameters"]["strict_required_status_checks_policy"] for rule in checks),
-            "Enable 'Require branches to be up to date before merging' on main's required status checks")
-    tags = [ruleset for ruleset in rulesets_ if covers(ruleset, "refs/tags/v0.0.0")]
-    require(any({"update", "deletion"} <= {rule["type"] for rule in ruleset["rules"]} for ruleset in tags),
-            "Add an active ruleset for refs/tags/v* that forbids updating and deleting tags")
+    main_selectors = ["refs/heads/main"]
+    if default_branch == "main":
+        main_selectors.append("~DEFAULT_BRANCH")
+    # An omitted bypass list is not evidence that no actor can bypass the ruleset.
+    main = [rs for rs in rulesets_ if covers(rs, "branch", main_selectors) and rs.get("bypass_actors") == []]
+    require(main, "Add an active ruleset covering main with no bypass actors")
+    # The required contexts themselves must be strict. An unrelated strict check is not enough.
+    require(any(verifies_main_checks(rule.get("parameters") or {}) for rs in main
+                for rule in rules(rs, "required_status_checks")),
+            "Require main to be up to date and require these checks from GitHub Actions in the same rule: "
+            + ", ".join(REQUIRED_MAIN_CHECKS))
+    pulls = [rule.get("parameters") or {} for rs in main for rule in rules(rs, "pull_request")]
+    require(any(p.get("allowed_merge_methods") == ["squash"] for p in pulls),
+            "Require squash-only pull requests on main without bypass")
+    require(any(p.get("required_review_thread_resolution") is True for p in pulls),
+            "Require resolved review threads on main without bypass")
+    tags = [rs for rs in rulesets_ if covers(rs, "tag", ("refs/tags/v*",))]
+    require(any(rs.get("bypass_actors") == [] and rules(rs, "deletion")
+                and any(rule.get("parameters") is None for rule in rules(rs, "update")) for rs in tags),
+            "Add an active ruleset for refs/tags/v* that forbids updating and deleting tags without bypass")
+    require(any(rules(rs, "creation") and admin_creation_bypass(rs.get("bypass_actors")) for rs in tags),
+            "Add a separate active creation restriction for refs/tags/v* with only the repository admin role "
+            "allowed to bypass it (Always)")
     require(gh.api(f"collaborators/{login}/permission")["permission"] == "admin",
             "Publish as a repository administrator")
 
@@ -438,8 +471,9 @@ def publish_local(expected_run):
     publisher_id = identifier(user["id"])
     require(user["type"] == "User" and str(publisher_id) in allowed.split(","), "Unapproved publisher")
     require(gh.api("immutable-releases")["enabled"] is True, "Enable immutable releases")
-    verify_repository_settings(gh, user["login"])
-    repo_id = identifier(json.loads(command("gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}"))["id"])
+    repository = json.loads(command("gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}"))
+    verify_repository_settings(gh, user["login"], default_branch=repository.get("default_branch"))
+    repo_id = identifier(repository["id"])
     run_id = verified_build(gh, merged, repo_id)
     require(expected_run is None or expected_run == run_id, "Run ID does not match the release build")
     # Use the repository settings for the nested candidate verifier, not shell overrides.
