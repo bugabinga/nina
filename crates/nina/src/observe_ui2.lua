@@ -81,7 +81,7 @@ local function watch_message(ui)
   queue_fit()
 end
 local asked = {}
-local function fit_width()
+local function fit_width(event)
   for win in pairs(asked) do
     if not api.nvim_win_is_valid(win) then asked[win] = nil end
   end
@@ -109,13 +109,21 @@ local function fit_width()
       local fit = math.min(seen.asked, screen)
       if fit ~= width then
         api.nvim_win_set_config(win, { width = fit })
+        -- Input can reach Nvim before our first clamp. Only remeasure output
+        -- ui2 already expanded, never a prompt or a collapsed error.
+        -- FileType can run while cmd_on_key is still replacing a dismissed window.
+        if role == 'cmd' and not config.hide and (not event or event.event == 'VimResized')
+            and type(ui.msg) == 'table'
+            and ui.msg.cmd_on_key and type(ui.msg.set_pos) == 'function' then
+          ui.msg.set_pos('cmd')
+        end
       end
       seen.set = fit
     end
   end
 end
-local function changed()
-  fit_width()
+local function changed(event)
+  fit_width(event)
   if not publish() then cleanup() end
 end
 api.nvim_create_autocmd('UILeave', {

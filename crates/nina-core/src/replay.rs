@@ -3644,6 +3644,127 @@ mod tests {
     }
 
     #[test]
+    fn pointer_replays_display_rows_between_paints_without_scrolling_the_winbar() {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "viewport",
+        );
+        let update = |topline, delta, added: u64| RedrawEvent::WinViewport {
+            grid: 4,
+            win: 41,
+            topline,
+            botline: 40 + added,
+            curline: 33 + added,
+            curcol: 0,
+            line_count: Some(100 + added),
+            scroll_delta: Some(delta),
+        };
+        let viewport = |topline, delta| update(topline, delta, 0);
+        let press = |row| CoreInput::UserAction {
+            action: UserAction::PointerCellClick {
+                grid: 4,
+                row,
+                col: 0,
+                button: "left".into(),
+                action: "press".into(),
+                modifier: String::new(),
+            },
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        for input in active_owned_prefix().into_iter().chain([
+            redraw(vec![
+                RedrawEvent::GridResize {
+                    grid: 4,
+                    width: 10,
+                    height: 10,
+                },
+                RedrawEvent::WinPos {
+                    grid: 4,
+                    win: 41,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 10,
+                    height: 10,
+                },
+                RedrawEvent::WinViewportMargins {
+                    grid: 4,
+                    win: 41,
+                    top: 1,
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
+                },
+                viewport(10, 0),
+                RedrawEvent::Flush,
+            ]),
+            CoreInput::FramePainted,
+            // A fold spans many buffer lines but occupies one displayed row.
+            redraw(vec![
+                viewport(30, 1),
+                RedrawEvent::Flush,
+                viewport(31, 1),
+                RedrawEvent::Flush,
+            ]),
+            press(0),
+            press(2),
+            press(4),
+            CoreInput::FramePainted,
+            press(4),
+            redraw(vec![viewport(30, -1), RedrawEvent::Flush]),
+            press(4),
+            press(9),
+            // Inserting above the viewport preserves the prior one-row scroll.
+            redraw(vec![update(31, 1, 1), RedrawEvent::Flush]),
+            press(4),
+            // A mixed edit and scroll makes the stale row ambiguous until repaint.
+            redraw(vec![
+                update(33, 2, 2),
+                RedrawEvent::Flush,
+                update(34, 1, 2),
+                RedrawEvent::Flush,
+            ]),
+            press(4),
+            CoreInput::FramePainted,
+            press(4),
+        ]) {
+            recorder.record(input);
+        }
+        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        let rows: Vec<_> = run
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let hit = step.hit_target.as_ref()?;
+                let sent = step.effects.iter().find_map(|effect| match effect {
+                    CoreEffect::SendMouse { row, .. } => Some(*row),
+                    _ => None,
+                });
+                Some((hit.row, sent))
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (0, Some(0)),
+                (2, None),
+                (4, Some(2)),
+                (4, Some(4)),
+                (4, Some(5)),
+                (9, None),
+                (4, Some(5)),
+                (4, None),
+                (4, Some(4)),
+            ]
+        );
+    }
+
+    #[test]
     fn pointer_tracks_paint_not_the_latest_flush_and_never_redirects_to_a_reused_grid() {
         let mut inputs = active_owned_prefix();
         let redraw = |events| CoreInput::RedrawBatch { events };
