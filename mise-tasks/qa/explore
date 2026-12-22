@@ -29,6 +29,8 @@ from Xlib.ext import xtest
 ROOT = Path(__file__).resolve().parents[2]
 desktop = runpy.run_path(str(ROOT / 'mise-tasks/verify/ui-driver'))['desktop']
 sys.path.insert(0, str(ROOT / '.agents/skills/ui-driver/scripts'))
+sys.path.insert(0, str(ROOT / 'scripts'))
+import nvim_sandbox
 import scenario
 import session
 
@@ -155,7 +157,7 @@ def personal_nvim(work, project):
         '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
         '--ro-bind', str(config.resolve()), str(config), '--ro-bind-try', str(site.resolve()), str(site),
         '--bind', str(project), str(project), '--chdir', str(project),
-        '--bind', str(probe), '/run/qa', '/usr/bin/nvim',
+        '--bind', str(probe), '/run/qa', *nvim_sandbox.sandbox_editor(),
     ]
     # Nina inserts --embed immediately after the executable. Forward it to Nvim, not bwrap.
     wrapper = work / 'nvim-qa'
@@ -222,7 +224,7 @@ end})
             args = personal_nvim(work, project)
         elif attached:
             address = work / 'nvim.sock'
-            server = start('/usr/bin/nvim', '--headless', '--clean', '-u', init,
+            server = start(nvim_sandbox.executable(), '--headless', '--clean', '-u', init,
                            '--listen', address, stdin=sp.DEVNULL)
             for _ in range(100):
                 if server.poll() is not None:
@@ -235,7 +237,7 @@ end})
             print(f'server_pid={server.pid}', flush=True)
             args = ['--server', str(address)]
         else:
-            args = ['--nvim', '/usr/bin/nvim', '--nvim-arg=--clean',
+            args = ['--nvim', nvim_sandbox.executable(), '--nvim-arg=--clean',
                     '--nvim-arg=-u', f'--nvim-arg={init}']
         for name in ('DBUS_SESSION_BUS_ADDRESS', 'AT_SPI_BUS_ADDRESS'):
             os.environ[name] = env[name]

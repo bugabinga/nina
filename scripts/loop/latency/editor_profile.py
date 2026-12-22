@@ -1,7 +1,11 @@
 """Launch only the editor in a read-only sandbox for the personal profile."""
 
 import shlex
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import nvim_sandbox
 
 FIXTURE = Path(__file__).with_name("fixture.lua").resolve()
 
@@ -10,7 +14,7 @@ def nvim_args(root, profile, work):
     if profile == "clean":
         return [
             "--nvim",
-            "/usr/bin/nvim",
+            nvim_sandbox.executable(),
             "--nvim-arg=--clean",
             "--nvim-arg=-u",
             f"--nvim-arg={FIXTURE}",
@@ -82,7 +86,7 @@ def nvim_args(root, profile, work):
         "/run/probe",
         "--chdir",
         "/tmp",
-        "/usr/bin/nvim",
+        *nvim_sandbox.sandbox_editor(),
     ]
     wrapper = root / "nvim-profile"
     wrapper.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')

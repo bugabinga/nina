@@ -688,13 +688,19 @@ exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
     --proc /proc --dev /dev --tmpfs /tmp \
     --ro-bind "$PROFILE_CONFIG" "$PROFILE_HOME/.config/nvim" \
     --ro-bind-try "$PROFILE_SITE" "$PROFILE_HOME/.local/share/nvim/site" \
-    --bind "$PROFILE_WORK" /work --chdir /work /usr/bin/nvim "$@"
+    --ro-bind "$PROFILE_NVIM" /opt/bin/nvim \
+    --ro-bind "$PROFILE_RUNTIME" /opt/share/nvim/runtime \
+    --bind "$PROFILE_WORK" /work --chdir /work /opt/bin/nvim "$@"
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut env = isolated_spawn_env(dir, None);
+    let nvim = test_nvim::resolve_real_nvim_path().canonicalize().unwrap();
+    let runtime = nvim.parent().unwrap().join("../share/nvim/runtime");
     for (name, path) in [
+        ("PROFILE_NVIM", nvim),
+        ("PROFILE_RUNTIME", runtime.canonicalize().unwrap()),
         ("PROFILE_HOME", home),
         ("PROFILE_CONFIG", config.canonicalize().unwrap()),
         ("PROFILE_SITE", site),

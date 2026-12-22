@@ -90,6 +90,7 @@ def digest(parts):
 def fingerprints(binaries, root):
     assets = [
         HERE.parent / "latency-collect.nu",
+        HERE.parents[1] / "nvim_sandbox.py",
         *sorted(p for p in HERE.iterdir() if p.is_file()),
         root / "probe.so",
         root / "client.so",
@@ -100,7 +101,7 @@ def fingerprints(binaries, root):
         ["cargo", "-V"],
         ["cc", "--version"],
         ["meson", "--version"],
-        ["/usr/bin/nvim", "--version"],
+        ["nvim", "--version"],
         ["pkg-config", "--modversion", "wayland-server", "wayland-client"],
     ]
     return {
