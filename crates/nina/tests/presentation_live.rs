@@ -2041,7 +2041,13 @@ fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
             (
                 ":echomsg repeat('h', 100)<CR>g<lt>".into(),
                 Box::new(move |f| {
-                    rows(f, FloatRole::Pager)
+                    // ui2 schedules enter_pager after displaying the text. Until
+                    // the cursor moves there, q would start recording a macro.
+                    f.cursor.is_some_and(|c| {
+                        f.placements
+                            .get(&c.grid)
+                            .is_some_and(|p| Some(p.win) == f.ui2_windows.pager)
+                    }) && rows(f, FloatRole::Pager)
                         .is_some_and(|(w, r)| w == 60 && r.ends_with(&wrapped("h")))
                 }),
             ),
@@ -2166,14 +2172,25 @@ fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
         session.send_user_action(UserAction::KeyInput {
             keys: ":echo repeat('w', 100)<CR>".into(),
         });
-        assert!(
-            session.wait_until(Duration::from_secs(5), |s| {
-                rows(s.presented_frame(), FloatRole::Command)
-                    .is_some_and(|(w, r)| w == 70 && r.ends_with(&["w".repeat(70), "w".repeat(30)]))
-            }),
-            "after widening at cmdheight={cmdheight}: {:?}",
-            rows(session.presented_frame(), FloatRole::Command)
-        );
+        // A late width clamp must remeasure already expanded output.
+        for columns in [70, 40, 70] {
+            if session.presented_frame().grids[&1].width != u32::from(columns) {
+                session.send_user_action(UserAction::Resize { columns, lines: 20 });
+            }
+            let width = usize::from(columns);
+            let expected: Vec<_> = (0..100)
+                .step_by(width)
+                .map(|start| "w".repeat(width.min(100 - start)))
+                .collect();
+            assert!(
+                session.wait_until(Duration::from_secs(5), |s| {
+                    rows(s.presented_frame(), FloatRole::Command)
+                        .is_some_and(|(w, r)| w == u32::from(columns) && r.ends_with(&expected))
+                }),
+                "expanded output at {columns} columns, cmdheight={cmdheight}: {:?}",
+                rows(session.presented_frame(), FloatRole::Command)
+            );
+        }
         // Unlike the command area, ui2 sizes the transient message to its text on every write.
         session.send_user_action(UserAction::KeyInput {
             keys: "<Esc>:lua require('vim._core.ui2').cfg.msg.targets.default='msg'<CR>\
