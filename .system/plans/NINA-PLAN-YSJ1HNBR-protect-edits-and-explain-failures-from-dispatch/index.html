@@ -1,18 +1,13 @@
 <article id="NINA-PLAN-YSJ1HNBR" data-spec="NINA-SPEC-PZ_N7YDE" data-status="draft">
-<h1>Protect edits and explain failures from dispatch to shutdown</h1>
-<p>Start where a wrong answer can duplicate an edit.
-Today the session discards the outbound batch write result; input and paste travel as notifications, not requests awaiting replies.
-A successful write proves neither execution nor a save.</p>
-<figure><pre>No prerequisite plan → NINA-PLAN-YSJ1HNBR
-
-A  Stop unsafe input ──┬──→ B  Recover without resending
-                       ├──→ C  Survive a lost worker
-                       └──→ D  Isolate a failed paste
-
-E  Report launch failures once ──→ F  Report a lost capture</pre>
-<figcaption>Arrows show prerequisites, not chronology.
-E can ship independently of A.
-Each slice includes its own reporting and verification.</figcaption></figure>
+<h1>Protect edits across dispatch and recovery</h1>
+<p>Input and paste travel as notifications, not requests awaiting replies.
+A successful batch write proves neither execution nor a save.</p>
+<figure><pre>α YSJ1HNBR   A Stop unsafe input → B Recover → δ DM9A63XF
+β FZML_NO5   CLI safety ∥ launch guidance
+γ 5UMR8CDA   Paste failure ∥ capture failure</pre>
+<figcaption>α, β and γ start independently.
+δ can reproduce worker failures immediately but integrates after α.
+Plan IDs abbreviated.</figcaption></figure>
 <h2>A · Stop unsafe input at the first failed send</h2>
 <p>Distinguish definitely unsent, explicitly rejected and possibly applied effects at dispatch.
 On a failed batch, conservatively mark ambiguous effects, retire the transport and stop subsequent sends before another action can slip through.
@@ -32,46 +27,20 @@ Accept fresh input only after session and target verification, never from the fr
 Check a busy split with dirty work: old input absent, next fresh edit exactly once in the intended file, neighbor unchanged.
 Compare real frames, native alerts and keyboard actions at narrow width, enlarged text and high contrast.
 Details and close remain reachable; no repeated announcement on redraw.</p>
-<h2>C · Stop a dead worker from impersonating an idle editor</h2>
-<p>Distinguish an empty queue, transport closure, failed worker creation and unexpected worker death.
-Wake the surviving frontend, end pending waits and use A’s input stop when routing is unsafe.
-Do not infer a server restart from a worker defect.
-On fatal failure, attempt a minimal report without trusting damaged state or promising cleanup.</p>
-<p><strong>Touches:</strong> nina RPC reader, attach worker, session wakeups and logging; nina-gpui <code>main</code> and <code>desktop</code>.
-<strong>Proof:</strong> in isolated processes deny worker creation, interrupt a reader with input pending and provoke a fatal panic separately.
-Compare with an idle healthy session.
-Require bounded termination or visible containment, no raw panic payload, crash marker or upload; opt-in logging stays local even when its destination fails.</p>
-<h2>D · Fail the paste, not the editing session</h2>
-<p>Distinguish cancellation, empty clipboard and failed read.
-Explain a failed explicit paste once without moving focus.
-Discard late results for superseded requests or sessions.
-Keep optional metadata failures quiet and use the existing fallback.</p>
-<p><strong>Touches:</strong> nina-gpui workspace clipboard and feedback, nina session completions, nina-core clipboard request tracking, metadata, accessibility and replay.
-<strong>Proof:</strong> succeed once, then deny a read, cancel another and deliver an old result after reconnect.
-Check no stale paste or duplicate alert; an unrelated edit still lands while metadata is pending.</p>
-<h2>E · Give one actionable launch or command failure</h2>
-<p>Carry the selected resource, winning setting, stable code and specific correction to CLI and desktop without rendering a cause twice.
-Preserve typed causes until the reporting boundary.
-Handle unrelated non-Unicode environment entries and failed output without panicking.
-Reserve stdout for results; distinguish success, failed operation and invalid input.</p>
-<p><strong>Touches:</strong> nina-core <code>ConfigError</code>, <code>RefusalReason</code> and lifecycle reporting; nina CLI and logging; nina-gpui <code>AppError</code>, desktop launch, Frame lab and refusal view.
-<strong>Proof:</strong> exercise absent default versus missing explicit config, invalid width from each source, missing executable, unreachable server and failed window opening.
-Check one default report, no substitute session, GUI visibility without a terminal, exit 0/1/2 as applicable.
-Close stdout early and deny stderr on an existing failure; preserve the original outcome.</p>
-<h2>F · Make a lost recording visible at shutdown</h2>
-<p>Keep requested capture outcome separate from editor exit.
-Surface serialization, missing recorder and write failures before the last usable window disappears, or through command failure when headless.
-Never repeat quit or offer to save discarded data.</p>
-<p><strong>Touches:</strong> nina-core <code>Recorder</code> and <code>Capture</code>; nina-gpui workspace capture finalization, desktop shutdown, headless session and exit status.
-<strong>Proof:</strong> compare successful recording, cancelled quit and unwritable destination on final close.
-Verify actual capture readability, visible failure and nonzero failed-operation status independently of logging.</p>
+<h2>Integration</h2>
+<p>α owns transport retirement, input eligibility and the recovery panel.
+δ reuses that transition, never a second shutdown path.
+One integrator reconciles shared session, workspace and exit paths.
+Independent verification starts on the baseline, then repeats against the combined tree.</p>
+<p>Extend live_session and live_replay.
+Preserve old captures without inventing certainty.
+Check a late clipboard completion during retry, worker death racing EOF and recording failure after disconnect.
+Verify ownership, actual bytes and one report per distinct failure.</p>
 <h2>For each slice</h2>
-<p>Document public failure conditions, partial effects and panic preconditions alongside the operation.
-Test outcomes by type, not message parsing.
-Check private sentinels never reach diagnostics, including opt-in logs.
-For replayable failures, preserve old captures without inventing certainty; replay twice and rebatch without live probes.
-Vary wording and compare effects and targets against independent expectations.</p>
-<p>Extend the relevant <code>live_session</code>, <code>live_replay</code>, <code>cli_config</code>, <code>cli_replay</code> and ui-driver scenarios.
-Run focused checks and <code>mise run check</code>; verify GUI changes on isolated Weston GL with native accessibility and screenshots separately.
-Update session help and debugging guidance with the behavior they describe.</p>
+<p>Document public failure conditions, partial effects and panic preconditions.
+Check outcomes by type, not message parsing; keep private sentinels out of diagnostics.
+For recorded failures, vary wording and rebatch without changing effects or targets.
+Run focused checks and <code>mise run check</code>.
+For visible changes, compare isolated Weston GL frames, native accessibility and actual outcomes separately.
+Update affected help and debugging guidance.</p>
 </article>

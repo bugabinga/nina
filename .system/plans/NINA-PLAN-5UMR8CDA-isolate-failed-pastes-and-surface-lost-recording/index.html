@@ -1,0 +1,33 @@
+<article id="NINA-PLAN-5UMR8CDA" data-spec="NINA-SPEC-PZ_N7YDE" data-status="draft">
+<h1>Isolate failed pastes and surface lost recordings</h1>
+<figure><pre>D  Clipboard refused → explain locally → next edit lands
+F  Capture not saved → report before close → failed operation</pre>
+<figcaption>No plan prerequisites.
+D and F are independent of each other and of launch diagnostics.</figcaption></figure>
+<h2>D · Fail the paste, not the editing session</h2>
+<p>Distinguish cancellation, empty clipboard and failed read.
+Explain a failed explicit paste once without moving focus.
+Discard late results for superseded requests or sessions.
+Keep optional metadata failures quiet and use the existing fallback.</p>
+<p><strong>Touches:</strong> nina-gpui workspace clipboard and feedback, nina session completions, nina-core clipboard request tracking, metadata, accessibility and replay.
+<strong>Proof:</strong> succeed once, then deny a read, cancel another and deliver an old result after reconnect.
+Check no stale paste or duplicate alert; an unrelated edit still lands while metadata is pending.</p>
+<h2>F · Make a lost recording visible at shutdown</h2>
+<p>Keep requested capture outcome separate from editor exit.
+Surface serialization, missing recorder and write failures before the last usable window disappears, or through command failure when headless.
+Never repeat quit or offer to save discarded data.</p>
+<p><strong>Touches:</strong> nina-core <code>Recorder</code> and <code>Capture</code>; nina-gpui workspace capture finalization, desktop shutdown, headless session and exit status.
+<strong>Proof:</strong> compare successful recording, cancelled quit and unwritable destination on final close.
+Verify actual capture readability, visible failure and nonzero failed-operation status independently of logging.</p>
+<p>Extend live_session and live_replay.
+Use existing session identity for stale-result tests.
+Own capture outcome, not the general CLI renderer or session recovery.
+Compare the original and replayed paste decisions without reading the live clipboard.</p>
+<h2>For each slice</h2>
+<p>Document public failure conditions, partial effects and panic preconditions.
+Check outcomes by type, not message parsing; keep private sentinels out of diagnostics.
+For recorded failures, vary wording and rebatch without changing effects or targets.
+Run focused checks and <code>mise run check</code>.
+For visible changes, compare isolated Weston GL frames, native accessibility and actual outcomes separately.
+Update affected help and debugging guidance.</p>
+</article>
