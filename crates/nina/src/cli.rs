@@ -358,6 +358,7 @@ Options:\n\
       --log-format <FMT>   Log format: compact or json (env: NINA_LOG_FORMAT)\n\
       --log-file <PATH>    Opt-in non-blocking log file path (env: NINA_LOG_FILE)\n\
       --capture <PATH>     Record a session (development builds only; off by default)\n\
+                           A recording that cannot be saved causes exit status 1.\n\
 \n\
 Exit status: 0 success, 1 failed operation or session, 2 invalid invocation, config or input.\n\
 Command results go to stdout; CLI failures go to stderr.\n"

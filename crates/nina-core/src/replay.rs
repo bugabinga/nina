@@ -48,6 +48,38 @@ pub struct Capture {
     pub inputs: Vec<CoreInput>,
 }
 
+impl Capture {
+    /// Writes a replayable, pretty-printed JSON capture to `path`, replacing an existing file.
+    ///
+    /// # Errors
+    /// Serialization failure leaves the destination untouched. An I/O failure may leave
+    /// a partial file; the error contains only the OS error kind, not capture data or paths.
+    pub fn write_json(&self, path: &std::path::Path) -> Result<(), CaptureSaveError> {
+        let json = serde_json::to_vec_pretty(self).map_err(|_| CaptureSaveError::Serialize)?;
+        std::fs::write(path, json).map_err(|err| CaptureSaveError::Write(err.kind()))
+    }
+}
+
+/// Why a requested development capture was not saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error, Diagnostic)]
+pub enum CaptureSaveError {
+    /// Capture requested but the session had no recorder to finalize.
+    #[error("No recording was available")]
+    #[diagnostic(code(nina::capture::missing_recorder))]
+    MissingRecorder,
+    /// The capture could not be encoded as JSON. No file was opened.
+    #[error("Could not encode the recording as JSON")]
+    #[diagnostic(code(nina::capture::serialize))]
+    Serialize,
+    /// Writing failed; the destination may contain incomplete data.
+    #[error("Could not write the recording: {0}")]
+    #[diagnostic(
+        code(nina::capture::write),
+        help("Choose a writable file path with --capture for a new recording.")
+    )]
+    Write(std::io::ErrorKind),
+}
+
 /// Opt-in development recorder that appends observed [`CoreInput`] values in order.
 ///
 /// Production launches never instantiate or persist a [`Recorder`] unless explicitly requested.
@@ -3330,7 +3362,22 @@ mod tests {
                 keys: "<C-v>".into(),
             },
         });
-        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        let mut capture = recorder.finish();
+        let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        for input in &mut capture.inputs {
+            if let CoreInput::AsyncCompletion {
+                completion:
+                    AsyncCompletion::ClipboardRead {
+                        result: Err(detail),
+                        ..
+                    },
+            } = input
+            {
+                *detail = "clipboard access denied".into();
+            }
+        }
+        let reworded = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        assert_eq!(run.all_effects, reworded.all_effects);
         let relevant: Vec<_> = run
             .all_effects
             .into_iter()
@@ -3339,6 +3386,7 @@ mod tests {
                     e,
                     CoreEffect::ClipboardRead { .. }
                         | CoreEffect::Paste { .. }
+                        | CoreEffect::PasteClipboardReadFailed { .. }
                         | CoreEffect::SendInput { .. }
                 )
             })

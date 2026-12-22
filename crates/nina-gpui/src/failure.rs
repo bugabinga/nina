@@ -69,9 +69,15 @@ impl FailureReport {
 
     /// Renders a terminal launch refusal with a keyboard and accessibility close action.
     ///
-    /// Only use when there is no session to keep open: activating Close quits the app.
+    /// The caller owns finalization and may need to show a separate capture failure before quitting.
     #[must_use]
-    pub fn refusal_view(&self, focus: &FocusHandle) -> Stateful<Div> {
+    pub fn refusal_view(
+        &self,
+        focus: &FocusHandle,
+        close: impl Fn(&mut gpui::App) + Clone + 'static,
+    ) -> Stateful<Div> {
+        let key_close = close.clone();
+        let click_close = close.clone();
         div()
             .id("launch-refusal")
             .role(Role::Application)
@@ -98,13 +104,13 @@ impl FailureReport {
                     .border_color(rgb(0x009b_8490))
                     .focus_visible(|style| style.border_color(gpui::white()))
                     .cursor_pointer()
-                    .on_key_down(|event, _, cx| {
+                    .on_key_down(move |event, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space" | "escape") {
-                            cx.quit();
+                            key_close(cx);
                         }
                     })
-                    .on_click(|_, _, cx| cx.quit())
-                    .on_a11y_action(gpui::accesskit::Action::Click, |_, _, cx| cx.quit())
+                    .on_click(move |_, _, cx| click_close(cx))
+                    .on_a11y_action(gpui::accesskit::Action::Click, move |_, _, cx| close(cx))
                     .child("Close Nina"),
             )
     }

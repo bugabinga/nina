@@ -26,7 +26,7 @@ use nina_core::config::{
 };
 use nina_core::protocol::RefusalReason;
 use nina_core::replay::{
-    Capture, CaptureError, Expectation, FirstDivergence, Recorder,
+    Capture, CaptureError, CaptureSaveError, Expectation, FirstDivergence, Recorder,
     capture_from_research_redraw_json, replay_capture, verify_determinism_and_rebatch_invariance,
     verify_expectations,
 };
@@ -97,16 +97,6 @@ enum AppError {
     #[error("I/O error for `{}`: {source}", path.display())]
     #[diagnostic(code(nina::input::read))]
     ReadInput { path: PathBuf, source: io::Error },
-    /// Failed to write a file on disk.
-    #[error("I/O error for `{}`: {source}", path.display())]
-    #[diagnostic(code(nina::io::error))]
-    Io {
-        /// File path involved.
-        path: PathBuf,
-        /// Underlying OS I/O error.
-        #[source]
-        source: io::Error,
-    },
     /// Failed to parse a trace as either a Nina `Capture` or a research redraw fixture.
     #[error(
         "Could not parse `{}` as a Nina capture ({}) or redraw fixture ({})",
@@ -131,6 +121,10 @@ enum AppError {
         #[source]
         source: serde_json::Error,
     },
+    /// Failed to finalize or write a requested session recording.
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Capture(#[from] CaptureSaveError),
 }
 
 fn describe_json_error(error: &serde_json::Error) -> String {
@@ -203,12 +197,12 @@ impl AppError {
             | Self::Window(_)
             | Self::DesktopStopped
             | Self::Logging(LoggingError::OpenLogFile { .. })
-            | Self::Io { .. }
             | Self::ReadInput { .. }
             | Self::Refused { .. }
             | Self::Disconnected { .. }
             | Self::SessionTimeout { .. }
-            | Self::ReplayDivergence(_) => ExitCode::from(1),
+            | Self::ReplayDivergence(_)
+            | Self::Capture(_) => ExitCode::from(1),
         }
     }
 }
@@ -460,15 +454,13 @@ fn run_live_session(resolved: ResolvedConfig, capture_path: Option<&Path>) -> Re
         }),
     };
 
-    if let (Some(path), Some(capture)) = (capture_path, session.finish_capture()) {
-        let json = serde_json::to_string_pretty(&capture).map_err(|source| AppError::Json {
-            context: "serialize capture".to_string(),
-            source,
-        })?;
-        std::fs::write(path, json).map_err(|source| AppError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    if let Some(path) = capture_path {
+        if let Err(error) = session.save_capture(path) {
+            if let Err(original) = outcome {
+                let _ = writeln!(io::stderr().lock(), "{}", original.report());
+            }
+            return Err(error.into());
+        }
     }
 
     stdout(format_args!("{}\n", outcome?))

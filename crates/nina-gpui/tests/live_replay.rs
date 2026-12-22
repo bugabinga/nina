@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use nina::session::LiveSession;
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
-use nina_core::replay::{Expectation, Recorder, verify_determinism_and_rebatch_invariance};
+use nina_core::replay::{
+    CaptureSaveError, Expectation, Recorder, verify_determinism_and_rebatch_invariance,
+};
 use nina_core::state::{AsyncCompletion, CoreInput, DisconnectCause, SessionLifecycle, UserAction};
 
 #[path = "../../../tests/support/nvim.rs"]
@@ -84,7 +86,7 @@ fn live_edit_capture_replays_offline_with_rebatch_and_first_divergence() {
         s.lifecycle(),
         SessionLifecycle::Disconnected { .. }
     )));
-    let capture = session.finish_capture().unwrap();
+    let capture = session.snapshot_capture().unwrap();
     let baseline = verify_determinism_and_rebatch_invariance(&capture).unwrap();
     let loss = baseline.final_frame.disconnected.as_ref().unwrap();
     assert!(loss.dispatch.unwrap().earlier_action_unconfirmed);
@@ -116,7 +118,11 @@ fn live_edit_capture_replays_offline_with_rebatch_and_first_divergence() {
         replayed.final_frame.cell_text(grid, 0, 6)
     );
     let capture_path = dir.join("capture.json");
-    std::fs::write(&capture_path, serde_json::to_vec(&capture).unwrap()).unwrap();
+    session.save_capture(&capture_path).unwrap();
+    assert_eq!(
+        session.save_capture(&capture_path),
+        Err(CaptureSaveError::MissingRecorder)
+    );
     let expectation_path = dir.join("expect.json");
     let cell = |col, expected: &str| Expectation::CellEquals {
         flush,

@@ -2,10 +2,13 @@
 //! [`nina_core::presentation::scene::PresentationScene`].
 
 use std::cell::RefCell;
+use std::future::Future as _;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -23,7 +26,11 @@ use nina_core::presentation::scene::{
 use nina_core::presentation::sidebar::{DisambiguatedLabel, Rgb, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
 use nina_core::protocol::{CursorShape, CursorStyle, OptionValue};
-use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
+use nina_core::replay::CaptureSaveError;
+use nina_core::state::{
+    CoreEffect, HitTarget, PasteClipboardOutcome, PresentedFrame, SessionLifecycle, TabSnapshot,
+    UserAction,
+};
 use nina_core::typography::Role;
 
 use crate::cell_painter::{
@@ -44,6 +51,7 @@ pub struct NinaWorkspaceView {
     external: std::collections::BTreeSet<(u64, i64, u64)>,
     inspector: Option<WeakEntity<crate::inspector::Inspector>>,
     announcements: nina_core::accessibility::Announcements,
+    paste_notice: Option<(gpui::WindowId, u64)>,
     memory: PresentationMemory,
     glyph_cache: Rc<RefCell<GlyphCache>>,
     focus_handle: FocusHandle,
@@ -97,6 +105,7 @@ pub struct NinaWorkspaceView {
     refresh: Option<Duration>,
     wheel: WheelAccumulator,
     capture_path: Option<PathBuf>,
+    capture_failure: Option<(CaptureSaveError, FocusHandle)>,
     pointer_gesture: Option<PointerGesture>,
     completion_press: Option<(Option<u64>, usize, u64)>,
     hovered_split: Option<i64>,
@@ -185,8 +194,9 @@ impl NinaWorkspaceView {
         self.selected
     }
 
-    /// Ends the session the same way closing the workspace window does, so a development
-    /// capture is finalized and written. Call only for a session that opted into the inspector.
+    /// Requests the same non-forced close as the workspace window. A refused quit leaves
+    /// recording active; a failed final capture write leaves a report in the workspace.
+    /// Call only for a session that opted into the inspector.
     pub fn request_close(&mut self, cx: &mut Context<'_, Self>) {
         self.handle_window_close(cx);
     }
@@ -206,6 +216,12 @@ impl NinaWorkspaceView {
     /// Whether a platform shutdown would interrupt a live editor session.
     pub fn session_active(&self) -> bool {
         self.session.lifecycle().accepts_input()
+    }
+
+    /// Whether this window could not save its requested end-of-session recording.
+    /// Remains true through acknowledgement so the desktop can return a failed status.
+    pub fn capture_failed(&self) -> bool {
+        self.capture_failure.is_some()
     }
 
     /// Reports the current session phase without including endpoint or diagnostic payloads.
@@ -283,7 +299,7 @@ impl NinaWorkspaceView {
                     }
                     // A deferred `ui2` probe has its own deadline; RPC silence must not park it.
                     view.arm_recheck_wakeup(cx);
-                    if view.finish_ended_session() {
+                    if view.finish_ended_session(cx) {
                         tracing::info!(
                             lifecycle = ?view.session.lifecycle().kind(),
                             "closing GPUI app after clean session end"
@@ -304,6 +320,7 @@ impl NinaWorkspaceView {
             external: std::collections::BTreeSet::new(),
             inspector: None,
             announcements: nina_core::accessibility::Announcements::default(),
+            paste_notice: None,
             memory: PresentationMemory::new(),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::for_app(cx))),
             focus_handle,
@@ -342,6 +359,7 @@ impl NinaWorkspaceView {
             refresh: None,
             wheel: WheelAccumulator::default(),
             capture_path,
+            capture_failure: None,
             pointer_gesture: None,
             completion_press: None,
             hovered_split: None,
@@ -380,11 +398,15 @@ impl NinaWorkspaceView {
     ///
     /// Returns `false` to keep the window open: while the session accepts input, closing is
     /// [`UserAction::RequestClose`], which lets an owned Nvim refuse with `E37` on unsaved
-    /// edits, and the waker loop quits the app once the session actually ends. A session that
-    /// no longer accepts input has nothing left to protect, so the window may close.
+    /// edits, and the waker loop quits the app once the session actually ends. A failed
+    /// recording retains the window until the user acknowledges the report or closes it again.
     fn handle_window_close(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        if self.capture_failed() {
+            cx.quit();
+            return false;
+        }
         if !self.session.lifecycle().accepts_input() {
-            return true;
+            return self.finish_capture(cx);
         }
         tracing::info!(
             lifecycle = ?self.session.lifecycle().kind(),
@@ -394,7 +416,7 @@ impl NinaWorkspaceView {
         self.poll_session();
         // Detaching answers synchronously and needs no further RPC traffic, so the waker loop
         // would never run: finalize here and let the window close.
-        if self.finish_ended_session() {
+        if self.finish_ended_session(cx) {
             return true;
         }
         cx.notify();
@@ -656,6 +678,7 @@ impl NinaWorkspaceView {
         self.motion_clock = None;
         self.memory = PresentationMemory::new();
         self.announcements = nina_core::accessibility::Announcements::default();
+        self.paste_notice = None;
         self.sidebar_reveal = SidebarReveal::default();
         self.sidebar_scroll_px = 0.0;
         self.pointer_gesture = None;
@@ -685,14 +708,13 @@ impl NinaWorkspaceView {
         }
     }
 
-    /// Finalizes the capture once the session has ended; returns `true` when it has.
-    fn finish_ended_session(&mut self) -> bool {
+    /// Whether a clean editor exit or detach has finished and the window may close.
+    fn finish_ended_session(&mut self, cx: &mut Context<'_, Self>) -> bool {
         if matches!(
             self.session.lifecycle(),
             SessionLifecycle::ExitedCleanly | SessionLifecycle::Detached
         ) {
-            self.finish_capture();
-            return true;
+            return self.finish_capture(cx);
         }
         false
     }
@@ -902,30 +924,91 @@ impl NinaWorkspaceView {
         }
     }
 
-    /// Writes the opt-in development capture once the session has ended.
-    fn finish_capture(&mut self) {
-        let Some(path) = self.capture_path.take() else {
-            return;
-        };
-        let written = self.session.take_capture().map(|capture| {
-            serde_json::to_string_pretty(&capture)
-                .map_err(|err| err.to_string())
-                .and_then(|json| std::fs::write(&path, json).map_err(|err| err.to_string()))
-        });
-        match written {
-            Some(Ok(())) => {
-                tracing::info!(path = %path.display(), "wrote session capture");
-            }
-            Some(Err(err)) => tracing::error!(
-                path = %path.display(),
-                error = %err,
-                "failed to write session capture"
-            ),
-            None => tracing::warn!(
-                path = %path.display(),
-                "session ended without a recorder; no capture written"
-            ),
+    /// Finalizes a requested capture once. Returns false while a failure needs acknowledgement.
+    fn finish_capture(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        if self.capture_failed() {
+            return false;
         }
+        if let Some(path) = self.capture_path.take() {
+            match self.session.save_capture(&path) {
+                Ok(()) => tracing::info!("wrote session capture"),
+                Err(error) => {
+                    self.capture_failure = Some((error, cx.focus_handle()));
+                    cx.notify();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn capture_failure_panel(
+        &self,
+        error: CaptureSaveError,
+        close_focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let editor = match self.session.lifecycle() {
+            SessionLifecycle::Detached => "Nina detached from Nvim.",
+            SessionLifecycle::ExitedCleanly => "Nvim exited.",
+            _ => "Nina is closing the workspace.",
+        };
+        let detail = match error {
+            CaptureSaveError::Write(kind) => {
+                format!("{editor} Destination: {kind}. Use a writable --capture path next time.")
+            }
+            _ => format!("{editor} {error}."),
+        };
+        let description = detail.clone();
+        if !close_focus.is_focused(window) {
+            window.focus(close_focus, cx);
+            window.activate_window();
+        }
+        div()
+            .id("capture-failure")
+            .debug_selector(|| "capture-failure".to_owned())
+            .role(gpui::Role::AlertDialog)
+            .aria_label("Recording not saved")
+            .a11y_synthetic_children(move |builder| {
+                builder.parent_node().set_modal();
+                builder.parent_node().set_description(description.as_str());
+            })
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb_to_hsla(STATUS_SLATE, 1.0))
+            .text_color(gpui::white())
+            .text_size(px(self.font_size_px))
+            .whitespace_normal()
+            .p_4()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Recording not saved"),
+            )
+            .child(div().my_2().child(detail))
+            .child(
+                div()
+                    .id("close-after-capture-failure")
+                    .role(gpui::Role::Button)
+                    .aria_label("Close Nina")
+                    .track_focus(close_focus)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(gpui::white())
+                    .focus(|style| style.bg(rgb_to_hsla(ALERT_RED, 1.0)))
+                    .px_3()
+                    .py_1()
+                    .child("Close Nina")
+                    .on_key_down(|event, _, cx| {
+                        if event.keystroke.key == "enter" && !event.is_held {
+                            cx.stop_propagation();
+                            cx.quit();
+                        }
+                    })
+                    .on_click(|_, _, cx| cx.quit()),
+            )
     }
 
     /// Forwards a button event to the grid cell the presenter resolved.
@@ -958,7 +1041,112 @@ impl NinaWorkspaceView {
         });
         effects
             .iter()
-            .any(|e| matches!(e, nina_core::state::CoreEffect::SendMouse { .. }))
+            .any(|e| matches!(e, CoreEffect::SendMouse { .. }))
+    }
+
+    fn read_clipboard_for_paste(
+        &mut self,
+        request_id: u64,
+        window: gpui::WindowId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.paste_notice.take().is_some() {
+            cx.notify();
+        }
+        let mut read = cx.read_from_clipboard_async();
+        // Native GPUI reads are ready immediately: dispatch before the next key.
+        // A host that needs to await permission can complete later, but core will
+        // retire the request if intervening input or a session change overtakes it.
+        match Pin::new(&mut read).poll(&mut std::task::Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => self.finish_clipboard_paste(request_id, window, result, cx),
+            Poll::Pending => cx
+                .spawn(async move |this, cx| {
+                    let result = read.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.poll_session();
+                        view.finish_clipboard_paste(request_id, window, result, cx);
+                    });
+                })
+                .detach(),
+        }
+    }
+
+    fn finish_clipboard_paste(
+        &mut self,
+        request_id: u64,
+        window: gpui::WindowId,
+        result: Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        // GPUI may not distinguish empty from a platform failure (native backends
+        // use Option). Never claim a refusal unless the host actually reports one.
+        let outcome = match result {
+            Ok(item) => item
+                .and_then(|item| item.text())
+                .map_or(PasteClipboardOutcome::Empty, PasteClipboardOutcome::Text),
+            Err(gpui::ClipboardReadError::UnsupportedContent) => PasteClipboardOutcome::Empty,
+            Err(_) => PasteClipboardOutcome::Failed,
+        };
+        let effects = self
+            .session
+            .complete_paste_clipboard_read(request_id, outcome);
+        self.poll_session();
+        if let [CoreEffect::PasteClipboardReadFailed { request_id }] = effects.as_slice()
+            && self.session.lifecycle().accepts_input()
+        {
+            tracing::debug!(
+                code = "nina::clipboard::read_failed",
+                "clipboard paste read failed"
+            );
+            let notice = (window, *request_id);
+            self.paste_notice = Some(notice);
+            let timer = cx.background_executor().timer(Duration::from_secs(5));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.paste_notice == Some(notice) {
+                        view.paste_notice = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn paste_notice(&self, window: &Window) -> Option<gpui::Stateful<gpui::Div>> {
+        const MESSAGE: &str =
+            "Could not read the clipboard. Check clipboard access or copy the text again.";
+        let (origin, request) = self.paste_notice?;
+        if origin != window.window_handle().window_id() || !self.session.lifecycle().accepts_input()
+        {
+            return None;
+        }
+        Some(
+            div()
+                .id(("paste-read-failed", request))
+                .debug_selector(|| "paste-read-failed".to_owned())
+                .role(gpui::Role::Alert)
+                .aria_label(MESSAGE)
+                .a11y_synthetic_children(|builder| {
+                    builder
+                        .parent_node()
+                        .set_live(gpui::accesskit::Live::Polite);
+                    builder.parent_node().set_live_atomic();
+                })
+                .absolute()
+                .top(px(32.0))
+                .right(px(8.0))
+                .max_w((window.viewport_size().width - px(16.0)).max(px(1.0)))
+                .px_3()
+                .py_1()
+                .bg(rgb_to_hsla(ALERT_RED, 1.0))
+                .text_color(gpui::white())
+                .text_size(px(self.font_size_px))
+                .whitespace_normal()
+                .child(MESSAGE),
+        )
     }
 
     fn handle_key_down(
@@ -1032,19 +1220,12 @@ impl NinaWorkspaceView {
                     .sidebar_focus
                     .focused
                     .is_none()
-                && let [nina_core::state::CoreEffect::ClipboardRead { request_id }] = self
+                && let [CoreEffect::ClipboardRead { request_id }] = self
                     .session
                     .send_user_action(UserAction::RequestPaste)
                     .as_slice()
             {
-                // Finish before the next key: a later keystroke must not overtake this paste.
-                let text = cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .ok_or_else(|| "clipboard has no text".to_owned());
-                self.session.complete_clipboard_read(*request_id, text);
-                self.poll_session();
-                cx.notify();
+                self.read_clipboard_for_paste(*request_id, window.window_handle().window_id(), cx);
             }
         } else if !self.handle_sidebar_key(event, cx)
             && let Some(keys) = translate_keystroke(event)
@@ -2107,6 +2288,11 @@ impl Focusable for NinaWorkspaceView {
 impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.sync_transport_epoch();
+        if let Some((error, close_focus)) = &self.capture_failure {
+            return self
+                .capture_failure_panel(*error, close_focus, window, cx)
+                .into_any_element();
+        }
         if let SessionLifecycle::Refused { reason } = self.session.lifecycle() {
             let config = self.session.config();
             let attached = config.server.value.is_some();
@@ -2116,10 +2302,18 @@ impl Render for NinaWorkspaceView {
                 &config.nvim.source
             };
             let report = crate::failure::FailureReport::session(reason, source, attached);
+            let view = cx.weak_entity();
             return report
-                .refusal_view(&self.focus_handle)
+                .refusal_view(&self.focus_handle, move |cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        if view.handle_window_close(cx) {
+                            cx.quit();
+                        }
+                    });
+                })
                 .font_family(self.font_family.clone())
-                .text_size(px(self.font_size_px));
+                .text_size(px(self.font_size_px))
+                .into_any_element();
         }
         #[expect(
             clippy::cast_possible_truncation,
@@ -2588,11 +2782,13 @@ impl Render for NinaWorkspaceView {
                 .size_full(),
             )
             .children(focused_name)
+            .children(self.paste_notice(window))
             .children(
                 self.recovery_visible
                     .then(|| div().absolute().inset_0().bg(gpui::black().opacity(0.35))),
             )
             .children(visible_disconnect)
+            .into_any_element()
     }
 }
 
@@ -5923,6 +6119,130 @@ mod tests {
                 ])
             );
         });
+        view.update_in(cx, |view, window, cx| {
+            let effects = view.session.send_user_action(UserAction::RequestPaste);
+            let [CoreEffect::ClipboardRead { request_id }] = effects.as_slice() else {
+                panic!("expected a clipboard read request");
+            };
+            let window_id = window.window_handle().window_id();
+            for _ in 0..2 {
+                view.finish_clipboard_paste(
+                    *request_id,
+                    window_id,
+                    Err(gpui::ClipboardReadError::Denied(
+                        "private test sentinel".into(),
+                    )),
+                    cx,
+                );
+            }
+            assert!(view.focus_handle.is_focused(window));
+        });
+        cx.run_until_parked();
+        #[cfg(debug_assertions)]
+        assert!(cx.debug_bounds("paste-read-failed").is_some());
+        cx.simulate_keystrokes("z");
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                row_texts(session.presented_frame(), 1)
+                    .iter()
+                    .any(|row| row.trim() == "secondz")
+            }));
+        });
+    }
+
+    #[gpui::test]
+    fn capture_failure_keeps_report_visible_only_after_editor_exits(cx: &mut TestAppContext) {
+        let recorder = nina_core::replay::Recorder::new(
+            nina_core::config::LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean+ui2",
+            "capture-failed-close",
+        );
+        let (dir, mut session) = ui2_session(Some(recorder));
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: ":set confirm<CR>idraft<Esc>".into(),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            row_texts(s.presented_frame(), 0)
+                .iter()
+                .any(|row| row.trim() == "draft")
+        }));
+        let parent = dir.path().join("blocked");
+        std::fs::write(&parent, "destination is not a directory").unwrap();
+        let path = parent.join("session.json");
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = test_view(session, window, cx);
+            view.capture_path = Some(path.clone());
+            view
+        });
+        assert!(!cx.simulate_close());
+        view.update(cx, |view, cx| {
+            assert!(view.session.wait_until(timeout, |s| {
+                s.lifecycle() == &SessionLifecycle::QuitPending
+                    && s.presented_frame().grids.values().any(|grid| {
+                        grid.rows_iter().any(|row| {
+                            row.iter()
+                                .map(|cell| cell.text.as_str())
+                                .collect::<String>()
+                                .contains("ancel")
+                        })
+                    })
+            }));
+            assert!(!view.finish_ended_session(cx));
+        });
+        cx.simulate_keystrokes("c");
+        view.update(cx, |view, cx| {
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.lifecycle() == &SessionLifecycle::Active)
+            );
+            assert!(!view.finish_ended_session(cx));
+            assert!(!view.capture_failed());
+            assert!(view.session.snapshot_capture().is_some());
+        });
+        assert!(!path.exists());
+
+        view.update(cx, |view, _| {
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: ":set nomodified<CR>".into(),
+            });
+        });
+        assert!(!cx.simulate_close());
+        view.update(cx, |view, cx| {
+            assert!(view.session.wait_until(timeout, |s| s.lifecycle()
+                == &SessionLifecycle::ExitedCleanly));
+            assert!(
+                !view.finish_ended_session(cx),
+                "keep the workspace open for the report"
+            );
+            assert!(matches!(
+                view.capture_failure,
+                Some((CaptureSaveError::Write(_), _))
+            ));
+            assert!(view.session.snapshot_capture().is_none());
+            assert!(
+                !view.finish_ended_session(cx),
+                "subsequent wakes must not dismiss the report"
+            );
+        });
+        cx.simulate_resize(size(px(320.0), px(480.0)));
+        cx.run_until_parked();
+        #[cfg(debug_assertions)]
+        assert!(cx.debug_bounds("capture-failure").is_some());
+        view.update_in(cx, |view, window, _| {
+            let (_, focus) = view.capture_failure.as_ref().unwrap();
+            assert!(focus.is_focused(window));
+        });
+        assert!(!path.exists());
     }
 
     #[gpui::test]

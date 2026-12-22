@@ -84,7 +84,7 @@ impl Render for LaunchFailure {
         _: &mut Window,
         _: &mut gpui::Context<'_, Self>,
     ) -> impl gpui::IntoElement {
-        self.report.refusal_view(&self.focus)
+        self.report.refusal_view(&self.focus, |cx| cx.quit())
     }
 }
 
@@ -159,12 +159,16 @@ pub(super) fn launch(
                     "starting nina"
                 );
                 let session = LiveSession::start(resolved, SpawnEnv::default(), recorder);
+                let failed_capture = failed_session.clone();
                 let workspace = cx.new(move |cx| {
                     let mut view = NinaWorkspaceView::new(session, capture_path, window, cx);
                     view.follow_desktop_appearance(window, cx);
                     cx.on_app_quit(move |view, _| {
                         if view.session_active() {
                             interrupted.set(true);
+                        }
+                        if view.capture_failed() {
+                            failed_capture.set(true);
                         }
                         std::future::ready(())
                     })

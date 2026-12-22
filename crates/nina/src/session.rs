@@ -13,7 +13,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
-#[cfg(unix)]
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -21,11 +20,12 @@ use std::time::{Duration, Instant};
 
 use nina_core::config::{ConfigSource, LaunchMode, ResolvedConfig};
 use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOptions};
-use nina_core::replay::{Capture, Recorder};
+use nina_core::replay::{Capture, CaptureSaveError, Recorder};
 use nina_core::state::{
     AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, DispatchOutcome,
-    InterruptedDispatch, MetadataTarget, PresentedFrame, RetryOffer, SessionCore, SessionLifecycle,
-    SidebarFocusRefusal, SplitBuffer, SystemBackground, UserAction, WindowKind,
+    InterruptedDispatch, MetadataTarget, PasteClipboardOutcome, PresentedFrame, RetryOffer,
+    SessionCore, SessionLifecycle, SidebarFocusRefusal, SplitBuffer, SystemBackground, UserAction,
+    WindowKind,
 };
 
 use crate::io_batch::WriteDisposition;
@@ -519,6 +519,22 @@ impl LiveSession {
         self.recorder.take().map(Recorder::finish)
     }
 
+    /// Finalizes the recording and writes it independently of the editor lifecycle.
+    ///
+    /// Does not send a quit request or stop the transport.
+    ///
+    /// # Errors
+    /// Returns [`CaptureSaveError::MissingRecorder`] if no recorder was installed or it was
+    /// already finalized. A recorder is consumed even if serialization or writing fails, so
+    /// the caller cannot offer to retry this recording. A failed write may leave a partial file.
+    pub fn save_capture(&mut self, path: &Path) -> Result<(), CaptureSaveError> {
+        self.recorder
+            .take()
+            .ok_or(CaptureSaveError::MissingRecorder)?
+            .finish()
+            .write_json(path)
+    }
+
     /// Counts Nvim restart and `:connect` handoffs.
     pub fn restart_count(&self) -> u64 {
         self.restart_count
@@ -743,12 +759,32 @@ impl LiveSession {
         self.feed_core_input(CoreInput::AsyncCompletion { completion });
     }
 
-    /// Resolve a host clipboard request once, recording the observation for offline replay.
-    /// Unknown, duplicate and disconnected requests cannot trigger paste.
+    /// Deliver a legacy host clipboard observation for offline replay.
+    /// An error on this interface does not distinguish failure from absence. For explicit
+    /// pastes, use [`Self::complete_paste_clipboard_read`] for typed failure feedback.
     pub fn complete_clipboard_read(&mut self, request_id: u64, result: Result<String, String>) {
         self.feed_core_input(CoreInput::AsyncCompletion {
             completion: AsyncCompletion::ClipboardRead { request_id, result },
         });
+    }
+
+    /// Resolve one explicit paste read, recording the observation for offline replay.
+    ///
+    /// Sends nonempty text to Nvim once if the request is current. The returned effects
+    /// describe requests, not confirmation that Nvim inserted the text. A reported read
+    /// failure emits host feedback and sends nothing. Cancelled, empty, duplicate, and
+    /// stale results send nothing and produce no feedback.
+    pub fn complete_paste_clipboard_read(
+        &mut self,
+        request_id: u64,
+        outcome: PasteClipboardOutcome,
+    ) -> Vec<CoreEffect> {
+        self.feed_core_input(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::PasteClipboardRead {
+                request_id,
+                outcome,
+            },
+        })
     }
 
     /// Record changes to the host's display scale (in thousandths) and motion preference.
@@ -1151,7 +1187,7 @@ impl LiveSession {
                         ));
                     }
                 }
-                CoreEffect::ClipboardRead { .. } => {
+                CoreEffect::ClipboardRead { .. } | CoreEffect::PasteClipboardReadFailed { .. } => {
                     // Host clipboard integration belongs to the native window layer; no live
                     // clipboard access happens in the headless transport layer.
                 }
