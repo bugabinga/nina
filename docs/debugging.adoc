@@ -39,6 +39,22 @@ Steps start at zero; flushes start at one.
 |`mise run debug:gdb --bin nina` (last resort, only after logs and replay are exhausted).
 |===
 
+== Diagnose a failed action
+
+Record the Nina version, diagnostic code, operation and whether Nina started Neovim or attached to it.
+Distinguish a refusal before dispatch from a connection lost during a write.
+A successful transport write does not prove that Neovim ran the command or saved the file.
+Check the target and the result before repeating anything with side effects.
+
+A failed development capture is a separate outcome from the editor closing.
+Do not treat an existing file at the requested path as evidence that the latest recording succeeded.
+Reproduce with a fresh writable destination and check the recording with `nina replay`.
+
+Fatal diagnostics are best effort.
+Do not assume there is a crash file to retrieve on the next launch.
+Review diagnostic output for private paths or server addresses before sharing it.
+Never attach a live editing capture as a substitute for a log.
+
 == Capture debug logs through mise
 
 CLI session (NDJSON to a temp file, leaving stdout clean):
