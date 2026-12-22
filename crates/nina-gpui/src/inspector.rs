@@ -765,8 +765,32 @@ fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
 /// Opens the lab on a recorded capture: no Nvim, no session, only scrubbing.
 ///
 /// # Errors
-/// Returns a message when the window cannot be opened.
+/// The compatibility entry point schedules the window and returns before platform completion.
+/// Use [`open_replay_window`] to observe a failure to open it.
 pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
+    let opening = open_replay_window(capture, cx);
+    cx.spawn(async move |_| {
+        if opening.await.is_err() {
+            tracing::warn!(
+                code = "nina::desktop::open_window",
+                "could not open Frame lab"
+            );
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+/// Schedules the Frame lab window and returns its platform completion.
+///
+/// No session is created and capture contents are not printed on failure.
+///
+/// # Errors
+/// The future resolves to an error if the platform could not open the window.
+pub fn open_replay_window(
+    capture: &Capture,
+    cx: &mut App,
+) -> impl Future<Output = gpui::Result<()>> + use<> {
     let inspector = attach_replay(capture, cx);
     inspector.update(cx, |view, cx| {
         let last = view.replay.as_ref().map_or(0, |r| r.run.steps.len());
@@ -787,13 +811,7 @@ pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
             inspector
         },
     );
-    cx.spawn(async move |_| {
-        if let Err(error) = opening.await {
-            tracing::error!(%error, "failed to open replay inspector");
-        }
-    })
-    .detach();
-    Ok(())
+    async move { opening.await.map(|_| ()) }
 }
 
 pub(crate) fn publish(

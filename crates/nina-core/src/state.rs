@@ -4736,10 +4736,7 @@ impl SessionCore {
                     effects.push(CoreEffect::CheckEligibility);
                 }
             }
-            AsyncCompletion::StartupFailed { reason } => {
-                tracing::error!(reason = %reason, "session startup failed");
-                self.refuse(reason, effects);
-            }
+            AsyncCompletion::StartupFailed { reason } => self.refuse(reason, effects),
             AsyncCompletion::EligibilityChecked { version, ui2 } => {
                 self.nvim_version = Some(version.clone());
                 if !version.is_supported() {
@@ -5084,7 +5081,6 @@ impl SessionCore {
             presented.disconnected = Some(info.clone());
             self.lifecycle = SessionLifecycle::Disconnected { info };
         } else {
-            tracing::warn!(reason = %reason, "refusing session");
             self.lifecycle = SessionLifecycle::Refused {
                 reason: reason.clone(),
             };

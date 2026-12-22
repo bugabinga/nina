@@ -28,8 +28,8 @@ use nina_core::typography::Role;
 
 use crate::cell_painter::{
     ChromeSample, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridFont, GridPaint,
-    make_font, measure_cell_metrics, measure_text_width, paint_grid, paint_label_line,
-    paint_scrolling_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
+    measure_cell_metrics, measure_text_width, paint_grid, paint_label_line, paint_scrolling_grid,
+    paint_text_line, rect_to_bounds, rgb_to_hsla,
 };
 
 mod appearance;
@@ -201,6 +201,11 @@ impl NinaWorkspaceView {
     /// Whether a platform shutdown would interrupt a live editor session.
     pub fn session_active(&self) -> bool {
         self.session.lifecycle().accepts_input()
+    }
+
+    /// Reports the current session phase without including endpoint or diagnostic payloads.
+    pub fn lifecycle_kind(&self) -> nina_core::state::SessionLifecycleKind {
+        self.session.lifecycle().kind()
     }
 
     /// Creates a new [`NinaWorkspaceView`] wrapping a live Neovim session with event-driven
@@ -1940,6 +1945,20 @@ impl Focusable for NinaWorkspaceView {
 
 impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if let SessionLifecycle::Refused { reason } = self.session.lifecycle() {
+            let config = self.session.config();
+            let attached = config.server.value.is_some();
+            let source = if attached {
+                &config.server.source
+            } else {
+                &config.nvim.source
+            };
+            let report = crate::failure::FailureReport::session(reason, source, attached);
+            return report
+                .refusal_view(&self.focus_handle)
+                .font_family(self.font_family.clone())
+                .text_size(px(self.font_size_px));
+        }
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -2074,16 +2093,10 @@ impl Render for NinaWorkspaceView {
             });
         }
 
-        let refusal_banner = match self.session.lifecycle() {
-            SessionLifecycle::Refused { reason } => Some(format!("REFUSED: {reason}")),
-            _ => None,
-        };
         let connecting = self.connecting_banner(&frame);
-        let status_banner = refusal_banner.clone().or_else(|| {
-            connecting
-                .as_ref()
-                .map(|(state, detail)| format!("{state}: {detail}"))
-        });
+        let status_banner = connecting
+            .as_ref()
+            .map(|(state, detail)| format!("{state}: {detail}"));
         let disconnect = frame
             .disconnected
             .as_ref()
@@ -2372,7 +2385,6 @@ impl Render for NinaWorkspaceView {
                                 &mut cache,
                                 scene,
                                 &frame,
-                                refusal_banner.as_deref(),
                                 font,
                                 &role_fallbacks,
                                 hovered_tab,
@@ -2416,7 +2428,6 @@ fn paint_scene(
     glyph_cache: &mut GlyphCache,
     scene: &PresentationScene,
     frame: &PresentedFrame,
-    refusal_banner: Option<&str>,
     grid_font: GridFont<'_>,
     role_fallbacks: &std::collections::BTreeMap<Role, gpui::FontFallbacks>,
     hovered_tab: Option<i64>,
@@ -2446,8 +2457,6 @@ fn paint_scene(
         });
     let type_scale = &scene.type_scale;
 
-    let font_family = grid_font.family;
-    let font_size_px = grid_font.size_px;
     let preedit = frame
         .ime
         .preedit
@@ -2737,28 +2746,7 @@ fn paint_scene(
         );
     }
 
-    // 9. Refusal banner. Disconnect recovery uses a responsive overlay above the canvas.
-    if let Some(msg) = refusal_banner {
-        let s = font_size_px / DEFAULT_FONT_SIZE_PX;
-        let banner = Rect::new(scene.editor_rect.x, 0.0, scene.editor_rect.width, 28.0 * s);
-        window.paint_quad(fill(
-            rect_to_bounds(banner),
-            rgb_to_hsla(Rgb(0x008b_2635), 0.95),
-        ));
-        let _ = paint_text_line(
-            window,
-            cx,
-            msg,
-            banner.x + 12.0 * s,
-            banner.y + 4.0 * s,
-            20.0 * s,
-            make_font(font_family, true, false),
-            type_scale.size_px(font_size_px, ChromeRole::Status),
-            gpui::white(),
-        );
-    }
-
-    // 10. Development overlay: where the selected object sat before the current overrides.
+    // 9. Development overlay: where the selected object sat before the current overrides.
     if let Some(rect) = overlay {
         window.paint_quad(fill(rect_to_bounds(rect), gpui::hsla(0.25, 0.9, 0.6, 0.18)));
         let edge = 2.0;
@@ -4263,6 +4251,7 @@ fn whole_motion_millis(last: &mut Instant, now: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cell_painter::make_font;
     use gpui::TestAppContext;
 
     #[test]

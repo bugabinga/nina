@@ -249,10 +249,10 @@ where
                     }
                 }
                 return Err(ConfigError {
-                    key: other.to_string(),
+                    key: "argument".into(),
                     origin: ConfigSource::Cli,
                     value: other.to_string(),
-                    reason: format!("unknown CLI argument `{other}`"),
+                    reason: "unknown CLI argument".into(),
                 });
             }
         }
@@ -357,7 +357,10 @@ Options:\n\
       --high-contrast <BOOL>  High-contrast palette: true or false (env: NINA_HIGH_CONTRAST)\n\
       --log-format <FMT>   Log format: compact or json (env: NINA_LOG_FORMAT)\n\
       --log-file <PATH>    Opt-in non-blocking log file path (env: NINA_LOG_FILE)\n\
-      --capture <PATH>     Record a session (development builds only; off by default)\n"
+      --capture <PATH>     Record a session (development builds only; off by default)\n\
+\n\
+Exit status: 0 success, 1 failed operation or session, 2 invalid invocation, config or input.\n\
+Command results go to stdout; CLI failures go to stderr.\n"
 }
 
 fn parse_replay_args(items: &[String]) -> Result<Command, ConfigError> {
@@ -385,10 +388,10 @@ fn parse_replay_args(items: &[String]) -> Result<Command, ConfigError> {
             }
             other if other.starts_with('-') => {
                 return Err(ConfigError {
-                    key: other.to_string(),
+                    key: "argument".into(),
                     origin: ConfigSource::Cli,
                     value: other.to_string(),
-                    reason: format!("unknown replay CLI option `{other}`"),
+                    reason: "unknown replay option".into(),
                 });
             }
             path => {

@@ -275,12 +275,7 @@ impl ResolvedConfig {
 /// Structured diagnostic returned when any configuration surface contains invalid syntax or values.
 ///
 /// Always identifies the offending `key`, `origin`, rejected `value`, and `reason`.
-#[derive(Debug, Clone, PartialEq, Eq, Error, Diagnostic)]
-#[error("invalid config key `{key}` from {origin}: rejected value {value:?} ({reason})")]
-#[diagnostic(
-    code(nina::config::invalid),
-    help("check CLI flags, NINA_* environment variables, or KDL v2 config syntax")
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub struct ConfigError {
     /// Configuration key or CLI option name involved.
     pub key: String,
@@ -290,6 +285,73 @@ pub struct ConfigError {
     pub value: String,
     /// Human-readable explanation of why the value was rejected.
     pub reason: String,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "Invalid configuration: {} received {:?} ({})",
+            self.setting(),
+            self.value,
+            self.reason
+        )
+    }
+}
+
+impl Diagnostic for ConfigError {
+    fn code<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
+        Some(Box::new("nina::config::invalid"))
+    }
+
+    fn help<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
+        Some(Box::new(self.correction()))
+    }
+}
+
+impl ConfigError {
+    fn setting(&self) -> String {
+        let key = self.key.escape_debug();
+        match &self.origin {
+            ConfigSource::Cli if !self.key.starts_with('-') => format!("--{key} (cli)"),
+            ConfigSource::Cli => format!("{key} (cli)"),
+            ConfigSource::Env if self.key == "RUST_LOG" => "RUST_LOG (env)".into(),
+            ConfigSource::Env => {
+                format!("NINA_{} (env)", self.key.to_uppercase().replace('-', "_"))
+            }
+            ConfigSource::ConfigFile(path) => format!("`{key}` in {}", path.display()),
+            ConfigSource::Default => format!("`{key}` in the default configuration"),
+        }
+    }
+
+    fn correction(&self) -> String {
+        let key = self.key.escape_debug();
+        match (&self.origin, self.key.as_str()) {
+            (ConfigSource::Cli, "columns" | "lines") => {
+                format!("Pass an integer from 1 to 65535 or omit --{key} to inherit the setting.")
+            }
+            (ConfigSource::Env, "columns" | "lines") => {
+                let variable = self.key.to_uppercase();
+                format!("Set NINA_{variable} to an integer from 1 to 65535 or unset it.")
+            }
+            (ConfigSource::ConfigFile(_), "columns" | "lines") => {
+                format!("Use `{key} 80` (an integer from 1 to 65535) or remove the node.")
+            }
+            (ConfigSource::Cli, "config") => "Pass a readable KDL v2 file or omit --config.".into(),
+            (ConfigSource::Env, "config") => {
+                "Set NINA_CONFIG to a readable KDL v2 file or unset it.".into()
+            }
+            (ConfigSource::ConfigFile(_), "config") => "Fix the KDL v2 syntax on that line.".into(),
+            (ConfigSource::Default, "config") => {
+                "Make the default file readable, move it aside or select one with --config.".into()
+            }
+            (ConfigSource::Cli, "files") => "Pass files only to a new desktop session.".into(),
+            (ConfigSource::Cli, _) => "Correct the indicated argument; see `nina --help`.".into(),
+            (ConfigSource::Env, _) => format!("Correct or unset {}.", self.setting()),
+            (ConfigSource::ConfigFile(_), _) => format!("Correct or remove the `{key}` node."),
+            (ConfigSource::Default, _) => "Override the setting with a valid value.".into(),
+        }
+    }
 }
 
 /// Raw CLI overrides parsed from command-line arguments.
@@ -823,9 +885,12 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
         Some(v) => Some(parse_positive_u16("lines", v, &source)?),
         None => None,
     };
-    let log = match env.get("NINA_LOG").or_else(|| env.get("RUST_LOG")) {
-        Some(v) => Some(parse_non_empty_string("log", v, &source)?),
-        None => None,
+    let log = if let Some(v) = env.get("NINA_LOG") {
+        Some(parse_non_empty_string("log", v, &source)?)
+    } else {
+        env.get("RUST_LOG")
+            .map(|v| parse_non_empty_string("RUST_LOG", v, &source))
+            .transpose()?
     };
     let log_format = match env.get("NINA_LOG_FORMAT") {
         Some(v) => Some(parse_log_format(v, &source)?),
@@ -874,18 +939,32 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
         let (value, reason) = if let Some(issue) = err.diagnostics.first() {
             let offset = text.floor_char_boundary(issue.span.offset());
             let line = text[..offset].matches('\n').count();
-            let value = text.lines().nth(line).unwrap_or("<end of file>");
+            // With a malformed document there is no trustworthy general node boundary.
+            // Include an identifiable numeric setting, never an arbitrary source line.
+            let start = text[..offset].rfind(['\n', ';']).map_or(0, |i| i + 1);
+            let snippet = text[start..].split(['\n', ';']).next().unwrap_or_default();
+            let mut words = snippet.split_whitespace();
+            let value = match (words.next(), words.next()) {
+                (Some(key @ ("columns" | "lines")), Some(value))
+                    if value
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'+')) =>
+                {
+                    format!("{key} {value}")
+                }
+                _ => "<malformed syntax>".into(),
+            };
             (
                 value,
                 format!("KDL v2 parse error on line {}: {issue}", line + 1),
             )
         } else {
-            ("<document>", format!("KDL v2 parse error: {err}"))
+            ("<document>".into(), format!("KDL v2 parse error: {err}"))
         };
         ConfigError {
             key: "config".to_string(),
             origin: source.clone(),
-            value: value.to_string(),
+            value,
             reason,
         }
     })?;
