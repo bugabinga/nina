@@ -2224,23 +2224,6 @@ fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
 fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
     let _ = nina::test_logging::init_test_logging();
     for (setup, cmdheight) in [("", 1), ("vim.o.cmdheight = 0", 0)] {
-        let dir = fresh_temp_dir("command-errors");
-        let root = &dir.0;
-        let original = root.join("original.txt");
-        let init = root.join("init.lua");
-        std::fs::write(root.join("blocker"), "not a directory\n").unwrap();
-        std::fs::write(root.join("broken.lua"), "vim.o.number =\n").unwrap();
-        std::fs::write(
-            &init,
-            format!(
-                "{setup}\n\
-                 vim.api.nvim_create_autocmd('UIEnter', {{ once = true, callback = function()\n\
-                   require('vim._core.ui2').enable({{}})\n\
-                   vim.cmd.edit(vim.fn.expand('~/original.txt'))\n\
-                 end }})"
-            ),
-        )
-        .unwrap();
         for (keys, code, reason, columns) in [
             (
                 "A changed<Esc>:w ~/blocker/out<CR>",
@@ -2252,6 +2235,25 @@ fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
             // At 86 columns the reason wraps inside "unexpected" on Linux.
             (":source ~/broken.lua<CR>", "E5112", "unexpected", 86),
         ] {
+            // The previous editor can still hold its swap file after the write
+            // reaches disk. Never route the next command to a swap prompt.
+            let dir = fresh_temp_dir("command-errors");
+            let root = &dir.0;
+            let original = root.join("original.txt");
+            let init = root.join("init.lua");
+            std::fs::write(root.join("blocker"), "not a directory\n").unwrap();
+            std::fs::write(root.join("broken.lua"), "vim.o.number =\n").unwrap();
+            std::fs::write(
+                &init,
+                format!(
+                    "{setup}\n\
+                     vim.api.nvim_create_autocmd('UIEnter', {{ once = true, callback = function()\n\
+                       require('vim._core.ui2').enable({{}})\n\
+                       vim.cmd.edit(vim.fn.expand('~/original.txt'))\n\
+                     end }})"
+                ),
+            )
+            .unwrap();
             // A second command typed while ui2's zero-height output is expanded
             // is intentionally routed to its pager. Exercise each initial frame.
             std::fs::write(&original, "Original\n").unwrap();
