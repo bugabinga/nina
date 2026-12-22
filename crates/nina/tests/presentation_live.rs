@@ -2031,6 +2031,32 @@ fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
             "after widening at cmdheight={cmdheight}: {:?}",
             rows(session.presented_frame(), FloatRole::Command)
         );
+        // Unlike the command area, ui2 sizes the transient message to its text on every write.
+        session.send_user_action(UserAction::KeyInput {
+            keys: "<Esc>:lua require('vim._core.ui2').cfg.msg.targets.default='msg'<CR>\
+                   :echomsg repeat('m', 100)<CR>"
+                .into(),
+        });
+        for columns in [70, 60, 110] {
+            session.send_user_action(UserAction::Resize { columns, lines: 20 });
+            let width = usize::from(columns.min(100));
+            let expected: Vec<_> = (0..100)
+                .step_by(width)
+                .map(|start| "m".repeat(width.min(100 - start)))
+                .collect();
+            assert!(
+                session.wait_until(Duration::from_secs(2), |s| {
+                    rows(s.presented_frame(), FloatRole::Message)
+                        .is_some_and(|(w, r)| usize::try_from(w) == Ok(width) && r == expected)
+                }),
+                "msg at {columns} columns: {:?}",
+                rows(session.presented_frame(), FloatRole::Message)
+            );
+        }
+        nina_core::replay::verify_determinism_and_rebatch_invariance(
+            &session.finish_capture().unwrap(),
+        )
+        .unwrap();
     }
 }
 

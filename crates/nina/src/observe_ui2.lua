@@ -25,7 +25,9 @@ api.nvim_create_autocmd('TabClosed', {
     end
   end,
 })
+local active = true
 local function cleanup()
+  active = false
   package.loaded[key] = nil
   api.nvim_del_augroup_by_id(group)
 end
@@ -36,14 +38,55 @@ end
 -- that was asked for and use min(asked, screen) whenever the window is
 -- (re)opened or the screen resizes. Remove once Nvim clamps for multigrid UIs:
 -- https://github.com/neovim/neovim/issues/33909
--- The msg window is excluded: ui2 sizes it to its text on every message and
--- keeps that width in private state, so a clamp would only be undone.
+-- ui2/messages.lua sizes msg to its text after each write. Wait until that
+-- write completes, then ask ui2 to recompute the height of the wrapped rows.
+-- Keep its requested width intact for a subsequent screen expansion.
+local watched, pending
+local function fit_message()
+  pending = false
+  if not active then return end
+  local ui = package.loaded['vim._core.ui2']
+  local win = handle(ui, 'msg')
+  if win == 0 then return end
+  local config = api.nvim_win_get_config(win)
+  if config.hide or config.relative == '' then return end
+  local msg = ui.msg
+  local width = type(msg) == 'table' and type(msg.msg) == 'table' and msg.msg.width
+  if type(width) ~= 'number' or type(msg.set_pos) ~= 'function' then return end
+  local fit = math.max(1, math.min(width, vim.o.columns))
+  if api.nvim_win_get_width(win) ~= fit then
+    api.nvim_win_set_config(win, { width = fit })
+    msg.set_pos('msg')
+  end
+end
+local function queue_fit()
+  if not pending then
+    pending = true
+    vim.schedule(fit_message)
+  end
+end
+local function watch_message(ui)
+  local win = handle(ui, 'msg')
+  if win == 0 then return end
+  local buf = api.nvim_win_get_buf(win)
+  if watched ~= buf then
+    watched = buf
+    api.nvim_buf_attach(buf, false, {
+      on_lines = function()
+        if not active or watched ~= buf then return true end
+        queue_fit()
+      end,
+    })
+  end
+  queue_fit()
+end
 local asked = {}
 local function fit_width()
   for win in pairs(asked) do
     if not api.nvim_win_is_valid(win) then asked[win] = nil end
   end
   local ui = package.loaded['vim._core.ui2']
+  watch_message(ui)
   for _, role in ipairs({ 'cmd', 'dialog', 'pager' }) do
     local win = handle(ui, role)
     local config = win ~= 0 and api.nvim_win_get_config(win)

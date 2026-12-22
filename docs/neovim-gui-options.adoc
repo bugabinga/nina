@@ -104,7 +104,10 @@ Either way, ui2's windows appear where Nvim reports them, with Nvim's dimensions
 Nvim owns message routing, expansion, timeout, pager keys and dismissal.
 * ui2 window width: ui2 opens its windows 10000 columns wide, and Nvim clamps floats to the screen only when no multigrid UI is attached (https://github.com/neovim/neovim/issues/33909[neovim#33909]).
 Nina's ui2 observer therefore narrows the `cmd`, `dialog` and `pager` windows to `'columns'` inside Nvim when ui2 opens them and on `VimResized`, changing nothing but their width.
-The `msg` window is left as ui2 sizes it, so a message line longer than the screen is cropped at the editor edge.
+For `msg`, ui2 measures the text again on each write.
+Nina watches the verified message buffer with `nvim_buf_attach`, then limits the visible window to the smaller of ui2's requested width and `'columns'`.
+The v0.13.0 private `ui.msg.set_pos('msg')` recalculates height from Nvim's wrapped rows, still subject to the configured message height.
+If the private sizing fields are unavailable, Nina keeps the reported grid even if its right edge is clipped.
 * `'title'`, `'titlestring'`, `'titlelen'`, `'titleold'`: Nvim computes title text; Nina applies `set_title` to the workspace title and main native window.
 External native windows keep their distinct labels.
 Nina does not apply `set_icon`: it is the minimized-window label, not a request to change the app icon, and `ui-global` permits ignoring it on platforms without a separate label.
