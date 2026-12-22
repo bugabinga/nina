@@ -865,6 +865,46 @@ fn rightleft_completion_mirrors_the_gutter_without_reversing_candidate_identity(
 }
 
 #[test]
+fn filtering_retains_completion_width_only_until_the_menu_closes() {
+    let dir = fresh_temp_dir("pum-filter");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.o.completeopt = 'menuone,noselect'
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+        vim.keymap.set('i', '<F2>', function()
+            vim.fn.complete(1, {'a_very_long_completion_candidate', 'beta'})
+        end)
+        vim.keymap.set('i', '<F3>', function() vim.fn.complete(1, {'beta'}) end)
+    ",
+    )
+    .unwrap();
+    let mut session = start_presentation_session(&dir.0, &init);
+    let mut memory = PresentationMemory::new();
+    let mut step = |keys: &str, count| {
+        session.send_user_action(UserAction::KeyInput { keys: keys.into() });
+        assert!(session.wait_until(Duration::from_secs(5), |s| {
+            s.presented_frame()
+                .popupmenu
+                .as_ref()
+                .map_or(0, |p| p.items.len())
+                == count
+        }));
+        PresentationScene::build(session.presented_frame(), &mut memory, scene_params())
+            .popupmenu
+            .map(|menu| menu.panel().width)
+    };
+    let wide = step("i<F2>", 2).unwrap();
+    let filtered = step("b", 1).unwrap();
+    assert!((filtered - wide).abs() < 0.01);
+    assert_eq!(step("<C-e><BS>", 0), None);
+    assert!(step("<F3>", 1).unwrap() < filtered);
+}
+
+#[test]
 fn changing_completion_options_keeps_the_same_menu_and_selected_target() {
     use nina_core::presentation::scene::{PopupBorderStyle, SceneHit};
 
