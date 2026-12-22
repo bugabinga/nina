@@ -117,7 +117,7 @@ If the private sizing fields are unavailable, Nina keeps the reported grid even 
 External native windows keep their distinct labels.
 Nina does not apply `set_icon`: it is the minimized-window label, not a request to change the app icon, and `ui-global` permits ignoring it on platforms without a separate label.
 * `'showtabline'`: Nina uses `option_set` at attach and on changes, counting tabs in `tabline_update`, not buffers or previews.
-Zero hides all cards, one (the default) shows them for two or more tabs, and two always shows them.
+Zero hides all cards, one (the default) shows them for two or more tabs, and any other integer Nvim accepts (normally two) always shows them.
 Hidden cards take no space and expose no input or accessibility targets.
 A pending redraw can cancel an activation, never supply a replacement target.
 For both tab and buffer activation, Nina uses `nvim_exec_lua` to recheck the handle and effective `showtabline` or `buflisted` in the same RPC turn as the switch.

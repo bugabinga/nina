@@ -178,7 +178,7 @@ fn scene_params() -> SceneParams {
 fn showtabline_counts_tabs_not_listed_buffers_on_attach_and_live_changes() {
     use nina_core::accessibility::{self, Id};
 
-    for (initial, initial_cards) in [(0, 0), (1, 0), (2, 1)] {
+    for (initial, initial_cards) in [(0, 0), (1, 0), (2, 1), (3, 1), (-1, 1)] {
         let dir = fresh_temp_dir("showtabline");
         let init = dir.0.join("init.lua");
         std::fs::write(

@@ -463,7 +463,8 @@ impl TablineState {
     fn visible_tabs(&self, options: &BTreeMap<String, OptionValue>) -> &[TabEntry] {
         match options.get("showtabline") {
             Some(OptionValue::Int(0)) => &[],
-            Some(OptionValue::Int(2)) => &self.tabs,
+            // Nvim's tabline_height() treats every integer except 0 and 1 as always on.
+            Some(OptionValue::Int(value)) if *value != 1 => &self.tabs,
             _ if self.tabs.len() < 2 => &[],
             _ => &self.tabs,
         }
