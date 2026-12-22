@@ -5,7 +5,9 @@ import hashlib
 import json
 import runpy
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -13,6 +15,67 @@ from zipfile import ZipFile
 UPDATE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "mise-tasks/fonts/update.py"))
 fonts = UPDATE["fonts"]
 update = UPDATE["update"]
+
+
+class FontDownload(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.requests = []
+        self.responses = []
+        requests, responses = self.requests, self.responses
+
+        class Registry(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.headers.get("Range"))
+                status, content_range, body = responses.pop(0)
+                self.send_response(status)
+                self.send_header("Content-Length", str(8 if status == 200 else len(body)))
+                if content_range:
+                    self.send_header("Content-Range", content_range)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = self.enterContext(HTTPServer(("127.0.0.1", 0), Registry))
+        worker = threading.Thread(target=server.serve_forever, args=(0.01,))
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        self.enterContext(patch.multiple(fonts, ROOT=Path(temp), REGISTRY=f"http://127.0.0.1:{server.server_port}"))
+        self.enterContext(patch.dict(fonts.os.environ, CARGO_NET_OFFLINE="false", no_proxy="127.0.0.1"))
+        self.pin = {"version": "1.0.0", "commit": "a" * 40, "sha256": hashlib.sha256(b"abcdefgh").hexdigest()}
+        self.archive = fonts.location(self.pin)[0]
+
+    def test_short_body_resumes_without_a_pinned_size(self):
+        self.responses.extend([(200, None, b"abc"), (206, "bytes 3-7/8", b"defgh")])
+        self.assertEqual(fonts.bootstrap(self.pin).read_bytes(), b"abcdefgh")
+        self.assertEqual(self.requests, [None, "bytes=3-"])
+
+    def test_temporary_gateway_error_preserves_offset(self):
+        self.responses.extend([(200, None, b"abc"), (503, None, b""), (206, "bytes 3-7/8", b"defgh")])
+        self.assertEqual(fonts.bootstrap(self.pin).read_bytes(), b"abcdefgh")
+        self.assertEqual(self.requests, [None, "bytes=3-", "bytes=3-"])
+
+    def test_full_response_replaces_short_prefix(self):
+        self.responses.extend([(200, None, b"abc"), (200, None, b"abcdefgh")])
+        self.assertEqual(fonts.bootstrap(self.pin).read_bytes(), b"abcdefgh")
+
+    def test_corrupt_or_incomplete_download_never_enters_cache(self):
+        self.pin["inventory"] = {"archive_bytes": 8}
+        for responses, reason in [
+            ([(200, None, b"corrupt!")], "SHA-256 mismatch"),
+            ([(200, None, b"abc"), (206, "bytes 2-7/8", b"cdefgh")], "Unexpected Nugu response"),
+            ([(200, None, b"abc")] * 3, "Incomplete Nugu download"),
+        ]:
+            with self.subTest(reason=reason):
+                self.requests.clear()
+                self.responses.extend(responses)
+                with self.assertRaisesRegex(ValueError, reason):
+                    fonts.bootstrap(self.pin)
+                self.assertEqual(len(self.requests), len(responses))
+                self.assertFalse(self.archive.exists())
 
 
 class FontUpdate(unittest.TestCase):
