@@ -870,11 +870,24 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
 }
 
 fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, ConfigError> {
-    let doc = KdlDocument::parse_v2(text).map_err(|err| ConfigError {
-        key: "config".to_string(),
-        origin: source.clone(),
-        value: text.lines().next().unwrap_or("").to_string(),
-        reason: format!("KDL v2 parse error: {err}"),
+    let doc = KdlDocument::parse_v2(text).map_err(|err| {
+        let (value, reason) = if let Some(issue) = err.diagnostics.first() {
+            let offset = text.floor_char_boundary(issue.span.offset());
+            let line = text[..offset].matches('\n').count();
+            let value = text.lines().nth(line).unwrap_or("<end of file>");
+            (
+                value,
+                format!("KDL v2 parse error on line {}: {issue}", line + 1),
+            )
+        } else {
+            ("<document>", format!("KDL v2 parse error: {err}"))
+        };
+        ConfigError {
+            key: "config".to_string(),
+            origin: source.clone(),
+            value: value.to_string(),
+            reason,
+        }
     })?;
 
     let mut layer = Layer::default();

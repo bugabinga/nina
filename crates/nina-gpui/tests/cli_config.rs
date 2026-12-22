@@ -334,6 +334,25 @@ fn invalid_config_exits_nonzero_with_key_source_and_value() {
 }
 
 #[test]
+fn malformed_kdl_reports_the_offending_line_not_an_unrelated_setting() {
+    let dir = fresh_temp_dir("syntax");
+    let path = dir.join("bad.kdl");
+    std::fs::write(&path, "server \"private-界\"\r\ncolumns 1.\r\nlines 25\r\n").unwrap();
+    let out = Command::new(nina_bin())
+        .args(["--print-config", "--config"])
+        .arg(&path)
+        .env_clear()
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("columns 1."), "{stderr}");
+    assert!(stderr.contains("line 2"), "{stderr}");
+    assert!(!stderr.contains("private-界"), "{stderr}");
+}
+
+#[test]
 fn desktop_files_are_literal_and_never_ignored_by_attach_or_diagnostics() {
     use nina::cli::{Command as Action, parse_args};
     let Action::RunSession { files, check, .. } =
