@@ -2738,13 +2738,13 @@ impl SessionCore {
         else {
             return;
         };
-        // Pinned Nvim sends grid_resize for every allocated tiled grid during
-        // screen_resize. In shared single-grid mode it frees those allocations
-        // without grid_destroy or win_hide. Grid 1 already contains the editor.
+        // A screen clear without tile allocations also occurs on ordinary attach.
+        // Only retire tiles when Nvim has moved the cursor to the composed grid.
+        // In single-grid mode it frees tiles without grid_destroy or win_hide.
         let mut tiles = self.pending.placements.values().filter(|p| !p.floating);
         let previously_tiled = tiles.clone().next().is_some();
         let tiled_repaint = tiles.any(|p| allocated.contains(&p.grid));
-        if previously_tiled && !tiled_repaint {
+        if previously_tiled && !tiled_repaint && self.pending.cursor.is_some_and(|c| c.grid == 1) {
             for (grid, placement) in std::mem::take(Arc::make_mut(&mut self.pending.placements)) {
                 self.interrupted_geometry.insert(grid);
                 if !placement.floating {

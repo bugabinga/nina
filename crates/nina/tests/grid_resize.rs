@@ -130,6 +130,7 @@ fn wait_for_pty(pid: i64, expected: (u32, u32), what: &str) {
 
 #[test]
 fn a_terminal_at_its_own_cell_size_is_resized_by_nvim_and_restored() {
+    let _ = nina::test_logging::init_test_logging();
     let root = std::env::temp_dir().join(format!("nina-grid-resize-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let init = root.join("init.lua");

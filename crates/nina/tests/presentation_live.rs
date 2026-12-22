@@ -2849,6 +2849,7 @@ fn check_single_grid_peer(linegrid: bool) {
     use std::os::unix::net::UnixStream;
 
     use nina::rpc::RpcClient;
+    use nina_core::accessibility::{DEFAULT_GRID_KEY, Id, TextCells, tree_with_cells};
 
     let dir = fresh_temp_dir("mixed-grids");
     let init = dir.0.join("init.lua");
@@ -2947,7 +2948,6 @@ fn check_single_grid_peer(linegrid: bool) {
         col,
     };
     assert!(scene.windows.is_empty() && scene.floats.is_empty());
-    use nina_core::accessibility::{DEFAULT_GRID_KEY, Id, TextCells, tree_with_cells};
     let mut geometry = TextCells::new();
     let root = tree_with_cells(frame, &scene, None, Some(&mut geometry));
     let editor = root
@@ -2957,7 +2957,9 @@ fn check_single_grid_peer(linegrid: bool) {
         .unwrap();
     assert_eq!(editor.active, Some(Id::DefaultCursor));
     assert!(editor.value.contains("left buffer") && editor.value.contains("right buffer"));
-    assert!(!geometry[&DEFAULT_GRID_KEY].is_empty());
+    let first = &geometry[&DEFAULT_GRID_KEY][0];
+    assert_eq!(first.bounds.x, scene.editor_rect.x);
+    assert_eq!(first.bounds.y, scene.editor_rect.y);
     for grid in [old_grid, old_float] {
         assert!(
             session.send_user_action(pointer(grid, "press")).is_empty(),
