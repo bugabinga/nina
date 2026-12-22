@@ -4,6 +4,7 @@ use advisories.nu
 
 const contracts = {
     correctness: ['Repository checks' 'Failed checks' checks]
+    fast: ['Development checks' 'Development failures' checks]
     configured: ['Configured editor' 'Configured failures' tests]
     replay: ['Replay checks' 'Replay failures' cases]
     release: ['Release safeguards' 'Release fixture failures' tests]
@@ -71,12 +72,17 @@ def cases [name: string, expected: list<string>, observed: list, summarized: boo
     })
 }
 
-def nextest [lines: list<string>, configured: bool] {
+def nextest [lines: list<string>, gate: string] {
+    let configured = $gate == 'configured'
     let events = ($lines | where {|line| $line | str starts-with '{"type":' } | each {|line| $line | from json --strict })
     let tests = ($events | where type == 'test')
     let started = ($tests | where event == 'started' | each {|row| $row.name })
-    let expected = (open -r ($env.FILE_PWD | path join checks-nextest.txt) | lines
-        | where {|name| not $configured or ($name | str starts-with 'nina::profiles$') })
+    # The historical correctness gate pins individual test names. Development
+    # follows the live suite; only the separately exercised profile may skip.
+    let expected = if $gate == 'fast' { [$profile] } else {
+        open -r ($env.FILE_PWD | path join checks-nextest.txt) | lines
+            | where {|name| not $configured or ($name | str starts-with 'nina::profiles$') }
+    }
     let observed = ($tests | where event not-in ['ignored' 'started'] | each {|row| {case: $row.name status: $row.event} })
     let n = ($observed | length)
     let failed = ($observed | where status != 'ok' | length)
@@ -111,6 +117,8 @@ def libtest [lines: list<string>, suite: string] {
         cases 'Live edit → offline replay' [live_edit_capture_replays_offline_with_rebatch_and_first_divergence] $rows ($full and ($summaries | length) == 1)
     } else if $suite == 'offline' {
         cases 'split-wide-grid.json' $replay_cases $rows ($full and ($summaries | length) == 1)
+    } else if $suite == 'development' {
+        cases 'Doctests' ($rows | get case) $rows ($full and ($rows | is-not-empty))
     } else {
         let docs = ($lines | parse -r '^\s*Doc-tests (?P<crate>\w+)$' | each {|row| $row.crate })
         cases 'Doctests' [
@@ -148,7 +156,7 @@ def repository [lines: list<string>] {
     let diagnostics = ($warnings | where {|line| $line !~ '^warning: \d+ allowed warnings found$' }
         | each {|line| $'compiler or tooling warning #($line | hash sha256 | str substring 0..15)' }
         | append $audit.rejected | uniq)
-    $milestones | append (nextest $lines false) | append (libtest $lines docs) | append $notices
+    $milestones | append (nextest $lines correctness) | append (libtest $lines docs) | append $notices
         | append (group 'Unexpected warnings' ($diagnostics | length) $audit.complete $diagnostics)
 }
 
@@ -170,6 +178,7 @@ def collect-results [gate: string] {
         return {code: ([$package.code $publish.code] | math max) groups: [$package.group $publish.group]}
     }
     let args = match $gate {
+        fast => [check]
         correctness => [check --all]
         configured => [test:rust --crate nina --test-file profiles --all --no-doc]
         replay => [replay:ci]
@@ -178,12 +187,16 @@ def collect-results [gate: string] {
     let result = (run-task $args)
     mut code = $result.code
     let groups = match $gate {
+        fast => {
+            let failed = if $code == 0 { [] } else { [$'mise run check exited ($code)'] }
+            [(nextest $result.lines fast) (libtest $result.lines development) (group 'Development check' 1 true $failed)]
+        }
         correctness => {
             let groups = (repository $result.lines)
             let failures = ($result.bad_tasks | where {|task| $task != 'rust' })
             $groups | append (group 'Task failures' ($failures | length) true $failures)
         }
-        configured => [(nextest $result.lines true)]
+        configured => [(nextest $result.lines configured)]
         replay => {
             let fixture = 'tests/fixtures/split-wide-grid.json'
             let valid = (($result.lines | any {|line| $line == $'Replay fixture: ($fixture)' }) and (open -r $fixture | hash sha256) == '386c162c87034e89d49c8f212ff9cf5782fd7412c8f0c2154ce08df9da132572')
@@ -218,10 +231,11 @@ def report [gate: string, result: record] {
         release => 'Local fixture outcomes only. No package is published. Check refusal, partial upload recovery and protection against replacing existing releases.'
         replay => 'Independent expectations: frozen split fixture plus a freshly saved UTF-8 edit. Replay must preserve wide-cell boundaries across rebatching and identify the first deliberately incorrect expectation.'
         configured => 'Verify the loaded init and read-only sandbox independently of personal preferences. Compare completion, split placement and tab visibility with live Nvim state. Check both saved UTF-8 files and the untouched third file.'
+        fast => 'Run the ordinary development check. Reconcile Rust test results with runner summaries. Dependency audits and performance campaigns run separately.'
         correctness => 'Upstream rows identify accepted unmaintained crate versions, not ignored vulnerabilities. Unexpected warnings, failed commands and missing checks block verification. The opt-in profile runs in Configured editor.'
     }
     mut tables = [{title: $spec.0 columns: ['Check' 'Observed' 'Complete' 'Failures'] rows: $rows}]
-    if $gate != 'correctness' {
+    if $gate not-in [correctness fast] {
         let outcomes = ($result.groups | reduce -f [] {|g, acc| $acc | append ($g.cases? | default []) })
         $tables = ($tables | append {title: 'Case outcomes' columns: [Suite Case Result] rows: $outcomes})
     }

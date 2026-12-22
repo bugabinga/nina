@@ -16,7 +16,8 @@ def main [gate: string] {
         'presentation-performance' => [latency]
         'workspace' => [native]
         'specs' => [specs]
-        'correctness' | 'configured' | 'replay' | 'release' => [checks $gate]
+        'scope' => [scope]
+        'fast' | 'correctness' | 'configured' | 'replay' | 'release' => [checks $gate]
         _ => { error make {msg: 'Unknown gate'} }
     }
     let script = $"scripts/loop/($route.0).nu"
