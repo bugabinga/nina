@@ -24,8 +24,8 @@ use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOp
 use nina_core::replay::{Capture, Recorder};
 use nina_core::state::{
     AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, MetadataTarget,
-    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SidebarFocusRefusal, SplitBuffer,
-    SystemBackground, UserAction, WindowKind,
+    PasteClipboardOutcome, PresentedFrame, RetryOffer, SessionCore, SessionLifecycle,
+    SidebarFocusRefusal, SplitBuffer, SystemBackground, UserAction, WindowKind,
 };
 
 use crate::msgpack::Value;
@@ -722,12 +722,32 @@ impl LiveSession {
         self.feed_core_input(CoreInput::AsyncCompletion { completion });
     }
 
-    /// Resolve a host clipboard request once, recording the observation for offline replay.
-    /// Unknown, duplicate and disconnected requests cannot trigger paste.
+    /// Deliver a legacy host clipboard observation for offline replay.
+    /// An error on this interface does not distinguish failure from absence. For explicit
+    /// pastes, use [`Self::complete_paste_clipboard_read`] for typed failure feedback.
     pub fn complete_clipboard_read(&mut self, request_id: u64, result: Result<String, String>) {
         self.feed_core_input(CoreInput::AsyncCompletion {
             completion: AsyncCompletion::ClipboardRead { request_id, result },
         });
+    }
+
+    /// Resolve one explicit paste read, recording the observation for offline replay.
+    ///
+    /// Sends nonempty text to Nvim once if the request is current. The returned effects
+    /// describe requests, not confirmation that Nvim inserted the text. A reported read
+    /// failure emits host feedback and sends nothing. Cancelled, empty, duplicate, and
+    /// stale results send nothing and produce no feedback.
+    pub fn complete_paste_clipboard_read(
+        &mut self,
+        request_id: u64,
+        outcome: PasteClipboardOutcome,
+    ) -> Vec<CoreEffect> {
+        self.feed_core_input(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::PasteClipboardRead {
+                request_id,
+                outcome,
+            },
+        })
     }
 
     /// Record changes to the host's display scale (in thousandths) and motion preference.
@@ -1129,7 +1149,7 @@ impl LiveSession {
                         ));
                     }
                 }
-                CoreEffect::ClipboardRead { .. } => {
+                CoreEffect::ClipboardRead { .. } | CoreEffect::PasteClipboardReadFailed { .. } => {
                     // Host clipboard integration belongs to the native window layer; no live
                     // clipboard access happens in the headless transport layer.
                 }

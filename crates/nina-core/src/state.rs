@@ -1512,12 +1512,19 @@ pub enum AsyncCompletion {
         /// Observed option value.
         value: OptionValue,
     },
-    /// Host clipboard read completed (in replay, consumed directly from trace without OS access).
+    /// Legacy host clipboard observation. Retained for old captures and callers.
     ClipboardRead {
         /// Request ID originally emitted by [`CoreEffect::ClipboardRead`].
         request_id: u64,
-        /// Clipboard text or error string.
+        /// Clipboard text or legacy error string; wording never affects paste decisions.
         result: Result<String, String>,
+    },
+    /// Typed host clipboard outcome for an explicit paste, consumed without OS access in replay.
+    PasteClipboardRead {
+        /// Request ID originally emitted by [`CoreEffect::ClipboardRead`].
+        request_id: u64,
+        /// Outcome supplied by the host; does not include raw platform error messages.
+        outcome: PasteClipboardOutcome,
     },
     /// An owned editor exited successfully or answered a host quit request.
     QuitResult {
@@ -1641,6 +1648,19 @@ pub enum CoreInput {
     },
 }
 
+/// Result of reading the host clipboard for an explicit user paste.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PasteClipboardOutcome {
+    /// Text available to paste. An empty string has the same effect as [`Self::Empty`].
+    Text(String),
+    /// No pasteable text available (including non-text clipboard contents).
+    Empty,
+    /// The user deliberately cancelled the read. No feedback or paste is needed.
+    Cancelled,
+    /// The host reported that the read failed. No clipboard contents were sent to Nvim.
+    Failed,
+}
+
 /// Outbound side-effect request emitted by [`SessionCore::step`].
 ///
 /// Live sessions execute these against Nvim/OS; replay records and asserts them without
@@ -1679,6 +1699,11 @@ pub enum CoreEffect {
     Paste {
         /// Unescaped text, including any line breaks and literal angle brackets.
         text: String,
+    },
+    /// Report one failed explicit paste read (`nina::clipboard::read_failed`) in host UI.
+    PasteClipboardReadFailed {
+        /// Request whose read failed; a duplicate or retired request emits no report.
+        request_id: u64,
     },
     /// Announce an editor focus transition to the attached Nvim via `nvim_ui_set_focus`.
     SetUiFocus {
@@ -2125,7 +2150,8 @@ pub struct SessionCore {
     in_flight_split_buffers: Option<usize>,
     split_query_edited_grids: BTreeSet<u64>,
     split_topology_dirty: bool,
-    in_flight_clipboard: BTreeMap<u64, ClipboardPurpose>,
+    in_flight_clipboard: BTreeSet<u64>,
+    pending_paste: Option<u64>,
     last_clipboard_read: Option<Result<String, String>>,
     last_quit_error: Option<String>,
     pointer_pos: Option<(u32, u32)>,
@@ -2136,12 +2162,6 @@ pub struct SessionCore {
     retrying: Option<DisconnectInfo>,
     /// Attached server's own size, used to attach until the session is eligible.
     attach_size: Option<(u16, u16)>,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ClipboardPurpose {
-    Read,
-    Paste,
 }
 
 impl SessionCore {
@@ -2246,7 +2266,8 @@ impl SessionCore {
             in_flight_split_buffers: None,
             split_query_edited_grids: BTreeSet::new(),
             split_topology_dirty: false,
-            in_flight_clipboard: BTreeMap::new(),
+            in_flight_clipboard: BTreeSet::new(),
+            pending_paste: None,
             last_clipboard_read: None,
             last_quit_error: None,
             pointer_pos: None,
@@ -4174,6 +4195,19 @@ impl SessionCore {
             _ => {}
         }
 
+        // A slow clipboard read must not overtake input that can change its destination.
+        if self.pending_paste.is_some()
+            && !matches!(
+                action,
+                UserAction::RequestPaste
+                    | UserAction::RequestClipboardRead
+                    | UserAction::Resize { .. }
+                    | UserAction::PointerMove { .. }
+            )
+        {
+            self.pending_paste = None;
+        }
+
         // Clicking an editor or opening a sidebar item directly returns key handling
         // to the editor. Merely focusing a sidebar item must not activate it.
         if self.pending.sidebar_focus.focused.is_some()
@@ -4428,12 +4462,13 @@ impl SessionCore {
                 if self.lifecycle.accepts_input() {
                     let request_id = self.alloc_request_id();
                     tracing::debug!(request_id, "requesting clipboard read");
-                    let purpose = if matches!(action, UserAction::RequestPaste) {
-                        ClipboardPurpose::Paste
+                    if matches!(action, UserAction::RequestPaste) {
+                        // Request IDs remain monotonic across editor resets, even when
+                        // reattaching to the same endpoint. Only the newest paste can land.
+                        self.pending_paste = Some(request_id);
                     } else {
-                        ClipboardPurpose::Read
-                    };
-                    self.in_flight_clipboard.insert(request_id, purpose);
+                        self.in_flight_clipboard.insert(request_id);
+                    }
                     effects.push(CoreEffect::ClipboardRead { request_id });
                 }
             }
@@ -4704,6 +4739,7 @@ impl SessionCore {
                 }
             }
             AsyncCompletion::CheckingRestart => {
+                self.pending_paste = None;
                 self.lifecycle = SessionLifecycle::Starting;
                 Arc::make_mut(&mut self.presented).editable = false;
             }
@@ -4967,17 +5003,21 @@ impl SessionCore {
                 Arc::make_mut(&mut Arc::make_mut(&mut self.presented).options).insert(name, value);
             }
             AsyncCompletion::ClipboardRead { request_id, result } => {
-                match self.in_flight_clipboard.remove(&request_id) {
-                    Some(ClipboardPurpose::Read) => self.last_clipboard_read = Some(result),
-                    Some(ClipboardPurpose::Paste) if self.lifecycle.accepts_input() => {
-                        if let Ok(text) = result
-                            && !text.is_empty()
-                        {
-                            effects.push(CoreEffect::Paste { text });
-                        }
-                    }
-                    _ => {}
+                if self.in_flight_clipboard.remove(&request_id) {
+                    self.last_clipboard_read = Some(result);
+                } else {
+                    // Old hosts used Err for both missing text and failures, so neither
+                    // old captures nor callers can justify an alert from that string.
+                    let outcome =
+                        result.map_or(PasteClipboardOutcome::Empty, PasteClipboardOutcome::Text);
+                    self.finish_paste_read(request_id, outcome, effects);
                 }
+            }
+            AsyncCompletion::PasteClipboardRead {
+                request_id,
+                outcome,
+            } => {
+                self.finish_paste_read(request_id, outcome, effects);
             }
             AsyncCompletion::QuitResult { ok, error } => {
                 if !matches!(self.launch_mode, LaunchMode::Owned { .. })
@@ -5040,6 +5080,7 @@ impl SessionCore {
                 // Cancel in-flight async work so late completions cannot leak across disconnects.
                 self.in_flight_metadata.clear();
                 self.in_flight_clipboard.clear();
+                self.pending_paste = None;
                 tracing::warn!(
                     session = %info.session_id,
                     cause = ?info.cause,
@@ -5057,6 +5098,27 @@ impl SessionCore {
                 // swallowing every key except the retry chord for a session that cannot act.
                 self.set_sidebar_focus(None);
             }
+        }
+    }
+
+    fn finish_paste_read(
+        &mut self,
+        request_id: u64,
+        outcome: PasteClipboardOutcome,
+        effects: &mut Vec<CoreEffect>,
+    ) {
+        if self.pending_paste != Some(request_id) || !self.lifecycle.accepts_input() {
+            return;
+        }
+        self.pending_paste = None;
+        match outcome {
+            PasteClipboardOutcome::Text(text) if !text.is_empty() => {
+                effects.push(CoreEffect::Paste { text });
+            }
+            PasteClipboardOutcome::Failed => {
+                effects.push(CoreEffect::PasteClipboardReadFailed { request_id });
+            }
+            _ => {}
         }
     }
 

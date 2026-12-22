@@ -2,10 +2,13 @@
 //! [`nina_core::presentation::scene::PresentationScene`].
 
 use std::cell::RefCell;
+use std::future::Future as _;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -23,7 +26,10 @@ use nina_core::presentation::scene::{
 use nina_core::presentation::sidebar::{DisambiguatedLabel, Rgb, RowPalette, SidebarTarget};
 use nina_core::presentation::{ChromeRole, TypeScale};
 use nina_core::protocol::{CursorShape, CursorStyle, OptionValue};
-use nina_core::state::{HitTarget, PresentedFrame, SessionLifecycle, TabSnapshot, UserAction};
+use nina_core::state::{
+    CoreEffect, HitTarget, PasteClipboardOutcome, PresentedFrame, SessionLifecycle, TabSnapshot,
+    UserAction,
+};
 use nina_core::typography::Role;
 
 use crate::cell_painter::{
@@ -44,6 +50,7 @@ pub struct NinaWorkspaceView {
     external: std::collections::BTreeSet<(u64, i64)>,
     inspector: Option<WeakEntity<crate::inspector::Inspector>>,
     announcements: nina_core::accessibility::Announcements,
+    paste_notice: Option<(gpui::WindowId, u64)>,
     memory: PresentationMemory,
     glyph_cache: Rc<RefCell<GlyphCache>>,
     focus_handle: FocusHandle,
@@ -293,6 +300,7 @@ impl NinaWorkspaceView {
             external: std::collections::BTreeSet::new(),
             inspector: None,
             announcements: nina_core::accessibility::Announcements::default(),
+            paste_notice: None,
             memory: PresentationMemory::new(),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::for_app(cx))),
             focus_handle,
@@ -634,6 +642,7 @@ impl NinaWorkspaceView {
         self.motion_clock = None;
         self.memory = PresentationMemory::new();
         self.announcements = nina_core::accessibility::Announcements::default();
+        self.paste_notice = None;
         self.sidebar_reveal = SidebarReveal::default();
         self.sidebar_scroll_px = 0.0;
         self.pointer_gesture = None;
@@ -936,13 +945,118 @@ impl NinaWorkspaceView {
         });
         effects
             .iter()
-            .any(|e| matches!(e, nina_core::state::CoreEffect::SendMouse { .. }))
+            .any(|e| matches!(e, CoreEffect::SendMouse { .. }))
+    }
+
+    fn read_clipboard_for_paste(
+        &mut self,
+        request_id: u64,
+        window: gpui::WindowId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.paste_notice.take().is_some() {
+            cx.notify();
+        }
+        let mut read = cx.read_from_clipboard_async();
+        // Native GPUI reads are ready immediately: dispatch before the next key.
+        // A host that needs to await permission can complete later, but core will
+        // retire the request if intervening input or a session change overtakes it.
+        match Pin::new(&mut read).poll(&mut std::task::Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => self.finish_clipboard_paste(request_id, window, result, cx),
+            Poll::Pending => cx
+                .spawn(async move |this, cx| {
+                    let result = read.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.poll_session();
+                        view.finish_clipboard_paste(request_id, window, result, cx);
+                    });
+                })
+                .detach(),
+        }
+    }
+
+    fn finish_clipboard_paste(
+        &mut self,
+        request_id: u64,
+        window: gpui::WindowId,
+        result: Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        // GPUI may not distinguish empty from a platform failure (native backends
+        // use Option). Never claim a refusal unless the host actually reports one.
+        let outcome = match result {
+            Ok(item) => item
+                .and_then(|item| item.text())
+                .map_or(PasteClipboardOutcome::Empty, PasteClipboardOutcome::Text),
+            Err(gpui::ClipboardReadError::UnsupportedContent) => PasteClipboardOutcome::Empty,
+            Err(_) => PasteClipboardOutcome::Failed,
+        };
+        let effects = self
+            .session
+            .complete_paste_clipboard_read(request_id, outcome);
+        self.poll_session();
+        if let [CoreEffect::PasteClipboardReadFailed { request_id }] = effects.as_slice()
+            && self.session.lifecycle().accepts_input()
+        {
+            tracing::debug!(
+                code = "nina::clipboard::read_failed",
+                "clipboard paste read failed"
+            );
+            let notice = (window, *request_id);
+            self.paste_notice = Some(notice);
+            let timer = cx.background_executor().timer(Duration::from_secs(5));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.paste_notice == Some(notice) {
+                        view.paste_notice = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn paste_notice(&self, window: &Window) -> Option<gpui::Stateful<gpui::Div>> {
+        let (origin, request) = self.paste_notice?;
+        if origin != window.window_handle().window_id() || !self.session.lifecycle().accepts_input()
+        {
+            return None;
+        }
+        const MESSAGE: &str =
+            "Could not read the clipboard. Check clipboard access or copy the text again.";
+        Some(
+            div()
+                .id(("paste-read-failed", request))
+                .debug_selector(|| "paste-read-failed".to_owned())
+                .role(gpui::Role::Alert)
+                .aria_label(MESSAGE)
+                .a11y_synthetic_children(|builder| {
+                    builder
+                        .parent_node()
+                        .set_live(gpui::accesskit::Live::Polite);
+                    builder.parent_node().set_live_atomic();
+                })
+                .absolute()
+                .top(px(32.0))
+                .right(px(8.0))
+                .max_w((window.viewport_size().width - px(16.0)).max(px(1.0)))
+                .px_3()
+                .py_1()
+                .bg(rgb_to_hsla(ALERT_RED, 1.0))
+                .text_color(gpui::white())
+                .text_size(px(self.font_size_px))
+                .whitespace_normal()
+                .child(MESSAGE),
+        )
     }
 
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         self.hovered_split = None;
@@ -980,19 +1094,12 @@ impl NinaWorkspaceView {
                     .sidebar_focus
                     .focused
                     .is_none()
-                && let [nina_core::state::CoreEffect::ClipboardRead { request_id }] = self
+                && let [CoreEffect::ClipboardRead { request_id }] = self
                     .session
                     .send_user_action(UserAction::RequestPaste)
                     .as_slice()
             {
-                // Finish before the next key: a later keystroke must not overtake this paste.
-                let text = cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .ok_or_else(|| "clipboard has no text".to_owned());
-                self.session.complete_clipboard_read(*request_id, text);
-                self.poll_session();
-                cx.notify();
+                self.read_clipboard_for_paste(*request_id, window.window_handle().window_id(), cx);
             }
         } else if !self.handle_sidebar_key(event, cx)
             && let Some(keys) = translate_keystroke(event)
@@ -2402,6 +2509,7 @@ impl Render for NinaWorkspaceView {
                 .size_full(),
             )
             .children(focused_name)
+            .children(self.paste_notice(window))
             .children(visible_disconnect)
     }
 }
@@ -5743,6 +5851,35 @@ mod tests {
                     nina::msgpack::Value::Str("second".into()),
                 ])
             );
+        });
+        view.update_in(cx, |view, window, cx| {
+            let effects = view.session.send_user_action(UserAction::RequestPaste);
+            let [CoreEffect::ClipboardRead { request_id }] = effects.as_slice() else {
+                panic!("expected a clipboard read request");
+            };
+            let window_id = window.window_handle().window_id();
+            for _ in 0..2 {
+                view.finish_clipboard_paste(
+                    *request_id,
+                    window_id,
+                    Err(gpui::ClipboardReadError::Denied(
+                        "private test sentinel".into(),
+                    )),
+                    cx,
+                );
+            }
+            assert!(view.focus_handle.is_focused(window));
+        });
+        cx.run_until_parked();
+        #[cfg(debug_assertions)]
+        assert!(cx.debug_bounds("paste-read-failed").is_some());
+        cx.simulate_keystrokes("z");
+        view.update(cx, |view, _| {
+            assert!(view.session.wait_until(Duration::from_secs(5), |session| {
+                row_texts(session.presented_frame(), 1)
+                    .iter()
+                    .any(|row| row.trim() == "secondz")
+            }));
         });
     }
 

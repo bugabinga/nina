@@ -22,8 +22,8 @@ use nina_core::replay::{
 #[cfg(unix)]
 use nina_core::state::RetryStatus;
 use nina_core::state::{
-    AsyncCompletion, CoreEffect, CoreInput, DisconnectCause, SessionLifecycle,
-    SessionLifecycleKind, UserAction,
+    AsyncCompletion, CoreEffect, CoreInput, DisconnectCause, PasteClipboardOutcome,
+    SessionLifecycle, SessionLifecycleKind, UserAction,
 };
 
 fn fresh_temp_dir(label: &str) -> PathBuf {
@@ -2990,11 +2990,77 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         SessionLifecycle::Active
     );
 
-    // Hold metadata replies pending, open a second buffer (triggering tabline_update + QueryMetadata),
-    // and open a modal prompt before releasing any metadata reply.
+    let request_paste = |session: &mut LiveSession| {
+        let effects = session.send_user_action(UserAction::RequestPaste);
+        let [CoreEffect::ClipboardRead { request_id }] = effects.as_slice() else {
+            panic!("expected a clipboard read request");
+        };
+        *request_id
+    };
+    let mut paste_effects = Vec::new();
+    let first = request_paste(&mut session);
+    let effects =
+        session.complete_paste_clipboard_read(first, PasteClipboardOutcome::Text("<Esc>界".into()));
+    assert_eq!(
+        effects,
+        [CoreEffect::Paste {
+            text: "<Esc>界".into()
+        }]
+    );
+    paste_effects.extend(effects);
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.presented_frame().grids.values().any(|g| {
+            g.rows_iter().any(|row| {
+                row.iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<String>()
+                    .contains("<Esc>界")
+            })
+        })
+    }));
+
+    // Hold a real metadata reply pending across a failed paste and a modal prompt.
     session.set_hold_metadata_replies(true);
     session.send_user_action(UserAction::KeyInput {
-        keys: ":enew<CR>:let g:modal_ans = input('MODAL_LIVE: ')<CR>".into(),
+        keys: ":enew!<CR>".into(),
+    });
+    assert!(session.wait_until(Duration::from_secs(5), |s| s.held_metadata_count() > 0));
+    let denied = request_paste(&mut session);
+    let effects = session.complete_paste_clipboard_read(denied, PasteClipboardOutcome::Failed);
+    assert_eq!(
+        effects,
+        [CoreEffect::PasteClipboardReadFailed { request_id: denied }]
+    );
+    paste_effects.extend(effects);
+    assert!(
+        session
+            .complete_paste_clipboard_read(denied, PasteClipboardOutcome::Failed)
+            .is_empty()
+    );
+
+    let superseded = request_paste(&mut session);
+    let cancelled = request_paste(&mut session);
+    assert!(
+        session
+            .complete_paste_clipboard_read(
+                superseded,
+                PasteClipboardOutcome::Text("superseded".into())
+            )
+            .is_empty()
+    );
+    assert!(
+        session
+            .complete_paste_clipboard_read(cancelled, PasteClipboardOutcome::Cancelled)
+            .is_empty()
+    );
+    let empty = request_paste(&mut session);
+    assert!(
+        session
+            .complete_paste_clipboard_read(empty, PasteClipboardOutcome::Empty)
+            .is_empty()
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: "inext edit<Esc>:let g:modal_ans = input('MODAL_LIVE: ')<CR>".into(),
     });
 
     let saw_modal = session.wait_until(Duration::from_secs(5), |s| {
@@ -3025,7 +3091,15 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         .as_deref()
             == Some("answered")
     }));
+    assert_eq!(
+        session
+            .rpc_call_sync("nvim_get_current_line", vec![], Duration::from_secs(2))
+            .unwrap(),
+        Value::Str("next edit".into())
+    );
+    assert!(session.held_metadata_count() > 0);
     session.set_hold_metadata_replies(false);
+    let from_lost_session = request_paste(&mut session);
 
     // Unexpected child exit with input outstanding -> Disconnected (ChildExited), drops stale input,
     // and retry starts a fresh session without replaying stale input!
@@ -3057,6 +3131,26 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
     );
+    let current = request_paste(&mut session);
+    assert_ne!(from_lost_session, current);
+    assert!(
+        session
+            .complete_paste_clipboard_read(
+                from_lost_session,
+                PasteClipboardOutcome::Text("stale paste".into())
+            )
+            .is_empty()
+    );
+    assert!(
+        session
+            .complete_paste_clipboard_read(from_lost_session, PasteClipboardOutcome::Failed)
+            .is_empty()
+    );
+    assert!(
+        session
+            .complete_paste_clipboard_read(current, PasteClipboardOutcome::Empty)
+            .is_empty()
+    );
     let lines = session
         .rpc_call_sync(
             "nvim_buf_get_lines",
@@ -3085,6 +3179,16 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         2
     );
     assert_eq!(run.final_lifecycle, SessionLifecycleKind::Active);
+    assert_eq!(
+        run.all_effects
+            .into_iter()
+            .filter(|effect| matches!(
+                effect,
+                CoreEffect::Paste { .. } | CoreEffect::PasteClipboardReadFailed { .. }
+            ))
+            .collect::<Vec<_>>(),
+        paste_effects
+    );
 
     // An editor-initiated quit does not go through the native close handler.
     session.send_user_action(UserAction::KeyInput {

@@ -312,6 +312,7 @@ impl Render for External {
         let wide_font = view.wide_font.clone();
         let font_fallbacks = view.font_fallbacks.clone();
         let font_size = view.font_size_px;
+        let paste_notice = view.paste_notice(window);
         let role_fallbacks = view.role_fallbacks.clone();
         let cache = view.glyph_cache.clone();
         let size = window.viewport_size();
@@ -601,6 +602,7 @@ impl Render for External {
             .children(text)
             .children(live)
             .children(completion)
+            .children(paste_notice)
             .into_any_element()
     }
 }

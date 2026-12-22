@@ -3330,7 +3330,22 @@ mod tests {
                 keys: "<C-v>".into(),
             },
         });
-        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        let mut capture = recorder.finish();
+        let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        for input in &mut capture.inputs {
+            if let CoreInput::AsyncCompletion {
+                completion:
+                    AsyncCompletion::ClipboardRead {
+                        result: Err(detail),
+                        ..
+                    },
+            } = input
+            {
+                *detail = "clipboard access denied".into();
+            }
+        }
+        let reworded = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        assert_eq!(run.all_effects, reworded.all_effects);
         let relevant: Vec<_> = run
             .all_effects
             .into_iter()
@@ -3339,6 +3354,7 @@ mod tests {
                     e,
                     CoreEffect::ClipboardRead { .. }
                         | CoreEffect::Paste { .. }
+                        | CoreEffect::PasteClipboardReadFailed { .. }
                         | CoreEffect::SendInput { .. }
                 )
             })
