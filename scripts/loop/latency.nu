@@ -147,7 +147,7 @@ def main [] {
     rm -rf $dir
     let result = if $result.verdict == 'passed' { $result } else {
         let hint = ($result.next? | default '')
-        $result | upsert next ($'($hint) Local diagnostics: .pi/loop/debug/presentation-performance/' | str trim)
+        $result | upsert next ($'($hint) See the campaign diagnostics directory.' | str trim)
     }
     $result | to json -r | save -rf $env.PI_LOOP_GATE_REPORT
     if $result.verdict != 'passed' { exit 1 }

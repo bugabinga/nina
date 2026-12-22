@@ -158,7 +158,7 @@ def main [] {
     })
     keep $work
     let report = if $report.verdict == 'passed' { $report } else {
-        $report | upsert next ([($report.next? | default '') 'Local runner logs and frames: .pi/loop/debug/workspace/'] | str join ' ' | str trim)
+        $report | upsert next ([($report.next? | default '') 'See the campaign diagnostics directory.'] | str join ' ' | str trim)
     }
     $report | to json -r | save -f $env.PI_LOOP_GATE_REPORT
     if $report.verdict != 'passed' { exit 1 }

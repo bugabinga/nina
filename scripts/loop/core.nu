@@ -169,7 +169,7 @@ def main [] {
     }
     rm -rf $temp
     let result = if $result.verdict == 'passed' { $result } else {
-        $result | upsert next ([($result.next? | default '') 'Local Divan output and logs: .pi/loop/debug/core-performance/'] | str join ' ' | str trim)
+        $result | upsert next ([($result.next? | default '') 'See the campaign diagnostics directory.'] | str join ' ' | str trim)
     }
     $result | to json -r | save -f $env.PI_LOOP_GATE_REPORT
     if $result.verdict != 'passed' { exit 1 }

@@ -98,8 +98,10 @@ def check [dir: path] {
     assert equal (assess (do $stuck_ref 2)).unstable false 'dropping the pair without a reference event changes nothing'
 
     let sig = ('test' | hash sha256)
-    let ref = '99a64bdf4b5959382f4d0632593564eb71474998'
     let sha = (^git rev-parse HEAD | str trim)
+    # Exercise build binding even in a shallow CI checkout. The real manifest
+    # below still requires the exact historical reference.
+    let ref = if (^git rev-parse --is-shallow-repository | str trim) == 'true' { $sha } else { '99a64bdf4b5959382f4d0632593564eb71474998' }
     let builds = {
         reference: {lock: (^git show $'($ref):Cargo.lock' | hash sha256) binary: $sig}
         candidate: {lock: (^git show $'($sha):Cargo.lock' | hash sha256) binary: $sig}
