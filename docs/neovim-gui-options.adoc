@@ -135,7 +135,8 @@ Without `ext_tabline` the cards and the buffer list disappear, whatever `'showta
 * `'belloff'`, `'visualbell'`: Nvim controls delivery of the `bell` and `visual_bell` events; Nina's feedback is separate from the generation of those events.
 Each event draws a cursor ripple only while decorative motion is active; under reduced or disabled motion, high contrast and load shedding the ripple is absent.
 Nina then still announces `Bell` or `Visual bell` to assistive technology, deferred while Nvim reports busy, which needs neither color nor motion.
-In those modes Nina shows a stationary bell in the upper-right corner for 600 ms instead, unless busy or bell feedback is switched off.
+In those modes Nina shows a stationary bell in the sidebar for 600 ms instead, unless busy or bell feedback is switched off.
+If the sidebar header is occupied or too small, a bar in the left margin marks the bell without covering text.
 Both events use the same visual feedback; Nina plays no sound.
 * `ext_*` updates describe negotiated UI capabilities, not style preferences.
 Nvim intersects the capabilities requested by every attached UI (https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ui.c#L195-L221[`ui.c:195-221`]) and announces the result with `option_set`, so another UI on the same server, such as the TUI, withdraws a capability Nina requested.

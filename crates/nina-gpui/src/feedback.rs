@@ -73,19 +73,34 @@ pub(crate) fn busy(window: &mut Window, scene: &PresentationScene, frame: &Prese
 }
 
 pub(crate) fn bell_marker(window: &mut Window, scene: &PresentationScene) {
-    let r = scene.editor_rect;
-    if !scene.feedback.bell_marker || r.width < 28.0 || r.height < 28.0 {
+    if !scene.feedback.bell_marker {
         return;
     }
-    let (x, y) = (r.x + r.width - 24.0, r.y + 4.0);
-    let canvas = scene.default_bg;
-    let ink = if scene.default_fg.contrast_ratio(canvas) >= 4.5 {
-        scene.default_fg
+    let sidebar = &scene.sidebar;
+    let canvas = sidebar.theme.fill_bg;
+    let ink = if sidebar.theme.fill_fg.contrast_ratio(canvas) >= 4.5 {
+        sidebar.theme.fill_fg
     } else if Rgb(0).contrast_ratio(canvas) >= 4.5 {
         Rgb(0)
     } else {
         Rgb(0xff_ff_ff)
     };
+    // A title or scrolled cards can occupy the header. Use the empty left
+    // gutter then, never cover text or change the editor's size for a bell.
+    let band = sidebar
+        .title_band_height_px()
+        .min(sidebar.viewport_height_px);
+    if !sidebar.title.is_empty()
+        || sidebar.scroll_offset_px > 0.0
+        || band < 24.0
+        || scene.editor_rect.x < 32.0
+    {
+        let width = (sidebar.padding_px() / 2.0).min(scene.editor_rect.x);
+        let marker = Rect::new(0.0, 0.0, width, sidebar.viewport_height_px.min(48.0));
+        window.paint_quad(fill(rect_to_bounds(marker), rgb_to_hsla(ink, 1.0)));
+        return;
+    }
+    let (x, y) = (scene.editor_rect.x - 30.0, (band - 20.0) / 2.0);
     let at = |dx, dy| point(px(x + dx), px(y + dy));
     let mut bell = PathBuilder::stroke(px(1.5));
     bell.move_to(at(4.0, 13.0));
@@ -98,10 +113,6 @@ pub(crate) fn bell_marker(window: &mut Window, scene: &PresentationScene) {
     bell.move_to(at(9.0, 16.0));
     bell.line_to(at(11.0, 16.0));
     if let Ok(path) = bell.build() {
-        window.paint_quad(fill(
-            rect_to_bounds(Rect::new(x, y, 20.0, 20.0)),
-            rgb_to_hsla(canvas, 1.0),
-        ));
         window.paint_path(path, rgb_to_hsla(ink, 1.0));
     }
 }
