@@ -2434,6 +2434,8 @@ impl SessionCore {
                 for event in events {
                     self.apply_redraw_event(event, &mut effects);
                 }
+                // Redraw effects belong to flushes, not transport batch boundaries.
+                return effects;
             }
             CoreInput::UserAction { action } => {
                 self.apply_user_action(action, &mut effects);
@@ -3742,6 +3744,7 @@ impl SessionCore {
                 {
                     self.query_split_buffers(effects);
                 }
+                self.sync_grid_sizes(effects);
                 // Reclaim uniquely owned Grid buffers from the previous frame into `grid_pool`
                 // so the next edit reuses existing cell capacity without OS malloc/free.
                 if let Ok(owned_frame) = Arc::try_unwrap(old_frame)

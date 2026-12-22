@@ -367,6 +367,55 @@ fn terminal_tile_asks_nvim_for_the_cells_its_face_fits() {
 }
 
 #[test]
+fn live_and_replay_resize_at_each_flush_even_in_one_redraw_batch() {
+    for replay in [false, true] {
+        let mut core = eligible_core();
+        layout(&mut core, (80, 20));
+        terminal_kind(&mut core, Some(WindowKind::Terminal));
+        core.step(CoreInput::Typography {
+            fonts: fonts(Some(TERMINAL), None, None),
+        });
+        let input = CoreInput::RedrawBatch {
+            events: vec![
+                // Confirm the initial 800 px tile, then grow it to 1000 px.
+                RedrawEvent::GridResize {
+                    grid: 5,
+                    width: 106,
+                    height: 25,
+                },
+                RedrawEvent::Flush,
+                RedrawEvent::WinPos {
+                    grid: 5,
+                    win: TERMINAL_WIN,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 100,
+                    height: 20,
+                },
+                RedrawEvent::Flush,
+            ],
+        };
+        let effects = if replay {
+            core.step_collecting_flushes(input).0
+        } else {
+            core.step(input)
+        };
+        assert_eq!(
+            resizes(&effects),
+            [106, 133].map(|width| CoreEffect::ResizeGrid {
+                grid: 5,
+                width,
+                height: 25
+            }),
+            "replay={replay}"
+        );
+        assert!(core.grid_resize_pending());
+        assert!(confirmed(&confirm(&mut core, 5, (133, 25)), 5, (133, 25)));
+        assert!(!core.grid_resize_pending());
+    }
+}
+
+#[test]
 fn oversized_float_is_asked_to_fit_the_workspace_once() {
     let mut core = eligible_core();
     layout(&mut core, (80, 20));
