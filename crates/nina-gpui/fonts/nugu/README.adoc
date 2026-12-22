@@ -1,10 +1,18 @@
-= Nugu Font 0.2.0
+= Bundled Nugu fonts
 
-Nina embeds all 161 desktop TTFs from the link:https://pkg.bugabinga.net/releases/nugu-font/eb0c9b067bb78eda4f0dfd1a1102d0146c1f6db7/nugu-font-0.2.0.zip[published archive] for the signed `v0.2.0` tag.
-Archive SHA-256: `e08290b3f7b6dbe430834ab092be6bb319a947574d7cf61adca85b6231478370`.
-The archive's `manifest.json` records upstream sources, checksums, axes and licenses for each face.
-The three notices here come from the same archive, with whitespace normalized in the IBM notice.
-The release ZIP carries them under `licenses/` and Nina prints them with `--font-licenses`.
+link:pin.json[The pin] identifies the release, source commit and SHA-256 of the full desktop archive.
+Nina embeds its TTFs and includes the notices here in both the release ZIP and `nina --font-licenses`.
+
+== Update
+
+Run `mise run fonts:update` to check link:https://pkg.bugabinga.net/releases/nugu-font/latest.json[the published release].
+Only a newer stable version can replace the pin.
+The task verifies the archive and each font against its manifest before updating the pin and notices.
+If license files appear or disappear, review `--font-licenses` and package contents before changing the notice set.
+
+The weekly Update Nugu workflow opens a PR using the repository's existing GitHub App.
+Review the notices and rendering before merging.
+Installed copies never check for updates.
 
 == Desktop inventory
 
@@ -26,7 +34,7 @@ Symbols Nerd Font Mono remains a separate fallback for icons outside Nugu Code's
 
 == Offline builds
 
-`mise run fonts` downloads and verifies `target/nugu-font-0.2.0.zip` without installing any fonts.
+`mise run fonts` downloads and verifies `target/nugu-font-<version>.zip` without installing any fonts.
 The first desktop build does this automatically if the archive is missing.
 For an offline build, retain the archive or copy it to the same path in a fresh checkout before building with `CARGO_NET_OFFLINE=true`.
 A mismatched archive fails verification instead of silently downloading a replacement.

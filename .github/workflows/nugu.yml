@@ -1,0 +1,79 @@
+name: Update Nugu
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency: nina-nugu-update
+
+jobs:
+  update:
+    if: github.repository == 'bugabinga/nina' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
+        with:
+          install: false
+          cache: false
+      - name: Check release and verify new fonts
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pending=$(gh api --paginate 'repos/{owner}/{repo}/pulls?state=open&base=main' \
+            --jq '.[] | select(.head.repo.full_name == "bugabinga/nina" and (.head.ref | startswith("automation/nugu-"))) | .html_url')
+          report="$RUNNER_TEMP/nugu.md"
+          if ! NUGU_PENDING_PR="$pending" mise run --skip-tools fonts:update > "$report" 2> "$RUNNER_TEMP/errors"; then
+            cat "$RUNNER_TEMP/errors" >&2
+            echo 'Nugu update stopped. Check the registry, archive and license inventory before retrying.' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 3 "$RUNNER_TEMP/errors" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          dir=crates/nina-gpui/fonts/nugu
+          if ! git diff --quiet -- "$dir/pin.json"; then
+            git add -- "$dir/pin.json" "$dir"/*.txt
+            echo "version=$(jq -er .version "$dir/pin.json")" >> "$GITHUB_OUTPUT"
+          fi
+      # An App-authored PR runs the normal checks without an approval click.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        id: bot
+        if: steps.update.outputs.version != '' || github.event_name == 'workflow_dispatch'
+        with:
+          client-id: ${{ secrets.AGENT_BOT_APP_ID }}
+          private-key: ${{ secrets.AGENT_BOT_PRIVATE_KEY }}
+          repositories: nina
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Propose the pin and license changes
+        if: steps.update.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          VERSION: ${{ steps.update.outputs.version }}
+        run: |
+          branch="automation/nugu-$VERSION"
+          title="Update bundled Nugu fonts to $VERSION"
+          gh auth setup-git
+          remote=$(git ls-remote origin "refs/heads/$branch")
+          if [[ -n "$remote" ]]; then
+            # A prior push may have succeeded before PR creation failed.
+            git fetch --no-tags origin "refs/heads/$branch"
+            git diff --cached --quiet FETCH_HEAD || {
+              echo "Existing $branch differs from the verified update. Review it before retrying." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            }
+          else
+            git -c user.name='bugabinga-agent-bot[bot]' -c user.email='bugabinga-agent-bot[bot]@users.noreply.github.com' commit -m "$title"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          url=$(gh pr create --base main --head "$branch" --label release:fix --title "$title" --body-file "$RUNNER_TEMP/nugu.md")
+          printf '\n[Review update](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
