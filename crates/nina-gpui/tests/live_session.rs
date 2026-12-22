@@ -2999,8 +2999,8 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
     };
     let mut paste_effects = Vec::new();
     let first = request_paste(&mut session);
-    let effects =
-        session.complete_paste_clipboard_read(first, PasteClipboardOutcome::Text("<Esc>界".into()));
+    let text = PasteClipboardOutcome::Text("<Esc>界".into());
+    let effects = session.complete_paste_clipboard_read(first, text);
     assert_eq!(
         effects,
         [CoreEffect::Paste {
@@ -3032,32 +3032,29 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         [CoreEffect::PasteClipboardReadFailed { request_id: denied }]
     );
     paste_effects.extend(effects);
-    assert!(
-        session
-            .complete_paste_clipboard_read(denied, PasteClipboardOutcome::Failed)
-            .is_empty()
+    let no_effects: [CoreEffect; 0] = [];
+    assert_eq!(
+        session.complete_paste_clipboard_read(denied, PasteClipboardOutcome::Failed),
+        no_effects
     );
 
     let superseded = request_paste(&mut session);
     let cancelled = request_paste(&mut session);
-    assert!(
-        session
-            .complete_paste_clipboard_read(
-                superseded,
-                PasteClipboardOutcome::Text("superseded".into())
-            )
-            .is_empty()
+    assert_eq!(
+        session.complete_paste_clipboard_read(
+            superseded,
+            PasteClipboardOutcome::Text("superseded".into())
+        ),
+        no_effects
     );
-    assert!(
-        session
-            .complete_paste_clipboard_read(cancelled, PasteClipboardOutcome::Cancelled)
-            .is_empty()
+    assert_eq!(
+        session.complete_paste_clipboard_read(cancelled, PasteClipboardOutcome::Cancelled),
+        no_effects
     );
     let empty = request_paste(&mut session);
-    assert!(
-        session
-            .complete_paste_clipboard_read(empty, PasteClipboardOutcome::Empty)
-            .is_empty()
+    assert_eq!(
+        session.complete_paste_clipboard_read(empty, PasteClipboardOutcome::Empty),
+        no_effects
     );
     session.send_user_action(UserAction::KeyInput {
         keys: "inext edit<Esc>:let g:modal_ans = input('MODAL_LIVE: ')<CR>".into(),
@@ -3133,23 +3130,20 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
     );
     let current = request_paste(&mut session);
     assert_ne!(from_lost_session, current);
-    assert!(
-        session
-            .complete_paste_clipboard_read(
-                from_lost_session,
-                PasteClipboardOutcome::Text("stale paste".into())
-            )
-            .is_empty()
+    assert_eq!(
+        session.complete_paste_clipboard_read(
+            from_lost_session,
+            PasteClipboardOutcome::Text("stale paste".into())
+        ),
+        no_effects
     );
-    assert!(
-        session
-            .complete_paste_clipboard_read(from_lost_session, PasteClipboardOutcome::Failed)
-            .is_empty()
+    assert_eq!(
+        session.complete_paste_clipboard_read(from_lost_session, PasteClipboardOutcome::Failed),
+        no_effects
     );
-    assert!(
-        session
-            .complete_paste_clipboard_read(current, PasteClipboardOutcome::Empty)
-            .is_empty()
+    assert_eq!(
+        session.complete_paste_clipboard_read(current, PasteClipboardOutcome::Empty),
+        no_effects
     );
     let lines = session
         .rpc_call_sync(
@@ -3282,28 +3276,31 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
 
     // 3. Opt-in --capture writes a trace that replays offline with rebatch invariance.
     let capture_path = dir.join("session-capture.json");
-    let captured = Command::new(&nina_bin)
-        .args([
-            "--check",
-            "--nvim",
-            real_nvim.to_str().unwrap(),
-            "--nvim-arg",
-            "--clean",
-            "--nvim-arg",
-            "-u",
-            "--nvim-arg",
-            init.to_str().unwrap(),
-            "--capture",
-            capture_path.to_str().unwrap(),
-        ])
-        .env_clear()
-        .env("HOME", &dir)
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_DATA_HOME", dir.join("data"))
-        .env("XDG_STATE_HOME", dir.join("state"))
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .output()
-        .unwrap();
+    let capture_session = |path: &Path| {
+        Command::new(&nina_bin)
+            .args([
+                "--check",
+                "--nvim",
+                real_nvim.to_str().unwrap(),
+                "--nvim-arg",
+                "--clean",
+                "--nvim-arg",
+                "-u",
+                "--nvim-arg",
+                init.to_str().unwrap(),
+                "--capture",
+            ])
+            .arg(path)
+            .env_clear()
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .output()
+            .unwrap()
+    };
+    let captured = capture_session(&capture_path);
     if !cfg!(debug_assertions) {
         assert!(!captured.status.success());
         assert!(String::from_utf8_lossy(&captured.stderr).contains("development build"));
@@ -3332,6 +3329,16 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
     let replay_out = String::from_utf8(replayed.stdout).unwrap();
     assert!(replay_out.contains("PASS:"), "{replay_out}");
     assert!(replay_out.contains("rebatch_checked=true"), "{replay_out}");
+
+    // A directory can never be the capture file, including for privileged test users.
+    let failed = capture_session(&dir);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert_eq!(
+        stderr.matches("nina::capture::write").count(),
+        1,
+        "{stderr}"
+    );
 
     // 4. Opt-in JSON file logging writes structured NDJSON without polluting stdout.
     let log_path = dir.join("nina.log.jsonl");

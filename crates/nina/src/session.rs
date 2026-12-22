@@ -13,7 +13,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
-#[cfg(unix)]
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -21,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use nina_core::config::{ConfigSource, LaunchMode, ResolvedConfig};
 use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOptions};
-use nina_core::replay::{Capture, Recorder};
+use nina_core::replay::{Capture, CaptureSaveError, Recorder};
 use nina_core::state::{
     AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, MetadataTarget,
     PasteClipboardOutcome, PresentedFrame, RetryOffer, SessionCore, SessionLifecycle,
@@ -508,6 +507,22 @@ impl LiveSession {
     pub fn take_capture(&mut self) -> Option<Capture> {
         self.cleanup_transport();
         self.recorder.take().map(Recorder::finish)
+    }
+
+    /// Finalizes the recording and writes it independently of the editor lifecycle.
+    ///
+    /// Does not send a quit request or stop the transport.
+    ///
+    /// # Errors
+    /// Returns [`CaptureSaveError::MissingRecorder`] if no recorder was installed or it was
+    /// already finalized. A recorder is consumed even if serialization or writing fails, so
+    /// the caller cannot offer to retry this recording. A failed write may leave a partial file.
+    pub fn save_capture(&mut self, path: &Path) -> Result<(), CaptureSaveError> {
+        self.recorder
+            .take()
+            .ok_or(CaptureSaveError::MissingRecorder)?
+            .finish()
+            .write_json(path)
     }
 
     /// Counts Nvim restart and `:connect` handoffs so native hosts can discard old gestures.

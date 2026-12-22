@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use nina::session::LiveSession;
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
-use nina_core::replay::{Expectation, Recorder};
+use nina_core::replay::{CaptureSaveError, Expectation, Recorder};
 use nina_core::state::{SessionLifecycle, UserAction};
 
 #[path = "../../../tests/support/nvim.rs"]
@@ -79,9 +79,16 @@ fn live_edit_capture_replays_offline_with_rebatch_and_first_divergence() {
         .unwrap()
         .grid;
     let flush = frame.flush_index;
-    let capture = session.finish_capture().unwrap();
+    session.send_user_action(UserAction::RequestClose);
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.lifecycle() == &SessionLifecycle::ExitedCleanly
+    }));
     let capture_path = dir.join("capture.json");
-    std::fs::write(&capture_path, serde_json::to_vec(&capture).unwrap()).unwrap();
+    session.save_capture(&capture_path).unwrap();
+    assert_eq!(
+        session.save_capture(&capture_path),
+        Err(CaptureSaveError::MissingRecorder)
+    );
     let expectation_path = dir.join("expect.json");
     let cell = |col, expected: &str| Expectation::CellEquals {
         flush,

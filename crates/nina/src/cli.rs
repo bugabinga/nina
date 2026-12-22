@@ -357,7 +357,8 @@ Options:\n\
       --high-contrast <BOOL>  High-contrast palette: true or false (env: NINA_HIGH_CONTRAST)\n\
       --log-format <FMT>   Log format: compact or json (env: NINA_LOG_FORMAT)\n\
       --log-file <PATH>    Opt-in non-blocking log file path (env: NINA_LOG_FILE)\n\
-      --capture <PATH>     Record a session (development builds only; off by default)\n"
+      --capture <PATH>     Record a session (development builds only; off by default)\n\
+                           A recording that cannot be saved causes exit status 1.\n"
 }
 
 fn parse_replay_args(items: &[String]) -> Result<Command, ConfigError> {

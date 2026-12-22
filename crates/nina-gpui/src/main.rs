@@ -22,7 +22,7 @@ use nina::session::{LiveSession, SpawnEnv};
 use nina_core::config::{ConfigError, default_user_config_path, resolve_launch_config};
 use nina_core::protocol::RefusalReason;
 use nina_core::replay::{
-    Capture, CaptureError, Expectation, FirstDivergence, Recorder,
+    Capture, CaptureError, CaptureSaveError, Expectation, FirstDivergence, Recorder,
     capture_from_research_redraw_json, replay_capture, verify_determinism_and_rebatch_invariance,
     verify_expectations,
 };
@@ -94,6 +94,10 @@ enum AppError {
         /// Error decoding research redraw JSON.
         fixture_err: CaptureError,
     },
+    /// Failed to finalize or write a requested session recording.
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Capture(#[from] CaptureSaveError),
     /// Failed to serialize or deserialize JSON data.
     #[error("JSON error ({context}): {source}")]
     #[diagnostic(code(nina::json::error))]
@@ -119,7 +123,8 @@ impl AppError {
             Self::Refused(_)
             | Self::Disconnected { .. }
             | Self::SessionTimeout { .. }
-            | Self::ReplayDivergence(_) => ExitCode::from(1),
+            | Self::ReplayDivergence(_)
+            | Self::Capture(_) => ExitCode::from(1),
         }
     }
 }
@@ -279,15 +284,8 @@ fn run_live_session(
         }),
     };
 
-    if let (Some(path), Some(capture)) = (capture_path, session.finish_capture()) {
-        let json = serde_json::to_string_pretty(&capture).map_err(|source| AppError::Json {
-            context: "serialize capture".to_string(),
-            source,
-        })?;
-        std::fs::write(path, json).map_err(|source| AppError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    if let Some(path) = capture_path {
+        session.save_capture(path)?;
     }
 
     outcome

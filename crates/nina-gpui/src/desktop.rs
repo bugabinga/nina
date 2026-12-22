@@ -76,6 +76,9 @@ pub(super) fn launch(
                                 tracing::error!("GUI stopped with a live editor session");
                                 shutdown.set(ExitCode::FAILURE);
                             }
+                            if view.capture_failed() {
+                                shutdown.set(ExitCode::FAILURE);
+                            }
                             std::future::ready(())
                         })
                         .detach();
