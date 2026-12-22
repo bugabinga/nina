@@ -772,6 +772,37 @@ fn external_completion_border_surrounds_only_visible_choices_in_live_and_replay(
                 );
             }
         }
+        if style == "shadow" {
+            let opening = session
+                .presented_frame()
+                .popupmenu
+                .as_ref()
+                .unwrap()
+                .generation;
+            for (color, blend) in [("abcdef", 46), ("403020", 20)] {
+                let command = format!("hi PmenuShadow guibg=#{color} blend={blend}");
+                session
+                    .rpc_call_sync("nvim_command", vec![Value::Str(command)], timeout)
+                    .unwrap();
+                assert!(
+                    session.wait_until(timeout, |s| s.presented_frame().popup_shadows[0].blend
+                        == Some(blend)),
+                    "shadow blend {blend}"
+                );
+                let run = replay_capture(&session.snapshot_capture().unwrap());
+                for frame in [session.presented_frame(), &run.final_frame] {
+                    assert_eq!(frame.popupmenu.as_ref().unwrap().generation, opening);
+                    let menu = PresentationScene::build(
+                        frame,
+                        &mut PresentationMemory::new(),
+                        scene_params(),
+                    )
+                    .popupmenu
+                    .unwrap();
+                    assert_eq!(menu.border.unwrap().blend, blend);
+                }
+            }
+        }
     }
 }
 

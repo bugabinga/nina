@@ -99,7 +99,8 @@ The second press must hit the same item in the same menu opening, with Nvim repo
 As in the https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L608-L643[internal painter], `PmenuBorder` supplies the ordinary border highlight.
 For `shadow` only, Nina requests the effective global `PmenuShadow` and `PmenuShadowThrough` highlights with `nvim_get_hl` and records their backgrounds and blend levels as `AsyncCompletion::PopupShadow`.
 Nina refreshes the shadow highlights on `ColorScheme`, on switching to `shadow` and on reopening.
-An isolated `:highlight` edit without a theme or border change waits until the next opening.
+While a shadow menu is open, a flush with new highlight definitions, group assignments or tabline state also refreshes both shadows.
+This covers isolated `:highlight` edits even when Nvim reuses a previous color and redraws only the chrome.
 * `'winborder'`, `'winhighlight'`, `'fillchars'`, `'laststatus'`, `'statusline'`, `'winbar'`, `'number'`, `'signcolumn'` and `'foldcolumn'`: Nvim applies these to its grid layout, cells and highlights.
 Nina receives float placement and cells, not a separate styling command to fabricate a buffer border; Nina-owned overlays and shadows are separate.
 * `'cmdheight'` and `'messagesopt'`: Nina observes both at attach and on `OptionSet`.

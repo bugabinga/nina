@@ -3520,6 +3520,22 @@ impl SessionCore {
                     }
                 } else if self.pending.popupmenu.is_none() {
                     self.menu_shown_at_ms = None;
+                } else if self.lifecycle.accepts_input()
+                    && self
+                        .pending
+                        .options
+                        .get("pumborder")
+                        .and_then(OptionValue::as_str)
+                        == Some("shadow")
+                    && (!Arc::ptr_eq(&hl_attrs, &self.presented.hl_attrs)
+                        || !Arc::ptr_eq(&self.pending.hl_groups, &self.presented.hl_groups)
+                        || !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline))
+                {
+                    // PmenuShadow is not a UI highlight group. A :highlight edit can
+                    // reuse an existing attribute, leaving only the chrome redraw.
+                    for through in [false, true] {
+                        effects.push(CoreEffect::QueryPopupShadow { through });
+                    }
                 }
                 let mut scroll = self.presented.scroll.clone();
                 for &grid in &self.pending.viewport_updates {
