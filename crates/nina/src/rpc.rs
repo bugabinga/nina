@@ -8,18 +8,18 @@ use std::io::{self, BufReader, Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
-use std::thread;
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
 use nina_core::protocol::{
     BufferEntry, CursorShape, CursorStyle, GridLineCell, ModeCursorInfo, OptionValue,
-    PopupmenuItem, RedrawEvent, TabEntry,
+    PopupmenuItem, RedrawEvent, TabEntry, WorkerFailure,
 };
 use thiserror::Error;
 
 use crate::io_batch::{BatchedWriter, WriteDisposition};
 use crate::msgpack::{Value, decode, encode};
+use crate::worker::{self, WakeSlot};
 
 /// Typed error returned by [`RpcClient`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -56,6 +56,9 @@ pub enum RpcError {
         /// Human-readable error message from Neovim.
         message: String,
     },
+    /// The RPC reader is unavailable; a previously sent request may have taken effect.
+    #[error("Nina's RPC reader {0}")]
+    ReaderFailed(WorkerFailure),
     /// Internal synchronization lock was poisoned.
     #[error("internal RPC lock poisoned: {0}")]
     LockPoisoned(&'static str),
@@ -115,6 +118,8 @@ pub enum RpcEvent {
         /// `Ok(result)` or typed [`RpcError`].
         result: Result<Value, RpcError>,
     },
+    /// The reader failed to start or stopped unexpectedly, without evidence of peer closure.
+    ReaderFailed(WorkerFailure),
     /// Underlying stream hit EOF or an I/O error.
     TransportClosed {
         /// Distinguishes EOF, peer reset and decode errors without parsing OS messages.
@@ -126,7 +131,7 @@ pub enum RpcEvent {
 
 type SyncWaiter = mpsc::Sender<Result<Value, RpcError>>;
 
-/// Optional callback invoked by the RPC reader thread whenever an inbound event is queued.
+/// Nonblocking wake callback invoked on RPC progress, including terminal events.
 pub type RpcWaker = Arc<dyn Fn() + Send + Sync>;
 
 /// Thread-safe asynchronous MsgPack-RPC client backed by [`BatchedWriter`].
@@ -134,13 +139,15 @@ pub struct RpcClient {
     writer: Arc<Mutex<BatchedWriter>>,
     next_msgid: AtomicU64,
     sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>>,
-    waker: Arc<Mutex<Option<RpcWaker>>>,
+    waker: Arc<WakeSlot>,
     events_rx: mpsc::Receiver<RpcEvent>,
-    _reader_thread: thread::JoinHandle<()>,
+    reader_exit: Arc<OnceLock<RpcError>>,
 }
 
 impl RpcClient {
     /// Starts an [`RpcClient`] over a generic readable and writable byte stream.
+    /// If the OS cannot start the reader, the client refuses writes and queues
+    /// [`RpcEvent::ReaderFailed`]; drop it to release the writer.
     pub fn start<R, W>(reader: R, writer: W) -> Self
     where
         R: Read + Send + 'static,
@@ -151,6 +158,7 @@ impl RpcClient {
 
     /// Starts an [`RpcClient`] using a Linux `io_uring`-backed [`BatchedWriter`] over `fd`
     /// (falling back cleanly to standard writes if `io_uring` is unavailable).
+    /// A failed reader start has the same behavior as [`Self::start`].
     #[cfg(target_os = "linux")]
     pub fn start_fd<R>(reader: R, fd: OwnedFd) -> Self
     where
@@ -166,54 +174,69 @@ impl RpcClient {
         let writer: Arc<Mutex<BatchedWriter>> = Arc::new(Mutex::new(batched));
         let sync_waiters: Arc<Mutex<HashMap<u64, SyncWaiter>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let waker: Arc<Mutex<Option<RpcWaker>>> = Arc::new(Mutex::new(None));
+        let waker = Arc::new(WakeSlot::default());
         let (events_tx, events_rx) = mpsc::channel();
+        let reader_exit = Arc::new(OnceLock::new());
 
         // Never hold the child's stdin open while waiting on its stdout.
         // Dropping the client must deliver EOF even if the peer is idle.
-        let writer_for_reader = Arc::downgrade(&writer);
-        let waiters_for_reader = Arc::clone(&sync_waiters);
-        let waker_for_reader = Arc::clone(&waker);
-        let reader_thread = thread::spawn(move || {
-            let mut buf_reader = BufReader::with_capacity(16 * 1024, reader);
-            loop {
-                match decode(&mut buf_reader) {
-                    Ok(frame) => {
-                        if dispatch_frame(
-                            &frame,
-                            &writer_for_reader,
-                            &waiters_for_reader,
-                            &events_tx,
-                        ) {
-                            notify_waker(&waker_for_reader);
-                        }
-                    }
-                    Err(err) => {
-                        let eof = err.kind() == io::ErrorKind::UnexpectedEof;
-                        let detail = if eof {
-                            "EOF".to_string()
-                        } else {
-                            err.to_string()
-                        };
-                        if let Ok(mut map) = waiters_for_reader.lock() {
-                            for (_, tx) in map.drain() {
-                                let _ = tx.send(Err(RpcError::TransportClosed {
-                                    context: "rpc call".to_string(),
-                                    detail: detail.clone(),
-                                }));
+        let weak_writer = Arc::downgrade(&writer);
+        let waiters = Arc::clone(&sync_waiters);
+        let wake = Arc::clone(&waker);
+        let exit = Arc::clone(&reader_exit);
+        let events = events_tx.clone();
+        if worker::spawn("nina-rpc-reader", move || {
+            let (error, event) = worker::contain(|| {
+                let mut reader = BufReader::with_capacity(16 * 1024, reader);
+                loop {
+                    match decode(&mut reader) {
+                        Ok(frame) => {
+                            if dispatch_frame(&frame, &weak_writer, &waiters, &events) {
+                                wake.notify();
                             }
                         }
-                        tracing::debug!(detail = %detail, "RPC reader stream closed");
-                        let _ = events_tx.send(RpcEvent::TransportClosed {
-                            kind: err.kind(),
-                            detail,
-                        });
-                        notify_waker(&waker_for_reader);
-                        break;
+                        Err(error) => {
+                            let kind = error.kind();
+                            let detail = if kind == io::ErrorKind::UnexpectedEof {
+                                "EOF".into()
+                            } else {
+                                error.to_string()
+                            };
+                            return (
+                                RpcError::TransportClosed {
+                                    context: "rpc call".into(),
+                                    detail: detail.clone(),
+                                },
+                                RpcEvent::TransportClosed { kind, detail },
+                            );
+                        }
                     }
                 }
+            })
+            .unwrap_or((
+                RpcError::ReaderFailed(WorkerFailure::Stopped),
+                RpcEvent::ReaderFailed(WorkerFailure::Stopped),
+            ));
+            // Publish terminal state and drain under the registration lock. No waiter can
+            // register after the drain and sleep until its deadline on a dead reader.
+            let mut map = waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = exit.set(error.clone());
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(error.clone()));
             }
-        });
+            drop(map);
+            let _ = events.send(event);
+            // Even a broken host callback cannot undo the published terminal outcome.
+            let _ = worker::contain(|| wake.notify());
+        })
+        .is_err()
+        {
+            let _ = reader_exit.set(RpcError::ReaderFailed(WorkerFailure::Unavailable));
+            let _ = events_tx.send(RpcEvent::ReaderFailed(WorkerFailure::Unavailable));
+            waker.notify();
+        }
 
         Self {
             writer,
@@ -221,7 +244,7 @@ impl RpcClient {
             sync_waiters,
             waker,
             events_rx,
-            _reader_thread: reader_thread,
+            reader_exit,
         }
     }
 
@@ -232,17 +255,24 @@ impl RpcClient {
             .map_or("unknown", |guard| guard.backend_name())
     }
 
-    /// Registers a callback invoked immediately whenever an inbound [`RpcEvent`] is queued.
+    /// Registers a nonblocking, nonpanicking wake callback for inbound [`RpcEvent`]s.
+    /// A wake already pending may invoke it on the calling thread before this returns.
     pub fn set_waker(&self, callback: RpcWaker) {
-        if let Ok(mut guard) = self.waker.lock() {
-            *guard = Some(callback);
+        self.waker.set(callback);
+    }
+
+    pub(crate) fn reader_failure(&self) -> Option<WorkerFailure> {
+        match self.reader_exit.get() {
+            Some(RpcError::ReaderFailed(failure)) => Some(*failure),
+            _ => None,
         }
     }
 
     /// Sends an RPC request asynchronously; its reply arrives as [`RpcEvent::AsyncResponse`].
     ///
     /// # Errors
-    /// Returns [`RpcError::SendFailed`] if encoding or writing the request fails.
+    /// Returns [`RpcError::ReaderFailed`] if the reader failed before dispatch, or
+    /// [`RpcError::SendFailed`] if writing fails. A failed write may have sent a prefix.
     pub fn send_request_async(&self, method: &str, params: Vec<Value>) -> Result<u64, RpcError> {
         let msgid = self.next_msgid.fetch_add(1, Ordering::Relaxed);
         let msg = Value::Array(vec![
@@ -258,7 +288,8 @@ impl RpcClient {
     /// Sends an RPC notification (no reply expected).
     ///
     /// # Errors
-    /// Returns [`RpcError::SendFailed`] if writing the notification fails.
+    /// Returns [`RpcError::ReaderFailed`] if the reader failed before dispatch, or
+    /// [`RpcError::SendFailed`] if writing fails. A failed write may have sent a prefix.
     pub fn send_notification(&self, method: &str, params: Vec<Value>) -> Result<(), RpcError> {
         let msg = Value::Array(vec![
             Value::Uint(2),
@@ -272,8 +303,9 @@ impl RpcClient {
     /// continue buffering cleanly in the event queue.
     ///
     /// # Errors
-    /// Returns [`RpcError`] if writing fails, the transport closes, the remote returns an error,
-    /// or `timeout` elapses before a reply arrives.
+    /// Returns [`RpcError`] if writing fails, the transport closes, the reader fails, the remote
+    /// returns an error, or `timeout` elapses. Losing the reader after dispatch does not establish
+    /// whether the request took effect.
     pub fn call_sync(
         &self,
         method: &str,
@@ -287,6 +319,9 @@ impl RpcClient {
                 .sync_waiters
                 .lock()
                 .map_err(|_| RpcError::LockPoisoned("sync_waiters"))?;
+            if let Some(error) = self.reader_exit.get() {
+                return Err(error.clone());
+            }
             map.insert(msgid, tx);
         }
 
@@ -340,8 +375,9 @@ impl RpcClient {
     /// using the reusable staging buffer (zero per-message heap `Vec` allocations).
     ///
     /// # Errors
-    /// Returns [`RpcError::SendFailed`] if the batched flush fails or the stream was
-    /// already retired. Some frames may have reached Nvim on a failed flush.
+    /// Returns [`RpcError::ReaderFailed`] if the reader failed before dispatch, or
+    /// [`RpcError::SendFailed`] if the batched flush fails or the stream was already retired.
+    /// Some frames may have reached Nvim on a failed flush.
     pub fn write_batch(&self, messages: &[Value]) -> Result<(), RpcError> {
         self.write_frames("batch", messages)
     }
@@ -368,27 +404,22 @@ impl RpcClient {
                 .writer
                 .lock()
                 .map_err(|_| RpcError::LockPoisoned("writer"))?;
+            if let Some(failure) = self.reader_failure() {
+                return Err(RpcError::ReaderFailed(failure));
+            }
             for msg in messages {
                 writer.stage(|buf| encode(msg, buf));
             }
             writer.flush_classified()
         };
         result.map_err(|failure| {
-            notify_waker(&self.waker);
+            self.waker.notify();
             RpcError::SendFailed {
                 method: method.to_string(),
                 detail: failure.error.to_string(),
                 disposition: failure.disposition,
             }
         })
-    }
-}
-
-fn notify_waker(waker: &Arc<Mutex<Option<RpcWaker>>>) {
-    if let Ok(guard) = waker.lock()
-        && let Some(cb) = guard.as_ref()
-    {
-        cb();
     }
 }
 

@@ -79,9 +79,45 @@ pub enum Ui2ProbeStatus {
     },
 }
 
+/// Live worker whose failure can prevent opening a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Error)]
+pub enum SessionWorker {
+    /// Demultiplexes Neovim RPC input.
+    #[error("RPC reader")]
+    RpcReader,
+    /// Connects to and verifies the selected Neovim server.
+    #[error("attach worker")]
+    Attach,
+}
+
+/// How a critical live worker failed, distinct from transport closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Error)]
+pub enum WorkerFailure {
+    /// The OS did not create the worker.
+    #[error("could not start")]
+    Unavailable,
+    /// The worker stopped unexpectedly after creation.
+    #[error("stopped unexpectedly")]
+    Stopped,
+}
+
 /// Reason Nina refused a session or failed to start/connect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error, Diagnostic)]
 pub enum RefusalReason {
+    /// Nina could not establish a working transport for the selected session.
+    #[error("Nina's {worker} {failure} for `{session}`")]
+    #[diagnostic(
+        code(nina::session::worker_failed),
+        help("try opening the same session again; if this persists, report it as a Nina failure")
+    )]
+    WorkerFailed {
+        /// Selected executable or server endpoint, without launch arguments.
+        session: String,
+        /// Worker that could not open the transport.
+        worker: SessionWorker,
+        /// Worker outcome, independent of OS diagnostic wording.
+        failure: WorkerFailure,
+    },
     /// Configured or `PATH`-resolved Nvim executable could not be launched.
     #[error("failed to start Nvim executable `{executable}`: {reason}")]
     #[diagnostic(

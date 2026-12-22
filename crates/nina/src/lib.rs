@@ -12,3 +12,4 @@ mod named_pipe;
 pub mod rpc;
 pub mod session;
 pub mod test_logging;
+mod worker;
