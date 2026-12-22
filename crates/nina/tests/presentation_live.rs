@@ -2947,6 +2947,17 @@ fn check_single_grid_peer(linegrid: bool) {
         col,
     };
     assert!(scene.windows.is_empty() && scene.floats.is_empty());
+    use nina_core::accessibility::{DEFAULT_GRID_KEY, Id, TextCells, tree_with_cells};
+    let mut geometry = TextCells::new();
+    let root = tree_with_cells(frame, &scene, None, Some(&mut geometry));
+    let editor = root
+        .children
+        .iter()
+        .find(|node| node.id == Id::DefaultGrid)
+        .unwrap();
+    assert_eq!(editor.active, Some(Id::DefaultCursor));
+    assert!(editor.value.contains("left buffer") && editor.value.contains("right buffer"));
+    assert!(!geometry[&DEFAULT_GRID_KEY].is_empty());
     for grid in [old_grid, old_float] {
         assert!(
             session.send_user_action(pointer(grid, "press")).is_empty(),

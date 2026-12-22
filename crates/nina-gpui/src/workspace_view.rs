@@ -2249,10 +2249,15 @@ impl Render for NinaWorkspaceView {
                                             .map(FloatingSurface::visible_rect)
                                     })
                             })
+                        } else if node.id == nina_core::accessibility::Id::DefaultGrid {
+                            self.scene.borrow().as_ref().map(|scene| scene.editor_rect)
                         } else {
                             None
                         };
                         let cells = match node.id {
+                            nina_core::accessibility::Id::DefaultGrid => text_cells
+                                .remove(&nina_core::accessibility::DEFAULT_GRID_KEY)
+                                .unwrap_or_default(),
                             nina_core::accessibility::Id::Window(win) => {
                                 text_cells.remove(&win).unwrap_or_default()
                             }

@@ -19,6 +19,10 @@ pub enum Id {
     Buffers,
     /// Buffer handle.
     Buffer(i64),
+    /// The composed editor when Nvim publishes no separate tiled windows.
+    DefaultGrid,
+    /// Cell position on the composed editor, with no known window handle.
+    DefaultCursor,
     /// Tiled or floating window handle.
     Window(i64),
     /// Cell position child of this window handle.
@@ -243,9 +247,14 @@ impl Node {
             }
         }
         if let Some(c) = frame.cursor.filter(|c| c.grid == grid) {
-            self.active = Some(Id::Cursor(win));
+            let id = if self.id == Id::DefaultGrid {
+                Id::DefaultCursor
+            } else {
+                Id::Cursor(win)
+            };
+            self.active = Some(id);
             self.children.push(Self::new(
-                Id::Cursor(win),
+                id,
                 Role::Cursor,
                 format!(
                     "Row {}, column {}",
@@ -707,7 +716,10 @@ pub struct TextCell {
     pub bounds: Rect,
 }
 
-/// Text geometry by window handle, ordered by UTF-8 offset in each window's value.
+/// Geometry key for the composed grid. Nvim only publishes positive window handles.
+pub const DEFAULT_GRID_KEY: i64 = 0;
+
+/// Text geometry by window handle or [`DEFAULT_GRID_KEY`], ordered by UTF-8 offset.
 pub type TextCells = std::collections::BTreeMap<i64, Vec<TextCell>>;
 
 /// Like [`tree`], appending window handle, UTF-8 start in its value and logical bounds
@@ -768,6 +780,31 @@ pub fn tree_with_cells(
         root.children.push(tabs);
     }
     root.children.push(buffers);
+    // In single-grid mode the only known identity is the composed grid itself.
+    // Do not infer split boundaries or buffer names from the editor's cells.
+    if scene.windows.is_empty()
+        && frame.cursor.is_some_and(|c| c.grid == 1)
+        && frame.grids.contains_key(&1)
+    {
+        let mut editor = Node::new(Id::DefaultGrid, Role::MultilineText, "Editor");
+        editor.grid(
+            frame,
+            scene,
+            1,
+            DEFAULT_GRID_KEY,
+            GridClip {
+                dimmed: false,
+                rect: scene.editor_rect,
+                start: 0,
+                row: 0,
+                background: scene.default_bg,
+            },
+            geometry
+                .as_mut()
+                .map(|map| map.entry(DEFAULT_GRID_KEY).or_default()),
+        );
+        root.children.push(editor);
+    }
     for w in &scene.windows {
         let name = frame
             .split_buffers

@@ -139,8 +139,11 @@ Nina therefore drops the tab cards and buffer list at that `option_set` instead 
 Nvim sends a fresh `tabline_update` when it restores the capability, which fills the sidebar again.
 Without `ext_popupmenu`, Nvim sends no `popupmenu_hide` for the menu it stops externalizing; Nina hides its menu at that `option_set` and leaves completion to the grid.
 Without `ext_hlstate`, `hl_attr_define` carries no `info`, so sign-column cells join ordinary edit feedback.
-Nina has no fallback for a withdrawn `ext_multigrid` or `ext_linegrid`: it paints window grids only, never the default grid.
-Observed on v0.13.0: with a TUI attached, Nvim announces `ext_multigrid` as active yet sends every cell to the default grid without `win_pos`, so Nina shows an empty editor beside the terminal's view and does not refuse the session.
+On v0.13.0 a peer without multigrid can leave `ext_multigrid` and `ext_linegrid` active for Nina while Nvim redraws tiled content on grid 1 without destroying the old tiles.
+Nina detects the screen resize and clear without tiled allocations at flush, retires the old placements and forwards grid 1 clicks for Nvim to resolve.
+The composed editor becomes one accessible text region because the redraw no longer identifies individual windows.
+Floats without fresh placement have no independent surface or target.
+When tiled allocations return, Nina restores unchanged placements unless a move, hide, close or replacement superseded them.
 Nina uses line-based events, not legacy `highlight_set`, `put` and `cursor_goto`; ui2 draws command and message surfaces as grids instead of Nina recreating them from raw message events.
 The terminal capabilities and stdin/stdout flags in `ui-ext-options` describe transport and terminal setup, not desktop appearance.
 
