@@ -549,16 +549,20 @@ fn attached_restart_refused_before_quit_preserves_the_disconnected_frame() {
     let SessionLifecycle::Disconnected { info } = session.lifecycle() else {
         unreachable!()
     };
-    assert!(
-        matches!(&info.cause, DisconnectCause::ServerStateUnknown { endpoint: addr, detail } if addr == &endpoint && detail == "EOF")
+    assert_eq!(
+        info.cause,
+        DisconnectCause::ServerStateUnknown {
+            endpoint,
+            detail: "EOF".into(),
+        }
     );
     assert_eq!(session.restart_count(), 0);
     assert_eq!(std::fs::read(file).unwrap(), b"draft\n");
     assert!(!session.presented_frame().editable);
-    assert!(!session.presented_frame().tabline.buffers.is_empty());
+    assert_eq!(session.presented_frame().tabline.buffers.len(), 1);
     let run =
         verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
-    assert!(!run.final_frame.tabline.buffers.is_empty());
+    assert_eq!(run.final_frame.tabline.buffers.len(), 1);
     assert!(!run.final_frame.editable);
     std::fs::remove_dir_all(dir).unwrap();
 }
