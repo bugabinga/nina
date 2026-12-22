@@ -115,8 +115,8 @@ pub enum RpcEvent {
     },
     /// Underlying stream hit EOF or an I/O error.
     TransportClosed {
-        /// The reader reached EOF rather than encountering another transport or decode error.
-        eof: bool,
+        /// Distinguishes EOF, peer reset and decode errors without parsing OS messages.
+        kind: io::ErrorKind,
         /// Reason string describing EOF or error.
         detail: String,
     },
@@ -202,7 +202,10 @@ impl RpcClient {
                             }
                         }
                         tracing::debug!(detail = %detail, "RPC reader stream closed");
-                        let _ = events_tx.send(RpcEvent::TransportClosed { eof, detail });
+                        let _ = events_tx.send(RpcEvent::TransportClosed {
+                            kind: err.kind(),
+                            detail,
+                        });
                         notify_waker(&waker_for_reader);
                         break;
                     }
@@ -519,7 +522,10 @@ fn only_an_argumentless_sidebar_focus_notification_requests_focus() {
     ));
     assert!(matches!(
         rpc.recv_event_timeout(timeout),
-        Some(RpcEvent::TransportClosed { eof: true, .. })
+        Some(RpcEvent::TransportClosed {
+            kind: io::ErrorKind::UnexpectedEof,
+            ..
+        })
     ));
 }
 

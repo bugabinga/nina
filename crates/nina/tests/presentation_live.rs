@@ -2241,49 +2241,75 @@ fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
             ),
         )
         .unwrap();
-        for (keys, code, reason) in [
+        for (keys, code, reason, columns) in [
             (
                 "A changed<Esc>:w ~/blocker/out<CR>",
                 "E212",
                 "not a directory",
+                80,
             ),
-            (":source ~/broken.lua<CR>", "E5112", "unexpected"),
+            (":source ~/broken.lua<CR>", "E5112", "unexpected", 80),
+            // At 86 columns the reason wraps inside "unexpected" on Linux.
+            (":source ~/broken.lua<CR>", "E5112", "unexpected", 86),
         ] {
             // A second command typed while ui2's zero-height output is expanded
             // is intentionally routed to its pager. Exercise each initial frame.
             std::fs::write(&original, "Original\n").unwrap();
             let mut session = start_presentation_session(root, &init);
+            if columns != 80 {
+                session.send_user_action(UserAction::Resize { columns, lines: 24 });
+            }
             assert!(session.wait_until(Duration::from_secs(5), |s| {
                 let frame = s.presented_frame();
                 frame
-                    .tabline
-                    .buffers
-                    .iter()
-                    .any(|b| b.name.ends_with("original.txt"))
+                    .grids
+                    .get(&1)
+                    .is_some_and(|g| g.width == u32::from(columns))
+                    && frame
+                        .tabline
+                        .buffers
+                        .iter()
+                        .any(|b| b.name.ends_with("original.txt"))
             }));
             let mut memory = PresentationMemory::new();
             session.send_user_action(UserAction::KeyInput { keys: keys.into() });
-            let node_has =
-                |s: &LiveSession, memory: &mut PresentationMemory, name, all: &[&str]| {
-                    let frame = s.presented_frame();
-                    let scene = PresentationScene::build(frame, memory, scene_params());
-                    scene.command_area.cmdheight == cmdheight
-                        && nina_core::accessibility::tree(frame, &scene, None)
-                            .children
-                            .iter()
-                            .any(|node| {
-                                node.name == name
-                                    && all.iter().all(|text| node.value.contains(text))
-                            })
+            let node_text = |s: &LiveSession, memory: &mut PresentationMemory, name: &str| {
+                let frame = s.presented_frame();
+                let scene = PresentationScene::build(frame, memory, scene_params());
+                if scene.command_area.cmdheight != cmdheight {
+                    return None;
+                }
+                nina_core::accessibility::tree(frame, &scene, None)
+                    .children
+                    .into_iter()
+                    .find(|node| node.name == name)
+                    .map(|node| node.value)
+            };
+            let wait_for_error =
+                |session: &mut LiveSession, memory: &mut PresentationMemory, name: &str| {
+                    let mut status = None;
+                    let found = session.wait_until(Duration::from_secs(5), |s| {
+                        status = node_text(s, memory, name).map(|text| {
+                            // Accessibility separates physical grid rows, including soft wraps.
+                            // Keep every visible cell and require both fragments in one node.
+                            let visible = text.replace('\n', "");
+                            (
+                                text.lines().count(),
+                                visible.contains(code),
+                                visible.contains(reason),
+                            )
+                        });
+                        matches!(status, Some((_, true, true)))
+                    });
+                    assert!(
+                        found,
+                        "{code} at {columns}x24, cmdheight={cmdheight}: \
+                    {name} (rows, code, reason) = {status:?}"
+                    );
                 };
             if cmdheight == 0 {
                 // ui2 expands output that exceeds a zero-height command area itself.
-                assert!(
-                    session.wait_until(Duration::from_secs(5), |s| {
-                        node_has(s, &mut memory, "Command", &[code, reason])
-                    }),
-                    "missing {code} at cmdheight={cmdheight}"
-                );
+                wait_for_error(&mut session, &mut memory, "Command");
             } else {
                 // At positive height ui2 keeps errors collapsed behind its spill
                 // indicator (runtime/lua/vim/_core/ui2/messages.lua:378-382).
@@ -2301,8 +2327,8 @@ fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
                     session.wait_until(Duration::from_secs(5), |s| {
                         // Either the whole error fits, or ui2 shows its first line
                         // followed by the spill indicator.
-                        node_has(s, &mut memory, "Command", &[code])
-                            || node_has(s, &mut memory, "Command", &["[+"])
+                        node_text(s, &mut memory, "Command")
+                            .is_some_and(|text| text.contains(code) || text.contains("[+"))
                     }),
                     "missing {code} output at cmdheight={cmdheight}"
                 );
@@ -2312,12 +2338,7 @@ fn live_nvim_shows_write_and_source_errors_at_default_and_zero_cmdheight() {
                 session.send_user_action(UserAction::KeyInput {
                     keys: "g<lt>".into(),
                 });
-                assert!(
-                    session.wait_until(Duration::from_secs(5), |s| {
-                        node_has(s, &mut memory, "Pager", &[code, reason])
-                    }),
-                    "missing {code} in the pager at cmdheight={cmdheight}"
-                );
+                wait_for_error(&mut session, &mut memory, "Pager");
                 session.send_user_action(UserAction::KeyInput { keys: "q".into() });
             }
             assert_eq!(std::fs::read(&original).unwrap(), b"Original\n");

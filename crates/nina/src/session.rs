@@ -1522,7 +1522,7 @@ impl LiveSession {
                     }
                 }
             }
-            RpcEvent::TransportClosed { eof, detail } => self.transport_closed(eof, detail),
+            RpcEvent::TransportClosed { kind, detail } => self.transport_closed(kind, detail),
         }
     }
 
@@ -1533,7 +1533,8 @@ impl LiveSession {
         self.restart_count = self.restart_count.wrapping_add(1);
     }
 
-    fn transport_closed(&mut self, eof: bool, detail: String) {
+    fn transport_closed(&mut self, kind: io::ErrorKind, detail: String) {
+        let eof = kind == io::ErrorKind::UnexpectedEof;
         let leaving = self.nvim_leaving.take();
         let mut child_succeeded = false;
         let mut child_is_nvim = false;
@@ -1567,23 +1568,17 @@ impl LiveSession {
             },
             TransportHandle::None => return,
         };
-        // Neovim can exit with Nina's last requests still unread, which resets the
-        // connection rather than ending it. After its own exit announcement either is
-        // the exit.
-        // A server socket can close before VimLeave reaches the client. Require
-        // EOF and verify the successor's startreason before restoring the channel.
+        // A socket may close before VimLeave. Neither EOF nor reset proves a
+        // restart: probe_server must verify the successor's startreason first.
         #[cfg(target_os = "linux")]
         if !self.is_owned()
-            && eof
             && let Some(args) = self.restart_args.take()
-            && let [Value::Str(endpoint), config @ Value::Map(_)] = args.as_slice()
-            && Path::new(endpoint).is_absolute()
-            && config.map_get("detach") != Some(&Value::Bool(false))
+            && let Some((endpoint, config)) = attached_restart_target(kind, &args)
         {
             self.feed_core_input(CoreInput::AsyncCompletion {
                 completion: AsyncCompletion::CheckingRestart,
             });
-            self.start_attach(endpoint.clone(), Some((config.clone(), cause)));
+            self.start_attach(endpoint.to_owned(), Some((config.clone(), cause)));
             return;
         }
         if (eof || leaving.is_some()) && self.is_owned() {
@@ -1836,6 +1831,20 @@ struct PendingConnect {
     endpoint: String,
     result: std::sync::mpsc::Receiver<Result<ServerProbe, RefusalReason>>,
     wake: Arc<std::sync::Mutex<Option<RpcWaker>>>,
+}
+
+#[cfg(target_os = "linux")]
+fn attached_restart_target(kind: io::ErrorKind, args: &[Value]) -> Option<(&str, &Value)> {
+    let [Value::Str(endpoint), config @ Value::Map(_)] = args else {
+        return None;
+    };
+    // Linux resets a Unix socket if Nvim closes with UI requests still unread.
+    (matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+    ) && Path::new(endpoint).is_absolute()
+        && config.map_get("detach") != Some(&Value::Bool(false)))
+    .then_some((endpoint.as_str(), config))
 }
 
 fn probe_server(endpoint: String, restart: Option<Value>) -> Result<ServerProbe, RefusalReason> {
@@ -2295,6 +2304,37 @@ fn parse_atomic_buffer_metadata(result: Result<Value, String>) -> Result<BufferM
 #[cfg(test)]
 mod tests {
     use super::is_named_pipe;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn announced_local_restart_can_be_probed_after_close_with_unread_requests() {
+        use super::{RpcClient, RpcEvent, Value, attached_restart_target};
+        use std::{
+            io::{self, Write},
+            os::unix::net::UnixStream,
+            time::Duration,
+        };
+
+        // Leave bytes in the peer's receive queue so Linux reports ECONNRESET.
+        let (mut client, peer) = UnixStream::pair().unwrap();
+        client.write_all(b"pending request").unwrap();
+        drop(peer);
+        let rpc = RpcClient::start(client, io::sink());
+        let Some(RpcEvent::TransportClosed { kind, .. }) =
+            rpc.recv_event_timeout(Duration::from_secs(2))
+        else {
+            panic!("expected a socket close")
+        };
+        assert_eq!(kind, io::ErrorKind::ConnectionReset);
+        let mut args = [Value::Str("/tmp/nina.sock".into()), Value::Map(vec![])];
+        assert!(attached_restart_target(kind, &args).is_some());
+        assert!(attached_restart_target(io::ErrorKind::InvalidData, &args).is_none());
+        assert!(attached_restart_target(kind, &[]).is_none());
+        args[1] = Value::Map(vec![(Value::Str("detach".into()), Value::Bool(false))]);
+        assert!(attached_restart_target(kind, &args).is_none());
+        args = [Value::Str("127.0.0.1:1234".into()), Value::Map(vec![])];
+        assert!(attached_restart_target(kind, &args).is_none());
+    }
 
     #[test]
     fn named_pipe_addresses_are_recognized_on_every_platform() {

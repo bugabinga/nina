@@ -6,7 +6,7 @@
 Proposed version: **1.0.0**
 Baseline: `c9291a8f24cd2b447f85915b4dff7e97bc2debf3` (v0.2.1)
 History through the baseline is excluded prehistory.
-Main: `b13c155f21b0e8aadb9fb14476bffd7dbb56870b`
+Main: `3d2010b0ed805b954426dcedec71154f44d58f60`
 
 ## Breaking
 
@@ -20,6 +20,7 @@ None.
 ## Fix
 
 - Keep trackpad clicks on the line you saw before Neovim scrolled ([#127](https://github.com/bugabinga/nina/pull/127))
+- Follow announced Neovim restarts after a Linux socket reset ([#128](https://github.com/bugabinga/nina/pull/128))
 
 ## Audit (not release notes)
 
