@@ -10,7 +10,7 @@
 <a class="skip" href="#topic">Skip to topic</a>
 <header>
 <img src="assets/seal.svg" width="48" height="48" alt="">
-<div><strong>Nina User Manual</strong><small>Version 0.2.0</small></div>
+<div><strong>Nina User Manual</strong><small>Version 1.0.0</small></div>
 </header>
 <div class="layout">
 <nav aria-label="Manual topics"><ul>
@@ -22,9 +22,8 @@
 <main id="topic" tabindex="-1">
 <h1>Install and update</h1>
 <section><h2>Get the ZIP</h2>
-<p>When a release is published, download the ZIP for your system from Latest release.</p>
-<p>Extract the whole ZIP to a new directory you own, not just the executable.</p>
-<p>Keep bin/ beside share/: the executable is in bin/ and the browser manual with its assets is in share/nina/help/.</p>
+<p>Download the ZIP for your system and extract it to a new directory you own.</p>
+<p>Keep bin/ beside share/ so nina --manual can find share/nina/help/.</p>
 <p>Linux and macOS also include share/man/man1/nina.1.</p>
 <p><a href="https://github.com/bugabinga/nina/releases/latest">Latest release (online)</a></p>
 </section>
@@ -58,10 +57,9 @@ Expand-Archive .\nina-windows-x86_64.zip -DestinationPath $prefix
 &amp; &quot;$prefix\bin\nina.exe&quot; --manual</code></pre>
 </section>
 <section><h2>Start editing</h2>
-<p>For a local editor, install Neovim 0.13 or later separately, check nvim --version, and enable its experimental ui2 in your Neovim configuration.</p>
-<p>For an existing server, these requirements apply on the server; the client does not need a local Neovim executable.</p>
-<p>Run the same nina command as above without --manual to open the editor.</p>
-<p>Add the extracted bin directory to your user PATH if you want to use short commands.</p>
+<p>Install Neovim 0.13 or later and enable ui2 where Neovim runs, locally or on the server.</p>
+<p>Add the extracted bin directory to your PATH to run nina from any directory.</p>
+<p>Run nina notes.md to edit a local file.</p>
 <p><a href="sessions.html">Set up ui2 or attach to a server</a></p>
 </section>
 <section><h2>Update without replacing your configuration</h2>
