@@ -20,8 +20,9 @@ SHA256 = "e08290b3f7b6dbe430834ab092be6bb319a947574d7cf61adca85b6231478370"
 
 def verify(path):
     with path.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != SHA256:
-            raise ValueError(f"Nugu SHA-256 mismatch: {path}")
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        if digest != SHA256:
+            raise ValueError(f"Nugu SHA-256 mismatch: {path} ({path.stat().st_size} bytes, got {digest}, expected {SHA256})")
 
 
 def bootstrap():
