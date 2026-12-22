@@ -91,7 +91,8 @@ fn start_headless_server(dir: &Path, init_lua: Option<&Path>) -> (ServerGuard, P
     if let Some(init) = init_lua {
         cmd.arg("-u").arg(init);
     }
-    cmd.stdin(Stdio::null())
+    cmd.args(["-c", "call writefile([], expand('~/server.ready'))"])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env("HOME", dir)
@@ -107,8 +108,10 @@ fn start_headless_server(dir: &Path, init_lua: Option<&Path>) -> (ServerGuard, P
         child: cmd.spawn().expect("spawn headless nvim server"),
     };
     let deadline = Instant::now() + Duration::from_secs(5);
+    let ready = dir.join("server.ready");
     while Instant::now() < deadline {
-        if sock.exists() {
+        if ready.exists() && sock.exists() {
+            std::fs::remove_file(&ready).unwrap();
             return (guard, sock);
         }
         if let Some(status) = guard.child.try_wait().unwrap() {
@@ -366,6 +369,88 @@ fn attach_detach_and_reattach_through_nvims_default_server_address() {
         *s.lifecycle() == SessionLifecycle::ExitedCleanly
     }));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
+fn reattach_preserves_text_in_the_previously_inactive_tab() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("tabs");
+    let init = write_ui2_init(&dir, "");
+    let (server, socket) = start_headless_server(&dir, Some(&init));
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(socket.display().to_string()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    let attach = || {
+        let recorder = Recorder::new(cfg.launch_mode(), 80, 24, "clean+ui2", "reattach tabs");
+        let mut session = LiveSession::start(
+            cfg.clone(),
+            isolated_spawn_env(&dir, Some("")),
+            Some(recorder),
+        );
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session
+    };
+    let cursor_line = |frame: &nina_core::state::PresentedFrame| {
+        let grid = frame.cursor?.grid;
+        let tile = frame.placements.get(&grid)?;
+        let row = frame.grids.get(&tile.grid)?.row_slice(0)?;
+        let line: String = row.iter().map(|cell| cell.text.as_str()).collect();
+        Some(line.trim_end().to_owned())
+    };
+    let mut first = attach();
+    for (keys, text) in [
+        ("iAtlas<Esc>", "Atlas"),
+        (":tabnew<CR>iBirch<Esc>", "Birch"),
+        ("gt", "Atlas"),
+        ("gt", "Birch"),
+    ] {
+        first.send_user_action(UserAction::KeyInput { keys: keys.into() });
+        assert!(
+            first.wait_until(timeout, |s| cursor_line(s.presented_frame()).as_deref()
+                == Some(text)),
+            "before detach: {text}"
+        );
+    }
+    first.send_user_action(UserAction::RequestClose);
+    drop(first);
+    // Keep the server's 80x24 layout. A resize can mask missing placement
+    // and allocation events by forcing Nvim to send them again.
+    let mut again = attach();
+    assert!(
+        again.wait_until(timeout, |s| cursor_line(s.presented_frame()).as_deref()
+            == Some("Birch")),
+        "active tab after reattach"
+    );
+    for (keys, text) in [
+        ("gt", "Atlas"),
+        ("Ax<Esc>", "Atlasx"),
+        ("gt", "Birch"),
+        ("gt", "Atlasx"),
+    ] {
+        again.send_user_action(UserAction::KeyInput { keys: keys.into() });
+        assert!(
+            again.wait_until(timeout, |s| cursor_line(s.presented_frame()).as_deref()
+                == Some(text)),
+            "after reattach: {text}"
+        );
+    }
+    let capture = again.finish_capture().unwrap();
+    verify_determinism_and_rebatch_invariance(&capture).unwrap();
+    let replay = nina_core::replay::replay_capture(&capture);
+    assert_eq!(cursor_line(&replay.final_frame).as_deref(), Some("Atlasx"));
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A refused attach leaves the server's screen size alone; an eligible one takes Nina's size.
