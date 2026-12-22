@@ -954,12 +954,7 @@ impl NinaWorkspaceView {
             SessionLifecycle::ExitedCleanly => "Nvim exited.",
             _ => "Nina is closing the workspace.",
         };
-        let detail = match error {
-            CaptureSaveError::Write(kind) => {
-                format!("{editor} Destination: {kind}. Use a writable --capture path next time.")
-            }
-            _ => format!("{editor} {error}."),
-        };
+        let detail = format!("{editor}\n{}", crate::failure::FailureReport::new(&error));
         let description = detail.clone();
         if !close_focus.is_focused(window) {
             window.focus(close_focus, cx);
@@ -977,6 +972,9 @@ impl NinaWorkspaceView {
             .size_full()
             .overflow_y_scroll()
             .bg(rgb_to_hsla(STATUS_SLATE, 1.0))
+            .flex()
+            .flex_col()
+            .items_start()
             .text_color(gpui::white())
             .text_size(px(self.font_size_px))
             .whitespace_normal()
