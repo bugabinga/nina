@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-#MISE description="Verify offline manual resources and shared HTML/man example propagation"
+#MISE description="Verify offline manual resources and the release manual overlay for Pages"
 
 import shutil
 import subprocess
@@ -32,8 +32,8 @@ class Page(HTMLParser):
             self.resources.append(attrs.get("src") or attrs["href"])
 
 
-def run(task, prefix, **options):
-    return subprocess.run(["mise", "run", "--skip-tools", task, prefix], cwd=ROOT, **options)
+def run(task, *args, **options):
+    return subprocess.run(["mise", "run", "--skip-tools", task, *args], cwd=ROOT, **options)
 
 
 def main():
@@ -77,7 +77,46 @@ def main():
         man = (prefix / MAN).read_text(encoding="utf-8")
         assert ".example nina --server localhost:1234 &lt;&amp;&gt;" in html
         assert r"\&.example nina \-\-server localhost:1234 <&>" in man
-    print("Manual: local navigation and assets resolve; workspace version and edited example reach both formats.")
+        check_pages(scratch, edit, version)
+    print("Manual: links and examples verified; Pages replaces only help/ using the release checkout.")
+
+
+def check_pages(scratch, release, workspace_version):
+    release_version = "9.8.7" if workspace_version != "9.8.7" else "9.8.6"
+    manifest = release / "Cargo.toml"
+    manifest.write_text(f'[workspace.package]\nversion = "{release_version}"\n', encoding="utf-8")
+
+    site = scratch / "existing Pages site"
+    unchanged = {
+        ".nojekyll": b"",
+        "index.html": b'<a href="help/">Read the manual</a>',
+        "brand/social-card.png": b"landing artwork",
+        "other/notes.txt": b"unrelated site asset",
+    }
+    for name, contents in unchanged.items():
+        path = site / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    old_help = site / "help"
+    (old_help / "assets").mkdir(parents=True)
+    (old_help / "index.html").write_text("old manual", encoding="utf-8")
+    (old_help / "retired.html").touch()
+    (old_help / "assets/retired.svg").touch()
+
+    def files():
+        return {path.relative_to(site).as_posix(): path.read_bytes() for path in site.rglob("*") if path.is_file()}
+
+    run("manual-pages", release, site, check=True)
+    assert f"Version {release_version}" in (old_help / "index.html").read_text(encoding="utf-8")
+    assert "Edited example" in (old_help / "reference.html").read_text(encoding="utf-8")
+    assert (old_help / "assets/seal.svg").is_file()
+    after = files()
+    assert not any("retired" in name for name in after), after.keys()
+    assert {name: data for name, data in after.items() if not name.startswith("help/")} == unchanged
+
+    (release / "docs/manual/index.toml").write_text("invalid TOML", encoding="utf-8")
+    assert run("manual-pages", release, site, capture_output=True).returncode
+    assert files() == after, "Failed generation changed the Pages checkout"
 
 
 if __name__ == "__main__":

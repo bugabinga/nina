@@ -24,8 +24,8 @@ use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOp
 use nina_core::replay::{Capture, Recorder};
 use nina_core::state::{
     AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, MetadataTarget,
-    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SplitBuffer, SystemBackground,
-    UserAction,
+    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SidebarFocusRefusal, SplitBuffer,
+    SystemBackground, UserAction, WindowKind,
 };
 
 use crate::msgpack::Value;
@@ -81,40 +81,24 @@ return {
 }
 ";
 
-// ui2 consumes msg_show. The GUI sees only its grids, so ask Nvim to redraw
-// the existing command window taller rather than reconstructing hidden cells.
-const RESIZE_COMMAND_OUTPUT_LUA: &str = "
-local win, rows, lines = ...
-local ui = package.loaded['vim._core.ui2']
-if not ui or not ui.wins or ui.wins.cmd ~= win or not ui.bufs
-    or not ui.cmd or ui.cmd.level ~= 0 or ui.cmd.srow ~= 0
-    or vim.fn.getcmdtype() ~= '' then
-  return
-end
-local api = vim.api
-if not api.nvim_win_is_valid(win) or api.nvim_win_get_buf(win) ~= ui.bufs.cmd then
-  return
-end
-local config = api.nvim_win_get_config(win)
-if not config.hide and config.height == rows and api.nvim_buf_line_count(ui.bufs.cmd) == lines then
-  if ui.msg and type(ui.msg.set_pos) == 'function' and not ui.msg.cmd_on_key then
-    ui.msg.set_pos('cmd')
-  end
-end
-";
-
-// Read only the requested windows in one Nvim event, without changing editor focus.
-const READ_SPLIT_BUFFERS_LUA: &str = "
-local api = vim.api
-local result = {}
-for _, win in ipairs(...) do
-  if api.nvim_win_is_valid(win) then
-    local buf = api.nvim_win_get_buf(win)
-    result[#result + 1] = { win, buf, api.nvim_buf_get_name(buf) }
-  end
-end
-return result
-";
+const READ_SPLIT_BUFFERS_LUA: &str = concat!(
+    include_str!("ui2_snapshot.lua"),
+    include_str!("read_windows.lua")
+);
+const OBSERVE_UI2_LUA: &str = concat!(
+    include_str!("ui2_snapshot.lua"),
+    include_str!("observe_ui2.lua")
+);
+const SNAPSHOT_UI2_LUA: &str = concat!(include_str!("ui2_snapshot.lua"), "publish()");
+const SIDEBAR_BRIDGE_LUA: &str = include_str!("sidebar_bridge.lua");
+const SELECT_TAB_LUA: &str = concat!(
+    include_str!("sidebar_guard.lua"),
+    include_str!("select_tab.lua")
+);
+const SELECT_BUFFER_LUA: &str = concat!(
+    include_str!("sidebar_guard.lua"),
+    include_str!("select_buffer.lua")
+);
 
 // Use VimL via nvim_call_function so the option setter retains our RPC script context.
 // Neovim's SID_API_CLIENT (-9) and last_set_chan distinguish our writes from local scripts,
@@ -147,26 +131,18 @@ pub struct SpawnEnv {
 #[derive(Debug)]
 enum PendingRpc {
     SeedInitSettings,
-    #[cfg(target_os = "linux")]
     ObserveExit,
+    NvimPid,
     InitSettings,
     UiAttach,
     ApiInfo,
-    Ui2Probe {
-        version: NvimVersion,
-    },
-    Metadata {
-        core_request_id: u64,
-    },
-    SplitBuffers {
-        epoch: usize,
-    },
-    OptionValue {
-        name: String,
-    },
-    SyncBackground {
-        requested: &'static str,
-    },
+    Ui2Probe { version: NvimVersion },
+    Metadata { core_request_id: u64 },
+    SplitBuffers { epoch: usize },
+    OptionValue { name: String },
+    PopupShadow { through: bool },
+    SyncBackground { requested: &'static str },
+    SidebarBridge,
     Quit,
 }
 
@@ -199,9 +175,12 @@ pub struct LiveSession {
     spawn_env: SpawnEnv,
     core: SessionCore,
     transport: TransportHandle,
+    connecting: Option<PendingConnect>,
     channel: Option<u64>,
     restart_args: Option<Vec<Value>>,
     nvim_leaving: Option<(bool, bool)>,
+    /// Process ID reported by the owned child's Nvim, to recognise its exit status.
+    nvim_pid: Option<u32>,
     restart_count: u64,
     pending_rpcs: HashMap<u64, PendingRpc>,
     pending_ui2_recheck: Option<(NvimVersion, Instant)>,
@@ -224,9 +203,11 @@ impl LiveSession {
             spawn_env,
             core,
             transport: TransportHandle::None,
+            connecting: None,
             channel: None,
             restart_args: None,
             nvim_leaving: None,
+            nvim_pid: None,
             restart_count: 0,
             pending_rpcs: HashMap::new(),
             pending_ui2_recheck: None,
@@ -235,6 +216,11 @@ impl LiveSession {
             hold_metadata_replies: false,
             held_metadata_replies: Vec::new(),
         };
+        // Replay recognizes a leading tuning input as launch configuration.
+        let tuning = session.config.launch_tuning();
+        if tuning != session.core.environment().tuning {
+            session.set_tuning(tuning);
+        }
         if session.config.high_contrast.value {
             session.set_high_contrast(true);
         }
@@ -283,6 +269,13 @@ impl LiveSession {
         self.feed_core_input(CoreInput::Presentation { layout });
     }
 
+    /// Record host-selected typography when native font options change.
+    pub fn set_typography(&mut self, fonts: nina_core::typography::RoleFonts) {
+        self.feed_core_input(CoreInput::Typography {
+            fonts: Arc::new(fonts),
+        });
+    }
+
     /// Returns the layout inputs the host last reported.
     pub fn layout(&self) -> nina_core::presentation::scene::LayoutParams {
         self.core.layout()
@@ -293,6 +286,11 @@ impl LiveSession {
     pub fn set_waker(&mut self, waker: RpcWaker) {
         if let Some(rpc) = self.transport.rpc() {
             rpc.set_waker(Arc::clone(&waker));
+        }
+        if let Some(slot) = self.connecting.as_ref().map(|c| &c.wake)
+            && let Ok(mut slot) = slot.lock()
+        {
+            *slot = Some(Arc::clone(&waker));
         }
         self.waker = Some(waker);
     }
@@ -310,6 +308,11 @@ impl LiveSession {
     /// Returns the current [`SessionLifecycle`].
     pub fn lifecycle(&self) -> &SessionLifecycle {
         self.core.lifecycle()
+    }
+
+    /// Whether a requested grid size has not been confirmed by Nvim's `grid_resize` yet.
+    pub fn grid_resize_pending(&self) -> bool {
+        self.core.grid_resize_pending()
     }
 
     /// Returns the latest published [`PresentedFrame`].
@@ -339,7 +342,7 @@ impl LiveSession {
     /// Pumps all currently available inbound RPC events (redraws, async replies, disconnects)
     /// into [`SessionCore`] without blocking.
     pub fn poll(&mut self) -> usize {
-        let mut processed = 0;
+        let mut processed = usize::from(self.poll_connect(Duration::ZERO));
         loop {
             let ev = self.transport.rpc().and_then(RpcClient::try_recv_event);
             match ev {
@@ -366,6 +369,9 @@ impl LiveSession {
     /// Waits up to `timeout` for at least one inbound RPC event and drains any immediately
     /// following events.
     pub fn wait_event(&mut self, timeout: Duration) -> bool {
+        if self.connecting.is_some() {
+            return self.poll_connect(timeout);
+        }
         self.maybe_recheck_pending_ui2();
         let first = self
             .transport
@@ -490,7 +496,7 @@ impl LiveSession {
         self.recorder.take().map(Recorder::finish)
     }
 
-    /// Counts accepted Nvim restart handoffs so native hosts can discard old surface gestures.
+    /// Counts Nvim restart and `:connect` handoffs so native hosts can discard old gestures.
     pub fn restart_count(&self) -> u64 {
         self.restart_count
     }
@@ -503,6 +509,7 @@ impl LiveSession {
         self.channel = None;
         self.restart_args = None;
         self.nvim_leaving = None;
+        self.nvim_pid = None;
         self.pending_rpcs.clear();
         self.held_metadata_replies.clear();
         self.pending_ui2_recheck = None;
@@ -581,81 +588,124 @@ impl LiveSession {
                     }
                 }
             }
-            LaunchMode::Attach { endpoint } => match connect_endpoint(&endpoint) {
-                Ok((rpc, shutdown)) => {
-                    // Check version BEFORE calling nvim_ui_attach so an unsupported server
-                    // is never disturbed at all.
-                    let version_check =
-                        rpc.call_sync("nvim_get_api_info", vec![], Duration::from_secs(5));
+            LaunchMode::Attach { endpoint } => self.connect_server(endpoint),
+        }
+    }
+
+    /// Connects to `endpoint` and reads its API version on a worker thread.
+    ///
+    /// Neither DNS, connect nor the version handshake may block the GUI, including the first
+    /// attach, which runs before the window exists. Only the session thread issues
+    /// `nvim_ui_attach`, after consuming the result in [`Self::poll_connect`].
+    fn connect_server(&mut self, endpoint: String) {
+        self.start_attach(endpoint, None);
+    }
+
+    fn start_attach(&mut self, endpoint: String, restart: Option<(Value, DisconnectCause)>) {
+        self.cleanup_transport();
+        self.clear_transport_work();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The host may register its waker after the worker has started.
+        let wake = Arc::new(std::sync::Mutex::new(self.waker.clone()));
+        let worker_wake = Arc::clone(&wake);
+        let address = endpoint.clone();
+        let (config, original_loss) = restart.unzip();
+        match std::thread::Builder::new()
+            .name("nina-connect".into())
+            .spawn(move || {
+                if tx.send(probe_server(address, config)).is_ok()
+                    && let Ok(slot) = worker_wake.lock()
+                    && let Some(wake) = slot.as_ref()
+                {
+                    wake();
+                }
+            }) {
+            Ok(_) => {
+                self.connecting = Some(PendingConnect {
+                    original_loss,
+                    endpoint,
+                    result: rx,
+                    wake,
+                });
+            }
+            Err(err) => {
+                if let Some(cause) = original_loss {
+                    self.feed_core_input(CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::TransportLost { cause },
+                    });
+                } else {
+                    self.finish_attach(Err(RefusalReason::UnreachableEndpoint {
+                        endpoint,
+                        reason: err.to_string(),
+                    }));
+                }
+            }
+        }
+    }
+
+    fn poll_connect(&mut self, timeout: Duration) -> bool {
+        let Some(pending) = self.connecting.take() else {
+            return false;
+        };
+        let result = match pending.result.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.connecting = Some(pending);
+                return false;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(RefusalReason::UnreachableEndpoint {
+                    endpoint: pending.endpoint.clone(),
+                    reason: "connection worker stopped".into(),
+                })
+            }
+        };
+        if let Some(cause) = pending.original_loss {
+            if !matches!(&result, Ok(probe) if probe.version.is_supported()) {
+                tracing::debug!("no verified restart successor after server disconnect");
+                self.feed_core_input(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::TransportLost { cause },
+                });
+                return true;
+            }
+            self.begin_handoff(pending.endpoint);
+        }
+        self.finish_attach(result);
+        true
+    }
+
+    fn finish_attach(&mut self, result: Result<ServerProbe, RefusalReason>) {
+        let completion = match result {
+            Err(reason) => AsyncCompletion::StartupFailed { reason },
+            Ok(probe) if !probe.version.is_supported() => AsyncCompletion::EligibilityChecked {
+                version: probe.version.clone(),
+                ui2: Ui2ProbeStatus::Unverifiable {
+                    reason: "skipped ui2 probe for unsupported Nvim version".into(),
+                },
+            },
+            Ok(mut probe) => {
+                if let Some((columns, lines)) = probe.size {
+                    self.feed_core_input(CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::ServerSize { columns, lines },
+                    });
+                }
+                self.transport = std::mem::replace(&mut probe.transport, TransportHandle::None);
+                if let Some(rpc) = self.transport.rpc() {
                     if let Some(waker) = &self.waker {
                         rpc.set_waker(Arc::clone(waker));
                     }
                     tracing::info!(
-                        endpoint = %endpoint,
                         writer = rpc.writer_backend_name(),
                         "connected to Neovim server"
                     );
-                    self.transport = TransportHandle::Socket {
-                        endpoint: endpoint.clone(),
-                        rpc,
-                        shutdown,
-                    };
-                    match version_check {
-                        Ok(val) => match parse_api_info_version(&val) {
-                            Ok(ver) if !ver.is_supported() => {
-                                self.feed_core_input(CoreInput::AsyncCompletion {
-                                    completion: AsyncCompletion::EligibilityChecked {
-                                        version: ver,
-                                        ui2: Ui2ProbeStatus::Unverifiable {
-                                            reason:
-                                                "skipped ui2 probe for unsupported Nvim version"
-                                                    .into(),
-                                        },
-                                    },
-                                });
-                            }
-                            Ok(ver) => {
-                                if let Some(rec) = &mut self.recorder {
-                                    rec.set_nvim_version(ver);
-                                }
-                                self.feed_core_input(CoreInput::AsyncCompletion {
-                                    completion: AsyncCompletion::TransportReady,
-                                });
-                            }
-                            Err(reason) => {
-                                self.feed_core_input(CoreInput::AsyncCompletion {
-                                    completion: AsyncCompletion::StartupFailed {
-                                        reason: RefusalReason::UnreachableEndpoint {
-                                            endpoint,
-                                            reason,
-                                        },
-                                    },
-                                });
-                            }
-                        },
-                        Err(err) => {
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::StartupFailed {
-                                    reason: RefusalReason::UnreachableEndpoint {
-                                        endpoint,
-                                        reason: err.to_string(),
-                                    },
-                                },
-                            });
-                        }
-                    }
                 }
-                Err(err) => {
-                    let reason = RefusalReason::UnreachableEndpoint {
-                        endpoint,
-                        reason: err.to_string(),
-                    };
-                    self.feed_core_input(CoreInput::AsyncCompletion {
-                        completion: AsyncCompletion::StartupFailed { reason },
-                    });
+                if let Some(rec) = &mut self.recorder {
+                    rec.set_nvim_version(probe.version.clone());
                 }
-            },
-        }
+                AsyncCompletion::TransportReady
+            }
+        };
+        self.feed_core_input(CoreInput::AsyncCompletion { completion });
     }
 
     /// Resolve a host clipboard request once, recording the observation for offline replay.
@@ -666,14 +716,26 @@ impl LiveSession {
         });
     }
 
-    /// Record host motion preference changes for both the live and replay clocks.
-    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+    /// Record changes to the host's display scale (in thousandths) and motion preference.
+    /// Focus is independently supplied through the window's focus events.
+    pub fn set_window_environment(&mut self, scale_factor_milli: u32, reduce_motion: bool) {
         let env = self.core.environment();
-        if env.reduce_motion != reduce_motion {
+        if env.reduce_motion != reduce_motion || env.scale_factor_milli != scale_factor_milli {
             self.feed_core_input(CoreInput::EnvironmentChange {
-                scale_factor_milli: env.scale_factor_milli,
+                scale_factor_milli,
                 focused: env.focused,
                 reduce_motion,
+            });
+        }
+    }
+
+    /// Record the host's current resolution for a named resource without repeating it on paint.
+    /// `None` records an explicit absence, distinct from a resource not observed yet.
+    pub fn record_resource_resolution(&mut self, name: &str, resolved: Option<&str>) {
+        if self.core.resources().get(name).map(Option::as_deref) != Some(resolved) {
+            self.feed_core_input(CoreInput::ResourceResolution {
+                name: name.into(),
+                resolved: resolved.map(str::to_owned),
             });
         }
     }
@@ -699,6 +761,8 @@ impl LiveSession {
             .collect();
         if self.core.painted_frame().is_none_or(|frame| {
             frame.flush_index != self.presented_frame().flush_index
+                || frame.menu_alpha.to_bits() != self.presented_frame().menu_alpha.to_bits()
+                || self.presented_frame().popup_options_changed(frame)
                 || frame.feedback.origins != origins
         }) {
             self.feed_core_input(if origins.is_empty() {
@@ -714,6 +778,8 @@ impl LiveSession {
         let current = self.presented_frame();
         if self.core.grid_paint(grid).is_none_or(|painted| {
             painted.flush_index != current.flush_index
+                || painted.menu_alpha.to_bits() != current.menu_alpha.to_bits()
+                || current.popup_options_changed(painted)
                 || painted.scroll.get(&grid) != current.scroll.get(&grid)
         }) {
             self.feed_core_input(CoreInput::ExternalFramePainted { grid });
@@ -781,7 +847,6 @@ impl LiveSession {
                                 ],
                             ));
                         }
-                        #[cfg(target_os = "linux")]
                         if matches!(self.transport, TransportHandle::Owned { .. }) {
                             // Nvim reserves channel 1 for stdio (see :help channel-stdio).
                             let msgid = rpc.alloc_msgid();
@@ -790,6 +855,14 @@ impl LiveSession {
                                 msgid,
                                 "nvim_create_autocmd",
                                 observe_exit_args(1),
+                            ));
+                            // Extra API call: whether the child is Nvim itself or a launcher.
+                            let msgid = rpc.alloc_msgid();
+                            self.pending_rpcs.insert(msgid, PendingRpc::NvimPid);
+                            staged.push(encode_request(
+                                msgid,
+                                "nvim_call_function",
+                                vec![Value::Str("getpid".into()), Value::Array(vec![])],
                             ));
                         }
                         let msgid = rpc.alloc_msgid();
@@ -803,6 +876,50 @@ impl LiveSession {
                                 encode_ui_attach_options(&options),
                             ],
                         ));
+                    }
+                }
+                CoreEffect::ObserveUi2 { subscribe } => {
+                    if let Some(channel) = self.channel {
+                        staged.push(encode_notification(
+                            "nvim_exec_lua",
+                            vec![
+                                Value::Str(
+                                    if subscribe {
+                                        OBSERVE_UI2_LUA
+                                    } else {
+                                        SNAPSHOT_UI2_LUA
+                                    }
+                                    .into(),
+                                ),
+                                Value::Array(vec![Value::Uint(channel)]),
+                            ],
+                        ));
+                        if subscribe {
+                            for observer in [
+                                include_str!("observe_terminals.lua"),
+                                include_str!("observe_language_map.lua"),
+                            ] {
+                                staged.push(encode_notification(
+                                    "nvim_exec_lua",
+                                    vec![
+                                        Value::Str(observer.into()),
+                                        Value::Array(vec![Value::Uint(channel)]),
+                                    ],
+                                ));
+                            }
+                            if let Some(rpc) = self.transport.rpc() {
+                                let msgid = rpc.alloc_msgid();
+                                self.pending_rpcs.insert(msgid, PendingRpc::SidebarBridge);
+                                staged.push(encode_request(
+                                    msgid,
+                                    "nvim_exec_lua",
+                                    vec![
+                                        Value::Str(SIDEBAR_BRIDGE_LUA.into()),
+                                        Value::Array(vec![Value::Uint(channel)]),
+                                    ],
+                                ));
+                            }
+                        }
                     }
                 }
                 CoreEffect::CheckEligibility => {
@@ -870,13 +987,13 @@ impl LiveSession {
                         ],
                     ));
                 }
-                CoreEffect::SelectPopupmenuItem { item } => {
+                CoreEffect::SelectPopupmenuItem { item, accept } => {
                     staged.push(encode_notification(
                         "nvim_select_popupmenu_item",
                         vec![
                             Value::Uint(item as u64),
-                            Value::Bool(false),
-                            Value::Bool(false),
+                            Value::Bool(accept),
+                            Value::Bool(accept),
                             Value::Map(vec![]),
                         ],
                     ));
@@ -890,16 +1007,17 @@ impl LiveSession {
                         ],
                     ));
                 }
-                CoreEffect::ExpandCommandOutput { win, rows, lines } => {
+                CoreEffect::ResizeGrid {
+                    grid,
+                    width,
+                    height,
+                } => {
                     staged.push(encode_notification(
-                        "nvim_exec_lua",
+                        "nvim_ui_try_resize_grid",
                         vec![
-                            Value::Str(RESIZE_COMMAND_OUTPUT_LUA.into()),
-                            Value::Array(vec![
-                                Value::Int(win),
-                                Value::Uint(u64::from(rows)),
-                                Value::Uint(u64::from(lines)),
-                            ]),
+                            Value::Uint(grid),
+                            Value::Uint(u64::from(width)),
+                            Value::Uint(u64::from(height)),
                         ],
                     ));
                 }
@@ -939,7 +1057,7 @@ impl LiveSession {
                     }
                 }
                 CoreEffect::QuerySplitBuffers { epoch, windows } => {
-                    if let Some(rpc) = self.transport.rpc() {
+                    if let (Some(rpc), Some(channel)) = (self.transport.rpc(), self.channel) {
                         let msgid = rpc.alloc_msgid();
                         self.pending_rpcs
                             .insert(msgid, PendingRpc::SplitBuffers { epoch });
@@ -948,9 +1066,10 @@ impl LiveSession {
                             "nvim_exec_lua",
                             vec![
                                 Value::Str(READ_SPLIT_BUFFERS_LUA.into()),
-                                Value::Array(vec![Value::Array(
-                                    windows.into_iter().map(Value::Int).collect(),
-                                )]),
+                                Value::Array(vec![
+                                    Value::Uint(channel),
+                                    Value::Array(windows.into_iter().map(Value::Int).collect()),
+                                ]),
                             ],
                         ));
                     }
@@ -960,6 +1079,28 @@ impl LiveSession {
                         "nvim_ui_pum_set_height",
                         vec![Value::Uint(u64::from(rows))],
                     ));
+                }
+                CoreEffect::QueryPopupShadow { through } => {
+                    if let Some(rpc) = self.transport.rpc() {
+                        let msgid = rpc.alloc_msgid();
+                        let name = if through {
+                            "PmenuShadowThrough"
+                        } else {
+                            "PmenuShadow"
+                        };
+                        let opts = Value::Map(vec![
+                            (Value::Str("name".into()), Value::Str(name.into())),
+                            (Value::Str("link".into()), Value::Bool(false)),
+                            (Value::Str("create".into()), Value::Bool(false)),
+                        ]);
+                        self.pending_rpcs
+                            .insert(msgid, PendingRpc::PopupShadow { through });
+                        staged.push(encode_request(
+                            msgid,
+                            "nvim_get_hl",
+                            vec![Value::Uint(0), opts],
+                        ));
+                    }
                 }
                 CoreEffect::QueryOption { name } => {
                     if let Some(rpc) = self.transport.rpc() {
@@ -978,24 +1119,64 @@ impl LiveSession {
                     // Host clipboard integration belongs to the native window layer; no live
                     // clipboard access happens in the headless transport layer.
                 }
+                CoreEffect::ReportPendingOperator => {
+                    staged.push(encode_notification(
+                        "nvim_exec_lua",
+                        vec![
+                            Value::Str(include_str!("sidebar_guard.lua").into()),
+                            Value::Array(vec![]),
+                        ],
+                    ));
+                }
+                CoreEffect::ReportSidebarFocusRefused { reason } => {
+                    // Same channel as a refused buffer or tab switch: the message area.
+                    let message = match reason {
+                        SidebarFocusRefusal::NoTarget => {
+                            "No sidebar card for the current buffer or tab. Nothing focused."
+                        }
+                        SidebarFocusRefusal::QuitPending => {
+                            "Neovim is answering a quit request. Nothing focused."
+                        }
+                    };
+                    staged.push(encode_notification(
+                        "nvim_echo",
+                        vec![
+                            Value::Array(vec![Value::Array(vec![
+                                Value::Str(message.into()),
+                                Value::Str("ErrorMsg".into()),
+                            ])]),
+                            Value::Bool(true),
+                            Value::Map(vec![]),
+                        ],
+                    ));
+                }
                 CoreEffect::SetCurrentTabpage { tab } => {
                     staged.push(encode_notification(
-                        "nvim_set_current_tabpage",
-                        vec![Value::Int(tab)],
+                        "nvim_exec_lua",
+                        vec![
+                            Value::Str(SELECT_TAB_LUA.into()),
+                            Value::Array(vec![Value::Int(tab)]),
+                        ],
                     ));
                 }
                 CoreEffect::SetCurrentBuf { buffer } => {
                     staged.push(encode_notification(
                         "nvim_exec_lua",
                         vec![
-                            Value::Str(
-                                "local ok, err = pcall(vim.api.nvim_set_current_buf, ...)
-                                 if not ok then
-                                   vim.api.nvim_echo({{tostring(err), 'ErrorMsg'}}, true, {})
-                                 end"
-                                .into(),
-                            ),
-                            Value::Array(vec![Value::Int(buffer)]),
+                            Value::Str(SELECT_BUFFER_LUA.into()),
+                            Value::Array(vec![
+                                Value::Int(buffer),
+                                Value::Uint(self.channel.unwrap_or_default()),
+                            ]),
+                        ],
+                    ));
+                }
+                CoreEffect::FocusHoveredSplit { win } => {
+                    staged.push(encode_notification(
+                        "nvim_exec_lua",
+                        vec![
+                            Value::Str(include_str!("hover_split.lua").into()),
+                            Value::Array(vec![Value::Int(win)]),
                         ],
                     ));
                 }
@@ -1029,7 +1210,8 @@ impl LiveSession {
                 CoreEffect::RetrySession { offer } => {
                     staged.clear();
                     match offer {
-                        RetryOffer::RetryServer { .. } | RetryOffer::NewOwnedLaunch { .. } => {
+                        RetryOffer::RetryServer { endpoint } => self.connect_server(endpoint),
+                        RetryOffer::NewOwnedLaunch { .. } => {
                             self.connect_current_mode();
                         }
                     }
@@ -1045,17 +1227,65 @@ impl LiveSession {
             RpcEvent::Redraw(events) => {
                 self.feed_core_input(CoreInput::RedrawBatch { events });
             }
-            RpcEvent::Restart { args } => {
-                if cfg!(target_os = "linux") && self.is_owned() {
-                    // The announcement precedes QuitPre and may still be canceled.
-                    self.restart_args = Some(args);
+            RpcEvent::Ui2 {
+                windows,
+                cmdheight,
+                messagesopt,
+                laststatus,
+            } => {
+                use nina_core::protocol::OptionValue;
+                for (name, value) in [
+                    ("cmdheight", OptionValue::Int(cmdheight)),
+                    ("messagesopt", OptionValue::String(messagesopt)),
+                    ("laststatus", OptionValue::Int(laststatus)),
+                ] {
+                    if self.presented_frame().options.get(name) != Some(&value) {
+                        self.feed_core_input(CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::OptionValue {
+                                name: name.into(),
+                                value,
+                            },
+                        });
+                    }
                 }
+                if self.presented_frame().ui2_windows != windows {
+                    self.feed_core_input(CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::Ui2Windows { windows },
+                    });
+                }
+            }
+            RpcEvent::PopupOption(name, value) => {
+                if self.presented_frame().popupmenu.is_some() {
+                    self.feed_core_input(CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::OptionValue { name, value },
+                    });
+                }
+            }
+            RpcEvent::LanguageMap(active) => {
+                self.feed_core_input(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::LanguageMap { active },
+                });
+            }
+            RpcEvent::Terminal { buffer, update } => {
+                self.feed_core_input(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::Terminal { buffer, update },
+                });
+            }
+            RpcEvent::Connect { endpoint } => {
+                self.begin_handoff(endpoint.clone());
+                self.connect_server(endpoint);
+            }
+            // The announcement precedes QuitPre and may still be canceled.
+            RpcEvent::Restart { args } => self.restart_args = Some(args),
+            RpcEvent::SidebarFocusRequest => {
+                tracing::debug!("Neovim requested sidebar focus");
+                self.send_user_action(UserAction::SidebarFocusRequest);
             }
             RpcEvent::NvimLeaving {
                 success,
                 restarting,
             } => {
-                if cfg!(target_os = "linux") && self.is_owned() {
+                if self.is_owned() {
                     self.nvim_leaving = Some((success, restarting));
                 }
             }
@@ -1069,11 +1299,16 @@ impl LiveSession {
                             tracing::warn!("could not initialize vim.g.nina before Neovim startup");
                         }
                     }
-                    #[cfg(target_os = "linux")]
                     PendingRpc::ObserveExit => {
                         if result.is_err() {
                             tracing::warn!("could not observe owned Neovim exit intent");
                         }
+                    }
+                    PendingRpc::NvimPid => {
+                        self.nvim_pid = result
+                            .ok()
+                            .and_then(|pid| pid.as_u64())
+                            .and_then(|pid| u32::try_from(pid).ok());
                     }
                     PendingRpc::InitSettings => self.apply_init_settings(result.as_ref().ok()),
                     PendingRpc::UiAttach => match result {
@@ -1242,6 +1477,16 @@ impl LiveSession {
                             },
                         });
                     }
+                    PendingRpc::PopupShadow { through } => {
+                        let number = |key| result.as_ref().ok()?.map_get(key)?.as_i64();
+                        let fill = nina_core::state::PopupShadow {
+                            background: number("bg").and_then(|n| u32::try_from(n).ok()),
+                            blend: number("blend").and_then(|n| u8::try_from(n.clamp(0, 100)).ok()),
+                        };
+                        self.feed_core_input(CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::PopupShadow { through, fill },
+                        });
+                    }
                     PendingRpc::OptionValue { name } => {
                         if let Ok(val) = result {
                             let option_val = match val {
@@ -1264,9 +1509,10 @@ impl LiveSession {
                             });
                         }
                     }
+                    PendingRpc::SidebarBridge => log_sidebar_bridge(result.as_ref().ok()),
                     PendingRpc::Quit => {
                         // A returned :qall can mean the user canceled confirmation without
-                        // an Ex error. Only a successful child exit proves the session ended.
+                        // an Ex error. Finalize a successful quit only when transport closes.
                         self.feed_core_input(CoreInput::AsyncCompletion {
                             completion: AsyncCompletion::QuitResult {
                                 ok: false,
@@ -1280,15 +1526,27 @@ impl LiveSession {
         }
     }
 
+    fn begin_handoff(&mut self, endpoint: String) {
+        self.feed_core_input(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::ConnectRequested { endpoint },
+        });
+        self.restart_count = self.restart_count.wrapping_add(1);
+    }
+
     fn transport_closed(&mut self, eof: bool, detail: String) {
         let leaving = self.nvim_leaving.take();
-        let mut clean = false;
+        let mut child_succeeded = false;
+        let mut child_is_nvim = false;
         let cause = match &mut self.transport {
             TransportHandle::Owned {
                 executable, child, ..
             } => match wait_child_bounded(child, Duration::from_millis(500)) {
                 Some(status) => {
-                    clean = status.success();
+                    child_succeeded = status.success();
+                    // Read while the unreaped child was alive, so the PID was not reused.
+                    // Assumes one PID namespace: a launcher that unshares it (bwrap
+                    // --unshare-pid) could report a small PID equal to the child's.
+                    child_is_nvim = self.nvim_pid == Some(child.id());
                     DisconnectCause::ChildExited {
                         executable: executable.clone(),
                         exit_code: status.code(),
@@ -1309,25 +1567,49 @@ impl LiveSession {
             },
             TransportHandle::None => return,
         };
-        if eof && self.is_owned() {
+        // Neovim can exit with Nina's last requests still unread, which resets the
+        // connection rather than ending it. After its own exit announcement either is
+        // the exit.
+        // A server socket can close before VimLeave reaches the client. Require
+        // EOF and verify the successor's startreason before restoring the channel.
+        #[cfg(target_os = "linux")]
+        if !self.is_owned()
+            && eof
+            && let Some(args) = self.restart_args.take()
+            && let [Value::Str(endpoint), config @ Value::Map(_)] = args.as_slice()
+            && Path::new(endpoint).is_absolute()
+            && config.map_get("detach") != Some(&Value::Bool(false))
+        {
+            self.feed_core_input(CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::CheckingRestart,
+            });
+            self.start_attach(endpoint.clone(), Some((config.clone(), cause)));
+            return;
+        }
+        if (eof || leaving.is_some()) && self.is_owned() {
             let is_child = matches!(self.transport, TransportHandle::Owned { .. });
             // VimLeave distinguishes a canceled restart followed by a normal quit.
             // The original child additionally has an independently observable exit status.
             // An announcement alone may be left over from an earlier E37.
-            let restarting = leaving == Some((true, true));
             #[cfg(target_os = "linux")]
-            if restarting && (!is_child || clean) {
+            if leaving == Some((true, true)) && (!is_child || child_succeeded) {
                 let args = self.restart_args.take().unwrap_or_default();
                 self.reconnect_after_restart(&args);
                 return;
             }
-            clean = !restarting
-                && if is_child {
-                    clean
-                } else {
-                    leaving == Some((true, false))
-                };
-            if clean && self.lifecycle().accepts_input() {
+            // A launcher can exit zero even when its Neovim died. Require Neovim's own
+            // non-restart exit observation, as for an owned editor reached through a socket.
+            // 'eventignore' or :noautocmd can suppress both exit autocmds. getout() sets
+            // v:exiting to the status it passes to os_exit(), which only raises it, so Nvim's
+            // own zero status is what VimLeave would have reported, except v:exitreason:
+            // a restart is recognised by its announcement, even a refused one left over.
+            // Deadly signals and a lost stdio channel go through preserve_exit: status 1.
+            let quit = match leaving {
+                Some((true, false)) => !is_child || child_succeeded,
+                None => child_is_nvim && child_succeeded && self.restart_args.is_none(),
+                Some(_) => false,
+            };
+            if quit && self.lifecycle().accepts_input() {
                 self.feed_core_input(CoreInput::AsyncCompletion {
                     completion: AsyncCompletion::QuitResult {
                         ok: true,
@@ -1447,9 +1729,19 @@ impl LiveSession {
         match std::mem::replace(&mut self.transport, TransportHandle::None) {
             TransportHandle::Owned { mut child, rpc, .. } => {
                 drop(rpc);
-                if wait_child_bounded(&mut child, Duration::from_millis(200)).is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                // Closing stdio is the ownership boundary. Nvim may deliberately
+                // survive it (:detach! or another owning channel), and a slow
+                // shutdown can still be writing recovery files. Reap, never kill.
+                if wait_child_bounded(&mut child, Duration::from_millis(200)).is_none()
+                    && let Err(error) = std::thread::Builder::new()
+                        .name("nina-reap-nvim".into())
+                        .spawn(move || {
+                            if let Err(error) = child.wait() {
+                                tracing::warn!(%error, "could not reap Neovim");
+                            }
+                        })
+                {
+                    tracing::warn!(%error, "could not start Neovim reaper");
                 }
             }
             // The reader thread still holds socket handles. Shut down the channel explicitly
@@ -1491,6 +1783,24 @@ fn encode_request(msgid: u64, method: &str, params: Vec<Value>) -> Value {
     ])
 }
 
+/// Logs whether Nina's entry points yielded to a user's own `:NinaSidebar` or `nina` module.
+fn log_sidebar_bridge(status: Option<&Value>) {
+    let field = |name| status.and_then(|s| s.map_get(name)).and_then(Value::as_str);
+    match (field("command"), field("module")) {
+        (Some(command), Some(module)) if command == "preserved" || module == "preserved" => {
+            tracing::warn!(
+                command,
+                module,
+                "kept an existing NinaSidebar command or nina module"
+            );
+        }
+        (Some(command), Some(module)) => {
+            tracing::debug!(command, module, "installed sidebar entry points");
+        }
+        _ => tracing::warn!("could not install sidebar entry points"),
+    }
+}
+
 fn encode_notification(method: &str, params: Vec<Value>) -> Value {
     Value::Array(vec![
         Value::Uint(2),
@@ -1501,7 +1811,125 @@ fn encode_notification(method: &str, params: Vec<Value>) -> Value {
 
 type AttachedConnection = (RpcClient, Box<dyn FnOnce() + Send>);
 
-#[cfg(target_os = "linux")]
+// If the window closes before the worker hands off the socket, wake the
+// blocking reader as well as dropping the writer. No UI has been attached yet.
+struct ServerProbe {
+    transport: TransportHandle,
+    version: NvimVersion,
+    /// Server screen size before Nina attaches, if it could be read.
+    size: Option<(u16, u16)>,
+}
+
+impl Drop for ServerProbe {
+    fn drop(&mut self) {
+        if let TransportHandle::Socket { shutdown, .. } =
+            std::mem::replace(&mut self.transport, TransportHandle::None)
+        {
+            shutdown();
+        }
+    }
+}
+
+/// A server connection running on a worker thread; see [`LiveSession::connect_server`].
+struct PendingConnect {
+    original_loss: Option<DisconnectCause>,
+    endpoint: String,
+    result: std::sync::mpsc::Receiver<Result<ServerProbe, RefusalReason>>,
+    wake: Arc<std::sync::Mutex<Option<RpcWaker>>>,
+}
+
+fn probe_server(endpoint: String, restart: Option<Value>) -> Result<ServerProbe, RefusalReason> {
+    let unavailable = |reason| RefusalReason::UnreachableEndpoint {
+        endpoint: endpoint.clone(),
+        reason,
+    };
+    // One budget for connect and handshake keeps a caller's own timeout meaningful.
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let (rpc, shutdown) =
+        connect_endpoint(&endpoint, deadline).map_err(|e| unavailable(e.to_string()))?;
+    let result = rpc
+        .call_sync(
+            "nvim_get_api_info",
+            vec![],
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|value| parse_api_info_version(&value))
+        .and_then(|version| {
+            if version.is_supported() {
+                let config = if let Some(config) = restart {
+                    let reason = rpc
+                        .call_sync(
+                            "nvim_get_vvar",
+                            vec![Value::Str("startreason".into())],
+                            deadline.saturating_duration_since(Instant::now()),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if !matches!(reason.as_str(), Some("restart" | "restart!")) {
+                        return Err("endpoint is not a Neovim restart successor".into());
+                    }
+                    config
+                } else {
+                    // Preserve the address as reached by this UI, not the server's local alias.
+                    Value::Map(vec![(
+                        Value::Str("addr".into()),
+                        Value::Str(endpoint.clone()),
+                    )])
+                };
+                rpc.call_sync(
+                    "nvim_chan_set",
+                    vec![Value::Uint(0), config],
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(version)
+        });
+    match result {
+        Ok(version) => {
+            let size = read_server_size(&rpc, deadline);
+            Ok(ServerProbe {
+                transport: TransportHandle::Socket {
+                    endpoint,
+                    rpc,
+                    shutdown,
+                },
+                version,
+                size,
+            })
+        }
+        Err(reason) => {
+            shutdown();
+            Err(unavailable(reason))
+        }
+    }
+}
+
+/// Reads `[&columns, &lines]` with one extra API call, before any UI attach.
+///
+/// Attaching at this size leaves the server's screen unchanged: Nvim sizes its screen to the
+/// smallest attached UI and keeps the last size once no UI remains. `None` falls back to
+/// attaching at Nina's own size.
+fn read_server_size(rpc: &RpcClient, deadline: Instant) -> Option<(u16, u16)> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let size = rpc
+        .call_sync(
+            "nvim_eval",
+            vec![Value::Str("[&columns, &lines]".into())],
+            remaining,
+        )
+        .ok();
+    let dimension = |index: usize| {
+        let value = size.as_ref()?.as_array()?.get(index)?.as_u64()?;
+        u16::try_from(value).ok().filter(|value| *value > 0)
+    };
+    let read = dimension(0).zip(dimension(1));
+    if read.is_none() {
+        tracing::debug!("could not read the server's screen size; attaching at Nina's size");
+    }
+    read
+}
+
 fn observe_exit_args(channel: u64) -> Vec<Value> {
     vec![
         // Either event may be suppressed by 'eventignore'. Both run after
@@ -1534,7 +1962,8 @@ fn connect_restarted_nvim(
     let Some(config @ Value::Map(_)) = config else {
         return Err("missing channel properties".into());
     };
-    let (rpc, shutdown) = connect_endpoint(endpoint).map_err(|err| err.to_string())?;
+    let (rpc, shutdown) = connect_endpoint(endpoint, Instant::now() + Duration::from_millis(500))
+        .map_err(|err| err.to_string())?;
     let handshake = || {
         let deadline = Instant::now() + Duration::from_millis(500);
         let call = |method, params| {
@@ -1571,7 +2000,20 @@ fn connect_restarted_nvim(
     }
 }
 
-fn connect_endpoint(endpoint: &str) -> io::Result<AttachedConnection> {
+/// Connects to a server endpoint; a TCP connect or busy named pipe gives up at `deadline`.
+fn connect_endpoint(endpoint: &str, deadline: Instant) -> io::Result<AttachedConnection> {
+    if is_named_pipe(endpoint) {
+        #[cfg(windows)]
+        {
+            let (reader, writer, shutdown) = crate::named_pipe::connect(endpoint, deadline)?;
+            return Ok((RpcClient::start(reader, writer), shutdown));
+        }
+        #[cfg(not(windows))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows named pipes are only available on Windows",
+        ));
+    }
     #[cfg(unix)]
     {
         if Path::new(endpoint).exists() || endpoint.starts_with('/') || endpoint.starts_with('.') {
@@ -1590,7 +2032,7 @@ fn connect_endpoint(endpoint: &str) -> io::Result<AttachedConnection> {
             ));
         }
     }
-    let stream = TcpStream::connect(endpoint)?;
+    let stream = connect_tcp(endpoint, deadline)?;
     let reader = stream.try_clone()?;
     let writer = stream.try_clone()?;
     #[cfg(target_os = "linux")]
@@ -1603,6 +2045,53 @@ fn connect_endpoint(endpoint: &str) -> io::Result<AttachedConnection> {
             let _ = stream.shutdown(Shutdown::Both);
         }),
     ))
+}
+
+/// Whether `endpoint` names a Windows named pipe, like Nvim's default `\\.\pipe\nvim.<pid>.0`.
+///
+/// Either slash may separate the prefix, as in `//./pipe/name` from `:help serverstart()`.
+fn is_named_pipe(endpoint: &str) -> bool {
+    let separator = |byte: &u8| matches!(byte, b'\\' | b'/');
+    let [a, b, host, c, rest @ ..] = endpoint.as_bytes() else {
+        return false;
+    };
+    // A pipe needs a non-empty name after `pipe` and its separator.
+    let Some((word, [d, _, ..])) = rest.split_at_checked(4) else {
+        return false;
+    };
+    separator(a)
+        && separator(b)
+        && matches!(host, b'.' | b'?')
+        && separator(c)
+        && word.eq_ignore_ascii_case(b"pipe")
+        && separator(d)
+}
+
+/// Bounds connecting to a server and reading its API version, together.
+///
+/// An unanswered TCP SYN otherwise waits for the OS limit, once per resolved address.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn connect_tcp(endpoint: &str, deadline: Instant) -> io::Result<TcpStream> {
+    use std::net::ToSocketAddrs as _;
+
+    let mut last_error = None;
+    for address in endpoint.to_socket_addrs()? {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "address resolved to no socket addresses",
+        )
+    }))
 }
 
 fn encode_ui_attach_options(opts: &UiAttachOptions) -> Value {
@@ -1721,7 +2210,56 @@ fn parse_split_buffers(value: &Value) -> Option<Vec<(i64, SplitBuffer)>> {
             let win = fields.first()?.as_nvim_handle()?;
             let buffer = fields.get(1)?.as_nvim_handle()?;
             let name = fields.get(2)?.as_string_lossy()?;
-            Some((win, SplitBuffer { buffer, name }))
+            let kind = match fields.get(3)?.as_str()? {
+                "quickfix" => Some(WindowKind::Quickfix),
+                "loclist" => Some(WindowKind::LocationList),
+                "preview" => Some(WindowKind::Preview),
+                "command" => Some(WindowKind::CommandHistory),
+                "help" => Some(WindowKind::Help),
+                "terminal" => Some(WindowKind::Terminal),
+                "hover" => Some(WindowKind::LspHover),
+                "signature" => Some(WindowKind::LspSignature),
+                "diagnostic" => Some(WindowKind::DiagnosticInspection),
+                "lsp" => Some(WindowKind::LspPreview),
+                _ => None,
+            };
+            let inspection = fields.get(4).and_then(|value| {
+                let [
+                    window,
+                    buffer,
+                    row,
+                    col,
+                    topline,
+                    text_rows,
+                    height,
+                    leading_fill,
+                    fixed_col,
+                ] = value.as_array()?
+                else {
+                    return None;
+                };
+                let cell = |v: &Value| u32::try_from(v.as_i64()?).ok();
+                Some(nina_core::state::InspectionAnchor {
+                    window: window.as_nvim_handle()?,
+                    buffer: buffer.as_nvim_handle()?,
+                    row: cell(row)?,
+                    col: cell(col)?,
+                    topline: topline.as_u64()?,
+                    text_rows: cell(text_rows)?,
+                    height: cell(height)?,
+                    leading_fill: cell(leading_fill)?,
+                    fixed_col: Some(cell(fixed_col)?).filter(|c| Some(*c) != cell(col)),
+                })
+            });
+            Some((
+                win,
+                SplitBuffer {
+                    buffer,
+                    name,
+                    kind,
+                    inspection,
+                },
+            ))
         })
         .collect()
 }
@@ -1752,4 +2290,33 @@ fn parse_atomic_buffer_metadata(result: Result<Value, String>) -> Result<BufferM
         modified,
         full_name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_named_pipe;
+
+    #[test]
+    fn named_pipe_addresses_are_recognized_on_every_platform() {
+        for pipe in [
+            r"\\.\pipe\nvim.4242.0",
+            "//./pipe/nvim-pipe-1234",
+            r"\\?\PIPE\x",
+            r"\\./pipe/mixed",
+        ] {
+            assert!(is_named_pipe(pipe), "{pipe}");
+        }
+        for other in [
+            r"\\.\pipe\",
+            r"\\server\share\nvim",
+            r".\pipe\nvim",
+            "/run/user/1000/nvim.4242.0",
+            "./nvim.sock",
+            "127.0.0.1:6666",
+            "[::1]:6666",
+            "pipe",
+        ] {
+            assert!(!is_named_pipe(other), "{other}");
+        }
+    }
 }

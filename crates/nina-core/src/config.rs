@@ -20,6 +20,9 @@ use miette::Diagnostic;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::presentation::scene::{EffectsConfig, MotionMode, Tuning};
+use crate::typography::Typography;
+
 /// Default initial UI width in columns.
 pub const DEFAULT_COLUMNS: u16 = 80;
 
@@ -123,6 +126,8 @@ pub enum LaunchMode {
 /// - Editing the configuration file on disk after resolution never changes this value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
+    /// Ordered typography declarations, resolved per property at launch.
+    pub typography: SourcedValue<Typography>,
     /// Path of the KDL v2 configuration file that was loaded, if any existed.
     pub loaded_config_file: Option<PathBuf>,
     /// Explicit Nvim executable path (`None` means resolve `nvim` on `PATH` in owned mode).
@@ -143,9 +148,29 @@ pub struct ResolvedConfig {
     pub log_file: SourcedValue<Option<PathBuf>>,
     /// Use Nina's high-contrast palette without changing Neovim options.
     pub high_contrast: SourcedValue<bool>,
+    /// Cap sidebar text and layout at their default size when enlarging the editor.
+    pub compact_sidebar: SourcedValue<bool>,
+    /// User-selected motion policy, independent of Neovim options.
+    pub motion: SourcedValue<MotionMode>,
+    /// Allow verified inspection previews to use a gap in the source window.
+    pub interline: SourcedValue<bool>,
 }
 
 impl ResolvedConfig {
+    /// Effective presentation settings before any session-local inspector overrides.
+    #[must_use]
+    pub fn launch_tuning(&self) -> Tuning {
+        Tuning {
+            compact_sidebar: self.compact_sidebar.value,
+            motion_mode: self.motion.value,
+            effects: EffectsConfig {
+                interline: self.interline.value,
+                ..EffectsConfig::default()
+            },
+            ..Tuning::default()
+        }
+    }
+
     /// Returns the effective [`LaunchMode`] implied by this resolved configuration.
     pub fn launch_mode(&self) -> LaunchMode {
         if let Some(endpoint) = &self.server.value {
@@ -205,6 +230,21 @@ impl ResolvedConfig {
         );
         let _ = writeln!(
             out,
+            "compact-sidebar = {} [source: {}]",
+            self.compact_sidebar.value, self.compact_sidebar.source
+        );
+        let _ = writeln!(
+            out,
+            "motion = {} [source: {}]",
+            self.motion.value, self.motion.source
+        );
+        let _ = writeln!(
+            out,
+            "interline = {} [source: {}]",
+            self.interline.value, self.interline.source
+        );
+        let _ = writeln!(
+            out,
             "log = {:?} [source: {}]",
             self.log.value, self.log.source
         );
@@ -221,6 +261,12 @@ impl ResolvedConfig {
                 .as_ref()
                 .map_or_else(|| "<stderr>".to_string(), |p| p.display().to_string()),
             self.log_file.source
+        );
+        let _ = writeln!(
+            out,
+            "typography = {} [source: {}]",
+            serde_json::json!(self.typography.value),
+            self.typography.source
         );
         out
     }
@@ -251,6 +297,8 @@ pub struct ConfigError {
 /// All fields are optional so unset flags fall through to environment, KDL v2 file, or defaults.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CliConfigOverrides {
+    /// Ordered JSON declarations, replacing the lower-precedence list.
+    pub typography: Option<String>,
     /// Explicit KDL v2 config file path (`--config <path>`).
     pub config_path: Option<PathBuf>,
     /// Explicit Nvim executable (`--nvim <path>`).
@@ -271,11 +319,18 @@ pub struct CliConfigOverrides {
     pub log_file: Option<String>,
     /// High-contrast override (`true` or `false`, also `1` or `0`).
     pub high_contrast: Option<String>,
+    /// Cap sidebar text and layout at their default size when enlarging the editor.
+    pub compact_sidebar: Option<String>,
+    /// Motion override (`auto`, `full`, `reduced`, or `none`).
+    pub motion: Option<String>,
+    /// Allow verified interline inspection (`true` or `false`).
+    pub interline: Option<String>,
 }
 
 /// Raw string values extracted from one input layer before validation.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Layer {
+    typography: Option<Typography>,
     nvim: Option<String>,
     nvim_args: Option<Vec<String>>,
     server: Option<String>,
@@ -285,6 +340,9 @@ struct Layer {
     log_format: Option<LogFormat>,
     log_file: Option<PathBuf>,
     high_contrast: Option<bool>,
+    compact_sidebar: Option<bool>,
+    motion: Option<MotionMode>,
+    interline: Option<bool>,
 }
 
 /// Resolves Nina's launch configuration once from CLI overrides, environment variables,
@@ -398,12 +456,40 @@ pub fn resolve_launch_config_from_parts(
     );
 
     Ok(ResolvedConfig {
+        typography: pick_value(
+            cli_layer.typography,
+            env_layer.typography,
+            file_layer.typography,
+            file_source.as_ref(),
+            Typography::default(),
+        ),
         high_contrast: pick_value(
             cli_layer.high_contrast,
             env_layer.high_contrast,
             file_layer.high_contrast,
             file_source.as_ref(),
             false,
+        ),
+        compact_sidebar: pick_value(
+            cli_layer.compact_sidebar,
+            env_layer.compact_sidebar,
+            file_layer.compact_sidebar,
+            file_source.as_ref(),
+            false,
+        ),
+        motion: pick_value(
+            cli_layer.motion,
+            env_layer.motion,
+            file_layer.motion,
+            file_source.as_ref(),
+            MotionMode::Auto,
+        ),
+        interline: pick_value(
+            cli_layer.interline,
+            env_layer.interline,
+            file_layer.interline,
+            file_source.as_ref(),
+            true,
         ),
         loaded_config_file,
         nvim,
@@ -579,15 +665,30 @@ fn parse_positive_u16(key: &str, raw: &str, source: &ConfigSource) -> Result<u16
     Ok(parsed)
 }
 
-fn parse_contrast(raw: &str, source: &ConfigSource) -> Result<bool, ConfigError> {
+fn parse_bool(key: &str, raw: &str, source: &ConfigSource) -> Result<bool, ConfigError> {
     match raw.trim() {
         "1" | "true" => Ok(true),
         "0" | "false" => Ok(false),
         _ => Err(ConfigError {
-            key: "high-contrast".into(),
+            key: key.into(),
             origin: source.clone(),
             value: raw.into(),
             reason: "expected true or false (1 or 0)".into(),
+        }),
+    }
+}
+
+fn parse_motion(raw: &str, source: &ConfigSource) -> Result<MotionMode, ConfigError> {
+    match raw {
+        "auto" => Ok(MotionMode::Auto),
+        "full" => Ok(MotionMode::Full),
+        "reduced" => Ok(MotionMode::Reduced),
+        "none" => Ok(MotionMode::None),
+        _ => Err(ConfigError {
+            key: "motion".into(),
+            origin: source.clone(),
+            value: raw.into(),
+            reason: "expected auto, full, reduced, or none".into(),
         }),
     }
 }
@@ -638,12 +739,32 @@ fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
         None => None,
     };
     Ok(Layer {
+        motion: cli
+            .motion
+            .as_deref()
+            .map(|v| parse_motion(v, &source))
+            .transpose()?,
+        interline: cli
+            .interline
+            .as_deref()
+            .map(|v| parse_bool("interline", v, &source))
+            .transpose()?,
         high_contrast: cli
             .high_contrast
             .as_deref()
-            .map(|v| parse_contrast(v, &source))
+            .map(|v| parse_bool("high-contrast", v, &source))
+            .transpose()?,
+        compact_sidebar: cli
+            .compact_sidebar
+            .as_deref()
+            .map(|v| parse_bool("compact-sidebar", v, &source))
             .transpose()?,
         nvim,
+        typography: cli
+            .typography
+            .as_deref()
+            .map(|raw| parse_typography(raw, &source))
+            .transpose()?,
         nvim_args: cli.nvim_args.clone(),
         server,
         columns,
@@ -651,6 +772,15 @@ fn parse_cli_layer(cli: &CliConfigOverrides) -> Result<Layer, ConfigError> {
         log,
         log_format,
         log_file,
+    })
+}
+
+fn parse_typography(raw: &str, source: &ConfigSource) -> Result<Typography, ConfigError> {
+    Typography::parse(raw).map_err(|reason| ConfigError {
+        key: "typography".into(),
+        origin: source.clone(),
+        value: raw.into(),
+        reason,
     })
 }
 
@@ -708,9 +838,25 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
         None => None,
     };
     Ok(Layer {
+        motion: env
+            .get("NINA_MOTION")
+            .map(|v| parse_motion(v, &source))
+            .transpose()?,
+        interline: env
+            .get("NINA_INTERLINE")
+            .map(|v| parse_bool("interline", v, &source))
+            .transpose()?,
         high_contrast: env
             .get("NINA_HIGH_CONTRAST")
-            .map(|v| parse_contrast(v, &source))
+            .map(|v| parse_bool("high-contrast", v, &source))
+            .transpose()?,
+        typography: env
+            .get("NINA_TYPOGRAPHY")
+            .map(|raw| parse_typography(raw, &source))
+            .transpose()?,
+        compact_sidebar: env
+            .get("NINA_COMPACT_SIDEBAR")
+            .map(|v| parse_bool("compact-sidebar", v, &source))
             .transpose()?,
         nvim,
         nvim_args,
@@ -724,11 +870,24 @@ fn parse_env_layer(env: &BTreeMap<String, String>) -> Result<Layer, ConfigError>
 }
 
 fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, ConfigError> {
-    let doc = KdlDocument::parse_v2(text).map_err(|err| ConfigError {
-        key: "config".to_string(),
-        origin: source.clone(),
-        value: text.lines().next().unwrap_or("").to_string(),
-        reason: format!("KDL v2 parse error: {err}"),
+    let doc = KdlDocument::parse_v2(text).map_err(|err| {
+        let (value, reason) = if let Some(issue) = err.diagnostics.first() {
+            let offset = text.floor_char_boundary(issue.span.offset());
+            let line = text[..offset].matches('\n').count();
+            let value = text.lines().nth(line).unwrap_or("<end of file>");
+            (
+                value,
+                format!("KDL v2 parse error on line {}: {issue}", line + 1),
+            )
+        } else {
+            ("<document>", format!("KDL v2 parse error: {err}"))
+        };
+        ConfigError {
+            key: "config".to_string(),
+            origin: source.clone(),
+            value: value.to_string(),
+            reason,
+        }
     })?;
 
     let mut layer = Layer::default();
@@ -762,6 +921,15 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
                 }
                 layer.lines = Some(expect_single_positive_u16(name, node, source)?);
             }
+            "typography" => {
+                if layer.typography.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                layer.typography = Some(parse_typography(
+                    expect_single_string_arg(name, node, source)?,
+                    source,
+                )?);
+            }
             "nvim-args" => {
                 if layer.nvim_args.is_some() {
                     return Err(duplicate_key_error(name, source, &node.to_string()));
@@ -775,20 +943,34 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
                 let val = expect_single_string_arg(name, node, source)?;
                 layer.log = Some(parse_non_empty_string(name, val, source)?);
             }
-            "high-contrast" => {
-                if layer.high_contrast.is_some() {
+            "motion" => {
+                if layer.motion.is_some() {
+                    return Err(duplicate_key_error(name, source, &node.to_string()));
+                }
+                layer.motion = Some(parse_motion(
+                    expect_single_string_arg(name, node, source)?,
+                    source,
+                )?);
+            }
+            "high-contrast" | "compact-sidebar" | "interline" => {
+                let setting = match name {
+                    "interline" => &mut layer.interline,
+                    "compact-sidebar" => &mut layer.compact_sidebar,
+                    _ => &mut layer.high_contrast,
+                };
+                if setting.is_some() {
                     return Err(duplicate_key_error(name, source, &node.to_string()));
                 }
                 let [entry] = node.entries() else {
-                    return Err(invalid_contrast(node, source));
+                    return Err(invalid_bool(node, source));
                 };
                 if entry.name().is_some() || node.children().is_some() {
-                    return Err(invalid_contrast(node, source));
+                    return Err(invalid_bool(node, source));
                 }
                 let KdlValue::Bool(enabled) = entry.value() else {
-                    return Err(invalid_contrast(node, source));
+                    return Err(invalid_bool(node, source));
                 };
-                layer.high_contrast = Some(*enabled);
+                *setting = Some(*enabled);
             }
             "log-format" => {
                 if layer.log_format.is_some() {
@@ -818,9 +1000,9 @@ fn parse_kdl_v2_layer(text: &str, source: &ConfigSource) -> Result<Layer, Config
     Ok(layer)
 }
 
-fn invalid_contrast(node: &kdl::KdlNode, source: &ConfigSource) -> ConfigError {
+fn invalid_bool(node: &kdl::KdlNode, source: &ConfigSource) -> ConfigError {
     ConfigError {
-        key: "high-contrast".into(),
+        key: node.name().value().into(),
         origin: source.clone(),
         value: node.to_string().trim().into(),
         reason: "expected exactly one KDL boolean (#true or #false)".into(),
@@ -980,6 +1162,43 @@ fn parse_kdl_string_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_and_interline_use_normal_launch_precedence() {
+        let file = (
+            Path::new("config.kdl"),
+            "motion \"reduced\"\ninterline #false\n",
+        );
+        let env = BTreeMap::from([("NINA_MOTION".into(), "full".into())]);
+        let cli = CliConfigOverrides {
+            motion: Some("none".into()),
+            ..Default::default()
+        };
+        let resolved = resolve_launch_config_from_parts(&cli, &env, Some(file)).unwrap();
+        assert_eq!(
+            resolved.motion,
+            SourcedValue::new(MotionMode::None, ConfigSource::Cli)
+        );
+        assert_eq!(
+            resolved.interline,
+            SourcedValue::new(false, ConfigSource::ConfigFile(file.0.into()))
+        );
+        assert_eq!(
+            resolve_launch_config_from_parts(&CliConfigOverrides::default(), &env, Some(file))
+                .unwrap()
+                .motion
+                .value,
+            MotionMode::Full
+        );
+        assert!(
+            resolve_launch_config_from_parts(
+                &CliConfigOverrides::default(),
+                &BTreeMap::new(),
+                Some((file.0, "motion \"slow\""))
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn four_tier_precedence_cascade_and_removal() {

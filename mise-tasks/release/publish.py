@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
@@ -20,6 +21,9 @@ MANAGED_BRANCH = "automation/nina-release-preview"
 BOT_ID = 41898282
 TARGET_CHECKS = ("Replay / offline CLI", "Native / Linux", "Native / macOS", "Native / Windows")
 TARGET_WORKFLOW = ".github/workflows/targets.yml"
+REQUIRED_MAIN_CHECKS = ("nina/release-classification", "rust", "nushell", *TARGET_CHECKS)
+GITHUB_ACTIONS_APP_ID = 15368  # Ruleset integration ID, not the bot user's ID.
+REPOSITORY_ADMIN_ROLE_ID = 5
 PACKAGES = {
     "nina-linux-x86_64.zip": "x86_64-unknown-linux-gnu",
     "nina-macos-aarch64.zip": "aarch64-apple-darwin",
@@ -46,7 +50,7 @@ def identifier(value):
 def command(*args, **kwargs):
     result = subprocess.run(args, capture_output=True, check=False, **kwargs)
     if result.returncode and args[0] == "mise":
-        raise ValueError(f"Candidate verification failed: {result.stderr.decode(errors='replace').strip()}")
+        raise ValueError(f"{args[3]} failed: {result.stderr.decode(errors='replace').strip()}")
     require(result.returncode == 0, f"{args[0]} {args[1]} failed (exit {result.returncode})")
     return result.stdout.decode("utf-8")
 
@@ -350,6 +354,108 @@ def checked_main(gh):
     return head
 
 
+def rulesets(gh):
+    return [gh.api(f"rulesets/{identifier(rule['id'])}") for rule in gh.list("rulesets")]
+
+
+def covers(ruleset, target, selectors):
+    # Accept only the documented selectors, with no exclusions. A match for one
+    # example tag cannot establish coverage of the entire release tag pattern.
+    if ruleset.get("enforcement") != "active" or ruleset.get("target") != target:
+        return False
+    names = ruleset.get("conditions", {}).get("ref_name", {})
+    include = names.get("include")
+    return (names.get("exclude") == [] and isinstance(include, list)
+            and any(selector in include for selector in selectors))
+
+
+def rules(ruleset, kind):
+    return [rule for rule in ruleset["rules"] if rule["type"] == kind]
+
+
+def verifies_main_checks(parameters):
+    if parameters.get("strict_required_status_checks_policy") is not True:
+        return False
+    checks = parameters.get("required_status_checks")
+    if not isinstance(checks, list):
+        return False
+    actions_contexts = {check["context"] for check in checks
+                        if type(check.get("integration_id")) is int
+                        and check["integration_id"] == GITHUB_ACTIONS_APP_ID}
+    return actions_contexts.issuperset(REQUIRED_MAIN_CHECKS)
+
+
+def admin_creation_bypass(actors):
+    if not isinstance(actors, list) or len(actors) != 1:
+        return False
+    actor = actors[0]
+    return (actor.get("actor_type") == "RepositoryRole" and type(actor.get("actor_id")) is int
+            and actor["actor_id"] == REPOSITORY_ADMIN_ROLE_ID and actor.get("bypass_mode") == "always")
+
+
+def verify_repository_settings(gh, login, *, default_branch=None):
+    """Require the documented rulesets and admin permission before release writes."""
+    rulesets_ = rulesets(gh)
+    main_selectors = ["refs/heads/main"]
+    if default_branch == "main":
+        main_selectors.append("~DEFAULT_BRANCH")
+    # An omitted bypass list is not evidence that no actor can bypass the ruleset.
+    main = [rs for rs in rulesets_ if covers(rs, "branch", main_selectors) and rs.get("bypass_actors") == []]
+    require(main, "Add an active ruleset covering main with no bypass actors")
+    # The required contexts themselves must be strict. An unrelated strict check is not enough.
+    require(any(verifies_main_checks(rule.get("parameters") or {}) for rs in main
+                for rule in rules(rs, "required_status_checks")),
+            "Require main to be up to date and require these checks from GitHub Actions in the same rule: "
+            + ", ".join(REQUIRED_MAIN_CHECKS))
+    pulls = [rule.get("parameters") or {} for rs in main for rule in rules(rs, "pull_request")]
+    require(any(p.get("allowed_merge_methods") == ["squash"] for p in pulls),
+            "Require squash-only pull requests on main without bypass")
+    require(any(p.get("required_review_thread_resolution") is True for p in pulls),
+            "Require resolved review threads on main without bypass")
+    tags = [rs for rs in rulesets_ if covers(rs, "tag", ("refs/tags/v*",))]
+    require(any(rs.get("bypass_actors") == [] and rules(rs, "deletion")
+                and any(rule.get("parameters") is None for rule in rules(rs, "update")) for rs in tags),
+            "Add an active ruleset for refs/tags/v* that forbids updating and deleting tags without bypass")
+    require(any(rules(rs, "creation") and admin_creation_bypass(rs.get("bypass_actors")) for rs in tags),
+            "Add a separate active creation restriction for refs/tags/v* with only the repository admin role "
+            "allowed to bypass it (Always)")
+    require(gh.api(f"collaborators/{login}/permission")["permission"] == "admin",
+            "Publish as a repository administrator")
+
+
+@contextmanager
+def detached_checkout(path, revision):
+    command("git", "worktree", "add", "--detach", str(path), sha(revision))
+    try:
+        yield path
+    finally:
+        # Only the disposable checkout we created, never a maintainer's gh-pages worktree.
+        command("git", "worktree", "remove", "--force", str(path))
+
+
+def publish_manual(gh, directory, proof):
+    tag = f"v{proof['version']}"
+    require(gh.api("releases/latest")["tag_name"] == tag, "Refusing to replace help for a newer release")
+    pages = gh.api("pages")
+    require(pages["build_type"] == "legacy" and pages["source"]["branch"] == "gh-pages"
+            and pages["source"]["path"] == "/", "Expected Pages to serve gh-pages at /")
+    base = sha(gh.api("git/ref/heads/gh-pages")["object"]["sha"])
+    remote = f"https://github.com/{gh.repo}.git"
+    auth = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+    command("git", *auth, "fetch", "--no-tags", remote, "refs/heads/gh-pages")
+    with detached_checkout(directory / "release", proof["commit"]) as source, \
+            detached_checkout(directory / "site", base) as site:
+        command("mise", "run", "--skip-tools", "manual-pages", str(source), str(site))
+        command("git", "add", "-A", "--", "help/", cwd=site)
+        if not command("git", "diff", "--cached", "--name-only", cwd=site):
+            print(f"Hosted manual source already matches {tag}")
+            return
+        command("git", "commit", "-m", f"Publish Nina manual for {tag}", cwd=site)
+        require(gh.api("releases/latest")["tag_name"] == tag, "Latest release changed during staging")
+        command("git", *auth, "push", remote, "HEAD:refs/heads/gh-pages", cwd=site)
+        print(f"Pushed {tag} help to gh-pages; GitHub Pages builds it asynchronously")
+
+
 def publish_local(expected_run):
     require(not os.environ.get("GITHUB_ACTIONS"), "Publish locally, not from GitHub Actions")
     origin = command("git", "remote", "get-url", "origin").strip().removesuffix(".git")
@@ -365,7 +471,9 @@ def publish_local(expected_run):
     publisher_id = identifier(user["id"])
     require(user["type"] == "User" and str(publisher_id) in allowed.split(","), "Unapproved publisher")
     require(gh.api("immutable-releases")["enabled"] is True, "Enable immutable releases")
-    repo_id = identifier(json.loads(command("gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}"))["id"])
+    repository = json.loads(command("gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}"))
+    verify_repository_settings(gh, user["login"], default_branch=repository.get("default_branch"))
+    repo_id = identifier(repository["id"])
     run_id = verified_build(gh, merged, repo_id)
     require(expected_run is None or expected_run == run_id, "Run ID does not match the release build")
     # Use the repository settings for the nested candidate verifier, not shell overrides.
@@ -383,6 +491,10 @@ def publish_local(expected_run):
         prepare_assets(directory, packages, proof, gh.repo, run_id)
         require(checked_main(gh) == head, "main changed during verification")
         publish(gh, directory, proof, run_id, publisher_id)
+        try:
+            publish_manual(gh, directory, proof)
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise SystemExit(f"Release is public, but manual refresh failed: {exc}. Retry release:publish.") from None
 
 
 def main():

@@ -174,13 +174,12 @@ impl BatchedWriter {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
-
     use super::*;
 
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_io_uring_batched_writer_delivers_staged_frames_and_reuses_buffer() {
+        use std::io::Read as _;
         use std::os::unix::net::UnixStream;
 
         let (mut reader, writer_stream) = UnixStream::pair().unwrap();

@@ -81,6 +81,43 @@ pub struct DisconnectInfo {
     pub retry: RetryOffer,
     /// Number of input events dropped after disconnection began.
     pub dropped_inputs: u64,
+    /// Progress of the offered recovery.
+    #[serde(default)]
+    pub retry_status: RetryStatus,
+}
+
+/// Progress of the explicit recovery offered after an unexpected disconnect.
+///
+/// The original disconnect stays identified while a retry runs and after it fails.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum RetryStatus {
+    /// Recovery is offered and has not been attempted.
+    #[default]
+    Offered,
+    /// The user requested recovery; the replacement session is starting.
+    Pending,
+    /// The last recovery attempt failed; recovery is offered again.
+    Failed {
+        /// Why the replacement session did not become editable.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for DisconnectCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ChildExited {
+                exit_code, signal, ..
+            } => write!(f, "child exited (code {exit_code:?}, signal {signal:?})"),
+            Self::ChildStatusUnknown { detail, .. } => {
+                write!(f, "connection lost (child status unknown): {detail}")
+            }
+            Self::ServerStateUnknown { detail, .. } => {
+                write!(f, "server state unknown: {detail}")
+            }
+        }
+    }
 }
 
 /// High-level lifecycle state of a Nina session.
@@ -281,6 +318,25 @@ impl Grid {
         self.cells.get(start..start + w)
     }
 
+    // Avoid copying a whole shared grid when Nvim repeats a line verbatim.
+    // Zip against the destination first so even an oversized repeat stops at the edge.
+    fn matches_line(&self, row: u32, start: u32, runs: &[crate::protocol::GridLineCell]) -> bool {
+        let Some(dest) = self
+            .row_slice(row)
+            .and_then(|line| line.get(start as usize..))
+        else {
+            return true;
+        };
+        let mut hl = 0;
+        let incoming = runs.iter().flat_map(|run| {
+            hl = run.hl_id.unwrap_or(hl);
+            std::iter::repeat_n((hl, run.text.as_str()), run.repeat as usize)
+        });
+        dest.iter()
+            .zip(incoming)
+            .all(|(cell, (id, text))| cell.hl_id == id && cell.text == text)
+    }
+
     /// Returns a mutable contiguous slice of cells for `row`, if in bounds.
     pub fn row_slice_mut(&mut self, row: u32) -> Option<&mut [GridCell]> {
         if row >= self.height {
@@ -403,6 +459,25 @@ pub struct TablineState {
     pub buffers: Vec<BufferEntry>,
 }
 
+impl TablineState {
+    fn visible_tabs(&self, options: &BTreeMap<String, OptionValue>) -> &[TabEntry] {
+        match options.get("showtabline") {
+            Some(OptionValue::Int(0)) => &[],
+            // Nvim's tabline_height() treats every integer except 0 and 1 as always on.
+            Some(OptionValue::Int(value)) if *value != 1 => &self.tabs,
+            _ if self.tabs.len() < 2 => &[],
+            _ => &self.tabs,
+        }
+    }
+
+    fn lists(&self, target: SidebarTarget, options: &BTreeMap<String, OptionValue>) -> bool {
+        match target {
+            SidebarTarget::Tab(tab) => self.visible_tabs(options).iter().any(|t| t.tab == tab),
+            SidebarTarget::Buffer(buffer) => self.buffers.iter().any(|b| b.buffer == buffer),
+        }
+    }
+}
+
 /// Optional metadata fetched asynchronously for a listed buffer without blocking input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferMetadata {
@@ -454,11 +529,86 @@ pub struct EnvironmentState {
     pub lines: u16,
 }
 
-/// Buffer identity and name observed by reading a tiled window directly.
+/// Semantic labels from Nvim metadata, independent of tiled or floating placement.
+/// LSP labels rely on the builtin preview's private, reciprocal window and buffer variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowKind {
+    /// Terminal emulator buffer.
+    Terminal,
+    /// Nvim help buffer.
+    Help,
+    /// Global quickfix list.
+    Quickfix,
+    /// Window-local location list.
+    LocationList,
+    /// Preview window.
+    Preview,
+    /// Command history window (`q:`), distinct from the ui2 command surface.
+    CommandHistory,
+    /// Builtin LSP floating preview without a recognized focus identifier.
+    LspPreview,
+    /// Builtin hover documentation.
+    LspHover,
+    /// Builtin signature help.
+    LspSignature,
+    /// A builtin diagnostic float linked to an explicit cursor inspection.
+    DiagnosticInspection,
+}
+
+impl WindowKind {
+    /// Human-readable name for inspection and assistive technology.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Terminal => "Terminal",
+            Self::Help => "Help",
+            Self::Quickfix => "Quickfix",
+            Self::LocationList => "Location list",
+            Self::Preview => "Preview",
+            Self::CommandHistory => "Command history",
+            Self::LspPreview => "LSP preview",
+            Self::LspHover => "LSP hover",
+            Self::LspSignature => "LSP signature help",
+            Self::DiagnosticInspection => "Diagnostic details",
+        }
+    }
+}
+
+/// Verified source of a builtin cursor-relative inspection, sampled by the window metadata RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectionAnchor {
+    /// Nvim source window handle, distinct from other views of the same buffer.
+    pub window: i64,
+    /// Buffer observed in the source window.
+    pub buffer: i64,
+    /// Zero-based row within the source grid.
+    pub row: u32,
+    /// Zero-based column within the source grid.
+    pub col: u32,
+    /// Buffer topline when the anchor and text extent were checked.
+    pub topline: u64,
+    /// Rendered text rows from that topline, including wraps and virtual lines.
+    pub text_rows: u32,
+    /// Source window height at the time of the observation.
+    pub height: u32,
+    /// Displayed filler before the first buffer row; lending it also requires blank cells.
+    #[serde(default)]
+    pub leading_fill: u32,
+    /// Original configured anchor column when a signature keeps it across argument changes.
+    #[serde(default)]
+    pub fixed_col: Option<u32>,
+}
+
+/// Buffer identity and name observed by reading a workspace window directly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitBuffer {
     /// Nvim buffer handle displayed by the window.
     pub buffer: i64,
+    /// Additional semantic label when supported by window metadata.
+    #[serde(default)]
+    pub kind: Option<WindowKind>,
+    /// Independently observed source, absent for unverified and diagnostic surfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<InspectionAnchor>,
     /// Accessible name, empty if the buffer is unnamed.
     pub name: String,
 }
@@ -539,6 +689,9 @@ pub struct TabSnapshot {
     pub total_rows: u32,
     /// Frozen background RGB at capture time.
     pub bg_rgb: u32,
+    /// Default ink used to tint window footprints, absent in older snapshots.
+    #[serde(default)]
+    pub fg_rgb: Option<u32>,
     /// Frozen window layouts and text runs.
     pub windows: Vec<SnapshotWindow>,
 }
@@ -555,6 +708,54 @@ pub struct ImeState {
 pub struct SidebarFocus {
     /// `Some(target)` while the sidebar holds keyboard focus, pointing at the focused item.
     pub focused: Option<SidebarTarget>,
+    /// Item removed from navigation by this flush, for a one-time accessibility announcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<SidebarTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<SidebarPrefix>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum SidebarPrefix {
+    Count(u32),
+    G,
+}
+
+/// Why a [`UserAction::SidebarFocusRequest`] left the editor's keyboard alone.
+///
+/// Each reason is reported in the originating editor, like a refused buffer switch; a prompt
+/// keeps the keyboard and the message area silently, as the Nvim-side bridge already does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarFocusRefusal {
+    /// The current buffer is unlisted and the current tab has no card (`NINA-SPEC-YFWXLKEE`
+    /// L31 names no third target).
+    NoTarget,
+    /// Neovim is answering a quit request and the session is not accepting input.
+    QuitPending,
+}
+
+/// Logical picker input, independent of platform key names and editor mappings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SidebarKey {
+    /// Append a decimal digit to the next move. Invalid digits cancel the count.
+    Digit(u8),
+    /// First `g` waits for a second; `gg` jumps to the first item.
+    G,
+    /// Move toward the start, stopping at the first item.
+    Up,
+    /// Move toward the end, stopping at the last item.
+    Down,
+    /// Jump to the first item.
+    First,
+    /// Jump to the last item.
+    Last,
+    /// Activate once and release focus, even if Nvim refuses the switch.
+    Enter,
+    /// Return to the editor without activation.
+    Cancel,
+    /// Consume an unrecognized key and forget the incomplete motion.
+    Unbound,
 }
 
 /// Original highlight definitions retained when a presentation override replaces them.
@@ -577,6 +778,9 @@ fn fully_visible() -> f32 {
 /// Unflushed redraw updates remain in pending workspace state and never leak here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresentedFrame {
+    /// Available role faces and sizes chosen on the recording host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_fonts: Arc<crate::typography::RoleFonts>,
     /// Original palette when overridden; otherwise the frame colors are already original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_palette: Option<SourcePalette>,
@@ -586,8 +790,13 @@ pub struct PresentedFrame {
     /// Session-local presentation values in effect at this flush.
     #[serde(default)]
     pub tuning: crate::presentation::scene::Tuning,
-    /// Sequential flush number (`0` before the first flush).
+    /// Sequential flush number (`0` before the first flush). Monotonic across a retry or
+    /// restart, so host-side pins taken before a reset never compare equal afterwards.
     pub flush_index: usize,
+    /// Flushes published by the current editor (`0` until this session's first flush).
+    /// Motion treats `0` as an initial display, which settles without travel.
+    #[serde(default)]
+    pub editor_flush_index: usize,
     /// Deterministic map of copy-on-write live grids by handle (`Arc` avoids cloning unchanged grids).
     pub grids: Arc<BTreeMap<u64, Arc<Grid>>>,
     /// Deterministic map of visible window placements by grid handle.
@@ -605,16 +814,25 @@ pub struct PresentedFrame {
     /// Active cursor geometry resolved from `mode_info_set` and `mode_change`.
     #[serde(default)]
     pub cursor_style: CursorStyle,
+    /// Whether Nvim is currently applying language mappings.
+    #[serde(default)]
+    pub language_map: bool,
     /// Whether the blink phase currently shows the caret. Geometry is retained for IME and hit testing.
     pub cursor_visible: bool,
     /// Latest external tabline state (shared via `Arc` across unchanged flushes).
     pub tabline: Arc<TablineState>,
+    /// Handles whose buffer-local `buftype` is confirmed terminal.
+    #[serde(default)]
+    pub terminals: Arc<BTreeMap<i64, crate::terminal::TerminalState>>,
     /// Verified optional metadata keyed by listed buffer handle.
     pub buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
     /// Monotonic revision bumped whenever `buffer_metadata` changes.
     #[serde(default)]
     pub buffer_metadata_version: u64,
-    /// Verified buffer associations keyed by tiled window handle, independent of cursor focus.
+    /// Latest observed ui2 identities, including currently hidden windows.
+    #[serde(default)]
+    pub ui2_windows: Ui2Windows,
+    /// Verified buffer associations keyed by non-ui2 window handle, independent of cursor focus.
     #[serde(default)]
     pub split_buffers: Arc<BTreeMap<i64, SplitBuffer>>,
     /// Historical layout/content snapshots for visited tabs, keyed by persistent tab handle.
@@ -639,6 +857,9 @@ pub struct PresentedFrame {
     /// Built-in highlight group name to attribute ID map (`TabLine`, `Pmenu`, `NormalFloat`, ...).
     #[serde(default)]
     pub hl_groups: Arc<BTreeMap<String, u64>>,
+    /// Global shadow fills not published by `hl_group_set`, regular then through.
+    #[serde(default)]
+    pub popup_shadows: [PopupShadow; 2],
     /// Time-bounded effects computed from published frames and recorded ticks.
     #[serde(default)]
     pub feedback: FeedbackClock,
@@ -675,7 +896,11 @@ pub struct PresentedFrame {
     /// Sidebar keyboard-focus state (`focused == None` means all keys go to Nvim).
     #[serde(default)]
     pub sidebar_focus: SidebarFocus,
-    /// Whether Nvim is currently busy.
+    /// Most recent flush and vanished picker target, retained for consumers that
+    /// skip intermediate frames. This is historical, never an activation target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sidebar_cancellation: Option<(usize, SidebarTarget)>,
+    /// Whether Nvim asked to hide the cursor (`busy_start`). False once disconnected or refused.
     pub busy: bool,
     /// Non-`None` when the retained frame is visibly disconnected and read-only.
     pub disconnected: Option<DisconnectInfo>,
@@ -684,6 +909,99 @@ pub struct PresentedFrame {
 }
 
 impl PresentedFrame {
+    /// Whether an open menu received a new option snapshot or shadow colors.
+    /// These observations can change layout and hit targets without a redraw flush.
+    pub fn popup_options_changed(&self, painted: &Self) -> bool {
+        self.popupmenu.is_some()
+            && (!Arc::ptr_eq(&self.options, &painted.options)
+                || self.popup_shadows != painted.popup_shadows)
+    }
+
+    /// Effective cursor highlight, including zero for cell inversion.
+    pub fn cursor_attr_id(&self) -> u64 {
+        if self.language_map
+            && let Some(id) = self.cursor_style.attr_id_lm
+        {
+            return id;
+        }
+        self.cursor_style.attr_id
+    }
+
+    /// Tab cards exposed by the external tabline, in Nvim order.
+    /// Until the first option update, use Nvim's default ('showtabline' = 1).
+    pub fn sidebar_tabs(&self) -> &[TabEntry] {
+        self.tabline.visible_tabs(&self.options)
+    }
+
+    fn has_prompt(&self) -> bool {
+        self.mode.starts_with("cmdline")
+            || self
+                .ui2_windows
+                .dialog
+                .is_some_and(|win| self.placements.values().any(|p| p.win == win))
+    }
+
+    fn has_sidebar_tab(&self, tab: i64) -> bool {
+        self.sidebar_tabs().iter().any(|entry| entry.tab == tab)
+    }
+
+    /// Listed ordinary buffers followed by listed terminal buffers, each in Nvim order.
+    pub fn listed_buffers_in_sidebar_order(&self) -> impl Iterator<Item = &BufferEntry> {
+        [false, true].into_iter().flat_map(move |terminal| {
+            self.tabline
+                .buffers
+                .iter()
+                .filter(move |b| self.terminals.contains_key(&b.buffer) == terminal)
+        })
+    }
+
+    /// Optional label from the most recent valid window lookup, never from cell text.
+    pub fn window_label(&self, win: i64) -> Option<&'static str> {
+        self.split_buffers.get(&win)?.kind.map(WindowKind::label)
+    }
+
+    /// Role of the window drawn on `grid`, classified from verified metadata only.
+    /// The default grid resolves to the editor role.
+    pub fn grid_role(&self, grid: u64) -> crate::typography::Role {
+        let (win, float) = match self.placements.get(&grid) {
+            Some(placement) => (
+                Some(placement.win),
+                placement.floating.then(|| {
+                    self.ui2_windows.role(placement.win).unwrap_or(
+                        if placement.anchor_grid.is_some() {
+                            crate::presentation::scene::FloatRole::PluginFloat
+                        } else {
+                            crate::presentation::scene::FloatRole::UnknownFloat
+                        },
+                    )
+                }),
+            ),
+            None => (self.external_windows.get(&grid).copied(), None),
+        };
+        crate::typography::Role::window(
+            win.and_then(|win| self.split_buffers.get(&win))
+                .and_then(|buffer| buffer.kind),
+            float,
+        )
+    }
+
+    /// Cell geometry of the grids drawn for `role`: the host-measured face of the role's
+    /// font, or `fallback` for the editor, unmeasured roles and invalid recordings.
+    pub fn grid_metrics_for(
+        &self,
+        role: crate::typography::Role,
+        fallback: crate::presentation::scene::CellMetrics,
+    ) -> crate::presentation::scene::CellMetrics {
+        if role == crate::typography::Role::Editor {
+            return fallback;
+        }
+        self.role_fonts
+            .get(&role)
+            .and_then(|font| font.grid_metrics)
+            .filter(|metrics| metrics.cell_width > 0.0 && metrics.line_height > 0.0)
+            .unwrap_or(fallback)
+    }
+
     fn grid_window(&self, grid: u64) -> Option<i64> {
         self.placements
             .get(&grid)
@@ -704,29 +1022,39 @@ impl PresentedFrame {
             .map(|c| c.text.as_str())
     }
 
-    /// Resolves a screen-cell coordinate `(screen_col, screen_row)` to the frontmost hit target.
+    // win_float_pos reports mouse eligibility, independent of keyboard focus.
+    // Nina's own ui2 panels still intercept hits on their displayed surfaces.
+    pub(crate) fn receives_pointer(&self, placement: &GridPlacement) -> bool {
+        !placement.floating || placement.focusable || self.ui2_windows.role(placement.win).is_some()
+    }
+
+    /// Resolves a screen-cell coordinate `(screen_col, screen_row)` to the frontmost pointer target.
     ///
     /// Floating windows are checked highest `(zindex, compindex, grid)` first, followed by
     /// tiled `win_pos` grids, falling back to default grid `1`.
     pub fn hit_test(&self, screen_col: u32, screen_row: u32) -> Option<HitTarget> {
-        let mut floats: Vec<&GridPlacement> =
-            self.placements.values().filter(|p| p.floating).collect();
-        floats.sort_by_key(|a| std::cmp::Reverse((a.zindex, a.compindex, a.grid)));
-
-        for placement in floats {
-            if let Some(hit) = self.hit_in_placement(placement, screen_col, screen_row) {
-                return Some(hit);
-            }
-        }
-
-        let mut tiled: Vec<&GridPlacement> =
-            self.placements.values().filter(|p| !p.floating).collect();
-        tiled.sort_by_key(|a| std::cmp::Reverse(a.grid));
-
-        for placement in tiled {
-            if let Some(hit) = self.hit_in_placement(placement, screen_col, screen_row) {
-                return Some(hit);
-            }
+        let front = self
+            .placements
+            .values()
+            .filter_map(|p| {
+                let row = screen_row.checked_sub(p.screen_row)?;
+                let col = screen_col.checked_sub(p.screen_col)?;
+                if row >= p.height || col >= p.width || !self.receives_pointer(p) {
+                    return None;
+                }
+                // A resized placement can outlive its grid or extend beyond it.
+                self.grids.get(&p.grid)?.cell(row, col)?;
+                Some((p, row, col))
+            })
+            .max_by_key(|(p, _, _)| {
+                if p.floating {
+                    (true, p.zindex, p.compindex, p.grid)
+                } else {
+                    (false, 0, 0, p.grid)
+                }
+            });
+        if let Some((placement, row, col)) = front {
+            return self.grid_cell_target(placement.grid, row, col);
         }
 
         let default_grid = self.grids.get(&1)?;
@@ -747,28 +1075,15 @@ impl PresentedFrame {
         })
     }
 
-    fn hit_in_placement(
-        &self,
-        placement: &GridPlacement,
-        screen_col: u32,
-        screen_row: u32,
-    ) -> Option<HitTarget> {
-        if screen_col < placement.screen_col || screen_row < placement.screen_row {
-            return None;
-        }
-        self.grid_cell_target(
-            placement.grid,
-            screen_row - placement.screen_row,
-            screen_col - placement.screen_col,
-        )
-        .filter(|target| target.row < placement.height && target.col < placement.width)
-    }
-
     /// Resolves an already chosen grid-local cell into a [`HitTarget`] against this frame.
     ///
     /// Used for input the presenter positioned itself (see [`UserAction::PointerCellClick`]);
-    /// `win` is `None` for the default grid `1` and for grids without a window.
+    /// Only the default grid `1` and placed windows can be pointer targets.
     pub fn grid_cell_target(&self, grid: u64, row: u32, col: u32) -> Option<HitTarget> {
+        let win = self.grid_window(grid);
+        if grid != 1 && win.is_none() {
+            return None;
+        }
         let grid_data = self.grids.get(&grid)?;
         let cell = grid_data.cell(row, col)?;
         let is_wide_continuation = cell.text.is_empty()
@@ -778,13 +1093,27 @@ impl PresentedFrame {
                 .is_some_and(|prev| !prev.text.is_empty());
         Some(HitTarget {
             grid,
-            win: self.grid_window(grid),
+            win,
             row,
             col,
             cell_text: cell.text.to_string(),
             is_wide_continuation,
             flush_index: self.flush_index,
         })
+    }
+
+    /// Whether a split can follow the pointer without taking over another input context.
+    /// The live editor must still validate its mode and window membership at dispatch.
+    pub fn follows_pointer(&self) -> bool {
+        self.options.get("mousefocus") == Some(&OptionValue::Bool(true))
+            && self.mode == "normal"
+            && !self.busy
+            && self.ime.preedit.is_none()
+            && self.sidebar_focus.focused.is_none()
+            && self.popupmenu.is_none()
+            && self
+                .cursor
+                .is_some_and(|c| self.placements.get(&c.grid).is_some_and(|p| !p.floating))
     }
 
     /// Whether this frame requests unbuttoned `<MouseMove>` input independently of clicks.
@@ -879,6 +1208,28 @@ pub enum UserAction {
         /// External surface's grid, or `None` for the main workspace.
         external_grid: Option<u64>,
     },
+    /// Finish a double-click on the same completion row, if Nvim selected it.
+    AcceptCompletion {
+        /// Full menu index from both presses.
+        item: usize,
+        /// Flush under the second press.
+        flush_index: usize,
+        /// Menu opening under the first press.
+        generation: u64,
+        /// External grid, or `None` for the main workspace.
+        external_grid: Option<u64>,
+    },
+    /// Operate a completion option exposed by the accessibility tree.
+    AccessibleCompletion {
+        /// Zero-based index in the full menu, independent of scrolling.
+        item: usize,
+        /// `popupmenu_show` that supplied the option.
+        generation: u64,
+        /// External surface's grid, or `None` for the main workspace.
+        external_grid: Option<u64>,
+        /// Accept the selected entry instead of just moving selection.
+        accept: bool,
+    },
     /// User resized the host window.
     Resize {
         /// New width in columns.
@@ -895,6 +1246,13 @@ pub enum UserAction {
     SelectBuffer {
         /// Buffer handle.
         buffer: i64,
+    },
+    /// Unbuttoned pointer entered a painted split, independently of mouse mappings.
+    HoverSplit {
+        /// Painted grid handle.
+        grid: u64,
+        /// Window handle at the time of hit testing.
+        win: i64,
     },
     /// The main surface regained focus. Prefer its last tiled window if still present.
     FocusMainWindow {
@@ -941,6 +1299,13 @@ pub enum UserAction {
     RequestClipboardRead,
     /// Request text from the host clipboard for one explicit user paste.
     RequestPaste,
+    /// Request picker focus from Nvim. Repeated requests preserve existing focus.
+    SidebarFocusRequest,
+    /// Consume a logical key locally while the picker holds focus.
+    SidebarKey {
+        /// Navigation input, never forwarded to Nvim.
+        key: SidebarKey,
+    },
     /// Keyboard: enter or leave Nina's sidebar focus mode.
     ///
     /// While active, `SidebarMove`/`SidebarActivate` navigate the tab and buffer list and
@@ -969,15 +1334,61 @@ pub enum UserAction {
     RequestRetry,
 }
 
+/// Window handles verified against the corresponding ui2 buffers in one Nvim callback.
+/// Missing or unverified handles never confer a role. Visibility comes from grid placements.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ui2Windows {
+    /// Command line and output routed there by Nvim.
+    pub command: Option<i64>,
+    /// Modal prompt.
+    pub dialog: Option<i64>,
+    /// Transient message.
+    pub message: Option<i64>,
+    /// Message history or peek.
+    pub pager: Option<i64>,
+}
+
+/// Background components of a resolved `PmenuShadow` or `PmenuShadowThrough` highlight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopupShadow {
+    /// Optional RGB background from `nvim_get_hl`.
+    pub background: Option<u32>,
+    /// Explicit transparency percentage, including zero.
+    pub blend: Option<u8>,
+}
+
 /// Asynchronous external observation entering [`SessionCore::step`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "completion")]
 pub enum AsyncCompletion {
+    /// Nvim language mapping state, independent of mode and redraw flushes.
+    LanguageMap {
+        /// True while language mappings are active.
+        active: bool,
+    },
+    /// An attached server's screen size, read before Nina's UI attaches to it.
+    ///
+    /// The UI attaches at this size, so a refused attach leaves the server's screen as it was;
+    /// Nina resizes to its own size only once the session is eligible.
+    ServerSize {
+        /// Server `&columns` before attaching.
+        columns: u16,
+        /// Server `&lines` before attaching.
+        lines: u16,
+    },
     /// A new transport is ready for UI attachment, including after an explicit retry.
     TransportReady,
     /// Nvim's own restart succeeded and its successor transport is ready for UI attachment.
     /// Old editor state and pending work no longer refer to this transport.
     RestartTransportReady,
+    /// An attached socket closed after a restart announcement. Freeze the last frame
+    /// until a successor is verified: the announcement may predate a refused quit.
+    CheckingRestart,
+    /// Nvim redirected this UI via `:connect` or a verified attached restart.
+    ConnectRequested {
+        /// New server address, also used for subsequent retry and disconnect reporting.
+        endpoint: String,
+    },
     /// Initial `nvim_ui_attach` succeeded.
     UiAttached,
     /// Session startup/connect failed before attach completed.
@@ -992,6 +1403,18 @@ pub enum AsyncCompletion {
         /// Result of verifying `ui2` activation without enabling it.
         ui2: Ui2ProbeStatus,
     },
+    /// Replace the complete ui2 registry, independently of grid redraws.
+    Ui2Windows {
+        /// Verified window handles for this session.
+        windows: Ui2Windows,
+    },
+    /// Nvim reported terminal classification independently of grid redraws.
+    Terminal {
+        /// Nvim buffer handle.
+        buffer: i64,
+        /// Metadata from the current terminal instance.
+        update: crate::terminal::TerminalUpdate,
+    },
     /// Non-blocking metadata query finished (succeeded or failed).
     Metadata {
         /// Request ID originally emitted by [`CoreEffect::QueryMetadata`].
@@ -999,7 +1422,7 @@ pub enum AsyncCompletion {
         /// Resolved metadata or error string (failed reads never corrupt unrelated rows).
         result: Result<BufferMetadata, String>,
     },
-    /// Read-only metadata for the tiled windows in a published layout.
+    /// Read-only metadata for the non-ui2 windows in a published layout.
     SplitBuffers {
         /// Flush that invalidated the previous snapshot and prompted the query.
         epoch: usize,
@@ -1010,6 +1433,13 @@ pub enum AsyncCompletion {
     InheritedGuifont {
         /// The unchanged Nvim default value, to match against the reported option.
         value: String,
+    },
+    /// Resolved popup shadow highlight, recorded independently of redraws.
+    PopupShadow {
+        /// True for the two shadow tips (`PmenuShadowThrough`).
+        through: bool,
+        /// Observed background components, empty on lookup failure.
+        fill: PopupShadow,
     },
     /// Non-blocking public API option read (`nvim_get_option_value`) completed.
     OptionValue {
@@ -1119,6 +1549,11 @@ pub enum CoreInput {
         /// Effective layout inputs.
         layout: crate::presentation::scene::LayoutParams,
     },
+    /// Host font decisions for configured roles, independent of replay host fonts.
+    Typography {
+        /// Full replacement on native font or spacing changes.
+        fonts: Arc<crate::typography::RoleFonts>,
+    },
     /// Explicit host environment update.
     EnvironmentChange {
         /// Scale factor in thousandths (`1000` = 1.0x).
@@ -1158,6 +1593,12 @@ pub enum CoreEffect {
         /// Negotiated UI capabilities (never requests `ext_messages`).
         options: UiAttachOptions,
     },
+    /// Read ui2 identities and effective command options without delaying presentation.
+    /// Subscribing also installs sidebar entry points, tracks focus history and observes terminals.
+    ObserveUi2 {
+        /// Install session-scoped change notifications on the initial read only.
+        subscribe: bool,
+    },
     /// Verify Nvim version (`>= 0.13`) and read-only `ui2` activation without enabling `ui2`.
     CheckEligibility,
     /// Ask an owned Nvim to adopt a desktop preference if no other UI or explicit setting wins.
@@ -1195,10 +1636,20 @@ pub enum CoreEffect {
         /// Zero-based grid-local column.
         col: u32,
     },
-    /// Highlight a completion via `nvim_select_popupmenu_item` without inserting or finishing.
+    /// Explain a refused sidebar switch if Nvim still has an operator pending.
+    ReportPendingOperator,
+    /// Show in Nvim's message area why a sidebar focus request did nothing.
+    ReportSidebarFocusRefused {
+        /// Why the request was refused.
+        reason: SidebarFocusRefusal,
+    },
+    /// Select a completion via `nvim_select_popupmenu_item`.
     SelectPopupmenuItem {
         /// Zero-based item index in the current menu.
         item: usize,
+        /// Also insert the selected item and finish completion.
+        #[serde(default)]
+        accept: bool,
     },
     /// Request UI resize via `nvim_ui_try_resize`.
     ResizeUi {
@@ -1207,14 +1658,16 @@ pub enum CoreEffect {
         /// New height in lines.
         height: u16,
     },
-    /// Ask Nvim to change only the verified `ui2` command window's height.
-    ExpandCommandOutput {
-        /// Nvim window handle observed in the redraw.
-        win: i64,
-        /// Height when the request was generated. Stale requests are ignored.
-        rows: u32,
-        /// Observed buffer line count. The command buffer must still contain this many lines.
-        lines: u32,
+    /// Size one window grid to the cells its role's face fits into, via
+    /// `nvim_ui_try_resize_grid`. Nvim keeps wrapping text and placing the cursor in
+    /// the reported cells; a `(0, 0)` request hands the size back to Nvim.
+    ResizeGrid {
+        /// Grid handle, never the default grid.
+        grid: u64,
+        /// View columns, or `0` to let Nvim follow the window frame again.
+        width: u32,
+        /// View rows, or `0` to let Nvim follow the window frame again.
+        height: u32,
     },
     /// Issue a non-blocking, direct-object metadata query to Nvim.
     QueryMetadata {
@@ -1225,17 +1678,22 @@ pub enum CoreEffect {
         /// Tabline epoch when the request was issued.
         epoch: u64,
     },
-    /// Read the buffers displayed in these tiled windows via a single asynchronous API request.
+    /// Read the buffers displayed in these non-ui2 windows via a single asynchronous API request.
     QuerySplitBuffers {
         /// Flush that invalidated the previous snapshot and prompted this query.
         epoch: usize,
-        /// Visible tiled window handles from that layout.
+        /// Visible non-ui2 window handles from that layout.
         windows: Vec<i64>,
     },
     /// Report displayed completion rows via `nvim_ui_pum_set_height` for page navigation.
     SetPopupmenuHeight {
         /// Positive number of rows visible after placement and clipping.
         rows: u16,
+    },
+    /// Read a global popup shadow highlight with `nvim_get_hl`.
+    QueryPopupShadow {
+        /// True for `PmenuShadowThrough`, false for `PmenuShadow`.
+        through: bool,
     },
     /// Query a public Nvim option not included in `option_set` (such as `'cmdheight'`).
     QueryOption {
@@ -1252,10 +1710,16 @@ pub enum CoreEffect {
         /// Persistent tabpage handle.
         tab: i64,
     },
-    /// Open buffer in current window by handle (`nvim_set_current_buf`).
+    /// Activate a sidebar buffer by handle. Prefer an existing view, otherwise load it
+    /// in the current window. Nvim resolves live views and reports the resulting redraw.
     SetCurrentBuf {
         /// Buffer handle.
         buffer: i64,
+    },
+    /// Request a guarded Normal-mode switch within the current tab only.
+    FocusHoveredSplit {
+        /// Candidate tiled window, not authority to change tabs or modes.
+        win: i64,
     },
     /// Select the reactivated editor window (`nvim_set_current_win`).
     SetCurrentWindow {
@@ -1293,10 +1757,95 @@ struct PendingMetadataRequest {
 
 const MAX_POOLED_GRIDS: usize = 8;
 
+/// Whole cells of size `to` that fit in `frame` cells of size `from`.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to exact non-negative finite f32 range below u32::MAX above"
+)]
+fn fitting_cells(frame: u32, from: f32, to: f32) -> u32 {
+    if to <= 0.0 {
+        return 0;
+    }
+    let whole = ((frame as f32) * from / to).floor();
+    if !whole.is_finite() || whole < 0.0 {
+        return 0;
+    }
+    // Float-to-integer casts saturate in Rust, so a huge frame yields `u32::MAX`.
+    whole as u32
+}
+
+/// View cells inside a reported grid: winbar rows and border cells are not part of the view.
+fn view_cells(reported: (u32, u32), margins: ViewportMargins) -> (u32, u32) {
+    (
+        reported
+            .0
+            .saturating_sub(margins.left)
+            .saturating_sub(margins.right),
+        reported
+            .1
+            .saturating_sub(margins.top)
+            .saturating_sub(margins.bottom),
+    )
+}
+
+/// View cells of a grid at its role's own `metrics` that fit where Nvim placed it.
+///
+/// A tiled window keeps Nvim's frame, measured in default-grid cells. A float keeps its
+/// reported cells unless, at its own face, they would exceed the editor canvas (`canvas`,
+/// in default-grid cells). Winbar rows and border cells stay in the grid, so they are
+/// subtracted from the requested view size (`nvim_ui_try_resize_grid`).
+fn desired_grid_size(
+    placement: &GridPlacement,
+    reported: (u32, u32),
+    margins: ViewportMargins,
+    canvas: (u32, u32),
+    editor: crate::presentation::scene::CellMetrics,
+    own: crate::presentation::scene::CellMetrics,
+) -> (u32, u32) {
+    let within = |cells: u32, bounds: u32, from: f32, to: f32| {
+        if bounds == u32::MAX {
+            cells
+        } else {
+            cells.min(fitting_cells(bounds, from, to).max(1))
+        }
+    };
+    let (frame_width, frame_height) = if placement.floating {
+        (
+            within(reported.0, canvas.0, editor.cell_width, own.cell_width),
+            within(reported.1, canvas.1, editor.line_height, own.line_height),
+        )
+    } else {
+        (
+            fitting_cells(placement.width, editor.cell_width, own.cell_width),
+            fitting_cells(placement.height, editor.line_height, own.line_height),
+        )
+    };
+    (
+        frame_width
+            .saturating_sub(margins.left)
+            .saturating_sub(margins.right)
+            .max(1),
+        frame_height
+            .saturating_sub(margins.top)
+            .saturating_sub(margins.bottom)
+            .max(1),
+    )
+}
+
+#[derive(Debug, Clone, Default)]
+struct RootResize {
+    allocated: BTreeSet<u64>,
+    cleared: bool,
+}
+
 #[derive(Debug, Clone)]
 struct PendingWorkspace {
     grids: Arc<BTreeMap<u64, Arc<Grid>>>,
     placements: Arc<BTreeMap<u64, GridPlacement>>,
+    root_resize: Option<RootResize>,
+    dormant_tiles: BTreeMap<u64, GridPlacement>,
     cursor: Option<CursorPosition>,
     last_editor_cursor: Option<CursorPosition>,
     mode: SmolStr,
@@ -1306,6 +1855,7 @@ struct PendingWorkspace {
     tabline: Arc<TablineState>,
     tab_snapshots: Arc<BTreeMap<i64, Arc<TabSnapshot>>>,
     snapshot_dirty: bool,
+    startup_ui2_requested: bool,
     popupmenu: Option<Arc<PopupmenuState>>,
     options: Arc<BTreeMap<String, OptionValue>>,
     inherited_guifont: bool,
@@ -1333,6 +1883,8 @@ impl PendingWorkspace {
         Self {
             grids: Arc::new(BTreeMap::new()),
             placements: Arc::new(BTreeMap::new()),
+            root_resize: None,
+            dormant_tiles: BTreeMap::new(),
             cursor: None,
             last_editor_cursor: None,
             mode: SmolStr::new_static("normal"),
@@ -1342,6 +1894,7 @@ impl PendingWorkspace {
             tabline: Arc::new(TablineState::default()),
             tab_snapshots: Arc::new(BTreeMap::new()),
             snapshot_dirty: false,
+            startup_ui2_requested: false,
             popupmenu: None,
             options: Arc::new(BTreeMap::new()),
             inherited_guifont: false,
@@ -1417,6 +1970,7 @@ impl PendingWorkspace {
             let mut spans = Vec::new();
             let max_rows = (placement.height as usize).min(grid.height as usize);
             for (r_idx, row) in grid.rows_iter().take(max_rows).enumerate() {
+                let row = &row[..row.len().min(placement.width as usize)];
                 let row_u32 = u32::try_from(r_idx).unwrap_or(u32::MAX);
                 // A span inherits only its first cell's ink, even across highlight changes.
                 let gap = |cell: &GridCell| matches!(cell.text.as_str(), "" | " ");
@@ -1457,6 +2011,7 @@ impl PendingWorkspace {
             total_cols: total_cols.max(1),
             total_rows: total_rows.max(1),
             bg_rgb: default_canvas,
+            fg_rgb: Some(default_ink),
             windows,
         })
     }
@@ -1479,6 +2034,16 @@ pub struct SessionCore {
     menu_opened_pending: bool,
     reported_popupmenu_rows: Option<u16>,
     popupmenu_generation: u64,
+    seen_floats: BTreeMap<u64, i64>,
+    interrupted_geometry: BTreeSet<u64>,
+    settle_next_geometry: bool,
+    /// Grids whose cell count Nina controls because their role's face has its own metrics:
+    /// the last requested `(columns, rows)`, `None` once Nvim reported exactly that size
+    /// or after the size was handed back with `(0, 0)`.
+    grid_requests: BTreeMap<u64, Option<(u32, u32)>>,
+    /// Whether the host has measured a layout yet; until then no grid size is derived.
+    layout_reported: bool,
+    left_button_held: bool,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
@@ -1490,6 +2055,7 @@ pub struct SessionCore {
     in_flight_metadata: BTreeMap<u64, PendingMetadataRequest>,
     split_buffers_epoch: usize,
     in_flight_split_buffers: Option<usize>,
+    split_query_edited_grids: BTreeSet<u64>,
     split_topology_dirty: bool,
     in_flight_clipboard: BTreeMap<u64, ClipboardPurpose>,
     last_clipboard_read: Option<Result<String, String>>,
@@ -1498,6 +2064,10 @@ pub struct SessionCore {
     last_hit_target: Option<HitTarget>,
     next_request_id: u64,
     nvim_version: Option<NvimVersion>,
+    /// The disconnect being recovered from until the replacement becomes eligible.
+    retrying: Option<DisconnectInfo>,
+    /// Attached server's own size, used to attach until the session is eligible.
+    attach_size: Option<(u16, u16)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1525,10 +2095,16 @@ impl SessionCore {
         let buffer_metadata = Arc::new(BTreeMap::new());
         let presented = Arc::new(PresentedFrame {
             menu_alpha: 1.0,
+            role_fonts: {
+                static EMPTY: std::sync::LazyLock<Arc<crate::typography::RoleFonts>> =
+                    std::sync::LazyLock::new(Arc::default);
+                Arc::clone(&EMPTY)
+            },
             source_palette: None,
             high_contrast: false,
             tuning: crate::presentation::scene::Tuning::default(),
             flush_index: 0,
+            editor_flush_index: 0,
             grids: Arc::clone(&pending.grids),
             placements: Arc::clone(&pending.placements),
             cursor: None,
@@ -1536,10 +2112,13 @@ impl SessionCore {
             mode: SmolStr::new_static("normal"),
             mode_idx: 0,
             cursor_style: CursorStyle::default(),
+            language_map: false,
             cursor_visible: true,
             tabline: Arc::clone(&pending.tabline),
+            terminals: Arc::default(),
             buffer_metadata: Arc::clone(&buffer_metadata),
             buffer_metadata_version: 0,
+            ui2_windows: Ui2Windows::default(),
             split_buffers: Arc::default(),
             tab_snapshots: Arc::clone(&pending.tab_snapshots),
             popupmenu: None,
@@ -1548,6 +2127,7 @@ impl SessionCore {
             default_colors: None,
             hl_attrs: Arc::clone(&pending.hl_attrs),
             hl_groups: Arc::clone(&pending.hl_groups),
+            popup_shadows: Default::default(),
             feedback: FeedbackClock::default(),
             scroll: BTreeMap::new(),
             viewports: Arc::clone(&pending.viewports),
@@ -1560,6 +2140,7 @@ impl SessionCore {
             changed_cells: Vec::new(),
             ime: ImeState::default(),
             sidebar_focus: SidebarFocus::default(),
+            last_sidebar_cancellation: None,
             busy: false,
             disconnected: None,
             editable: false,
@@ -1577,6 +2158,12 @@ impl SessionCore {
             menu_opened_pending: false,
             reported_popupmenu_rows: None,
             popupmenu_generation: 0,
+            seen_floats: BTreeMap::new(),
+            interrupted_geometry: BTreeSet::new(),
+            settle_next_geometry: false,
+            grid_requests: BTreeMap::new(),
+            layout_reported: false,
+            left_button_held: false,
             resources: BTreeMap::new(),
             pending,
             presented,
@@ -1588,6 +2175,7 @@ impl SessionCore {
             in_flight_metadata: BTreeMap::new(),
             split_buffers_epoch: 0,
             in_flight_split_buffers: None,
+            split_query_edited_grids: BTreeSet::new(),
             split_topology_dirty: false,
             in_flight_clipboard: BTreeMap::new(),
             last_clipboard_read: None,
@@ -1596,6 +2184,8 @@ impl SessionCore {
             last_hit_target: None,
             next_request_id: 1,
             nvim_version: None,
+            retrying: None,
+            attach_size: None,
         }
     }
 
@@ -1606,9 +2196,12 @@ impl SessionCore {
             lines = self.environment.lines,
             "requesting initial Neovim UI attach"
         );
+        let (width, height) = self
+            .attach_size
+            .unwrap_or((self.environment.columns, self.environment.lines));
         vec![CoreEffect::AttachUi {
-            width: self.environment.columns,
-            height: self.environment.lines,
+            width,
+            height,
             options: UiAttachOptions::default(),
         }]
     }
@@ -1633,24 +2226,17 @@ impl SessionCore {
         Arc::clone(&self.presented)
     }
 
-    /// Every sidebar item in visual order (tabs, then listed buffers), keyed by handle.
-    ///
-    /// Pure protocol data from `tabline_update`; needs no pixel layout, so it is identical in
-    /// live sessions and replay.
-    fn sidebar_items(&self) -> Vec<SidebarTarget> {
-        self.pending
-            .tabline
-            .tabs
+    /// Every sidebar item in visual order, keyed by handle, without consulting pixel layout.
+    fn sidebar_items(&self) -> impl Iterator<Item = SidebarTarget> + '_ {
+        self.presented
+            .sidebar_tabs()
             .iter()
             .map(|t| SidebarTarget::Tab(t.tab))
             .chain(
-                self.pending
-                    .tabline
-                    .buffers
-                    .iter()
+                self.presented
+                    .listed_buffers_in_sidebar_order()
                     .map(|b| SidebarTarget::Buffer(b.buffer)),
             )
-            .collect()
     }
 
     /// Returns the deterministic virtual elapsed time in milliseconds.
@@ -1693,9 +2279,12 @@ impl SessionCore {
             && !f.high_contrast
             && motion.backlog < crate::presentation::scene::LOAD_SHED_BACKLOG_THRESHOLD;
         (f.busy && f.tuning.effects.busy_shimmer && decorative && self.lifecycle.accepts_input())
-            || !motion.opening.is_empty()
-            || !motion.fading.is_empty()
-            || motion.jump.is_some()
+            || motion.geometry_active()
+            || motion.jump.is_some_and(|jump| {
+                (decorative && f.tuning.effects.cursor_trail && jump.remaining(144) > 0.0)
+                    || (f.tuning.motion_mode != crate::presentation::scene::MotionMode::None
+                        && jump.remaining(f.tuning.cursor_glide_ms) > 0.0)
+            })
             || motion.bell.is_some()
             || !motion.cells.is_empty()
             || !self.presented.scroll.is_empty()
@@ -1735,7 +2324,24 @@ impl SessionCore {
         if self.menu_alpha() >= 1.0 {
             self.menu_shown_at_ms = None;
         }
-        Arc::make_mut(&mut self.presented).menu_alpha = self.menu_alpha();
+        let alpha = self.menu_alpha();
+        let frame = Arc::make_mut(&mut self.presented);
+        frame.menu_alpha = alpha;
+        if !frame.feedback.decorative(frame.tuning.motion_mode) {
+            let inspection = frame.feedback.inspection;
+            frame.feedback.settle_geometry();
+            frame.feedback.inspection =
+                inspection.and_then(crate::presentation::interline::Inspection::settled);
+            if frame.busy {
+                frame.feedback.bell = None;
+            } else if let Some(bell) = &mut frame.feedback.bell {
+                bell.settle();
+            }
+            frame.feedback.cells.clear();
+        }
+        if frame.tuning.motion_mode == crate::presentation::scene::MotionMode::None {
+            frame.feedback.jump = None;
+        }
     }
 
     /// Whether this positive height is valid for the current menu and has not been reported yet.
@@ -1828,6 +2434,8 @@ impl SessionCore {
                 for event in events {
                     self.apply_redraw_event(event, &mut effects);
                 }
+                // Redraw effects belong to flushes, not transport batch boundaries.
+                return effects;
             }
             CoreInput::UserAction { action } => {
                 self.apply_user_action(action, &mut effects);
@@ -1874,10 +2482,11 @@ impl SessionCore {
                         grid,
                     ) == Some(win)
                 {
-                    let frame = Arc::make_mut(&mut self.presented);
                     let motion = ScrollMotion::wheel(win, rows);
-                    if motion.active(frame.tuning) {
-                        frame.scroll.insert(grid, motion);
+                    if motion.active(self.presented.tuning) {
+                        Arc::make_mut(&mut self.presented)
+                            .scroll
+                            .insert(grid, motion);
                     }
                 }
             }
@@ -1899,6 +2508,7 @@ impl SessionCore {
             }
             CoreInput::Presentation { layout } => {
                 self.environment.layout = layout;
+                self.layout_reported = true;
             }
             CoreInput::HighContrast { enabled } => {
                 self.environment.high_contrast = enabled;
@@ -1911,7 +2521,18 @@ impl SessionCore {
                 // Presentation overrides change nothing Nvim owns, so they take effect on the
                 // retained frame at once instead of waiting for a redraw that may never come.
                 let frame = Arc::make_mut(&mut self.presented);
+                let sidebar_resized =
+                    frame.tuning.sidebar_scale.to_bits() != value.sidebar_scale.to_bits();
+                let interline_toggled = frame.tuning.effects.interline != value.effects.interline;
+                let inspection = frame.feedback.inspection;
+                if sidebar_resized {
+                    frame.feedback.settle_geometry();
+                    self.settle_next_geometry = true;
+                }
                 frame.tuning = value;
+                if sidebar_resized || interline_toggled {
+                    FeedbackClock::update_inspection(inspection, frame, false);
+                }
                 frame.scroll.retain(|_, motion| motion.active(value));
                 if frame.feedback.cells.len() > usize::from(value.glow_cell_limit) {
                     frame.feedback.cells.clear();
@@ -1923,11 +2544,21 @@ impl SessionCore {
                 focused,
                 reduce_motion,
             } => {
+                if self.environment.scale_factor_milli != scale_factor_milli {
+                    let frame = Arc::make_mut(&mut self.presented);
+                    let inspection = frame.feedback.inspection;
+                    frame.feedback.settle_geometry();
+                    FeedbackClock::update_inspection(inspection, frame, false);
+                    self.settle_next_geometry = true;
+                }
                 self.environment.scale_factor_milli = scale_factor_milli;
                 self.set_focused(focused);
                 self.environment.reduce_motion = reduce_motion;
                 Arc::make_mut(&mut self.presented).feedback.reduce_motion = reduce_motion;
                 self.refresh_motion();
+            }
+            CoreInput::Typography { fonts } => {
+                Arc::make_mut(&mut self.presented).role_fonts = fonts;
             }
             CoreInput::ResourceResolution { name, resolved } => {
                 self.resources.insert(name, resolved);
@@ -1942,7 +2573,116 @@ impl SessionCore {
         {
             effects.push(CoreEffect::SyncBackground { background });
         }
+        self.sync_grid_sizes(&mut effects);
         effects
+    }
+
+    /// Requests the cell count each role-sized grid fits into, so Nvim wraps text and places
+    /// the cursor in the cells Nina paints (NINA-SPEC-QBPHA3YR L37, L39).
+    ///
+    /// Only grids whose role's measured face differs from the editor's take independent
+    /// metrics: a tiled window keeps Nvim's frame and asks for the view cells that fit; a
+    /// float keeps its reported cells unless they exceed the editor canvas. One request per
+    /// change: Nvim's `grid_resize` confirms it, an outer resize or a reverted role asks
+    /// again, and `(0, 0)` returns a grid to Nvim's own handling.
+    fn sync_grid_sizes(&mut self, effects: &mut Vec<CoreEffect>) {
+        if !self.layout_reported || !self.lifecycle.accepts_input() {
+            return;
+        }
+        let editor = self.environment.layout.metrics;
+        // Without a reported default grid nothing bounds a float.
+        let canvas = self
+            .presented
+            .grids
+            .get(&1)
+            .map_or((u32::MAX, u32::MAX), |grid| (grid.width, grid.height));
+        let mut changed = false;
+        let grids: Vec<u64> = self.presented.placements.keys().copied().collect();
+        for grid in grids {
+            let (placement, cells, margins) = {
+                let frame = &self.presented;
+                let Some(placement) = frame.placements.get(&grid) else {
+                    continue;
+                };
+                let Some(cells) = frame.grids.get(&grid) else {
+                    continue;
+                };
+                let margins = frame
+                    .viewport_margins
+                    .get(&grid)
+                    .copied()
+                    .unwrap_or_default();
+                (placement.clone(), (cells.width, cells.height), margins)
+            };
+            let own = self
+                .presented
+                .grid_metrics_for(self.presented.grid_role(grid), editor);
+            let fit = (own != editor)
+                .then(|| desired_grid_size(&placement, cells, margins, canvas, editor, own));
+            // A tabline redraw drops split metadata until the re-read answers; an owned
+            // grid keeps its requested cells rather than bouncing back and forth.
+            if fit.is_none()
+                && self.grid_requests.contains_key(&grid)
+                && !placement.floating
+                && !self.presented.split_buffers.contains_key(&placement.win)
+            {
+                continue;
+            }
+            match fit {
+                None => {
+                    // Back on the editor's cells: Nvim follows the window frame again.
+                    if self.grid_requests.remove(&grid).is_some() {
+                        effects.push(CoreEffect::ResizeGrid {
+                            grid,
+                            width: 0,
+                            height: 0,
+                        });
+                        changed = true;
+                    }
+                }
+                Some(desired) => {
+                    if desired == view_cells(cells, margins) {
+                        // A grid that already fits is never owned; a pending request is confirmed.
+                        if let Some(request) = self.grid_requests.get_mut(&grid)
+                            && request.take().is_some()
+                        {
+                            // Nvim 0.13 resizes a terminal's pty from `terminal_check_size` at
+                            // the end of `win_set_inner_size`, but bails out of a recursive call
+                            // before that when the request changed the current window's height
+                            // under 'splitkeep'=cursor (`w_view_height != prev_height`). The
+                            // unchanged repeat reaches the check; elsewhere it is a no-op.
+                            effects.push(CoreEffect::ResizeGrid {
+                                grid,
+                                width: desired.0,
+                                height: desired.1,
+                            });
+                        }
+                    } else if self.grid_requests.get(&grid) != Some(&Some(desired)) {
+                        self.grid_requests.insert(grid, Some(desired));
+                        effects.push(CoreEffect::ResizeGrid {
+                            grid,
+                            width: desired.0,
+                            height: desired.1,
+                        });
+                        changed = true;
+                    }
+                }
+            }
+        }
+        self.grid_requests
+            .retain(|grid, _| self.presented.grids.contains_key(grid));
+        if changed {
+            Arc::make_mut(&mut self.presented)
+                .feedback
+                .settle_geometry();
+            self.settle_next_geometry = true;
+        }
+    }
+
+    /// Whether a requested grid size has not been confirmed by a `grid_resize` yet.
+    #[must_use]
+    pub fn grid_resize_pending(&self) -> bool {
+        self.grid_requests.values().any(Option::is_some)
     }
 
     /// Advances by one input while returning every [`PresentedFrame`] published by `Flush`
@@ -2000,20 +2740,137 @@ impl SessionCore {
         });
     }
 
-    fn note_tiled_placement(&mut self, grid: u64, new_win: Option<i64>) {
+    fn reconcile_resized_tiles(&mut self) {
+        let Some(RootResize {
+            allocated,
+            cleared: true,
+        }) = self.pending.root_resize.take()
+        else {
+            return;
+        };
+        // A screen clear without tile allocations also occurs on ordinary attach.
+        // In single-grid mode Nvim frees tiles without grid_destroy or win_hide.
+        // The cursor moves to grid 1 unless a float keeps focus: in that case
+        // Nvim reallocates the float but none of the tiles beneath it.
+        let mut tiles = self.pending.placements.values().filter(|p| !p.floating);
+        let previously_tiled = tiles.clone().next().is_some();
+        let tiled_repaint = tiles.any(|p| allocated.contains(&p.grid));
+        let composed = self.pending.cursor.is_some_and(|c| {
+            c.grid == 1
+                || (allocated.contains(&c.grid)
+                    && self
+                        .pending
+                        .placements
+                        .get(&c.grid)
+                        .is_some_and(|p| p.floating))
+        });
+        if previously_tiled && !tiled_repaint && composed {
+            for (grid, placement) in std::mem::take(Arc::make_mut(&mut self.pending.placements)) {
+                self.interrupted_geometry.insert(grid);
+                if !placement.floating {
+                    self.pending.dormant_tiles.insert(grid, placement);
+                } else if self.pending.cursor.is_some_and(|c| c.grid == grid) {
+                    // The focused float still receives edits on its own grid. Keep
+                    // its last reported placement only while focus confirms it.
+                    Arc::make_mut(&mut self.pending.placements).insert(grid, placement);
+                }
+            }
+            self.split_topology_dirty = true;
+            self.settle_next_geometry = true;
+            self.pending.last_editor_cursor = None;
+        }
+        // On restoration Nvim can reallocate an unchanged tile without a fresh
+        // win_pos. Move/replace/hide events above supersede the retained placement.
+        let unchanged_tiles = !self.pending.dormant_tiles.is_empty()
+            && self
+                .pending
+                .dormant_tiles
+                .keys()
+                .all(|grid| allocated.contains(grid));
+        if tiled_repaint || unchanged_tiles {
+            for (grid, placement) in std::mem::take(&mut self.pending.dormant_tiles) {
+                if allocated.contains(&grid) {
+                    Arc::make_mut(&mut self.pending.placements).insert(grid, placement);
+                    self.split_topology_dirty = true;
+                    self.settle_next_geometry = true;
+                }
+            }
+            if let Some(cursor) = self.pending.cursor
+                && self
+                    .pending
+                    .placements
+                    .get(&cursor.grid)
+                    .is_some_and(|p| !p.floating)
+            {
+                self.pending.last_editor_cursor = Some(cursor);
+            }
+        }
+    }
+
+    fn note_window_placement(&mut self, grid: u64, new_placement: Option<(i64, bool)>) {
+        // win_gettype() can change when a window becomes tiled or floating in place.
         self.split_topology_dirty |= self
             .pending
             .placements
             .get(&grid)
-            .filter(|p| !p.floating)
-            .map(|p| p.win)
-            != new_win;
+            .filter(|p| !p.floating || self.presented.ui2_windows.role(p.win).is_none())
+            .map(|p| (p.win, p.floating))
+            != new_placement;
     }
 
     fn split_metadata_invalidated(&self) -> bool {
         // Tabline redraws can signal buffer changes even when the payload is
         // unchanged (e.g. replacing the buffer of an inactive window).
-        self.split_topology_dirty || !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline)
+        self.split_topology_dirty
+            || self.pending.external_windows != self.presented.external_windows
+            || !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline)
+    }
+
+    fn retained_window_buffers(&self) -> Arc<BTreeMap<i64, SplitBuffer>> {
+        // A tabline update can replace the buffer of an existing window. A float opening
+        // or closing alone cannot. Keep verified names for unchanged placements.
+        let mut buffers = if Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline) {
+            Arc::clone(&self.presented.split_buffers)
+        } else if self.pending.tabline.current_tab == self.presented.tabline.current_tab {
+            // Focusing a builtin preview emits tabline updates. Keep the separately
+            // observed source through focus changes, but never across a tab switch.
+            Arc::new(
+                self.presented
+                    .split_buffers
+                    .iter()
+                    .filter(|(win, entry)| {
+                        entry.inspection.is_some()
+                            && self.pending.placements.values().any(|p| {
+                                p.win == **win
+                                    && p.floating
+                                    && !self.interrupted_geometry.contains(&p.grid)
+                            })
+                    })
+                    .map(|(&win, entry)| (win, entry.clone()))
+                    .collect(),
+            )
+        } else {
+            Arc::default()
+        };
+        if self.split_topology_dirty {
+            for (grid, old) in self.presented.placements.iter() {
+                if buffers.contains_key(&old.win)
+                    && self
+                        .pending
+                        .placements
+                        .get(grid)
+                        .is_none_or(|new| new.win != old.win || new.floating != old.floating)
+                {
+                    Arc::make_mut(&mut buffers).remove(&old.win);
+                }
+            }
+        }
+        for (grid, win) in self.presented.external_windows.iter() {
+            if self.pending.external_windows.get(grid) != Some(win) && buffers.contains_key(win) {
+                Arc::make_mut(&mut buffers).remove(win);
+            }
+        }
+        buffers
     }
 
     fn query_split_buffers(&mut self, effects: &mut Vec<CoreEffect>) {
@@ -2027,8 +2884,35 @@ impl SessionCore {
             .presented
             .placements
             .values()
-            .filter(|p| !p.floating)
+            .filter(|p| {
+                p.win > 0
+                    && self
+                        .presented
+                        .split_buffers
+                        .get(&p.win)
+                        .is_none_or(|entry| {
+                            entry.kind == Some(WindowKind::LspSignature)
+                                && entry.inspection.is_some_and(|anchor| {
+                                    self.presented.last_editor_cursor.is_some_and(|cursor| {
+                                        self.presented
+                                            .placements
+                                            .get(&cursor.grid)
+                                            .is_some_and(|source| source.win == anchor.window)
+                                            && cursor.row == anchor.row
+                                            && cursor.col != anchor.col
+                                    })
+                                })
+                        })
+                    && (!p.floating || self.presented.ui2_windows.role(p.win).is_none())
+            })
             .map(|p| p.win)
+            .chain(
+                self.presented
+                    .external_windows
+                    .values()
+                    .copied()
+                    .filter(|win| *win > 0 && !self.presented.split_buffers.contains_key(win)),
+            )
             .collect();
         if !windows.is_empty() {
             let epoch = self.split_buffers_epoch;
@@ -2052,6 +2936,25 @@ impl SessionCore {
                 width,
                 height,
             } => {
+                if grid == 1 {
+                    self.pending.root_resize = Some(RootResize::default());
+                } else {
+                    // A dormant tile is never resized by itself. A new allocation
+                    // outside a screen resize can be a conversion to a raw float.
+                    if self.pending.dormant_tiles.contains_key(&grid)
+                        && (self.pending.root_resize.is_none()
+                            || self
+                                .pending
+                                .grids
+                                .get(&grid)
+                                .is_none_or(|g| (g.width, g.height) != (width, height)))
+                    {
+                        self.pending.dormant_tiles.remove(&grid);
+                    }
+                    if let Some(resize) = &mut self.pending.root_resize {
+                        resize.allocated.insert(grid);
+                    }
+                }
                 self.pending.snapshot_dirty = true;
                 if let Some(g) = self.pending.grid_mut(grid, &mut self.grid_pool) {
                     g.resize(width, height);
@@ -2067,15 +2970,47 @@ impl SessionCore {
                     };
                     Arc::make_mut(&mut self.pending.grids).insert(grid, Arc::new(next));
                 }
+                // Nvim reports a float's position before reallocating its grid,
+                // so the size taken from win_float_pos can be stale.
+                if self
+                    .pending
+                    .placements
+                    .get(&grid)
+                    .is_some_and(|p| p.floating && (p.width, p.height) != (width, height))
+                    && let Some(p) = Arc::make_mut(&mut self.pending.placements).get_mut(&grid)
+                {
+                    p.width = width;
+                    p.height = height;
+                }
+                // Nvim reports a float's position before reallocating its grid,
+                // so the size taken from win_float_pos can be stale.
+                if self
+                    .pending
+                    .placements
+                    .get(&grid)
+                    .is_some_and(|p| p.floating && (p.width, p.height) != (width, height))
+                    && let Some(p) = Arc::make_mut(&mut self.pending.placements).get_mut(&grid)
+                {
+                    p.width = width;
+                    p.height = height;
+                }
             }
             RedrawEvent::GridClear { grid } => {
+                if grid == 1
+                    && let Some(resize) = &mut self.pending.root_resize
+                {
+                    resize.cleared = true;
+                }
                 self.pending.snapshot_dirty = true;
                 if let Some(g) = self.pending.grid_mut(grid, &mut self.grid_pool) {
                     g.clear();
                 }
             }
             RedrawEvent::GridDestroy { grid } => {
-                self.note_tiled_placement(grid, None);
+                self.pending.dormant_tiles.remove(&grid);
+                self.seen_floats.remove(&grid);
+                self.interrupted_geometry.insert(grid);
+                self.note_window_placement(grid, None);
                 self.pending.snapshot_dirty = true;
                 if let Some(removed) = Arc::make_mut(&mut self.pending.grids).remove(&grid)
                     && self.grid_pool.len() < MAX_POOLED_GRIDS
@@ -2102,6 +3037,13 @@ impl SessionCore {
                     .is_some_and(|p| !p.floating);
                 if is_tiled {
                     self.pending.snapshot_dirty = true;
+                }
+                // Keep the tab snapshot boundary, but retain shared cells on a no-op.
+                if let Some(target) = self.pending.grids.get(&grid)
+                    && (Arc::strong_count(&self.pending.grids) > 1 || Arc::strong_count(target) > 1)
+                    && target.matches_line(row, col_start, &cells)
+                {
+                    return;
                 }
                 let track_change = is_tiled && !self.pending.scrolled_rows.contains(&(grid, row));
                 if let Some(g) = grid_mut_in(&mut self.pending.grids, grid, &mut self.grid_pool)
@@ -2182,7 +3124,8 @@ impl SessionCore {
                 width,
                 height,
             } => {
-                self.note_tiled_placement(grid, Some(win));
+                self.pending.dormant_tiles.remove(&grid);
+                self.note_window_placement(grid, Some((win, false)));
                 self.pending.snapshot_dirty = true;
                 if self.pending.external_windows.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
@@ -2220,7 +3163,9 @@ impl SessionCore {
                 screen_row,
                 screen_col,
             } => {
-                self.note_tiled_placement(grid, None);
+                self.pending.dormant_tiles.remove(&grid);
+                let unknown = self.presented.ui2_windows.role(win).is_none();
+                self.note_window_placement(grid, unknown.then_some((win, true)));
                 let (width, height) = self
                     .pending
                     .grids
@@ -2228,6 +3173,16 @@ impl SessionCore {
                     .map_or((0, 0), |g| (g.width, g.height));
                 if self.pending.external_windows.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.external_windows).remove(&grid);
+                }
+                // Before eligibility the normal metadata query is not running yet.
+                if self.lifecycle == SessionLifecycle::StartupPrompting
+                    && unknown
+                    && !self.pending.placements.contains_key(&grid)
+                    && !self.pending.startup_ui2_requested
+                {
+                    // All new floats share one observation per flush, independent of RPC chunks.
+                    self.pending.startup_ui2_requested = true;
+                    effects.push(CoreEffect::ObserveUi2 { subscribe: false });
                 }
                 let a_row = float_coord_to_u32(anchor_row);
                 let a_col = float_coord_to_u32(anchor_col);
@@ -2264,20 +3219,20 @@ impl SessionCore {
                         anchor_col: Some(a_col),
                     },
                 );
-                if zindex == 200 && self.lifecycle.accepts_input() {
-                    // ui2 command output can wrap onto more visual rows than Nvim reports.
-                    for name in ["cmdheight", "messagesopt"] {
-                        effects.push(CoreEffect::QueryOption { name: name.into() });
-                    }
-                }
             }
             RedrawEvent::WinExternalPos { grid, win } => {
-                self.note_tiled_placement(grid, None);
+                self.pending.dormant_tiles.remove(&grid);
+                self.note_window_placement(grid, None);
                 Arc::make_mut(&mut self.pending.placements).remove(&grid);
                 Arc::make_mut(&mut self.pending.external_windows).insert(grid, win);
             }
             RedrawEvent::WinHide { grid } | RedrawEvent::WinClose { grid } => {
-                self.note_tiled_placement(grid, None);
+                self.pending.dormant_tiles.remove(&grid);
+                if matches!(event, RedrawEvent::WinClose { .. }) {
+                    self.seen_floats.remove(&grid);
+                }
+                self.interrupted_geometry.insert(grid);
+                self.note_window_placement(grid, None);
                 if self.pending.placements.contains_key(&grid) {
                     Arc::make_mut(&mut self.pending.placements).remove(&grid);
                 }
@@ -2377,11 +3332,27 @@ impl SessionCore {
                 if name == "guifont" {
                     self.pending.inherited_guifont = false;
                 }
+                if name == "ext_tabline" && value != OptionValue::Bool(true) {
+                    // Nvim intersects UI capabilities across every attached UI and draws
+                    // the tabline itself while `ext_tabline` is off, so no `tabline_update`
+                    // follows and the last lists would only go stale.
+                    let tabline = Arc::make_mut(&mut self.pending.tabline);
+                    tabline.epoch = tabline.epoch.wrapping_add(1);
+                    tabline.tabs.clear();
+                    tabline.buffers.clear();
+                }
+                if name == "ext_popupmenu" && value != OptionValue::Bool(true) {
+                    // Likewise Nvim draws the completion menu in the grid without a
+                    // `popupmenu_hide` for the one it stopped externalizing.
+                    self.pending.popupmenu = None;
+                    self.menu_opened_pending = false;
+                }
                 Arc::make_mut(&mut self.pending.options).insert(name, value);
             }
             RedrawEvent::DefaultColorsSet { fg, bg, sp } => {
                 if self.pending.default_colors != Some((fg, bg, sp)) {
                     tracing::debug!(fg, bg, sp, "received Neovim default colors");
+                    self.pending.snapshot_dirty = true;
                 }
                 self.contrast_attrs = None;
                 self.pending.default_colors = Some((fg, bg, sp));
@@ -2458,6 +3429,9 @@ impl SessionCore {
                 col,
                 grid,
             } => {
+                // A revised candidate list invalidates old indices, but only a show after
+                // absence opens a new entrance. Preserve hide/show order within a batch.
+                self.menu_opened_pending |= self.pending.popupmenu.is_none();
                 self.popupmenu_generation += 1;
                 self.pending.popupmenu = Some(Arc::new(PopupmenuState {
                     generation: self.popupmenu_generation,
@@ -2467,10 +3441,6 @@ impl SessionCore {
                     col,
                     grid,
                 }));
-                // Every show is an opening, so the fade starts when it is published, even when
-                // the previous menu was hidden in the same batch. Until then the presented
-                // menu keeps its opacity: an unflushed event must not change what is painted.
-                self.menu_opened_pending = true;
             }
             RedrawEvent::PopupmenuSelect { selected } => {
                 if let Some(pum) = &mut self.pending.popupmenu {
@@ -2479,6 +3449,7 @@ impl SessionCore {
             }
             RedrawEvent::PopupmenuHide => {
                 self.pending.popupmenu = None;
+                self.menu_opened_pending = false;
             }
             RedrawEvent::BusyStart => {
                 self.pending.busy = true;
@@ -2487,8 +3458,22 @@ impl SessionCore {
                 self.pending.busy = false;
             }
             RedrawEvent::Flush => {
+                self.reconcile_resized_tiles();
+                if !self.pending.dormant_tiles.is_empty()
+                    && let Some(previous) = self.presented.cursor
+                    && self.pending.cursor.is_none_or(|c| c.grid != previous.grid)
+                    && self
+                        .pending
+                        .placements
+                        .get(&previous.grid)
+                        .is_some_and(|p| p.floating)
+                {
+                    Arc::make_mut(&mut self.pending.placements).remove(&previous.grid);
+                }
+                self.pending.startup_ui2_requested = false;
                 let next_flush = self.presented.flush_index + 1;
-                let splits_changed = self.split_metadata_invalidated();
+                let mut splits_changed = self.split_metadata_invalidated();
+                let split_buffers = self.retained_window_buffers();
                 if splits_changed {
                     self.split_buffers_epoch = next_flush;
                     self.split_topology_dirty = false;
@@ -2502,6 +3487,10 @@ impl SessionCore {
                     self.pending.snapshot_dirty = false;
                 }
                 let changed_cells = std::mem::take(&mut self.pending.changed_cells);
+                if self.in_flight_split_buffers.is_some() {
+                    self.split_query_edited_grids
+                        .extend(changed_cells.iter().map(|&(grid, _, _)| grid));
+                }
                 self.pending.scrolled_rows.clear();
                 let changed_count = changed_cells.len();
                 let high_contrast = self.environment.high_contrast;
@@ -2539,24 +3528,49 @@ impl SessionCore {
                     )
                 };
                 // A transition belongs to the frame that publishes it, so it starts here.
-                if self.menu_opened_pending || self.pending.popupmenu.is_none() {
+                let menu_opened = std::mem::take(&mut self.menu_opened_pending);
+                if menu_opened || self.pending.popupmenu.is_none() {
                     self.reported_popupmenu_rows = None;
                 }
-                if self.menu_opened_pending {
+                if menu_opened {
                     self.menu_shown_at_ms = Some(self.virtual_time_ms);
-                    self.menu_opened_pending = false;
                     if self.pending.popupmenu.is_some() && self.lifecycle.accepts_input() {
-                        // ext_popupmenu exposes items/anchor, not configured size limits.
-                        for name in ["pumheight", "pumwidth", "pummaxwidth"] {
+                        // ext_popupmenu exposes items/anchor, not size limits or borders.
+                        for name in [
+                            "pumheight",
+                            "pumwidth",
+                            "pummaxwidth",
+                            "pumborder",
+                            "rightleft",
+                            "fillchars",
+                        ] {
                             effects.push(CoreEffect::QueryOption { name: name.into() });
                         }
                     }
                 } else if self.pending.popupmenu.is_none() {
                     self.menu_shown_at_ms = None;
+                } else if self.lifecycle.accepts_input()
+                    && self
+                        .pending
+                        .options
+                        .get("pumborder")
+                        .and_then(OptionValue::as_str)
+                        == Some("shadow")
+                    && (!Arc::ptr_eq(&hl_attrs, &self.presented.hl_attrs)
+                        || !Arc::ptr_eq(&self.pending.hl_groups, &self.presented.hl_groups)
+                        || !Arc::ptr_eq(&self.pending.tabline, &self.presented.tabline))
+                {
+                    // PmenuShadow is not a UI highlight group. A :highlight edit can
+                    // reuse an existing attribute, leaving only the chrome redraw.
+                    for through in [false, true] {
+                        effects.push(CoreEffect::QueryPopupShadow { through });
+                    }
                 }
                 let mut scroll = self.presented.scroll.clone();
                 for &grid in &self.pending.viewport_updates {
-                    if let Some(&next) = self.pending.viewports.get(&grid)
+                    if self.environment.tuning.motion_mode
+                        != crate::presentation::scene::MotionMode::None
+                        && let Some(&next) = self.pending.viewports.get(&grid)
                         && let Some(motion) = ScrollMotion::viewport(&self.presented, grid, next)
                     {
                         scroll.insert(grid, motion);
@@ -2582,21 +3596,22 @@ impl SessionCore {
                     // End rather than pause the fade: recovery must not hide the menu again.
                     self.menu_shown_at_ms = None;
                 }
+                let mut feedback = FeedbackClock::default();
+                feedback.reduce_motion = self.environment.reduce_motion;
+                feedback.backlog = backlog;
                 let mut next_frame = PresentedFrame {
-                    feedback: FeedbackClock {
-                        reduce_motion: self.environment.reduce_motion,
-                        backlog,
-                        ..FeedbackClock::default()
-                    },
+                    feedback,
                     scroll,
                     menu_alpha: self.menu_alpha(),
                     tuning: self.environment.tuning,
+                    role_fonts: Arc::clone(&self.presented.role_fonts),
                     source_palette: high_contrast.then(|| SourcePalette {
                         defaults: self.pending.default_colors,
                         attrs: Arc::clone(&self.pending.hl_attrs),
                     }),
                     high_contrast,
                     flush_index: next_flush,
+                    editor_flush_index: self.presented.editor_flush_index + 1,
                     grids: Arc::clone(&self.pending.grids),
                     placements: Arc::clone(&self.pending.placements),
                     cursor: self.pending.cursor,
@@ -2604,15 +3619,14 @@ impl SessionCore {
                     mode: self.pending.mode.clone(),
                     mode_idx: self.pending.mode_idx,
                     cursor_style: self.pending.resolved_cursor_style(),
+                    language_map: self.presented.language_map,
                     cursor_visible: true,
                     tabline: Arc::clone(&self.pending.tabline),
+                    terminals: Arc::clone(&self.presented.terminals),
                     buffer_metadata: Arc::clone(&self.buffer_metadata),
                     buffer_metadata_version: self.buffer_metadata_version,
-                    split_buffers: if splits_changed {
-                        Arc::default()
-                    } else {
-                        Arc::clone(&self.presented.split_buffers)
-                    },
+                    ui2_windows: self.presented.ui2_windows,
+                    split_buffers,
                     tab_snapshots: Arc::clone(&self.pending.tab_snapshots),
                     popupmenu: self.pending.popupmenu.clone(),
                     options: Arc::clone(&self.pending.options),
@@ -2620,6 +3634,7 @@ impl SessionCore {
                     default_colors,
                     hl_attrs,
                     hl_groups: Arc::clone(&self.pending.hl_groups),
+                    popup_shadows: self.presented.popup_shadows,
                     viewports: Arc::clone(&self.pending.viewports),
                     viewport_margins: Arc::clone(&self.pending.viewport_margins),
                     external_windows: Arc::clone(&self.pending.external_windows),
@@ -2630,10 +3645,27 @@ impl SessionCore {
                     changed_cells,
                     ime: self.pending.ime.clone(),
                     sidebar_focus: self.pending.sidebar_focus.clone(),
+                    last_sidebar_cancellation: self.presented.last_sidebar_cancellation,
                     busy: self.pending.busy,
                     disconnected: None,
                     editable: self.lifecycle.accepts_input(),
                 };
+                // A cancellation from Enter between redraw chunks belongs to this flush only.
+                self.pending.sidebar_focus.cancelled = None;
+                // Validate at flush: tab topology and visibility can change in either order.
+                if let Some(target) = next_frame.sidebar_focus.focused {
+                    let listed = next_frame.tabline.lists(target, &next_frame.options);
+                    if !listed || next_frame.has_prompt() {
+                        self.pending.sidebar_focus = SidebarFocus::default();
+                        next_frame.sidebar_focus = SidebarFocus {
+                            cancelled: (!listed).then_some(target),
+                            ..SidebarFocus::default()
+                        };
+                    }
+                }
+                if let Some(target) = next_frame.sidebar_focus.cancelled {
+                    next_frame.last_sidebar_cancellation = Some((next_flush, target));
+                }
                 self.external_paints.retain(|grid, old| {
                     old.external_windows.get(grid) == next_frame.external_windows.get(grid)
                 });
@@ -2645,13 +3677,58 @@ impl SessionCore {
                     self.cursor_epoch_ms = self.virtual_time_ms;
                 }
                 next_frame.cursor_visible = self.cursor_visible(&next_frame);
-                FeedbackClock::publish(&self.presented, self.painted.as_deref(), &mut next_frame);
-                if let Some(request) = crate::presentation::scene::command_overflow(&next_frame)
-                    && crate::presentation::scene::command_overflow(&self.presented).as_ref()
-                        != Some(&request)
-                {
-                    effects.push(request);
+                // Redrawing highlights alone does not invalidate a signature's source.
+                // Content edits and viewport replacement can change the available tail;
+                // discard stale evidence and put that preview back in the lookup set.
+                let invalid = |entry: &SplitBuffer| {
+                    entry.inspection.is_some_and(|anchor| {
+                        let source = next_frame
+                            .placements
+                            .values()
+                            .find(|p| p.win == anchor.window);
+                        source.is_none_or(|p| {
+                            self.interrupted_geometry.contains(&p.grid)
+                                || p.height != anchor.height
+                                || next_frame
+                                    .changed_cells
+                                    .iter()
+                                    .any(|&(grid, _, _)| grid == p.grid)
+                                || next_frame
+                                    .viewports
+                                    .get(&p.grid)
+                                    .is_none_or(|vp| vp.topline != anchor.topline)
+                        })
+                    })
+                };
+                if next_frame.split_buffers.values().any(invalid) {
+                    Arc::make_mut(&mut next_frame.split_buffers).retain(|_, entry| !invalid(entry));
+                    self.split_buffers_epoch = next_flush;
+                    splits_changed = true;
                 }
+                let root_size =
+                    |frame: &PresentedFrame| frame.grids.get(&1).map(|g| (g.width, g.height));
+                let settle_geometry = std::mem::take(&mut self.settle_next_geometry)
+                    || root_size(&self.presented) != root_size(&next_frame)
+                    || self.presented.options.get("guifont") != next_frame.options.get("guifont")
+                    // A grid reflow is never animated (NINA-SPEC-QBPHA3YR L39).
+                    || self.grid_requests.values().any(Option::is_some);
+                FeedbackClock::publish(
+                    &self.presented,
+                    self.painted.as_deref(),
+                    &mut next_frame,
+                    &mut self.seen_floats,
+                    &self.interrupted_geometry,
+                    settle_geometry,
+                    self.left_button_held,
+                );
+                if !settle_geometry {
+                    FeedbackClock::publish_completion(
+                        &self.presented,
+                        &mut next_frame,
+                        menu_opened,
+                    );
+                }
+                self.interrupted_geometry.clear();
                 let next_frame = Arc::new(next_frame);
                 tracing::trace!(
                     flush = next_flush,
@@ -2661,9 +3738,13 @@ impl SessionCore {
                     "published frame"
                 );
                 let old_frame = std::mem::replace(&mut self.presented, next_frame);
-                if splits_changed {
+                if splits_changed
+                    || (self.presented.feedback.inspection.is_some()
+                        && self.presented.last_editor_cursor != old_frame.last_editor_cursor)
+                {
                     self.query_split_buffers(effects);
                 }
+                self.sync_grid_sizes(effects);
                 // Reclaim uniquely owned Grid buffers from the previous frame into `grid_pool`
                 // so the next edit reuses existing cell capacity without OS malloc/free.
                 if let Ok(owned_frame) = Arc::try_unwrap(old_frame)
@@ -2680,6 +3761,14 @@ impl SessionCore {
                 }
             }
         }
+    }
+
+    /// Whether metadata requested for the published frame is still outstanding:
+    /// window buffers or optional buffer metadata. A view may briefly hold a
+    /// paint for the reply, but must not wait for it indefinitely.
+    #[must_use]
+    pub fn awaiting_metadata(&self) -> bool {
+        self.in_flight_split_buffers.is_some() || !self.in_flight_metadata.is_empty()
     }
 
     /// Last frame used by the native scene, absent before first paint or after retry.
@@ -2712,6 +3801,11 @@ impl SessionCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         self.last_hit_target = hit;
+        if button == "left" && action == "release" && self.left_button_held {
+            self.left_button_held = false;
+            // A release can be processed before the redraw acknowledging the last drag.
+            self.settle_next_geometry = true;
+        }
         if !self.lifecycle.accepts_input() {
             if let SessionLifecycle::Disconnected { info } = &mut self.lifecycle {
                 info.dropped_inputs += 1;
@@ -2730,8 +3824,16 @@ impl SessionCore {
             ..
         } = *target;
         // Never redirect a click to a different window reusing the grid, or clamp
-        // an out-of-bounds click onto a newly resized grid.
+        // an out-of-bounds click onto a newly resized grid. A click on a painted
+        // single-grid editor also cannot be reused after tiling resumes.
         if self.presented.grid_window(grid) != target.win
+            || (grid == 1
+                && !self
+                    .pointer_frame()
+                    .placements
+                    .values()
+                    .any(|p| !p.floating)
+                && self.presented.placements.values().any(|p| !p.floating))
             || self
                 .presented
                 .grids
@@ -2746,6 +3848,10 @@ impl SessionCore {
                 "painted pointer target no longer addressable"
             );
             return;
+        }
+        if button == "left" && matches!(action.as_str(), "press" | "drag") {
+            self.left_button_held = true;
+            Arc::make_mut(&mut self.presented).feedback.tiles = None;
         }
         tracing::debug!(flush, grid, row, col, "pointer click resolved");
         effects.push(CoreEffect::SendMouse {
@@ -2763,6 +3869,7 @@ impl SessionCore {
         item: usize,
         flush_index: usize,
         external_grid: Option<u64>,
+        accept_generation: Option<u64>,
     ) -> bool {
         let painted = if let Some(grid) = external_grid {
             self.external_paints.get(&grid).map(AsRef::as_ref)
@@ -2775,20 +3882,44 @@ impl SessionCore {
         let Some(menu) = &painted.popupmenu else {
             return false;
         };
-        let anchor = u64::try_from(menu.grid).ok();
-        let external_anchor = |frame: &PresentedFrame| {
-            anchor.filter(|grid| frame.external_windows.contains_key(grid))
-        };
-        // A selection update may scroll the same item list, but a new show or hide
-        // invalidates its indices even before the next flush.
-        item < menu.items.len()
-            && external_anchor(painted) == external_grid
-            && external_anchor(&self.presented) == external_grid
-            && self
-                .pending
-                .popupmenu
-                .as_ref()
-                .is_some_and(|current| current.generation == menu.generation)
+        Self::completion_surface(painted, menu) == external_grid
+            && accept_generation.is_none_or(|generation| generation == menu.generation)
+            && self.completion_target(
+                item,
+                menu.generation,
+                external_grid,
+                accept_generation.is_some(),
+            )
+    }
+
+    fn completion_surface(frame: &PresentedFrame, menu: &PopupmenuState) -> Option<u64> {
+        u64::try_from(menu.grid)
+            .ok()
+            .filter(|grid| frame.external_windows.contains_key(grid))
+    }
+
+    fn completion_target(
+        &self,
+        item: usize,
+        generation: u64,
+        external_grid: Option<u64>,
+        accept: bool,
+    ) -> bool {
+        // Selection updates can scroll the same list. A new show or hide invalidates
+        // its indices even before flush; accept must also still name the selected row.
+        self.presented.popupmenu.as_ref().is_some_and(|menu| {
+            let anchor = u64::try_from(menu.grid).ok();
+            menu.generation == generation
+                && Self::completion_surface(&self.presented, menu) == external_grid
+                && anchor.is_none_or(|grid| {
+                    self.presented.external_windows.get(&grid)
+                        == self.pending.external_windows.get(&grid)
+                })
+        }) && self.pending.popupmenu.as_ref().is_some_and(|menu| {
+            menu.generation == generation
+                && item < menu.items.len()
+                && (!accept || usize::try_from(menu.selected) == Ok(item))
+        })
     }
 
     fn cancel_wheel(&mut self) {
@@ -2801,26 +3932,108 @@ impl SessionCore {
 
     fn set_sidebar_focus(&mut self, target: Option<SidebarTarget>) {
         let frame = Arc::make_mut(&mut self.presented);
-        self.pending.sidebar_focus.focused = target;
-        frame.sidebar_focus.focused = target;
+        self.pending.sidebar_focus = SidebarFocus {
+            focused: target,
+            ..SidebarFocus::default()
+        };
+        frame.sidebar_focus.clone_from(&self.pending.sidebar_focus);
         if target.is_some() {
             self.pending.ime.preedit = None;
             frame.ime.preedit = None;
         }
     }
 
+    // Pending state may veto an activation, never supply a new target before flush.
+    fn can_activate(&self, target: SidebarTarget) -> bool {
+        self.presented
+            .tabline
+            .lists(target, &self.presented.options)
+            && self.pending.tabline.lists(target, &self.pending.options)
+    }
+
+    fn picker_key(&mut self, key: SidebarKey, effects: &mut Vec<CoreEffect>) {
+        let Some(current) = self.presented.sidebar_focus.focused else {
+            return;
+        };
+        let prefix = self.pending.sidebar_focus.prefix.take();
+        let count = match prefix {
+            Some(SidebarPrefix::Count(n)) => n,
+            _ => 0,
+        };
+        match key {
+            SidebarKey::Digit(d @ 0..=9) => {
+                let next = count.saturating_mul(10).saturating_add(u32::from(d));
+                self.pending.sidebar_focus.prefix =
+                    (next > 0).then_some(SidebarPrefix::Count(next));
+            }
+            SidebarKey::G if prefix != Some(SidebarPrefix::G) => {
+                self.pending.sidebar_focus.prefix = Some(SidebarPrefix::G);
+            }
+            SidebarKey::Digit(_) | SidebarKey::Unbound => {}
+            SidebarKey::Cancel | SidebarKey::Enter => {
+                if key == SidebarKey::Enter {
+                    self.apply_user_action(UserAction::SidebarActivate, effects);
+                }
+                if self.pending.sidebar_focus.focused.is_some() {
+                    self.set_sidebar_focus(None);
+                }
+                return;
+            }
+            SidebarKey::First
+            | SidebarKey::G
+            | SidebarKey::Last
+            | SidebarKey::Up
+            | SidebarKey::Down => {
+                let Some(index) = self.sidebar_items().position(|item| item == current) else {
+                    self.set_sidebar_focus(None);
+                    return;
+                };
+                let step = usize::try_from(count.max(1)).unwrap_or(usize::MAX);
+                let last =
+                    self.presented.sidebar_tabs().len() + self.presented.tabline.buffers.len() - 1;
+                let next = match key {
+                    SidebarKey::Down => index.saturating_add(step).min(last),
+                    SidebarKey::Up => index.saturating_sub(step),
+                    SidebarKey::Last => last,
+                    _ => 0,
+                };
+                let target = self.sidebar_items().nth(next);
+                self.set_sidebar_focus(target);
+                return;
+            }
+        }
+        Arc::make_mut(&mut self.presented).sidebar_focus.prefix = self.pending.sidebar_focus.prefix;
+    }
+
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
-        // Nvim can switch buffers behind a still-visible command line. Enter would
-        // then execute the pending command against a target the user cannot see.
+        // Never redirect a pending command or operator to another buffer. Check
+        // both sides of a flush; the RPC also guards changes not yet received.
         if matches!(
             action,
             UserAction::SelectBuffer { .. }
                 | UserAction::SelectTab { .. }
                 | UserAction::SidebarActivate
-        ) && (self.presented.mode.starts_with("cmdline")
-            || self.pending.mode.starts_with("cmdline"))
-        {
-            return;
+        ) {
+            if self.presented.has_prompt() || self.pending.mode.starts_with("cmdline") {
+                return;
+            }
+            if self.presented.mode == "operator" || self.pending.mode == "operator" {
+                if self.lifecycle.accepts_input() {
+                    effects.push(CoreEffect::ReportPendingOperator);
+                }
+                return;
+            }
+        }
+
+        // A click or native action may refer to a card from an older paint.
+        match action {
+            UserAction::SelectTab { tab } if !self.can_activate(SidebarTarget::Tab(tab)) => return,
+            UserAction::SelectBuffer { buffer }
+                if !self.can_activate(SidebarTarget::Buffer(buffer)) =>
+            {
+                return;
+            }
+            _ => {}
         }
 
         // Clicking an editor or opening a sidebar item directly returns key handling
@@ -2836,8 +4049,7 @@ impl SessionCore {
                 _ => false,
             }
         {
-            self.pending.sidebar_focus.focused = None;
-            Arc::make_mut(&mut self.presented).sidebar_focus.focused = None;
+            self.set_sidebar_focus(None);
         }
         match action {
             // Motion reporting has its own option and does not require click handling.
@@ -2905,15 +4117,45 @@ impl SessionCore {
                 item,
                 flush_index,
                 external_grid,
+            }
+            | UserAction::AcceptCompletion {
+                item,
+                flush_index,
+                external_grid,
+                ..
             } => {
+                let accept = match action {
+                    UserAction::AcceptCompletion { generation, .. } => Some(generation),
+                    _ => None,
+                };
                 if self.lifecycle.accepts_input()
-                    && self.completion_is_current(item, flush_index, external_grid)
+                    && self.completion_is_current(item, flush_index, external_grid, accept)
                 {
                     self.set_sidebar_focus(None);
-                    effects.push(CoreEffect::SelectPopupmenuItem { item });
+                    effects.push(CoreEffect::SelectPopupmenuItem {
+                        item,
+                        accept: accept.is_some(),
+                    });
+                }
+            }
+            UserAction::AccessibleCompletion {
+                item,
+                generation,
+                external_grid,
+                accept,
+            } => {
+                if self.lifecycle.accepts_input()
+                    && self.completion_target(item, generation, external_grid, accept)
+                {
+                    self.set_sidebar_focus(None);
+                    effects.push(CoreEffect::SelectPopupmenuItem { item, accept });
                 }
             }
             UserAction::Resize { columns, lines } => {
+                Arc::make_mut(&mut self.presented)
+                    .feedback
+                    .settle_geometry();
+                self.settle_next_geometry = true;
                 self.environment.columns = columns;
                 self.environment.lines = lines;
                 if self.lifecycle.accepts_input() {
@@ -2941,6 +4183,27 @@ impl SessionCore {
                     tracing::warn!(buffer, ?lifecycle, "dropped buffer selection");
                 }
             }
+            UserAction::HoverSplit { grid, win } => {
+                let Some(painted) = self.painted_frame() else {
+                    return;
+                };
+                let eligible = |frame: &PresentedFrame| {
+                    frame.follows_pointer()
+                        && frame
+                            .placements
+                            .get(&grid)
+                            .is_some_and(|p| p.win == win && !p.floating && p.focusable)
+                };
+                if self.lifecycle.accepts_input()
+                    && self.environment.focused
+                    && !self.left_button_held
+                    && painted.tabline.current_tab == self.presented.tabline.current_tab
+                    && eligible(painted)
+                    && eligible(&self.presented)
+                {
+                    effects.push(CoreEffect::FocusHoveredSplit { win });
+                }
+            }
             UserAction::FocusMainWindow { previous } => {
                 if self.lifecycle.accepts_input()
                     && self.presented.active_external_window().is_some()
@@ -2958,8 +4221,7 @@ impl SessionCore {
                 if self.lifecycle.accepts_input()
                     && self.presented.external_windows.get(&grid) == Some(&win)
                 {
-                    self.pending.sidebar_focus.focused = None;
-                    Arc::make_mut(&mut self.presented).sidebar_focus.focused = None;
+                    self.set_sidebar_focus(None);
                     if self.presented.active_external_window() != Some(win) {
                         effects.push(CoreEffect::SetCurrentWindow { win });
                     }
@@ -3012,6 +4274,9 @@ impl SessionCore {
                 }
             }
             UserAction::EditorFocusChanged { focused } => {
+                if !focused && std::mem::take(&mut self.left_button_held) {
+                    self.settle_next_geometry = true;
+                }
                 if std::mem::replace(&mut self.editor_focused, focused) != focused
                     && matches!(
                         self.lifecycle,
@@ -3034,6 +4299,55 @@ impl SessionCore {
                     effects.push(CoreEffect::ClipboardRead { request_id });
                 }
             }
+            UserAction::SidebarFocusRequest => {
+                tracing::debug!(
+                    mode = %self.presented.mode,
+                    pending_mode = %self.pending.mode,
+                    prompt = self.presented.has_prompt(),
+                    focused = self.presented.sidebar_focus.focused.is_some(),
+                    "checking sidebar focus request"
+                );
+                // A request, never a toggle: already focused means nothing to do or report.
+                if self.presented.sidebar_focus.focused.is_some() {
+                    return;
+                }
+                match self.lifecycle {
+                    SessionLifecycle::Active => {}
+                    SessionLifecycle::QuitPending => {
+                        effects.push(CoreEffect::ReportSidebarFocusRefused {
+                            reason: SidebarFocusRefusal::QuitPending,
+                        });
+                        return;
+                    }
+                    _ => return,
+                }
+                // Never take the keyboard or the message area from a prompt (frozen spec L22).
+                if self.presented.has_prompt() || self.pending.mode.starts_with("cmdline") {
+                    return;
+                }
+                let line = &self.presented.tabline;
+                let target = line
+                    .buffers
+                    .iter()
+                    .find(|b| b.buffer == line.current_buffer)
+                    .map(|b| SidebarTarget::Buffer(b.buffer))
+                    .or_else(|| {
+                        self.presented
+                            .has_sidebar_tab(line.current_tab)
+                            .then_some(SidebarTarget::Tab(line.current_tab))
+                    });
+                match target {
+                    Some(target) => self.set_sidebar_focus(Some(target)),
+                    None => effects.push(CoreEffect::ReportSidebarFocusRefused {
+                        reason: SidebarFocusRefusal::NoTarget,
+                    }),
+                }
+            }
+            UserAction::SidebarKey { key } => {
+                if self.lifecycle.accepts_input() {
+                    self.picker_key(key, effects);
+                }
+            }
             UserAction::SidebarFocusToggle => {
                 if !self.lifecycle.accepts_input() {
                     return;
@@ -3042,17 +4356,16 @@ impl SessionCore {
                     tracing::debug!("sidebar keyboard focus released");
                     None
                 } else {
-                    let tabline = &self.presented.tabline;
-                    let target = tabline
-                        .tabs
+                    let tabs = self.presented.sidebar_tabs();
+                    let target = tabs
                         .iter()
-                        .find(|tab| tab.tab == tabline.current_tab)
-                        .or_else(|| tabline.tabs.first())
+                        .find(|tab| tab.tab == self.presented.tabline.current_tab)
+                        .or_else(|| tabs.first())
                         .map(|tab| SidebarTarget::Tab(tab.tab))
                         .or_else(|| {
-                            tabline
-                                .buffers
-                                .first()
+                            self.presented
+                                .listed_buffers_in_sidebar_order()
+                                .next()
                                 .map(|buffer| SidebarTarget::Buffer(buffer.buffer))
                         });
                     tracing::debug!(focus = ?target, "sidebar keyboard focus entered");
@@ -3061,7 +4374,10 @@ impl SessionCore {
                 self.set_sidebar_focus(next);
             }
             UserAction::SidebarFocusItem { target } => {
-                if self.lifecycle.accepts_input() && self.sidebar_items().contains(&target) {
+                if self.lifecycle.accepts_input()
+                    && !self.presented.has_prompt()
+                    && self.sidebar_items().any(|item| item == target)
+                {
                     self.set_sidebar_focus(Some(target));
                 }
             }
@@ -3069,7 +4385,8 @@ impl SessionCore {
                 if !self.lifecycle.accepts_input() || delta == 0 {
                     return;
                 }
-                let items = self.sidebar_items();
+                // Older captures encode wrapping movement rather than picker keys.
+                let items: Vec<_> = self.sidebar_items().collect();
                 if items.is_empty() {
                     return;
                 }
@@ -3091,11 +4408,10 @@ impl SessionCore {
                 if !self.lifecycle.accepts_input() {
                     return;
                 }
-                let items = self.sidebar_items();
                 let target = if to_first {
-                    items.first().copied()
+                    self.sidebar_items().next()
                 } else {
-                    items.last().copied()
+                    self.sidebar_items().last()
                 };
                 let Some(target) = target else {
                     return;
@@ -3112,9 +4428,10 @@ impl SessionCore {
                 };
                 // Activate only if the handle is still listed; a stale focus (closed tab or
                 // buffer) activates nothing instead of selecting a different object.
-                let still_listed = self.sidebar_items().contains(&target);
-                if !still_listed {
-                    tracing::warn!(focus = ?target, "sidebar focus target vanished");
+                if !self.can_activate(target) {
+                    self.set_sidebar_focus(None);
+                    self.pending.sidebar_focus.cancelled = Some(target);
+                    tracing::debug!(focus = ?target, "sidebar focus target vanished");
                     return;
                 }
                 match target {
@@ -3148,13 +4465,18 @@ impl SessionCore {
             }
             UserAction::RequestRetry => {
                 if let SessionLifecycle::Disconnected { info } = &self.lifecycle {
-                    let offer = info.retry.clone();
+                    let mut info = info.clone();
                     tracing::info!(
                         session = %info.session_id,
                         dropped_inputs = info.dropped_inputs,
                         "retrying disconnected session cleanly"
                     );
                     self.reset_editor();
+                    // Keep explaining the lost session until the replacement draws.
+                    info.retry_status = RetryStatus::Pending;
+                    Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
+                    let offer = info.retry.clone();
+                    self.retrying = Some(info);
                     effects.push(CoreEffect::RetrySession { offer });
                 }
             }
@@ -3169,14 +4491,17 @@ impl SessionCore {
             self.environment.lines,
         );
         fresh.environment = self.environment.clone();
+        fresh.layout_reported = self.layout_reported;
         fresh.system_background = self.system_background;
         fresh.editor_focused = self.editor_focused;
         fresh.virtual_time_ms = self.virtual_time_ms;
         fresh.resources = std::mem::take(&mut self.resources);
         fresh.next_request_id = self.next_request_id;
+        fresh.popupmenu_generation = self.popupmenu_generation;
         fresh.last_clipboard_read = self.last_clipboard_read.take();
         fresh.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
         let frame = Arc::make_mut(&mut fresh.presented);
+        frame.role_fonts = Arc::clone(&self.presented.role_fonts);
         frame.flush_index = self.presented.flush_index;
         frame.buffer_metadata_version = fresh.buffer_metadata_version;
         frame.tuning = self.environment.tuning;
@@ -3199,10 +4524,23 @@ impl SessionCore {
             return;
         }
         match completion {
+            AsyncCompletion::ServerSize { columns, lines } => {
+                if self.lifecycle == SessionLifecycle::Starting {
+                    self.attach_size = Some((columns, lines));
+                }
+            }
             AsyncCompletion::TransportReady => {
                 if self.lifecycle == SessionLifecycle::Starting {
                     effects.extend(self.begin_launch());
                 }
+            }
+            AsyncCompletion::CheckingRestart => {
+                self.lifecycle = SessionLifecycle::Starting;
+                Arc::make_mut(&mut self.presented).editable = false;
+            }
+            AsyncCompletion::ConnectRequested { endpoint } => {
+                self.launch_mode = LaunchMode::Attach { endpoint };
+                self.reset_editor();
             }
             AsyncCompletion::RestartTransportReady => {
                 if matches!(self.launch_mode, LaunchMode::Owned { .. }) {
@@ -3222,25 +4560,22 @@ impl SessionCore {
                         lifecycle = ?self.lifecycle.kind(),
                         "Neovim UI attached; starting eligibility check"
                     );
-                    Arc::make_mut(&mut self.presented).editable = self.lifecycle.accepts_input();
+                    // The replacement draws now; startup prompts must not sit under a banner.
+                    let presented = Arc::make_mut(&mut self.presented);
+                    presented.disconnected = None;
+                    presented.editable = self.lifecycle.accepts_input();
                     effects.push(CoreEffect::CheckEligibility);
                 }
             }
             AsyncCompletion::StartupFailed { reason } => {
                 tracing::error!(reason = %reason, "session startup failed");
-                self.lifecycle = SessionLifecycle::Refused {
-                    reason: reason.clone(),
-                };
-                Arc::make_mut(&mut self.presented).editable = false;
-                effects.push(CoreEffect::RefuseAndClose {
-                    reason,
-                    detach_only: matches!(self.launch_mode, LaunchMode::Attach { .. }),
-                });
+                self.refuse(reason, effects);
             }
             AsyncCompletion::EligibilityChecked { version, ui2 } => {
                 self.nvim_version = Some(version.clone());
                 if !version.is_supported() {
                     let reason = RefusalReason::UnsupportedVersion {
+                        session: self.session_id(),
                         observed: version,
                         minimum: "0.13.0".to_string(),
                     };
@@ -3250,11 +4585,17 @@ impl SessionCore {
                 match ui2 {
                     Ui2ProbeStatus::Active => {
                         tracing::info!(version = %version, "session eligible with ui2 active");
+                        self.retrying = None;
                         self.lifecycle = SessionLifecycle::Active;
+                        let own = (self.environment.columns, self.environment.lines);
+                        if self.attach_size.take().is_some_and(|size| size != own) {
+                            effects.push(CoreEffect::ResizeUi {
+                                width: own.0,
+                                height: own.1,
+                            });
+                        }
                         Arc::make_mut(&mut self.presented).editable = true;
-                        effects.push(CoreEffect::QueryOption {
-                            name: "cmdheight".to_string(),
-                        });
+                        effects.push(CoreEffect::ObserveUi2 { subscribe: true });
                         self.query_split_buffers(effects);
                         if self.editor_focused {
                             effects.push(CoreEffect::SetUiFocus { focused: true });
@@ -3266,6 +4607,7 @@ impl SessionCore {
                     } => {
                         self.refuse(
                             RefusalReason::Ui2Inactive {
+                                session: self.session_id(),
                                 module_loaded,
                                 detail: reason,
                             },
@@ -3273,7 +4615,13 @@ impl SessionCore {
                         );
                     }
                     Ui2ProbeStatus::Unverifiable { reason } => {
-                        self.refuse(RefusalReason::Ui2Unverifiable { detail: reason }, effects);
+                        self.refuse(
+                            RefusalReason::Ui2Unverifiable {
+                                session: self.session_id(),
+                                detail: reason,
+                            },
+                            effects,
+                        );
                     }
                 }
             }
@@ -3315,6 +4663,9 @@ impl SessionCore {
                     );
                     return;
                 };
+                if self.buffer_metadata.get(&buffer) == Some(&metadata) {
+                    return;
+                }
                 tracing::debug!(
                     request_id,
                     buffer,
@@ -3324,15 +4675,61 @@ impl SessionCore {
                 );
                 Arc::make_mut(&mut self.buffer_metadata).insert(buffer, metadata);
                 self.buffer_metadata_version = self.buffer_metadata_version.wrapping_add(1);
-                let presented = Arc::make_mut(&mut self.presented);
-                presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
-                presented.buffer_metadata_version = self.buffer_metadata_version;
+                // A tabline_update can precede its flush by several RPC deliveries. Publish
+                // early replies with that tabline, never against the previous row identities.
+                if self.presented.tabline.epoch == epoch {
+                    let presented = Arc::make_mut(&mut self.presented);
+                    presented.buffer_metadata = Arc::clone(&self.buffer_metadata);
+                    presented.buffer_metadata_version = self.buffer_metadata_version;
+                }
+            }
+            AsyncCompletion::LanguageMap { active } => {
+                if self.lifecycle.accepts_input() && self.presented.language_map != active {
+                    let previous = self.presented.cursor_attr_id();
+                    Arc::make_mut(&mut self.presented).language_map = active;
+                    if self.presented.cursor_attr_id() != previous {
+                        self.restart_cursor_blink();
+                    }
+                }
+            }
+            AsyncCompletion::Ui2Windows { windows } => {
+                if self.lifecycle.accepts_input() && self.presented.ui2_windows != windows {
+                    Arc::make_mut(&mut self.presented).ui2_windows = windows;
+                }
+            }
+            AsyncCompletion::Terminal { buffer, update } => {
+                use crate::terminal::{TerminalState, TerminalUpdate};
+                if !self.lifecycle.accepts_input() {
+                    return;
+                }
+                let mut terminal = match update {
+                    TerminalUpdate::Opened(_) => TerminalState::default(),
+                    TerminalUpdate::Removed => {
+                        if self.presented.terminals.contains_key(&buffer) {
+                            Arc::make_mut(&mut Arc::make_mut(&mut self.presented).terminals)
+                                .remove(&buffer);
+                        }
+                        return;
+                    }
+                    _ => {
+                        let Some(terminal) = self.presented.terminals.get(&buffer) else {
+                            return;
+                        };
+                        terminal.clone()
+                    }
+                };
+                terminal.apply(update);
+                if self.presented.terminals.get(&buffer) != Some(&terminal) {
+                    Arc::make_mut(&mut Arc::make_mut(&mut self.presented).terminals)
+                        .insert(buffer, terminal);
+                }
             }
             AsyncCompletion::SplitBuffers { epoch, result } => {
                 if self.in_flight_split_buffers != Some(epoch) {
                     return;
                 }
                 self.in_flight_split_buffers = None;
+                let edited_grids = std::mem::take(&mut self.split_query_edited_grids);
                 if self.split_metadata_invalidated() {
                     // The next flush will publish the changed workspace and request fresh metadata.
                     return;
@@ -3340,6 +4737,19 @@ impl SessionCore {
                 if self.split_buffers_epoch != epoch {
                     self.query_split_buffers(effects);
                 } else if let Some(mut buffers) = result {
+                    // A first reply can contain a source we didn't know to invalidate at flush.
+                    // Keep unrelated metadata, but resample an inspection before lending its rows.
+                    let count = buffers.len();
+                    buffers.retain(|(_, entry)| {
+                        entry.inspection.is_none_or(|anchor| {
+                            !self
+                                .presented
+                                .placements
+                                .values()
+                                .any(|p| p.win == anchor.window && edited_grids.contains(&p.grid))
+                        })
+                    });
+                    let resample = buffers.len() != count;
                     let listed_names: BTreeMap<_, _> = self
                         .presented
                         .tabline
@@ -3352,8 +4762,14 @@ impl SessionCore {
                             entry.name.clone_from(name);
                         }
                     }
-                    Arc::make_mut(&mut self.presented).split_buffers =
-                        Arc::new(buffers.into_iter().collect());
+                    let frame = Arc::make_mut(&mut self.presented);
+                    let inspection = frame.feedback.inspection;
+                    Arc::make_mut(&mut frame.split_buffers).extend(buffers);
+                    FeedbackClock::update_inspection(inspection, frame, true);
+                    if resample {
+                        self.split_buffers_epoch = frame.flush_index;
+                        self.query_split_buffers(effects);
+                    }
                 }
             }
             AsyncCompletion::InheritedGuifont { value } => {
@@ -3364,7 +4780,18 @@ impl SessionCore {
                 Arc::make_mut(&mut self.presented).inherited_guifont =
                     self.pending.inherited_guifont && unchanged(&self.presented.options);
             }
+            AsyncCompletion::PopupShadow { through, fill } => {
+                Arc::make_mut(&mut self.presented).popup_shadows[usize::from(through)] = fill;
+            }
             AsyncCompletion::OptionValue { name, value } => {
+                if name == "pumborder"
+                    && value.as_str() == Some("shadow")
+                    && self.lifecycle.accepts_input()
+                {
+                    for through in [false, true] {
+                        effects.push(CoreEffect::QueryPopupShadow { through });
+                    }
+                }
                 tracing::debug!(option = %name, "applied public API option value");
                 Arc::make_mut(&mut self.pending.options).insert(name.clone(), value.clone());
                 // The reply is an independent observation, not a flush of pending redraw options.
@@ -3415,26 +4842,31 @@ impl SessionCore {
                 ) {
                     return;
                 }
-                let (session_id, retry) = match &self.launch_mode {
-                    LaunchMode::Attach { endpoint } => (
-                        endpoint.clone(),
-                        RetryOffer::RetryServer {
-                            endpoint: endpoint.clone(),
-                        },
-                    ),
-                    LaunchMode::Owned { executable, args } => (
-                        executable.clone().unwrap_or_else(|| "nvim".to_string()),
-                        RetryOffer::NewOwnedLaunch {
-                            executable: executable.clone(),
-                            args: args.clone(),
-                        },
-                    ),
+                let session_id = self.session_id();
+                let retry = match &self.launch_mode {
+                    LaunchMode::Attach { endpoint } => RetryOffer::RetryServer {
+                        endpoint: endpoint.clone(),
+                    },
+                    LaunchMode::Owned { executable, args } => RetryOffer::NewOwnedLaunch {
+                        executable: executable.clone(),
+                        args: args.clone(),
+                    },
                 };
-                let info = DisconnectInfo {
-                    session_id,
-                    cause,
-                    retry,
-                    dropped_inputs: 0,
+                // A replacement lost before eligibility is a failed retry of the original loss.
+                let info = match self.retrying.take() {
+                    Some(mut info) => {
+                        info.retry_status = RetryStatus::Failed {
+                            detail: cause.to_string(),
+                        };
+                        info
+                    }
+                    None => DisconnectInfo {
+                        session_id,
+                        cause,
+                        retry,
+                        dropped_inputs: 0,
+                        retry_status: RetryStatus::Offered,
+                    },
                 };
                 // Cancel in-flight async work so late completions cannot leak across disconnects.
                 self.in_flight_metadata.clear();
@@ -3448,16 +4880,46 @@ impl SessionCore {
                 let presented = Arc::make_mut(&mut self.presented);
                 presented.disconnected = Some(info);
                 presented.editable = false;
+                // busy_start hid the cursor of a process that no longer exists. Leaving it
+                // set would also mute the disconnect announcement indefinitely.
+                presented.busy = false;
+                presented.feedback.settle_geometry();
+                // The picker's handles died with the process. Left in place, the ring kept
+                // swallowing every key except the retry chord for a session that cannot act.
+                self.set_sidebar_focus(None);
             }
         }
     }
 
+    /// The selected executable (`nvim` for a `PATH` lookup) or server endpoint.
+    fn session_id(&self) -> String {
+        match &self.launch_mode {
+            LaunchMode::Attach { endpoint } => endpoint.clone(),
+            LaunchMode::Owned { executable, .. } => {
+                executable.clone().unwrap_or_else(|| "nvim".to_string())
+            }
+        }
+    }
+
+    /// Refuses the session, or reports a failed retry while still offering recovery.
     fn refuse(&mut self, reason: RefusalReason, effects: &mut Vec<CoreEffect>) {
-        tracing::warn!(reason = %reason, "refusing ineligible session");
-        self.lifecycle = SessionLifecycle::Refused {
-            reason: reason.clone(),
-        };
-        Arc::make_mut(&mut self.presented).editable = false;
+        let presented = Arc::make_mut(&mut self.presented);
+        presented.editable = false;
+        // Nina stops presenting this Nvim; its cursor-hide state must not mute the reason.
+        presented.busy = false;
+        if let Some(mut info) = self.retrying.take() {
+            tracing::warn!(reason = %reason, session = %info.session_id, "retry failed");
+            info.retry_status = RetryStatus::Failed {
+                detail: reason.to_string(),
+            };
+            presented.disconnected = Some(info.clone());
+            self.lifecycle = SessionLifecycle::Disconnected { info };
+        } else {
+            tracing::warn!(reason = %reason, "refusing session");
+            self.lifecycle = SessionLifecycle::Refused {
+                reason: reason.clone(),
+            };
+        }
         effects.push(CoreEffect::RefuseAndClose {
             reason,
             detach_only: matches!(self.launch_mode, LaunchMode::Attach { .. }),

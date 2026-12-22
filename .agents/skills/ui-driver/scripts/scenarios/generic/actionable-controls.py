@@ -4,6 +4,8 @@ Run against any process that should be operable through native accessibility.
 Catches whole classes of defects rather than one specific flow.
 """
 
+from native_frame import checkpoint
+
 ROLES_WITH_ACTIVATE = {"button", "tab", "item", "menuitem", "checkbox", "radio"}
 
 
@@ -70,3 +72,4 @@ def run(s):
         "actionable controls with an empty name",
         nodes=unnamed,
     )
+    checkpoint("controls")

@@ -1,0 +1,85 @@
+= Native presentation capture
+
+`latency.nu` runs `nu --no-config-file scripts/loop/latency-collect.nu DIR NONCE` from the repository root.
+An incomplete capture blocks verification; a failed collector is not a timing result.
+On failure the collector prints one stderr line, `collector failed: STAGE: REASON`, and exits nonzero.
+The gate reports only that line, never other collector output.
+It names the case and pair or the final recheck, and tool failures only by program and exit status.
+It must never contain buffer text, keystrokes, paths or environment values.
+Run `mise exec -- nu --no-config-file scripts/loop/latency-test.nu` for synthetic validator tests, not performance evidence.
+
+== Collector obligations
+
+Build the exact reference `99a64bdf4b5959382f4d0632593564eb71474998` and clean candidate HEAD in release mode, using identical measurement instrumentation, toolchain, hardware, viewport, fixture, font resources and compositor settings.
+Use the same locked release command and isolated target directories for both builds.
+Each revision supplies its own committed `Cargo.lock`.
+Record SHA-256 digests of each lockfile and executable in `manifest.json` under `builds.{reference,candidate}.{lock,binary}`.
+Use `mise` tasks, private Weston headless GL with fake seat and an isolated bus.
+Keep every capture root on tmpfs: the fixture journals each input, and storage stalls would lock the editor's frame loop late.
+Measure through ordinary desktop use; never wait for, require or discard on a quiet machine.
+Record with every run the peak and mean user-space CPU outside the collector's process tree and the busiest programs; the report states the worst pair.
+A pair during which other programs used at least half the logical CPUs ran on a saturated machine: rerun it once and score the rerun whatever its load, and list it in `saturated_reruns`.
+Never attach to the user's desktop.
+Verify actual profile, motion policy, output and native actions; exclude warm-up before the measured interval.
+Reject missing observations, unintended actions, failed commands and unverifiable configurations, exiting nonzero.
+Update `PI_LOOP_GATE_PROGRESS` periodically during collection.
+Do not record editor content, keystrokes or clipboard data.
+
+Instrument native input delivery in the compositor clock domain, propagate an opaque input sequence through the observed edit and the exact surface commit containing it, and obtain `wp_presentation_feedback.presented` for that commit.
+If a commit is discarded, follow the edit to the first presented commit actually containing it.
+Do not count callbacks, redraws, elapsed RPC time or redraw gaps as presentation evidence.
+Record the compositor's actual refresh ordinal; if MSC is unavailable, instrument the compositor's refresh sequence, never synthesize it by dividing elapsed time.
+Drive one requested update per scheduled refresh, retaining the target refresh even when processing falls behind.
+A miss means no presentation reflecting that update by its scheduled refresh.
+Restart an idle repaint loop from the newest refresh expiry, as DRM does from its last vblank, and signal every counted refresh to the input driver exactly once.
+
+=== Miss attribution
+
+Weston repaints a fixed window `W` before each presentation, `W` = `intended_ns - scheduled_ns` of every repaint record.
+Commits it processes before a repaint starts are in that frame.
+Nina's deadline for scheduled refresh `T` is `expiry(T) - W`, where `expiry` is the kernel timer expiration of a refresh.
+Score a miss against Nina only if its commit came after that deadline, Weston did not intend to present the frame before `T + 1` expired, and the commit minus the input's delivery lateness after `expiry(T - 1)` is still after the deadline.
+Report the rest as compositor slips (Weston had the commit in time or intended to present by `T`) or injection slips (the input arrived late; Nina's response fit the window).
+Budgets apply to Nina misses only.
+
+The miss budget compares fall-behind rates: onsets (Nina misses whose previous input was on time) divided by chances (the first input and every input after an on-time one), pooled over seven pairs, in percentage points.
+A build that never recovers after one late frame contributes one onset per run, not every later miss, so its luck cannot decide the verdict; staying behind already raises its p95 and p99.
+Exceeding the budget also needs more than five candidate onsets beyond what the reference rate predicts for the candidate's chances: same-binary runs differ by about two.
+Compare rates only when the reference has at least 300 pooled chances; a reference behind from its first input has no measurable rate, and p95 and p99 alone decide that population.
+A Nina miss caused by waiting for a frame callback a compositor slip delayed still counts; it is rare and affects both builds.
+The probe's stalled-paint control must attribute itself to the compositor, and undisturbed controls must present at the intended refresh.
+Stop if the input, outcome, timestamps or refresh counters cannot be correlated.
+This measures compositor presentation, not photons.
+
+== Fresh private capture format
+
+Write strict JSON regular files ≤256 kB each under the supplied fresh directory only.
+`manifest.json` binds `version` (2), `nonce`, `reference` and `candidate` (full commit IDs), `source` (`weston-gl-native`), `feedback` (`wp_presentation_feedback.presented`), `clock` (`CLOCK_MONOTONIC`), `host`, `toolchain`, `collector` (SHA-256 environment and harness fingerprints) and `modes` (records with integer `hz` and boolean `available` for 60 and 144).
+Only an unsupported output mode may be excluded, never a failure to obtain feedback.
+For that mode supply `reason: unsupported-mode` and `probe` (SHA-256 of `probe-HZ.json` with `nonce`, `request_hz`, `source: weston-gl-headless`, `status: unsupported-mode` and the native mode probe details).
+Retain independent probe evidence for QA; the private capture directory is removed after evaluation.
+
+For every supported combination of `editing|scrolling|completion|split`, `clean|bugabinga`, `off|on`, `60|144`, create seven `WORK.PROFILE.MOTION.HZ.PAIR.json` files.
+`case` is the four dot-separated components, `pair` the zero-based integer, plus the same `nonce`, `host`, `toolchain`, `collector` fields and `reference`, `candidate` records.
+Run reference first on even pairs, candidate first on odd pairs, sequentially on one monotonic clock.
+Each record provides `revision`, measured `refresh_ns` and `samples`, an array of exactly 300 seven-integer rows:
+
+----
+[input_id, input_ns, commit_ns, presented_ns, target_refresh, actual_refresh, applied_input_id]
+----
+
+IDs start at zero per run; each applied ID identifies a verified outcome, not the latest received input.
+Each record also provides `repaints`, one six-integer row per presenting refresh in the run, in refresh order:
+
+----
+[refresh, latch_ns, presented_ns, scheduled_ns, intended_ns, expiry_ns]
+----
+
+`latch_ns` is the entry of the first repaint after the frame's commit, `scheduled_ns` and `intended_ns` Weston's planned repaint and presentation for it, `expiry_ns` the timer expiration of `refresh`.
+Every sample's `actual_refresh` must have a row with the same `presented_ns` and a latch no earlier than its commit.
+Refresh ordinals start positive and remain in the same epoch for the run.
+First-to-last native event timestamps must span 299 refresh periods within two periods; otherwise the driven workload is not comparable.
+Gate uses pooled nearest-rank p95 and p99 (2,100 samples per side), plus the percentage-point change in fall-behind rate (see Miss attribution).
+Every population must satisfy all budgets; dropping any one pair must not overturn a pass.
+The sensitivity check is not a statistical confidence interval.
+A susceptible pass is inconclusive; an observed budget violation still fails.

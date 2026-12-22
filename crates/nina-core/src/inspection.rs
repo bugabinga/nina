@@ -10,19 +10,23 @@ use crate::presentation::scene::{FloatRole, PresentationScene, Rect};
 use crate::presentation::sidebar::SidebarTarget;
 use crate::state::PresentedFrame;
 
-/// Stable identity of a pickable object within one frame.
+/// Identity across frames of one session. Grid reuse must not retarget a selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ObjectId {
-    /// Tiled editor window by grid handle.
+    /// Tiled editor window by grid and window handles.
     Window {
         /// Grid handle.
         grid: u64,
+        /// Window owning this grid.
+        win: i64,
     },
-    /// Floating or `ui2` surface by grid handle.
+    /// Floating or `ui2` surface by grid and window handles.
     Float {
         /// Grid handle.
         grid: u64,
+        /// Window owning this grid.
+        win: i64,
     },
     /// One external completion popupmenu opening.
     Popupmenu {
@@ -46,7 +50,7 @@ pub enum ObjectId {
 /// Where a piece of evidence came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provenance {
-    /// Nvim reported it in a flushed batch (`grid_resize`, `win_pos`, `win_float_pos`,
+    /// Nvim reported it through ui2 metadata or a flushed batch (`grid_resize`, `win_pos`, `win_float_pos`,
     /// `popupmenu_show`, `cursor_goto`, `tabline_update`).
     ///
     /// Nvim reports cells and handles, never pixels. A pixel rectangle is therefore never
@@ -67,6 +71,9 @@ pub struct Object {
     pub role: String,
     /// Resolved rectangle in viewport logical pixels, if the object has geometry here.
     pub rect: Option<Rect>,
+    /// During tiled motion, only these painted pieces inside the bounding box are pickable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_clips: Option<[Option<Rect>; 3]>,
     /// A painted panel that belongs to this object but is not its main rectangle, such as the
     /// completion information panel. It is pickable; geometry comparisons use `rect` alone.
     pub panel_rect: Option<Rect>,
@@ -74,7 +81,7 @@ pub struct Object {
     pub grid: Option<u64>,
     /// Neovim window handle when reported.
     pub win: Option<i64>,
-    /// Grid-local `(row, col)` of the anchor or cursor when known.
+    /// Anchor or cursor `(row, col)` when known. Popupmenu anchors use composite cells.
     pub anchor_cell: Option<(u32, u32)>,
     /// Pixel point the object is anchored to, when Nvim or Nina placed it relative to a cell.
     pub anchor_point: Option<(f32, f32)>,
@@ -82,7 +89,7 @@ pub struct Object {
     /// cells, and Nina turns them into pixels using the editor origin and cell metrics.
     pub rect_source: Provenance,
     /// How the cell evidence (`grid`, `win`, `anchor_cell`) was obtained, or `None` when the
-    /// object has no cell evidence because Nvim never placed it in a grid.
+    /// object has no resolved cell evidence, e.g. a popup on an unplaced grid.
     pub cells_source: Option<Provenance>,
     /// How the role was obtained.
     pub role_source: Provenance,
@@ -99,11 +106,6 @@ pub struct Inspection {
     pub viewport: Rect,
     /// Objects in paint order.
     pub objects: Vec<Object>,
-}
-
-/// Converts a reported cell offset; negative or oversized values clamp to zero.
-fn cell(value: i64) -> u32 {
-    u32::try_from(value).unwrap_or(0)
 }
 
 impl Inspection {
@@ -124,6 +126,7 @@ impl Inspection {
                     scene.sidebar.width_px - 2.0 * scene.sidebar.padding_px(),
                     tab.height,
                 )),
+                motion_clips: None,
                 grid: None,
                 win: None,
                 anchor_cell: None,
@@ -150,6 +153,7 @@ impl Inspection {
                     scene.sidebar.width_px - 2.0 * scene.sidebar.padding_px(),
                     buffer.height,
                 )),
+                motion_clips: None,
                 grid: None,
                 win: None,
                 anchor_cell: None,
@@ -168,14 +172,21 @@ impl Inspection {
             let Some(placement) = frame.placements.get(&window.grid) else {
                 continue;
             };
+            let label = frame.window_label(window.win).unwrap_or("Editor window");
             objects.push(Object {
-                id: ObjectId::Window { grid: window.grid },
-                role: if window.focused {
-                    "Editor window · focused".into()
-                } else {
-                    "Editor window".into()
+                id: ObjectId::Window {
+                    grid: window.grid,
+                    win: window.win,
                 },
-                rect: Some(window.rect),
+                role: if window.focused {
+                    format!("{label} · focused")
+                } else {
+                    label.into()
+                },
+                rect: Some(window.visible_bounds()),
+                motion_clips: window
+                    .motion_pieces()
+                    .map(|pieces| pieces.map(|piece| piece.map(|p| p.clip))),
                 grid: Some(window.grid),
                 win: Some(window.win),
                 anchor_cell: Some((placement.screen_row, placement.screen_col)),
@@ -199,76 +210,90 @@ impl Inspection {
             let Some(placement) = frame.placements.get(&float.grid) else {
                 continue;
             };
-            let (role, role_source) = match float.role {
-                FloatRole::Command => ("Command surface", Provenance::Inferred),
-                FloatRole::Dialog => ("Dialog", Provenance::Inferred),
-                FloatRole::Message => ("Message", Provenance::Inferred),
-                FloatRole::Pager => ("Pager", Provenance::Inferred),
-                FloatRole::PluginFloat => ("Plugin float", Provenance::Inferred),
-                FloatRole::UnknownFloat => ("Unknown float", Provenance::Inferred),
+            let (role, source) = match float.role {
+                FloatRole::Command => ("Command surface", Some("ui2.wins")),
+                FloatRole::Dialog => ("Dialog", Some("ui2.wins")),
+                FloatRole::Message => ("Message", Some("ui2.wins")),
+                FloatRole::Pager => ("Pager", Some("ui2.wins")),
+                FloatRole::PluginFloat | FloatRole::UnknownFloat => {
+                    match frame.window_label(float.win) {
+                        Some(label) => (label, Some("window metadata")),
+                        None if float.role == FloatRole::PluginFloat => ("Plugin float", None),
+                        None => ("Unknown float", None),
+                    }
+                }
             };
-            let anchor_cell = placement.anchor_grid.map(|_| {
-                (
-                    placement.anchor_row.unwrap_or(0),
-                    placement.anchor_col.unwrap_or(0),
-                )
-            });
+            let anchor_cell = placement
+                .anchor_grid
+                .and(placement.anchor_row.zip(placement.anchor_col));
             objects.push(Object {
-                id: ObjectId::Float { grid: float.grid },
+                id: ObjectId::Float {
+                    grid: float.grid,
+                    win: float.win,
+                },
                 role: role.into(),
-                rect: Some(float.rect),
+                rect: Some(float.visible_rect()),
+                motion_clips: None,
                 grid: Some(float.grid),
                 win: Some(float.win),
                 anchor_cell,
-                anchor_point: float.anchor_stem.map(|(x, y, _)| (x, y)),
+                anchor_point: None,
                 panel_rect: None,
                 rect_source: Provenance::Layout,
                 cells_source: Some(Provenance::Reported),
-                role_source,
-                reason: if placement.anchor_grid.is_some() {
+                role_source: if source.is_some() {
+                    Provenance::Reported
+                } else {
+                    Provenance::Inferred
+                },
+                reason: if let Some(source) = source {
+                    format!(
+                        "{source} · grid {} · win {} · zindex {}",
+                        float.grid, float.win, placement.zindex
+                    )
+                } else if let (Some(grid), Some((row, col))) = (placement.anchor_grid, anchor_cell)
+                {
                     format!(
                         "win_float_pos · grid {} · win {} · anchor {} ({}, {}) · zindex {}",
-                        // keep the reason on one logical line
-                        float.grid,
-                        float.win,
-                        placement.anchor_grid.unwrap_or_default(),
-                        placement.anchor_row.unwrap_or(0),
-                        placement.anchor_col.unwrap_or(0),
-                        placement.zindex
+                        float.grid, float.win, grid, row, col, placement.zindex
                     )
                 } else {
                     format!(
-                        "win_float_pos · grid {} · win {} · role by handle history · zindex {}",
+                        "win_float_pos · grid {} · win {} · zindex {}",
                         float.grid, float.win, placement.zindex
                     )
                 },
             });
         }
         if let (Some(menu), Some(data)) = (&scene.popupmenu, &frame.popupmenu) {
-            let anchor = if data.grid < 0 {
-                scene.command_area.active_grid.and_then(|grid| {
-                    frame
-                        .placements
-                        .get(&grid)
-                        .map(|p| (p.screen_row, p.screen_col.saturating_add(cell(data.col))))
-                })
-            } else {
-                // The default grid has origin (0, 0) even before any `win_pos` names it.
-                let origin = u64::try_from(data.grid)
-                    .ok()
-                    .and_then(|grid| frame.placements.get(&grid))
-                    .map_or((0u32, 0u32), |p| (p.screen_row, p.screen_col));
-                Some((
-                    origin.0.saturating_add(cell(data.row)),
-                    origin.1.saturating_add(cell(data.col)),
-                ))
+            // Only grid 1 has an implicit origin. External cmdline (-1) reports a
+            // byte offset, not a cell. Never present layout fallbacks as evidence.
+            // The origin is a default-grid cell; the anchor offset counts the anchor
+            // grid's own cells when that grid has its own face.
+            let origin = match data.grid {
+                1 => Some((0, 0, scene.metrics)),
+                grid => u64::try_from(grid).ok().and_then(|grid| {
+                    let placement = frame.placements.get(&grid)?;
+                    Some((
+                        placement.screen_row,
+                        placement.screen_col,
+                        scene.grid_metrics(frame, grid),
+                    ))
+                }),
             };
+            let anchor = origin.and_then(|(screen_row, screen_col, _)| {
+                Some((
+                    screen_row.checked_add(u32::try_from(data.row).ok()?)?,
+                    screen_col.checked_add(u32::try_from(data.col).ok()?)?,
+                ))
+            });
             objects.push(Object {
                 id: ObjectId::Popupmenu {
                     occurrence: data.generation,
                 },
                 role: "Completion menu".into(),
                 rect: Some(menu.rect),
+                motion_clips: None,
                 // The panel is painted only for a selected item that has information.
                 panel_rect: menu.info_rect.filter(|_| {
                     usize::try_from(data.selected)
@@ -279,24 +304,27 @@ impl Inspection {
                 grid: None,
                 win: None,
                 anchor_cell: anchor,
-                anchor_point: anchor.map(|(row, col)| {
+                anchor_point: origin.and_then(|(screen_row, screen_col, own)| {
                     #[expect(
                         clippy::cast_precision_loss,
                         reason = "grid coordinates fit exactly in f32"
                     )]
-                    let col = col as f32;
+                    let (screen_row, screen_col) = (screen_row as f32, screen_col as f32);
+                    let (row, col) = anchor?;
                     #[expect(
                         clippy::cast_precision_loss,
                         reason = "grid coordinates fit exactly in f32"
                     )]
-                    let row = row as f32;
-                    (
-                        scene.editor_rect.x + col * scene.metrics.cell_width,
-                        row * scene.metrics.line_height,
-                    )
+                    let (row, col) = (row as f32, col as f32);
+                    Some((
+                        scene.editor_rect.x
+                            + screen_col * scene.metrics.cell_width
+                            + col * own.cell_width,
+                        screen_row * scene.metrics.line_height + row * own.line_height,
+                    ))
                 }),
                 rect_source: Provenance::Layout,
-                cells_source: Some(Provenance::Reported),
+                cells_source: anchor.map(|_| Provenance::Reported),
                 role_source: Provenance::Reported,
                 reason: if menu.flipped_above {
                     format!(
@@ -330,6 +358,7 @@ impl Inspection {
                 id: ObjectId::Cursor,
                 role: "Cursor".into(),
                 rect: scene.cursor_rect,
+                motion_clips: None,
                 grid: Some(cursor.grid),
                 win: frame.external_windows.get(&cursor.grid).copied(),
                 anchor_cell: Some((cursor.row, cursor.col)),
@@ -361,8 +390,10 @@ impl Inspection {
             return None;
         }
         self.objects.iter().rev().find(|object| {
-            object.rect.is_some_and(|rect| rect.contains(x, y))
-                || object.panel_rect.is_some_and(|rect| rect.contains(x, y))
+            object.motion_clips.as_ref().map_or_else(
+                || object.rect.is_some_and(|rect| rect.contains(x, y)),
+                |clips| clips.iter().flatten().any(|clip| clip.contains(x, y)),
+            ) || object.panel_rect.is_some_and(|rect| rect.contains(x, y))
         })
     }
 
@@ -473,7 +504,21 @@ mod tests {
             events: vec![RedrawEvent::Flush],
         });
 
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::Unknown {
+                    name: "chdir".into(),
+                },
+                RedrawEvent::SetTitle {
+                    title: "private title".into(),
+                },
+                RedrawEvent::Unknown {
+                    name: "set_icon".into(),
+                },
+            ],
+        });
         let run = replay_capture(&recorder.finish());
+        assert_eq!(run.steps[4].received, ["chdir", "set_title", "set_icon"]);
         let show = &run.steps[2];
         assert_eq!(
             show.received,
@@ -747,7 +792,7 @@ mod tests {
                 SceneParams::baseline(1200.0, 700.0, CellMetrics::default()).with_tuning(tuning),
             )
         };
-        let id = ObjectId::Window { grid: 2 };
+        let id = ObjectId::Window { grid: 2, win: 1000 };
         let baseline = Inspection::build(&frame, &scene_of(Tuning::default()));
         let tuned = Inspection::build(&frame, &scene_of(Tuning::default().with_sidebar_scale(1.5)));
         let (before, after) = (
@@ -773,6 +818,52 @@ mod tests {
                 .is_none_or(|tab| tab.cells_source.is_none()),
             "an object Nvim never placed in a grid has no cell evidence"
         );
+    }
+
+    #[test]
+    fn moving_window_picks_only_painted_pieces_inside_its_displayed_bounds() {
+        use crate::presentation::scene::TilePiece;
+        use crate::protocol::RedrawEvent;
+
+        let mut core = active_core();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::WinPos {
+                    grid: 2,
+                    win: 1000,
+                    start_row: 0,
+                    start_col: 0,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let frame = core.presented_frame();
+        let mut scene = PresentationScene::build(
+            frame,
+            &mut PresentationMemory::new(),
+            SceneParams::baseline(1200.0, 700.0, CellMetrics::default()),
+        );
+        let tile = &mut scene.windows[0];
+        let x = tile.rect.x;
+        let piece = |dx| {
+            Some(TilePiece {
+                clip: Rect::new(x + dx, 20.0, 40.0, 60.0),
+                offset: [dx, 20.0],
+            })
+        };
+        tile.set_motion([piece(10.0), None, piece(70.0)], [None; 3], 0.0);
+        let inspection = Inspection::build(frame, &scene);
+        let id = ObjectId::Window { grid: 2, win: 1000 };
+        assert_eq!(
+            inspection.get(id).unwrap().rect,
+            Some(Rect::new(x + 10.0, 20.0, 100.0, 60.0))
+        );
+        for dx in [15.0, 80.0] {
+            assert_eq!(inspection.pick(x + dx, 30.0).unwrap().id, id);
+        }
+        assert!(inspection.pick(x + 60.0, 30.0).is_none());
     }
 
     #[test]
@@ -825,6 +916,7 @@ mod tests {
         assert_eq!(presented.role_source, Provenance::Reported);
         assert_eq!(presented.rect_source, Provenance::Layout);
         assert_eq!(presented.anchor_cell, Some((2, 4)));
+        assert_eq!(presented.cells_source, Some(Provenance::Reported));
         assert!(
             presented
                 .reason

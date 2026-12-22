@@ -27,6 +27,7 @@ struct External {
     focus: FocusHandle,
     painted: Rc<RefCell<Option<Painted>>>,
     requested: Size<Pixels>,
+    announcements: nina_core::accessibility::Announcements,
 }
 
 struct Painted {
@@ -62,7 +63,12 @@ impl NinaWorkspaceView {
             if !self.external.insert((grid, win)) {
                 continue;
             }
-            let requested = grid_size(cells.width, cells.height, metrics);
+            // The native window opens at the cells' own size, before the grid has a surface.
+            let requested = grid_size(
+                cells.width,
+                cells.height,
+                frame.grid_metrics_for(frame.grid_role(grid), metrics),
+            );
             let bounds = Bounds::centered(None, requested, cx);
             let workspace = cx.entity();
             let opening = cx.open_window(
@@ -132,6 +138,7 @@ impl NinaWorkspaceView {
                             win,
                             focus,
                             painted: Rc::default(),
+                            announcements: nina_core::accessibility::Announcements::default(),
                             requested,
                         }
                     })
@@ -176,12 +183,10 @@ impl External {
             .or_else(|| {
                 painted
                     .surface
-                    .hit_test_px(frame, painted.metrics, x, y)
+                    .hit_test_px(frame, x, y)
                     .or_else(|| {
                         if wheel {
-                            painted
-                                .surface
-                                .wheel_edge_target(frame, painted.metrics, x, y)
+                            painted.surface.wheel_edge_target(frame, x, y)
                         } else {
                             None
                         }
@@ -259,7 +264,7 @@ impl Render for External {
         owner.update(cx, |view, cx| {
             if view.session.presented_frame().external_windows.get(&grid) == Some(&win) {
                 // The main surface can be occluded while this grid is still being painted.
-                view.arm_motion_ticks(cx);
+                view.arm_motion_ticks(window, cx);
             }
         });
         let view = owner.read(cx);
@@ -274,7 +279,12 @@ impl Render for External {
         };
         // A covered main window may stop painting entirely. Never pair a new grid with
         // its old completion layout or palette.
-        let refreshed = (scene.flush_index != frame.flush_index).then(|| {
+        let options_changed = view
+            .session
+            .core()
+            .painted_frame()
+            .is_none_or(|painted| frame.popup_options_changed(painted));
+        let refreshed = (scene.flush_index != frame.flush_index || options_changed).then(|| {
             let params = view.scene_params(
                 &frame,
                 scene.viewport.width,
@@ -284,7 +294,8 @@ impl Render for External {
             super::PresentationScene::build(&frame, &mut view.memory.clone(), params)
         });
         let scene = refreshed.as_ref().unwrap_or(scene);
-        let metrics = scene.metrics;
+        let metrics = scene.grid_metrics(&frame, grid);
+        let depth_ink = scene.depth_ink();
         let font_resizing = view.font_changed_this_frame;
         if let Some(cells) = frame.grids.get(&grid) {
             let requested = grid_size(cells.width, cells.height, metrics);
@@ -301,6 +312,7 @@ impl Render for External {
         let wide_font = view.wide_font.clone();
         let font_fallbacks = view.font_fallbacks.clone();
         let font_size = view.font_size_px;
+        let role_fallbacks = view.role_fallbacks.clone();
         let cache = view.glyph_cache.clone();
         let size = window.viewport_size();
         let rect = Rect::new(
@@ -309,39 +321,78 @@ impl Render for External {
             size.width.into(),
             (f32::from(size.height) - HEADER).max(0.0),
         );
+        let mut cells = Vec::new();
         let text = window
             .is_a11y_active()
-            .then(|| nina_core::accessibility::external_window(&frame, scene, grid, rect))
+            .then(|| {
+                nina_core::accessibility::external_window_with_cells(
+                    &frame,
+                    scene,
+                    grid,
+                    rect,
+                    Some(&mut cells),
+                )
+            })
             .flatten()
             .map(|node| {
                 let active = node.active.map(|_| node.id);
                 crate::accessibility::surface::<fn(SidebarTarget, accesskit::Action, &mut App)>(
-                    node, active, None,
+                    node,
+                    active,
+                    None,
+                    cells,
+                    window.scale_factor(),
+                    None,
                 )
+                .left(px(rect.x))
+                .top(px(rect.y))
+                .w(px(rect.width))
+                .h(px(rect.height))
             });
         let mut menu = scene
             .external_popupmenu
             .as_ref()
             .filter(|(anchor, _)| *anchor == grid)
             .map(|(_, layout)| layout.clone());
-        let completion = window
-            .is_a11y_active()
-            .then(|| nina_core::accessibility::completion(&frame, menu.as_ref()))
-            .flatten()
-            .map(|node| {
-                crate::accessibility::surface::<fn(SidebarTarget, accesskit::Action, &mut App)>(
-                    node, None, None,
-                )
-            });
         if let Some(layout) = &mut menu {
+            // Paint, hit testing and native bounds all use window coordinates.
             layout.rect.y += HEADER;
+            if let Some(border) = &mut layout.border {
+                border.panel.y += HEADER;
+            }
             if let Some(info) = &mut layout.info_rect {
                 info.y += HEADER;
             }
         }
-        let menu_font = scene
-            .type_scale
-            .size_px(font_size, super::ChromeRole::Popupmenu);
+        let options = window
+            .is_a11y_active()
+            .then(|| nina_core::accessibility::completion(&frame, menu.as_ref()))
+            .flatten();
+        let live = window.is_a11y_active().then(|| {
+            let speech = self
+                .announcements
+                .external(&frame, options.as_ref())
+                .join(". ");
+            crate::accessibility::announcements(speech)
+        });
+        let completion = options.zip(menu.as_ref()).and_then(|(node, layout)| {
+            let accept = nina_core::accessibility::completion_accept(&frame, &node);
+            NinaWorkspaceView::completion_accessibility(
+                node,
+                accept,
+                &frame,
+                layout,
+                Some(grid),
+                self.owner.clone(),
+            )
+        });
+        let menu_font = scene.type_scale.size_px(
+            frame
+                .role_fonts
+                .get(&super::Role::Completion)
+                .map_or(font_size, |f| f.size_px),
+            super::ChromeRole::Popupmenu,
+        );
         let close = self.owner.clone();
         let button = self.owner.clone();
         let keys = self.owner.clone();
@@ -420,12 +471,21 @@ impl Render for External {
                             bounds.size.height.into(),
                         );
                         let grid_font = super::GridFont {
+                            ink: frame.role_fonts.get(&super::Role::Editor).map(|f| &f.ink),
                             family: &family,
                             size_px: font_size,
                             face,
                             fallbacks: font_fallbacks.as_ref(),
                             wide: wide_font.as_deref(),
                         };
+                        let completion = super::Role::Completion;
+                        let menu_ink =
+                            grid_font.for_role(&frame, completion, role_fallbacks.get(&completion));
+                        let role = super::Role::window(
+                            frame.split_buffers.get(&win).and_then(|b| b.kind),
+                            None,
+                        );
+                        let grid_font = grid_font.for_role(&frame, role, role_fallbacks.get(&role));
                         let surface = TiledWindowSurface::external(
                             &frame,
                             grid,
@@ -492,10 +552,14 @@ impl Render for External {
                                     )
                                 },
                             );
-                        if elevation && let Some(layout) = &menu {
+                        if elevation
+                            && let Some(layout) = &menu
+                            && layout.allows_elevation()
+                        {
                             super::paint_shadow(
                                 window,
                                 layout.reveal(frame.menu_alpha),
+                                depth_ink,
                                 frame.menu_alpha,
                             );
                         }
@@ -505,7 +569,7 @@ impl Render for External {
                             &mut cache.borrow_mut(),
                             menu.as_ref(),
                             &frame,
-                            &family,
+                            menu_ink,
                             menu_font,
                         );
                         if let Some(cur) = cursor {
@@ -535,6 +599,7 @@ impl Render for External {
                 .w_full(),
             )
             .children(text)
+            .children(live)
             .children(completion)
             .into_any_element()
     }

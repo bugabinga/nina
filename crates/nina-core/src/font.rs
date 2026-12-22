@@ -93,6 +93,17 @@ impl EffectiveFont {
         }
     }
 
+    /// Apply an independent `'linespace'` update at this font's scale.
+    /// Missing and negative values clear the extra padding.
+    pub fn set_linespace(&mut self, linespace: Option<i64>) {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "pixel padding uses f32 coordinates"
+        )]
+        let padding = linespace.unwrap_or_default().max(0) as f32;
+        self.linespace_px = padding * self.scale;
+    }
+
     /// The same settings applied to one of `self.candidates`: its family, its `:h` height (or
     /// the default size at `self.scale` when it has none), its `:b`/`:i`, and the same
     /// `'linespace'`. The candidate list is kept, so the result can be re-resolved later.
@@ -236,12 +247,8 @@ pub fn resolve_effective_font(
     scale_factor_milli: u32,
 ) -> EffectiveFont {
     let scale = scale_factor_milli as f32 / 1000.0;
-    let linespace_px = linespace
-        .filter(|l| *l >= 0)
-        .map_or(0.0, |l| l as f32 * scale);
-
     let mut effective = EffectiveFont::default_with_scale(scale);
-    effective.linespace_px = linespace_px;
+    effective.set_linespace(linespace);
     effective.candidates = guifont.map(parse_guifont).unwrap_or_default();
     if let Some(first) = effective.candidates.first().cloned() {
         effective = effective.with_candidate(&first);

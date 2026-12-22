@@ -14,22 +14,31 @@ Main, command and external grids share the caret painter; blink visibility chang
 `busy_start` and `busy_stop` suppress and restore the caret independently of blink.
 Blink timings are in recorded `FrameTick` deltas, with a new visible phase on focus, accepted key or IME input, movement, mode or effective style change.
 * `attr_id_lm`: Nvim sends the alternate ID, but `mode_change` does not announce whether language mappings are active.
-Nina currently uses the primary ID only.
-https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ex_getln.c#L1721-L1744[`ex_getln.c`] toggles language mappings on Ctrl-^ by changing mode flags and buffer state directly, so watching UI options alone cannot detect all toggles.
-A complete implementation needs a replayable observation of the effective language-map state, including `imsearch=-1` inheritance and command-line kind.
+Nina uses the alternate ID while mappings are active, including zero for inversion.
+After attachment, `nvim_exec_lua` installs a per-channel observer removed on `UILeave`.
+It samples on installation and schedules one pending read after `ModeChanged` or a mapped Ctrl-^ from `vim.on_key`.
+Only the initial boolean and changes cross RPC and enter replay as `AsyncCompletion::LanguageMap`.
+On v0.13.0 with LuaJIT and an exported https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/state.c#L201-L217[`get_real_state()`], Nina reads the private https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/state_defs.h#L29[`MODE_LANGMAP` bit] via FFI.
+Otherwise Nina falls back to buffer-local `iminsert` in Insert and Replace, and `imsearch` in searches and `input()` (`-1` inherits `iminsert`).
+This fallback keeps the primary cursor for `:` even after Ctrl-^: https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ex_getln.c#L1720-L1744[Nvim toggles the flag] there without updating either option.
 * `'mouse'`: apply `mouse_on` and `mouse_off`, not the option string; Nvim decides when click handling is active.
 Nina still finishes a drag started before `mouse_off`.
 Nvim interprets `'mousemodel'`, `'mousescroll'` and mouse mappings when it handles requests.
+Nina sends `press`, `drag` and `release` without click counts, so Nvim also times multi-clicks by `'mousetime'`, which is not in `option_set`.
 * `'mousemoveevent'`: Nina sends `nvim_input_mouse('move', …)` for cell changes without a pressed button, separately from the mouse click gate.
 `win_float_pos` carries the float's `mouse` flag, not its keyboard `focusable` setting.
-Nina's scene can still hit a mouse-disabled float in front of a split; https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/mouse.c#L1854-L1868[Nvim rejects an explicitly targeted mouse-disabled float grid] rather than retargeting the split behind it.
+For ordinary floats with `mouse=false`, Nina passes pointer input through to the next eligible surface as specified by https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/runtime/doc/api.txt#L4024-L4026[`nvim_open_win`].
 * `'mousehide'`: Nina sets GPUI's hide-on-typing policy from `option_set`.
 Native restoration still belongs to the platform; toggling the policy off does not itself warp or move an already hidden pointer.
-* `'mousefocus'`: received but not applied.
-https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/api/vim.c#L407-L450[`nvim_input_mouse` encodes `move` as `KE_MOUSEMOVE`]; the https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/mouse.c#L393-L396[default mouse handler returns without activating a window].
-Using `nvim_set_current_win` on hover instead could switch tabpages and reset Visual mode across buffers; a painted grid alone does not establish that the switch is safe now.
-The reverse behavior documented for this option, moving the pointer after a keyboard-driven split change, has no GPUI platform-window API in use here.
-Nina does not synthesize clicks or silently implement only the hover half.
+* `'mousefocus'`: in Normal mode, moving the pointer into another tiled split in the active main window requests focus without clicking or positioning the text cursor.
+This works with `mouse=` and `nomousemoveevent`.
+Nina checks the painted and current grids, then uses an extra `nvim_exec_lua` notification to recheck the option, mode and window membership before `nvim_set_current_win`.
+That API can implicitly change tabs, and https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/window.c#L5043-L5068[entering another buffer can end Visual mode].
+Nina skips drags, Visual selections, other input modes, floats, external windows and sidebar controls.
+Nvim still runs user mappings and window autocommands.
+On Linux X11, a focus or layout change can move the pointer from another split to the center of the focused split when both points hit unobstructed editor cells.
+Wayland and other backends have no reverse movement in Nina; GPUI 0.3 exposes no portable pointer warp.
+Replay checks the focus request, not the live Nvim decision or system pointer position.
 * Native editor focus: Nina reports `FocusGained` and `FocusLost` via https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/api/ui.c#L298-L312[`nvim_ui_set_focus`] after session eligibility, independently of `'mousefocus'`.
 The main and owned external editor windows share one notification stream; the developer inspector is not an editor window.
 Surface blur clears active input immediately, but the notification to Nvim waits 32 ms for another editor window to activate.
@@ -42,48 +51,162 @@ Replay records the resulting focus observations, not the native timer.
 * `'guifont'`, `'guifontwide'`, `'linespace'`: font candidates, dedicated wide-cell faces and row spacing are UI duties delivered via `option_set`.
 Missing glyph fallback must not move Nvim's cell origins.
 Nina selects the first installed family, falls back to its own default for a missing primary family, and applies the wide face only to existing two-cell spans.
-The candidate parser supports height, bold and italic, not the full platform-specific syntax in `options.txt` (for example escaped commas or Win32 width and character-set modifiers).
+`option_set` reports Nvim's stock `'guifont'` as a string just like a font chosen in the config, so the eligibility probe additionally reads `nvim_get_option_info2('guifont')` (recorded for replay as `AsyncCompletion::InheritedGuifont`).
+While `'guifont'` was never set and `option_set` still reports that default, Nina presents the font as unset and uses its own default family; the next `option_set` for `'guifont'` applies Neovim's choice.
+* `nvim_ui_try_resize_grid`: a window whose typography role has its own cell metrics is sized to the cells that fit Nvim's frame, so Nvim keeps wrapping text and placing cursors in the cells Nina paints.
+Nina keeps the frame, status lines and the default grid at the editor's cells, asks again when the frame changes, and requests `(0, 0)` to hand a grid back once the role inherits the editor again.
+Floats keep Nvim's cells unless they would exceed the workspace at their own face.
+Verified against v0.13.0 `src/nvim/ui.c` (`ui_grid_resize`) and `runtime/doc/api-ui-events.txt` (ui-multigrid).
+Nvim 0.13 skips a terminal's pty resize when a request changes the current window's height under the default `'splitkeep'`=cursor (`win_set_inner_size` bails out of its recursive call before `terminal_check_size`), so Nina repeats a confirmed size once.
+The candidate parser accepts escaped commas, underscores for spaces, height, bold and italic.
+Win32-specific width, underline, strikeout and character-set modifiers are not applied.
 * `'ambiwidth'`, `'emoji'`, `'arabicshape'`: Nvim determines the grid cells, their continuations and shaped text.
 Nina must not independently reflow that grid.
 Raw UI strings, such as completion labels, are not grids; option parity for their shaping and width is unverified.
 * `'termguicolors'`: documented as a TUI switch, not a desktop RGB switch.
 Nina explicitly attaches with RGB and consumes `default_colors_set`, `hl_attr_define` and `hl_group_set` for theme changes.
-* `'winblend'` and float-local highlight blend: the per-cell `blend` metadata is available, but general float compositing is not implemented.
-`ui-multigrid` requires overlapping grids within the same layer to overwrite, not alpha-blend with each other, before compositing against lower layers.
-Existing decorative panel opacity does not implement that contract.
+* `'winblend'`: Nvim https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/highlight.c#L345-L359[applies the window default] unless the highlight specifies `blend`, including zero.
+Nina uses the resulting cell attributes without another option query.
+For ordinary floats, the last covering cell in `compindex` order wins within each `zindex` before Nina blends it with the lower layers.
+Spaces can show text underneath; other glyphs use https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/highlight.c#L750-L838[half the blend percentage] for their foreground.
+High contrast keeps the canvas opaque.
+Specialized ui2 panels keep their own opacity and do not participate in this composition.
 
 == Completion and chrome
 
 * `'pumblend'`: `option_set` supplies the background blend for external completion, with explicit `Pmenu` and `PmenuSel` blend attributes taking precedence, including zero.
 Nina applies it to the backgrounds rather than making text transparent.
 * `'pumheight'`: https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L368-L421[`popupmenu.c:368–421`] emits all external items, selected index and anchor without the internal grid's row limit or borders.
-Nina reads `pumheight`, `pumwidth` and `pummaxwidth` with `nvim_get_option_value` once per menu opening and records each reply as an `AsyncCompletion::OptionValue` for replay.
-The viewport, candidate count and Nina's ten-row cap remain upper bounds; a change to an already open menu is not detected until it is shown again.
+Nina reads `pumheight`, `pumwidth`, `pummaxwidth`, `pumborder`, `rightleft` and `fillchars` with `nvim_get_option_value` once per menu opening and records each reply as an `AsyncCompletion::OptionValue` for replay.
+The viewport, candidate count and Nina's ten-row cap remain upper bounds.
+While the menu is open, Nina applies changes reported by `OptionSet` without restarting completion.
+Changes that suppress autocommands are sampled on the next opening.
 The menu may initially lay out using the last known option until the nonblocking reply arrives.
 Nina reports the visible candidate count with `nvim_ui_pum_set_height` for PageUp and PageDown, recording the presenter observation for replay.
 * `'pumwidth'` and `'pummaxwidth'`: Nina constrains the menu width in popup font columns, with the maximum taking precedence over the minimum and the menu always fitting the viewport.
-The painter still clips overflowing text rather than using the `fillchars` truncation marker.
-* `'pumborder'`: not applied by Nina to external completion.
-External `popupmenu_show` does not carry border data.
-The https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L608-L643[internal painter] parses the border and resolves `PmenuBorder` or the two shadow groups; reading the option alone would not render it.
+The width limits apply inside the border.
+Nina marks clipped words with `fillchars` `trunc` (default `>`), dropping kind and menu first.
+* `'rightleft'`: Nvim already mirrors the insert anchor, but sends the original candidate strings (`popupmenu.c`, `pum_display`).
+Nina aligns the panel to the right of that cell, puts the scrollbar on the left and reverses the displayed graphemes, not the underlying candidate or accessibility text.
+Clipped words use `fillchars` `truncrl` (default `<`) on the left.
+Command completion stays left-to-right.
+Nina fits complete graphemes by shaped width; the exact cutoff may differ from Nvim's cell count.
+* `'pumborder'`: Nina draws single, bold, double, rounded, solid, shadow and eight-entry custom borders around external completion.
+Empty and `none` leave the menu unbordered.
+Border cells consume clicks but never count as candidates; Nina drops the border if it would leave less than one row or column.
+Click a candidate to select it; double-click to accept it with `nvim_select_popupmenu_item`.
+The second press must hit the same item in the same menu opening, with Nvim reporting that item selected.
+As in the https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L608-L643[internal painter], `PmenuBorder` supplies the ordinary border highlight.
+For `shadow` only, Nina requests the effective global `PmenuShadow` and `PmenuShadowThrough` highlights with `nvim_get_hl` and records their backgrounds and blend levels as `AsyncCompletion::PopupShadow`.
+Nina refreshes the shadow highlights on `ColorScheme`, on switching to `shadow` and on reopening.
+While a shadow menu is open, a flush with new highlight definitions, group assignments or tabline state also refreshes both shadows.
+This covers isolated `:highlight` edits even when Nvim reuses a previous color and redraws only the chrome.
 * `'winborder'`, `'winhighlight'`, `'fillchars'`, `'laststatus'`, `'statusline'`, `'winbar'`, `'number'`, `'signcolumn'` and `'foldcolumn'`: Nvim applies these to its grid layout, cells and highlights.
 Nina receives float placement and cells, not a separate styling command to fabricate a buffer border; Nina-owned overlays and shadows are separate.
-* `'cmdheight'` and `'messagesopt'`: ui2 emits grids for commands and messages; Nina also queries these options to place those grids.
+* `'cmdheight'` and `'messagesopt'`: Nina observes both at attach and on `OptionSet`.
+A positive height reserves that many rows at the bottom; zero reserves none.
+Either way, ui2's windows appear where Nvim reports them, with Nvim's dimensions and wrapping.
+Nvim owns message routing, expansion, timeout, pager keys and dismissal.
+* ui2 window width: ui2 opens its windows 10000 columns wide, and Nvim clamps floats to the screen only when no multigrid UI is attached (https://github.com/neovim/neovim/issues/33909[neovim#33909]).
+Nina's ui2 observer therefore narrows the `cmd`, `dialog` and `pager` windows to `'columns'` inside Nvim when ui2 opens them and on `VimResized`, changing nothing but their width.
+For `msg`, ui2 measures the text again on each write.
+Nina watches the verified message buffer with `nvim_buf_attach`, then limits the visible window to the smaller of ui2's requested width and `'columns'`.
+The v0.13.0 private `ui.msg.set_pos('msg')` recalculates height from Nvim's wrapped rows, still subject to the configured message height.
+If the private sizing fields are unavailable, Nina keeps the reported grid even if its right edge is clipped.
 * `'title'`, `'titlestring'`, `'titlelen'`, `'titleold'`: Nvim computes title text; Nina applies `set_title` to the workspace title and main native window.
 External native windows keep their distinct labels.
 Nina does not apply `set_icon`: it is the minimized-window label, not a request to change the app icon, and `ui-global` permits ignoring it on platforms without a separate label.
-* `'showtabline'` is received but Nina keeps its fixed tab and buffer sidebar.
-`statusline.c:595` emits `tabline_update` before the normal visibility and format checks; `window.c:7373` reserves no grid rows under `ext_tabline`.
-External tab visibility and the internal `'tabline'` format are not applied to Nina's sidebar.
+* `'showtabline'`: Nina uses `option_set` at attach and on changes, counting tabs in `tabline_update`, not buffers or previews.
+Zero hides all cards, one (the default) shows them for two or more tabs, and any other integer Nvim accepts (normally two) always shows them.
+Hidden cards take no space and expose no input or accessibility targets.
+A pending redraw can cancel an activation, never supply a replacement target.
+For both tab and buffer activation, Nina uses `nvim_exec_lua` to recheck the handle and effective `showtabline` or `buflisted` in the same RPC turn as the switch.
+Nina reports stale targets and refused switches through `nvim_echo`.
+Command lines, prompts and pending operators keep their input target.
+For example, after `d`, a sidebar click cannot redirect the second `d` to a different file.
+Nina checks `mode_change` on both sides of a flush and calls `nvim_get_mode()` in the switching RPC to cover a redraw still in transit.
+Hiding the focused card ends sidebar navigation without selecting anything.
+Remote buffer changes can leave `ext_tabline` stale while Nvim waits for input.
+After `BufAdd` or `BufDelete`, the shared bridge schedules one experimental `nvim__redraw({ tabline = true })` per batch so a rename keeps its handle and a deleted target loses focus before the next editor key.
+The global buffer list moves up beneath the title and keeps Nvim's current buffer selected.
+`statusline.c:595` emits `tabline_update` before the internal visibility and format checks; `window.c:7373` reserves no grid rows under `ext_tabline`.
+Nina does not interpret the internal `'tabline'` format.
+Without `ext_tabline` the cards and the buffer list disappear, whatever `'showtabline'` says; see `ext_*` below.
 * `'belloff'`, `'visualbell'`: Nvim controls delivery of the `bell` and `visual_bell` events; Nina's feedback is separate from the generation of those events.
+Each event draws a cursor ripple only while decorative motion is active; under reduced or disabled motion, high contrast and load shedding the ripple is absent.
+Nina then still announces `Bell` or `Visual bell` to assistive technology, deferred while Nvim reports busy, which needs neither color nor motion.
+In those modes Nina shows a stationary bell in the sidebar for 600 ms instead, unless busy or bell feedback is switched off.
+If the sidebar header is occupied or too small, a bar in the left margin marks the bell without covering text.
+Both events use the same visual feedback; Nina plays no sound.
 * `ext_*` updates describe negotiated UI capabilities, not style preferences.
+Nvim intersects the capabilities requested by every attached UI (https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ui.c#L195-L221[`ui.c:195-221`]) and announces the result with `option_set`, so another UI on the same server, such as the TUI, withdraws a capability Nina requested.
+Nina does not send `ui_override`, which would change what the other UI receives.
+Without `ext_tabline`, Nvim draws the tabline in the default grid (https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/window.c#L7371-L7374[`window.c:7371`]) and sends no `tabline_update` (https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/statusline.c#L595-L598[`statusline.c:595`]); the UI protocol offers no other source for tabs and listed buffers.
+Nina therefore drops the tab cards and buffer list at that `option_set` instead of showing stale entries, and a focused card cancels sidebar navigation.
+Nvim sends a fresh `tabline_update` when it restores the capability, which fills the sidebar again.
+Without `ext_popupmenu`, Nvim sends no `popupmenu_hide` for the menu it stops externalizing; Nina hides its menu at that `option_set` and leaves completion to the grid.
+Without `ext_hlstate`, `hl_attr_define` carries no `info`, so sign-column cells join ordinary edit feedback.
+On v0.13.0 a peer without multigrid can leave `ext_multigrid` and `ext_linegrid` active for Nina while Nvim redraws tiled content on grid 1 without destroying the old tiles.
+Nina treats a screen resize and clear without tiled allocations as a switch only when the cursor is on grid 1 at flush.
+It retires the old placements and forwards grid 1 clicks for Nvim to resolve.
+The composed editor becomes one accessible text region because the redraw no longer identifies individual windows.
+Floats without fresh placement have no independent surface or target.
+When tiled allocations return, Nina restores unchanged placements unless a move, hide, close or replacement superseded them.
 Nina uses line-based events, not legacy `highlight_set`, `put` and `cursor_goto`; ui2 draws command and message surfaces as grids instead of Nina recreating them from raw message events.
 The terminal capabilities and stdin/stdout flags in `ui-ext-options` describe transport and terminal setup, not desktop appearance.
+
+== Events Nina does not draw
+
+Nina decodes the v0.13.0 events it renders and records every other event name without its payload; none of them reaches the workspace.
+The live suites see `chdir`, `msg_set_pos`, `set_icon` and `update_menu` in eligible sessions, and `error_exit` when Nvim itself removes Nina's UI.
+
+* `chdir`: ignored.
+Nina takes buffer and window names from `tabline_update` and `nvim_buf_get_name`, never from the current directory.
+* `msg_set_pos`: ignored.
+Nvim positions its message grid only while `ext_messages` is off; ui2 keeps it on in every eligible session, so the event arrives at most once at attach, before ui2 enables, and never positions a message Nina should show.
+* `connect`: after Nvim detaches Nina's UI, Nina drops the old editor state and attaches to the reported socket or TCP address.
+Before attaching, Nina sets the channel's `addr` with `nvim_chan_set(0, {addr = address})`.
+The destination is an attached server even if Nina launched the original editor: closing detaches, and retry after a disconnect targets the new address.
+Nina has no SSH transport and does not launch a replacement editor on connection failure.
+* `restart`: on Linux Nina follows an owned editor or a detachable server to a local absolute socket after the old transport closes.
+For an attached server, Nina waits for EOF, checks `v:startreason` on the announced `listen_addr`, restores the reported channel properties with `nvim_chan_set`, then checks eligibility again.
+A failed successor probe offers a retry rather than launching a new editor.
+Nina does not automatically follow network restart redirects or acquire ownership of a server.
+* `suspend`: ignored, as the event permits for clients that are not terminals.
+An owned Nvim kept answering requests after `:suspend`.
+* `update_menu`: ignored; it announces GUI menu mappings and Nina has no menu bar.
+* `ui_send`: never sent to Nina; Nvim emits it only to UIs attached with `stdout_tty`.
+* `win_extmark`: never sent; Nvim emits it only for extmarks carrying the `ui_watched` attribute, which Nina never sets.
+* `error_exit`: absent from the pinned `api-ui-events.txt`.
+It arrives when Nvim itself removes Nina's UI (`:detach`, `:connect`); Nina ignores it and observes the exit or detach through its channel.
+
+== Which float is the dialog?
+
+A plugin can open a float at z-index 199 and call its filetype `dialog`.
+Neither makes it a modal prompt.
+Nina joins `win_float_pos` to the window handles in https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/_core/ui2.lua#L77-L145[ui2] and verifies each window still shows its corresponding buffer when observed.
+Only the four verified roles get command, dialog, message or pager emphasis; their geometry stays as reported.
+For example, output routed to `cmd` stays in the command area instead of becoming a notification.
+
+After eligibility succeeds, `nvim_exec_lua` installs a per-channel observer and takes an initial snapshot, including hidden windows.
+The documented https://github.com/neovim/neovim/blob/v0.13.0/runtime/doc/lua.txt#L6488-L6497[FileType event] prompts a fresh snapshot; the `wins` and `bufs` tables are private, version-sensitive implementation details.
+An unfamiliar float triggers a nonblocking recheck in case the event was suppressed.
+Until identified, it renders as an ordinary float.
+`UILeave` removes the channel's observer.
+Replay uses the recorded identities and option changes without calling Nvim.
+
+The same asynchronous window lookup supplies names for accessibility and the inspector.
+Nina reads `win_gettype()` for quickfix, location list, preview and command history windows, and `'buftype'` for help and terminals.
+The command history window opened with `q:` is not the ui2 command line.
+For builtin LSP previews, Nina checks the source buffer and floating window point to each other before using the hover or signature help focus ID.
+These https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/lsp/util.lua#L1679-L1685[LSP variables] are implementation details, not a contract with plugins.
+Labels do not change placement, focus, mappings or the contents of a window.
 
 == Evidence boundaries
 
 The live headless Nvim tests in `crates/nina/tests/presentation_live.rs` cover cursor modes and external grid ownership, and an 18-item completion menu with visible scene counts of three at startup and six after `:set`.
-The completion test checks width limits, selection scrolling, PageDown and highlight blend overrides.
+The completion tests check width limits, selection scrolling, PageDown and highlight blend overrides.
+They also compare live and replayed border geometry, shadow colors and row hit targets.
 `crates/nina-gpui/src/workspace_view.rs` tests proportional paint geometry, RGB inversion, title propagation to the test platform, and real Nvim motion mapping from a GPUI test event.
 Those checks do not prove native window manager behavior or pixel composition.
 Native cursor shapes, blend and pointer visibility need isolated screenshot or input verification on each supported host.

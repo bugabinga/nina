@@ -1,0 +1,45 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="852" height="334" viewBox="0 0 852 334" font-family="monospace" font-size="14" fill="#e1e6ed">
+<title>Sidebar focus, navigation and activation</title>
+<rect width="852" height="334" rx="10" fill="#12161c"/>
+<defs>
+<g id="sidebar">
+<rect width="260" height="252" rx="8" fill="#1c212a"/>
+<text x="12" y="23">Nina</text>
+<rect x="8" y="35" width="244" height="142" rx="10" fill="#323c4a"/>
+<rect x="12" y="40" width="236" height="106" rx="6" fill="#12161c"/>
+<path stroke="#64788f" stroke-width="3" d="M22 51h86m-86 7h66m-55 7h79m-79 7h42m-53 14h77m-66 7h72m-72 7h40m-51 14h66m-55 7h82M150 51h72m-72 7h55m-43 7h69m-69 7h32m-44 14h62"/>
+<path stroke="#80cdbd" stroke-width="3" d="M22 51h22m-11 14h12m-23 21h19m109-35h18m-6 14h11"/>
+<path stroke="#374252" d="M139 40v106"/>
+<text x="31" y="166" fill="#a2afbf" text-anchor="end">1</text>
+<text x="46" y="166">nina</text>
+</g>
+<g id="items">
+<text x="46" y="197">main.rs</text><text x="46" y="219">rpc.rs</text><text x="46" y="241">lib.rs</text>
+<g fill="#a2afbf" text-anchor="end"><text x="34" y="197">1</text><text x="34" y="219">4</text><text x="34" y="241">9</text></g>
+</g>
+</defs>
+<g transform="translate(16 44)">
+<text y="-15" fill="#92dfca">:NinaSidebar</text>
+<use xlink:href="#sidebar"/>
+<rect x="8" y="182" width="244" height="22" rx="6" fill="#3c495c"/>
+<use xlink:href="#items"/>
+<rect x="8" y="182" width="244" height="22" rx="6" fill="none" stroke="#92dfca" stroke-width="2"/>
+<text y="276">Focus current buffer</text>
+</g>
+<g transform="translate(296 44)">
+<text y="-15" fill="#92dfca">2j</text>
+<use xlink:href="#sidebar"/>
+<rect x="8" y="182" width="244" height="22" rx="6" fill="#3c495c"/>
+<use xlink:href="#items"/>
+<rect x="8" y="226" width="244" height="22" rx="6" fill="none" stroke="#92dfca" stroke-width="2"/>
+<text y="276">Esc returns to main.rs</text>
+</g>
+<g transform="translate(576 44)">
+<text y="-15" fill="#92dfca">Enter</text>
+<use xlink:href="#sidebar"/>
+<rect x="8" y="226" width="244" height="22" rx="6" fill="#3c495c"/>
+<use xlink:href="#items"/>
+
+<text y="276">Edit lib.rs</text>
+</g>
+</svg>

@@ -182,6 +182,77 @@ fn four_value_override_cascade_across_successive_launches() {
 }
 
 #[test]
+fn typography_replaces_the_whole_workshop_list_at_each_launch_layer() {
+    let mut launch = Command::new(nina_bin());
+    launch
+        .env_clear()
+        .args(["--print-config", "--config"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/workshop.kdl"
+        ));
+    let report = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("typography = "))
+            .unwrap()
+            .to_owned()
+    };
+    let file = report(&mut launch);
+    assert!(file.contains("Nugu Mono") && file.contains("[source: config-file:"));
+    let env = report(launch.env("NINA_TYPOGRAPHY", r#"[{"role":"sidebar","size":20}]"#));
+    assert!(env.contains("sidebar") && !env.contains("terminal") && env.contains("[source: env]"));
+    let cli = report(launch.args(["--typography", "[]"]));
+    assert!(!cli.contains("sidebar") && cli.contains("[source: cli]"));
+    let equals = report(launch.arg(r#"--typography=[{"role":"pager","size":20}]"#));
+    assert!(equals.contains("pager") && equals.contains("[source: cli]"));
+    let invalid = launch.arg("--typography=[{}]").output().unwrap();
+    assert!(!invalid.status.success());
+    let error = String::from_utf8(invalid.stderr).unwrap();
+    assert!(
+        error.contains("typography") && error.contains("cli") && error.contains("style name"),
+        "{error}"
+    );
+}
+
+#[test]
+fn compact_sidebar_reports_the_winning_source() {
+    let dir = fresh_temp_dir("compact-sidebar");
+    let path = dir.join("config.kdl");
+    std::fs::write(&path, "compact-sidebar #true\n").unwrap();
+    let mut launch = Command::new(nina_bin());
+    launch
+        .env_clear()
+        .args(["--print-config", "--config"])
+        .arg(&path);
+    let check = |cmd: &mut Command, expected: &str| {
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains(&format!("compact-sidebar = {expected}"))
+        );
+    };
+    check(&mut launch, "true [source: config-file:");
+    check(
+        launch.env("NINA_COMPACT_SIDEBAR", "0"),
+        "false [source: env]",
+    );
+    check(
+        launch.args(["--compact-sidebar", "true"]),
+        "true [source: cli]",
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn contrast_reports_each_winning_source_and_rejects_bad_values() {
     let dir = fresh_temp_dir("contrast");
     let path = dir.join("config.kdl");
@@ -260,6 +331,25 @@ fn invalid_config_exits_nonzero_with_key_source_and_value() {
     assert!(stderr.contains("wide"), "{stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_kdl_reports_the_offending_line_not_an_unrelated_setting() {
+    let dir = fresh_temp_dir("syntax");
+    let path = dir.join("bad.kdl");
+    std::fs::write(&path, "server \"private-界\"\r\ncolumns 1.\r\nlines 25\r\n").unwrap();
+    let out = Command::new(nina_bin())
+        .args(["--print-config", "--config"])
+        .arg(&path)
+        .env_clear()
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("columns 1."), "{stderr}");
+    assert!(stderr.contains("line 2"), "{stderr}");
+    assert!(!stderr.contains("private-界"), "{stderr}");
 }
 
 #[test]

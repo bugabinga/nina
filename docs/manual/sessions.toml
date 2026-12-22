@@ -26,6 +26,20 @@ vim.api.nvim_create_autocmd('UIEnter', {
 '''
 
 [[section]]
+title = "Keep save messages off a comparison"
+text = [
+  "With the default ui2 targets, use :set cmdheight=1 to reserve a row below both splits for short messages.",
+  "If you prefer cmdheight=0, replace the enable call above with this one to send write confirmations to the smaller message window.",
+  "That window can still cover the right split, and long names may span both sides.",
+  "The example leaves error messages on their usual target.",
+]
+example = '''
+require('vim._core.ui2').enable({
+  msg = { targets = { bufwrite = 'msg' } },
+})
+'''
+
+[[section]]
 title = "Start a local editor"
 text = [
   "Run nina from the directory you want Neovim to start in.",
@@ -62,7 +76,7 @@ text = [
 [[section]]
 title = "Attach to an existing editor"
 text = [
-  "For a local example, start the first command in one terminal and leave it running, then start Nina in another.",
+  "Start Neovim in one terminal and Nina in another.",
   "Keep Neovim RPC on a trusted endpoint; it gives clients control of the editor and does not authenticate them.",
   "Do not expose the RPC port to a network.",
   "For a server on another machine, forward a port through an authenticated tunnel bound to loopback, and give Nina the local forwarded address.",
@@ -74,10 +88,22 @@ nina --server 127.0.0.1:6666
 '''
 
 [[section]]
+title = "Switch servers or reconnect"
+text = [
+  "Use :connect {address} to switch Nina to another trusted Neovim server.",
+  "Nina attaches to the new server even if it started the original editor.",
+  "On Linux, Nina can follow :restart on a detachable server over an absolute local socket, not a network address.",
+  "If the connection drops, the last frame is read-only. Press Ctrl+Shift+R to retry the connection.",
+  "The frame is not a backup. Reconnecting cannot recover edits lost when a server exits.",
+]
+
+[[section]]
 title = "If Nina refuses the session"
 text = [
   "Check the executable or endpoint in the error first.",
   "If the reported version is too old or ui2 is inactive, fix the Neovim installation or profile for that session and try again.",
   "If you did not expect to attach to a server, inspect the winning server setting with nina --print-config.",
+  "Nina can check ui2 only with its view attached, because Neovim activates ui2 only while a UI is attached.",
+  "A refused attach to a server leaves its screen size as it was, but the server's UIEnter and UILeave autocommands still run once.",
 ]
 link = [{ label = "Look up launch flags", href = "reference.html" }]

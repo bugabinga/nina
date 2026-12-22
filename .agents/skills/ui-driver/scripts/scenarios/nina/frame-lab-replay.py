@@ -5,6 +5,8 @@ The capture must contain at least one recorded tuning change and one published f
 
 import time
 
+from native_frame import checkpoint
+
 FIRST = "Before the first flush"
 
 
@@ -32,6 +34,11 @@ def evidence_line(tree):
 
 def step_count(tree):
     return int(label(tree, "Step ").split()[3])
+
+
+def replay_checkpoint(phase, tree):
+    # Persist only the numeric AT-SPI observation, never the label or capture text.
+    checkpoint(phase, replay_step=int(label(tree, "Step ").split()[1]))
 
 
 def run(s):
@@ -64,6 +71,7 @@ def run(s):
     s.wait(role="label", name=FIRST)
     s.wait(role="label", name="No input yet")
     s.absent(role="button", name="Tab card · tab 1")
+    replay_checkpoint("empty", tree)
 
     s.step("stepping on reaches a step with a pickable editor window")
     for _ in range(total):
@@ -91,9 +99,10 @@ def run(s):
     # Nvim reports cells; the pixel rectangle is always Nina's layout of them.
     s.wait(role="label", name="Geometry · Nina layout")
     s.wait(role="label", name="Cells · reported by Nvim")
+    tree = s.tree(role="label")
     displayed = [
         n["name"]
-        for n in s.tree(role="label")
+        for n in tree
         if n["name"].startswith("Displayed   x ")
     ]
     s.check(
@@ -102,6 +111,7 @@ def run(s):
 
     s.step("picking is unavailable in replay")
     s.absent(role="button", name="Pick in editor")
+    replay_checkpoint("published", tree)
 
 
 def advance(s, tree, button="▶"):
@@ -141,6 +151,7 @@ def split(s):
         "the split step must be received evidence awaiting a flush",
         evidence=evidence[-160:],
     )
+    replay_checkpoint("received", tree)
     before = label(tree, "Step ")
     tree = advance(s, tree)
     s.check(bool(tree), "no step follows the split step", at=before)
@@ -152,6 +163,7 @@ def split(s):
         after=label(tree, "Step "),
         evidence=evidence[-160:],
     )
+    replay_checkpoint("flush", tree)
 
 
 def retained(s):
@@ -198,3 +210,4 @@ def retained(s):
         editor_window(tree) is not None,
         "the retained frame must lay out its objects",
     )
+    replay_checkpoint("retained", tree)

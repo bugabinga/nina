@@ -3424,6 +3424,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "tracing-tracy",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3457,12 +3458,18 @@ dependencies = [
  "miette",
  "nina",
  "nina-core",
+ "objc2-app-kit 0.3.2",
  "profiling",
+ "raw-window-handle",
  "serde_json",
  "smol_str",
+ "tempfile",
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tracing",
+ "unicode-segmentation",
+ "windows 0.62.2",
+ "x11rb",
 ]
 
 [[package]]

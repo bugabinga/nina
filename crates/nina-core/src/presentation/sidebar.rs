@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::font::DEFAULT_FONT_SIZE_PX;
 use crate::presentation::scene::{Rect, Tuning};
@@ -731,6 +732,111 @@ fn middle_ellipsize(
     (format!("{left}…{right}{ext}"), true)
 }
 
+impl DisambiguatedLabel {
+    /// Basename, then directory or scheme segments, as the path-label painter draws them
+    /// before any renderer clipping. Terminal rows paint title and context instead.
+    #[must_use]
+    pub fn visible_text(&self) -> String {
+        let mut text = self.basename.clone();
+        if !self.segments.is_empty() {
+            text.push(' ');
+            text.extend(self.segments.iter().map(|segment| segment.text.as_str()));
+        }
+        text
+    }
+
+    /// The name this label was built from, when the painted text elides part of it.
+    #[must_use]
+    pub fn elided_name(&self) -> Option<&str> {
+        self.truncated.then_some(self.full_name.as_str())
+    }
+}
+
+// A character budget alone can leave a wide basename covering the directory
+// or clipping its own suffix. Fit the original, not an already elided string.
+impl DisambiguatedLabel {
+    fn fit_columns(&mut self, columns: usize) {
+        if self.basename.is_ascii() || self.basename.width() <= columns {
+            return;
+        }
+        let (stem, extension) = if let Some((_, rest)) = parse_uri(&self.full_name) {
+            (rest, "")
+        } else {
+            let base = self
+                .full_name
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            match base.rfind('.') {
+                Some(dot) if dot > 0 && base[dot..].width() + 5 <= columns => base.split_at(dot),
+                _ => (base, ""),
+            }
+        };
+        self.basename = elide_columns(stem, columns - extension.width());
+        self.basename.push_str(extension);
+        self.truncated = true;
+    }
+}
+
+fn elide_columns(text: &str, columns: usize) -> String {
+    fn fitting_bytes(chars: impl Iterator<Item = char>, mut remaining: usize) -> usize {
+        chars
+            .take_while(|c| {
+                let Some(left) = remaining.checked_sub(c.width().unwrap_or_default()) else {
+                    return false;
+                };
+                remaining = left;
+                true
+            })
+            .map(char::len_utf8)
+            .sum::<usize>()
+    }
+    let head = fitting_bytes(text.chars(), columns / 2);
+    let tail = fitting_bytes(text.chars().rev(), (columns - 1) / 2);
+    format!("{}…{}", &text[..head], &text[text.len() - tail..])
+}
+
+// The terminal status slot leaves roughly sixteen monospace columns at reference size.
+fn terminal_ellipsize(text: &str) -> (String, bool) {
+    if text.width() <= 16 {
+        (text.to_owned(), false)
+    } else {
+        (elide_columns(text, 16), true)
+    }
+}
+
+// Retain the familiar ends for unrelated paths. When both ends coincide,
+// spend the space on the differing component instead of the common root.
+fn terminal_directory(
+    directory: &str,
+    directories: &BTreeMap<String, Vec<&str>>,
+) -> (String, bool) {
+    let (short, truncated) = terminal_ellipsize(directory);
+    let Some(group) = directories.get(&short).filter(|group| group.len() > 1) else {
+        return (short, truncated);
+    };
+    let peers: Vec<_> = group
+        .iter()
+        .copied()
+        .filter(|&other| other != directory)
+        .collect();
+    if peers.is_empty() {
+        return (short, true);
+    }
+    let span = distinguishing_excerpt(directory, &peers, 16);
+    let start = directory[..span.start].rfind('/').map_or(0, |i| i + 1);
+    let end = directory[span.end..]
+        .find('/')
+        .map_or(directory.len(), |i| span.end + i);
+    let context = if directory[start..end].width() <= 14 {
+        &directory[start..end]
+    } else {
+        &directory[span]
+    };
+    (terminal_ellipsize(&format!("…{context}…")).0, true)
+}
+
 /// Interactive target hit inside the sidebar (always handle-keyed, never label-keyed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SidebarTarget {
@@ -751,12 +857,21 @@ pub struct TabCardItem {
     pub label: DisambiguatedLabel,
     /// Whether this card is the active tab.
     pub active: bool,
-    /// Historical layout/content snapshot (`None` when tab has never been visited).
+    /// Historical layout/content snapshot (`None` if no tiled layout was captured).
     pub snapshot: Option<Arc<TabSnapshot>>,
     /// Unscrolled vertical origin in pixels.
     pub y: f32,
     /// Fixed card height in pixels (`TAB_CARD_HEIGHT_PX`).
     pub height: f32,
+}
+
+impl TabCardItem {
+    /// Explains why an inactive card has no preview from this editor instance.
+    /// Active cards can briefly lack a snapshot while their first redraw arrives.
+    #[must_use]
+    pub fn preview_status(&self) -> Option<&'static str> {
+        (!self.active && self.snapshot.is_none()).then_some("No preview yet")
+    }
 }
 
 /// Rendered buffer row inside [`SidebarLayout`].
@@ -772,10 +887,88 @@ pub struct BufferRowItem {
     pub active: bool,
     /// Non-blocking modified flag when known (`None` while metadata is pending or unavailable).
     pub modified: Option<bool>,
+    /// Terminal presentation, present only for confirmed terminals.
+    #[serde(default)]
+    pub terminal: Option<TerminalRow>,
     /// Unscrolled vertical origin in pixels.
     pub y: f32,
     /// Fixed row height in pixels (`BUFFER_ROW_HEIGHT_PX`).
     pub height: f32,
+}
+
+/// Text and attention marker for a terminal row. None of these fields affects row geometry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRow {
+    /// Best available command or job status, or empty when neither is known.
+    pub status: String,
+    /// Concise progress text, independent from status and attention.
+    pub progress: String,
+    /// Display-sized reported directory context, separate from the title.
+    pub context: Option<String>,
+    /// Whether to paint the unread notification marker.
+    pub unread: bool,
+    /// Full status for the accessible option, including live job and command independently.
+    pub accessible_status: String,
+}
+
+impl TerminalRow {
+    fn build(
+        state: &crate::terminal::TerminalState,
+        label: &mut DisambiguatedLabel,
+        directories: &BTreeMap<String, Vec<&str>>,
+    ) -> Self {
+        use crate::terminal::{Command, Job, Progress};
+        let job = match state.job {
+            Job::Unknown => String::new(),
+            Job::Live => "Job live".into(),
+            Job::Exited(code) => format!("Exit {code}"),
+        };
+        let status = match state.command {
+            Command::Unknown => job.clone(),
+            Command::Running => "Running".into(),
+            Command::Finished(None) => "Done".into(),
+            Command::Finished(Some(code)) => format!("Done {code}"),
+        };
+        let progress = match state.progress {
+            None => String::new(),
+            Some(Progress::Percent(percent)) => format!("{percent}%"),
+            Some(Progress::Indeterminate) => "Working…".into(),
+            Some(Progress::Error(None)) => "Error".into(),
+            Some(Progress::Error(Some(percent))) => format!("Err {percent}%"),
+            Some(Progress::Paused(None)) => "Paused".into(),
+            Some(Progress::Paused(Some(percent))) => format!("Pause {percent}%"),
+        };
+        let command = match state.command {
+            Command::Unknown => String::new(),
+            Command::Running => "Command running".into(),
+            Command::Finished(None) => "Command finished".into(),
+            Command::Finished(Some(code)) => format!("Command finished: {code}"),
+        };
+        let accessible_status = [
+            job.as_str(),
+            command.as_str(),
+            progress.as_str(),
+            if state.unread { "Unread attention" } else { "" },
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let context = state.directory.as_ref().map(|directory| {
+            label.full_name.push_str(" · ");
+            label.full_name.push_str(directory);
+            let (context, truncated) = terminal_directory(directory, directories);
+            label.truncated |= truncated;
+            context
+        });
+        Self {
+            status,
+            progress,
+            context,
+            unread: state.unread,
+            accessible_status,
+        }
+    }
 }
 
 /// Complete fixed-width scrollable sidebar layout derived from a [`PresentedFrame`].
@@ -795,7 +988,7 @@ pub struct SidebarLayout {
     pub theme: SidebarTheme,
     /// Fixed-size tab cards in Neovim's reported order.
     pub tabs: Vec<TabCardItem>,
-    /// Global listed buffer rows in Neovim's reported order.
+    /// Global listed buffers in visual order (ordinary, then terminal).
     pub buffers: Vec<BufferRowItem>,
     /// Scale applied to every reference geometry constant: the resolved `'guifont'` size
     /// divided by the default font size. Neovim owns the font, so a larger editor font
@@ -840,6 +1033,17 @@ impl SidebarLayout {
         tuning: &Tuning,
     ) -> Self {
         let theme = SidebarTheme::resolve_with(frame, tuning);
+        let font_size_px = if let Some(sidebar) = frame
+            .role_fonts
+            .get(&crate::typography::Role::Sidebar)
+            .filter(|font| font.explicit_size)
+        {
+            sidebar.size_px
+        } else if tuning.compact_sidebar {
+            font_size_px.min(DEFAULT_FONT_SIZE_PX)
+        } else {
+            font_size_px
+        };
         let font_scale = (font_size_px.max(1.0) / DEFAULT_FONT_SIZE_PX).max(f32::MIN_POSITIVE)
             * tuning.sidebar_scale;
         let padding = SIDEBAR_PADDING_PX * font_scale;
@@ -854,16 +1058,18 @@ impl SidebarLayout {
                 all_names.push(b.name.clone());
             }
         }
-        for t in &frame.tabline.tabs {
+        let cards = frame.sidebar_tabs();
+        for t in cards {
             if seen.insert(t.name.clone()) {
                 all_names.push(t.name.clone());
             }
         }
 
         let mut y = padding + title_band;
-        let mut tabs = Vec::with_capacity(frame.tabline.tabs.len());
-        for (idx, entry) in frame.tabline.tabs.iter().enumerate() {
-            let label = disambiguate_label(&entry.name, &all_names, 24, 26);
+        let mut tabs = Vec::with_capacity(cards.len());
+        for (idx, entry) in cards.iter().enumerate() {
+            let mut label = disambiguate_label(&entry.name, &all_names, 24, 26);
+            label.fit_columns(24);
             tabs.push(TabCardItem {
                 tab: entry.tab,
                 index_label: format!("{:>2}", idx + 1),
@@ -876,9 +1082,29 @@ impl SidebarLayout {
             y += card_height + card_gap;
         }
 
-        y += 24.0 * font_scale; // "buffers" section header
+        let mut directories = BTreeMap::<String, Vec<&str>>::new();
+        if frame.terminals.len() > 1 {
+            for path in frame
+                .tabline
+                .buffers
+                .iter()
+                .filter_map(|entry| frame.terminals.get(&entry.buffer)?.directory.as_deref())
+            {
+                directories
+                    .entry(terminal_ellipsize(path).0)
+                    .or_default()
+                    .push(path);
+            }
+        }
         let mut buffers = Vec::with_capacity(frame.tabline.buffers.len());
-        for entry in &frame.tabline.buffers {
+        let mut section = None;
+        for entry in frame.listed_buffers_in_sidebar_order() {
+            let terminal = frame.terminals.get(&entry.buffer);
+            let is_terminal = terminal.is_some();
+            if section != Some(is_terminal) {
+                y += 24.0 * font_scale;
+                section = Some(is_terminal);
+            }
             // Buffer names share one line with their directory; reserve space
             // for the number and gap before spending the rest on path segments.
             let basename = entry
@@ -890,7 +1116,22 @@ impl SidebarLayout {
             let dir_budget = BUFFER_LABEL_COLUMNS
                 .saturating_sub(basename.chars().take(16).count())
                 .min(18);
-            let label = format_path_label(&entry.name, &all_names, 16, dir_budget, true);
+            let mut label = if let Some(title) = terminal.and_then(|t| t.title.as_ref()) {
+                let (basename, truncated) = terminal_ellipsize(title);
+                DisambiguatedLabel {
+                    full_name: title.clone(),
+                    basename,
+                    segments: Vec::new(),
+                    is_uri: false,
+                    truncated,
+                }
+            } else {
+                let mut label = format_path_label(&entry.name, &all_names, 16, dir_budget, true);
+                label.fit_columns(16);
+                label
+            };
+            let terminal =
+                terminal.map(|state| TerminalRow::build(state, &mut label, &directories));
             let modified = frame.buffer_metadata.get(&entry.buffer).map(|m| m.modified);
             buffers.push(BufferRowItem {
                 buffer: entry.buffer,
@@ -898,6 +1139,7 @@ impl SidebarLayout {
                 label,
                 active: entry.buffer == frame.tabline.current_buffer,
                 modified,
+                terminal,
                 y,
                 height: row_height,
             });
@@ -924,6 +1166,25 @@ impl SidebarLayout {
     /// Returns `true` when sidebar content overflows `viewport_height_px` and scrolls.
     pub fn overflows(&self) -> bool {
         self.content_height_px > self.viewport_height_px
+    }
+
+    /// Passive overflow indicator in the outer gutter. It adds no input target.
+    pub fn scroll_thumb(&self) -> Option<Rect> {
+        let height = self.viewport_height_px;
+        if !self.overflows() || height <= 4.0 {
+            return None;
+        }
+        let extent = (height * height / self.content_height_px)
+            .max(24.0)
+            .min(height);
+        let travel = height - extent;
+        let progress = self.scroll_offset_px / (self.content_height_px - height);
+        Some(Rect::new(
+            self.width_px - 6.0,
+            2.0 + progress * travel,
+            3.0,
+            extent - 4.0,
+        ))
     }
 
     /// Inner padding in pixels, scaled with the editor font.
@@ -1042,6 +1303,117 @@ mod tests {
         BufferEntry, GridLineCell, OptionValue, RedrawEvent, TabEntry, Ui2ProbeStatus,
     };
     use crate::state::{AsyncCompletion, CoreEffect, CoreInput, SessionCore, UserAction};
+
+    #[test]
+    fn narrow_terminal_rows_keep_the_distinguishing_directory() {
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        let twins = [(7, "alpha"), (9, "bravo"), (10, "日本語")];
+        for (buffer, project) in twins {
+            Arc::make_mut(&mut frame.tabline).buffers.push(BufferEntry {
+                buffer,
+                name: "shell".into(),
+            });
+            Arc::make_mut(&mut frame.terminals).insert(
+                buffer,
+                crate::terminal::TerminalState {
+                    title: Some("shared title".into()),
+                    directory: Some(format!("/var/tmp/same/{project}/same-tail")),
+                    ..Default::default()
+                },
+            );
+        }
+        let layout = SidebarLayout::build(&frame, 760.0, 0.0, DEFAULT_FONT_SIZE_PX);
+        assert_eq!(layout.buffers.len(), twins.len());
+        for (row, (buffer, project)) in layout.buffers.iter().zip(twins) {
+            let context = row.terminal.as_ref().unwrap().context.as_deref().unwrap();
+            assert_eq!(row.buffer, buffer);
+            assert!(context.contains(project), "{context} lost {project}");
+            assert!(context.width() <= 16);
+            assert!(
+                row.label
+                    .full_name
+                    .ends_with(&format!("/var/tmp/same/{project}/same-tail"))
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_only_sidebar_uses_the_same_height_as_an_ordinary_only_sidebar() {
+        use crate::presentation::scene::{
+            CellMetrics, PresentationMemory, PresentationScene, SceneParams,
+        };
+        use crate::terminal::{Job, TerminalState};
+
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: vec![TabEntry {
+                        tab: 1,
+                        name: "review".into(),
+                    }],
+                    current_buffer: 7,
+                    buffers: vec![BufferEntry {
+                        buffer: 7,
+                        name: "review".into(),
+                    }],
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let mut frame = core.presented_frame().clone();
+        let viewport =
+            SidebarLayout::build(&frame, 600.0, 0.0, DEFAULT_FONT_SIZE_PX).content_height_px;
+        let mut memory = PresentationMemory::new();
+        let params = SceneParams::baseline(800.0, viewport, CellMetrics::default());
+        let ordinary = PresentationScene::build(&frame, &mut memory, params).sidebar;
+
+        // The tabline and theme stay unchanged: an asynchronous observation alone
+        // must invalidate the warmed sidebar and update its visible status.
+        Arc::make_mut(&mut frame.terminals).insert(7, TerminalState::default());
+        let terminal = PresentationScene::build(&frame, &mut memory, params).sidebar;
+        assert_eq!(
+            terminal.buffers[0].y.to_bits(),
+            ordinary.buffers[0].y.to_bits()
+        );
+        assert_eq!(terminal.content_height_px.to_bits(), viewport.to_bits());
+        assert!(!terminal.overflows());
+        assert!(terminal.buffers[0].terminal.is_some());
+        Arc::make_mut(&mut frame.terminals).insert(
+            7,
+            TerminalState {
+                title: Some("Renamed".into()),
+                job: Job::Live,
+                ..Default::default()
+            },
+        );
+        let updated = PresentationScene::build(&frame, &mut memory, params).sidebar;
+        assert_eq!(updated.buffers[0].label.basename, "Renamed");
+        assert_eq!(
+            updated.buffers[0].terminal.as_ref().unwrap().status,
+            "Job live"
+        );
+        assert_eq!(
+            updated.buffers[0].y.to_bits(),
+            terminal.buffers[0].y.to_bits()
+        );
+    }
 
     #[test]
     fn path_disambiguation_handles_duplicates_root_peer_uris_unicode_and_truncation() {
@@ -1190,6 +1562,40 @@ mod tests {
                 visible.chars().count() - 1 <= BUFFER_LABEL_COLUMNS,
                 "distinguishing characters must fit without clipping: {visible}"
             );
+        }
+    }
+
+    #[test]
+    fn wide_sidebar_names_leave_room_for_extensions_and_duplicate_directories() {
+        let core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        let mut frame = core.presented_frame().clone();
+        let tabline = Arc::make_mut(&mut frame.tabline);
+        let file = "見積書編集画面支払者確認書鑑定結果記録一覧表明細.rs";
+        for (tab, directory) in [(1, "受付"), (2, "経理")] {
+            let name = format!("{directory}/{file}");
+            tabline.tabs.push(TabEntry {
+                tab,
+                name: name.clone(),
+            });
+            tabline.buffers.push(BufferEntry { buffer: tab, name });
+        }
+        let layout = SidebarLayout::build(&frame, 760.0, 0.0, DEFAULT_FONT_SIZE_PX);
+        assert_eq!(layout.tabs.len(), 2);
+        for (card, row) in layout.tabs.iter().zip(&layout.buffers) {
+            for (label, columns) in [(&card.label, 24), (&row.label, 16)] {
+                assert!(label.basename.width() <= columns, "{}", label.basename);
+                assert!(label.basename.ends_with("細.rs"));
+                assert_eq!(label.basename.matches('…').count(), 1);
+                assert!(label.segments[0].distinguishing);
+                assert!(label.full_name.ends_with(file));
+            }
         }
     }
 
@@ -1358,9 +1764,23 @@ mod tests {
         assert_eq!(layout.buffers[0].index_label, "   1");
         assert_eq!(layout.buffers[59].index_label, "  60");
 
-        // Visited tab 10 has a frozen snapshot; never-visited tab 20 stays empty (`None`).
-        assert!(layout.tabs[0].snapshot.is_some());
+        let original = layout.tabs[0].snapshot.as_ref().unwrap();
         assert!(layout.tabs[1].snapshot.is_none());
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::DefaultColorsSet {
+                    fg: 0x0011_2233,
+                    bg: 0x00ee_ddcc,
+                    sp: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        let recolored = &core.presented_frame().tab_snapshots[&10];
+        assert_eq!(recolored.fg_rgb, Some(0x0011_2233));
+        assert_eq!(recolored.bg_rgb, 0x00ee_ddcc);
+        assert_eq!(recolored.windows[0].spans[0].fg_rgb, 0x0011_2233);
+        assert_ne!(original.bg_rgb, recolored.bg_rgb);
 
         let first = SidebarTarget::Tab(10);
         assert_eq!(
@@ -1368,6 +1788,12 @@ mod tests {
             tabs[0].name
         );
         let mut scrolled = layout.clone();
+        let top = layout.scroll_thumb().unwrap();
+        assert_eq!(top.y, 2.0);
+        scrolled.scroll_offset_px = layout.content_height_px - layout.viewport_height_px;
+        let bottom = scrolled.scroll_thumb().unwrap();
+        assert_eq!(bottom.height, top.height);
+        assert!((bottom.y + bottom.height - (layout.viewport_height_px - 2.0)).abs() < 0.001);
         scrolled.scroll_offset_px = layout.tabs[0].y + TAB_CARD_HEIGHT_PX - 10.0;
         assert_eq!(
             scrolled.focus_ring(&first),
@@ -1636,6 +2062,15 @@ mod tests {
             }),
             Vec::new(),
             "stale focus must not select a different object"
+        );
+
+        assert!(core.presented_frame().sidebar_focus.focused.is_none());
+        core.step(CoreInput::UserAction {
+            action: UserAction::SidebarFocusToggle,
+        });
+        assert_eq!(
+            core.presented_frame().sidebar_focus.focused,
+            Some(SidebarTarget::Buffer(1))
         );
 
         // Toggle again -> released, keys flow back to Nvim.

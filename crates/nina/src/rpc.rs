@@ -8,7 +8,7 @@ use std::io::{self, BufReader, Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -64,11 +64,41 @@ pub enum RpcError {
 pub enum RpcEvent {
     /// Decoded batch of ordered Neovim UI redraw events.
     Redraw(Vec<RedrawEvent>),
+    /// Effective language mapping state observed inside Nvim.
+    LanguageMap(bool),
+    /// Effective layout option for an external completion menu.
+    PopupOption(String, OptionValue),
+    /// Ordered notification from the session's ui2 observer.
+    Ui2 {
+        /// Window handles verified against ui2's current buffers.
+        windows: nina_core::state::Ui2Windows,
+        /// Effective bottom reservation.
+        cmdheight: i64,
+        /// Effective message presentation policy.
+        messagesopt: String,
+        /// Effective `'laststatus'`, which decides who owns default-grid status rows.
+        laststatus: i64,
+    },
+    /// Ordered terminal metadata from the attachment's Nvim subscription.
+    Terminal {
+        /// Nvim buffer handle.
+        buffer: i64,
+        /// Observed metadata change.
+        update: nina_core::terminal::TerminalUpdate,
+    },
+    /// Nvim detached this UI and requested attachment to another server.
+    Connect {
+        /// Address reported by `:connect`.
+        endpoint: String,
+    },
     /// Nvim announced a restart in the UI stream, before attempting to quit.
     Restart {
         /// Wire arguments `[listen_addr, chan_config]`, validated by the owned session host.
         args: Vec<Value>,
     },
+    /// A user mapping or `:NinaSidebar` asked this UI, as the unique attached Nina, to focus
+    /// its sidebar.
+    SidebarFocusRequest,
     /// Owned Nvim reached `VimLeave`; EOF is still needed to complete the handoff or quit.
     NvimLeaving {
         /// Nvim reported an exit status of zero.
@@ -137,7 +167,9 @@ impl RpcClient {
         let waker: Arc<Mutex<Option<RpcWaker>>> = Arc::new(Mutex::new(None));
         let (events_tx, events_rx) = mpsc::channel();
 
-        let writer_for_reader = Arc::clone(&writer);
+        // Never hold the child's stdin open while waiting on its stdout.
+        // Dropping the client must deliver EOF even if the peer is idle.
+        let writer_for_reader = Arc::downgrade(&writer);
         let waiters_for_reader = Arc::clone(&sync_waiters);
         let waker_for_reader = Arc::clone(&waker);
         let reader_thread = thread::spawn(move || {
@@ -353,9 +385,168 @@ fn notify_waker(waker: &Arc<Mutex<Option<RpcWaker>>>) {
     }
 }
 
+fn parse_ui2(params: &[Value]) -> Option<RpcEvent> {
+    let [
+        cmd,
+        dialog,
+        msg,
+        pager,
+        height,
+        Value::Str(options),
+        laststatus,
+    ] = params
+    else {
+        return None;
+    };
+    let handles = [
+        cmd.as_i64()?,
+        dialog.as_i64()?,
+        msg.as_i64()?,
+        pager.as_i64()?,
+    ];
+    for (i, &id) in handles.iter().enumerate() {
+        if id < 0 || (id > 0 && handles[..i].contains(&id)) {
+            return None;
+        }
+    }
+    let [command, dialog, message, pager] = handles.map(|id| (id != 0).then_some(id));
+    Some(RpcEvent::Ui2 {
+        windows: nina_core::state::Ui2Windows {
+            command,
+            dialog,
+            message,
+            pager,
+        },
+        cmdheight: i64::from(height.as_u32()?),
+        messagesopt: options.clone(),
+        laststatus: laststatus
+            .as_i64()
+            .filter(|value| (0..=3).contains(value))?,
+    })
+}
+
+fn parse_terminal(params: &[Value]) -> Option<RpcEvent> {
+    use nina_core::terminal::{Job, Progress, TerminalUpdate as Update};
+    let [buffer, event, args @ ..] = params else {
+        return None;
+    };
+    let buffer = buffer.as_i64().filter(|id| *id > 0)?;
+    let update = match (event.as_str()?, args) {
+        ("opened", []) => Update::Opened(Job::Unknown),
+        ("opened-live", []) => Update::Opened(Job::Live),
+        ("live", []) => Update::Live,
+        ("removed", []) => Update::Removed,
+        ("exit", [status]) => {
+            Update::Exited(i32::try_from(status.as_i64()?).ok().filter(|n| *n >= 0)?)
+        }
+        ("title", [title]) => Update::Title(terminal_label(&title.as_string_lossy()?)),
+        ("directory", [directory]) => {
+            Update::Directory(terminal_label(&directory.as_string_lossy()?))
+        }
+        ("prompt", []) => Update::Prompt,
+        ("command-start", []) => Update::CommandStarted,
+        ("command-finish", []) => Update::CommandFinished(None),
+        ("command-finish", [status]) => {
+            Update::CommandFinished(Some(u8::try_from(status.as_i64()?).ok()?))
+        }
+        ("progress", [state, percent]) => {
+            let percent = if matches!(percent, Value::Nil) {
+                None
+            } else {
+                Some(u8::try_from(percent.as_i64()?).ok().filter(|n| *n <= 100)?)
+            };
+            Update::Progress(match state.as_i64()? {
+                0 => None,
+                1 => Some(Progress::Percent(percent?)),
+                2 => Some(Progress::Error(percent)),
+                3 => Some(Progress::Indeterminate),
+                4 => Some(Progress::Paused(percent)),
+                _ => return None,
+            })
+        }
+        ("attention", []) => Update::Attention,
+        ("visited", []) => Update::Visited,
+        _ => return None,
+    };
+    Some(RpcEvent::Terminal { buffer, update })
+}
+
+// Terminal-provided text is inert, single-line chrome. Drop controls, line separators and
+// explicit bidi overrides; do not put notification bodies or raw escape sequences in captures.
+fn terminal_label(text: &str) -> Option<String> {
+    let text: String = text
+        .chars()
+        .take(256)
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}')
+                && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn dropping_the_client_closes_stdin_even_when_stdout_is_idle() -> io::Result<()> {
+    use std::os::unix::net::UnixStream;
+
+    let (stdout, _idle) = UnixStream::pair()?;
+    let (stdin, mut peer) = UnixStream::pair()?;
+    peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+    drop(RpcClient::start(stdout, stdin));
+    assert_eq!(peer.read(&mut [0])?, 0);
+    Ok(())
+}
+
+#[test]
+fn only_an_argumentless_sidebar_focus_notification_requests_focus() {
+    let mut bytes = Vec::new();
+    for params in [vec![Value::Int(1)], vec![Value::Nil], vec![]] {
+        let notification = Value::Array(vec![
+            Value::Uint(2),
+            Value::Str("nina_sidebar_focus".into()),
+            Value::Array(params),
+        ]);
+        encode(&notification, &mut bytes);
+    }
+    let rpc = RpcClient::start(io::Cursor::new(bytes), io::sink());
+    let timeout = Duration::from_secs(5);
+    assert!(matches!(
+        rpc.recv_event_timeout(timeout),
+        Some(RpcEvent::SidebarFocusRequest)
+    ));
+    assert!(matches!(
+        rpc.recv_event_timeout(timeout),
+        Some(RpcEvent::TransportClosed { eof: true, .. })
+    ));
+}
+
+#[test]
+fn invalid_ui2_observations_cannot_steal_a_role_or_clear_the_registry() {
+    let mut fields = [
+        Value::Uint(1001),
+        Value::Uint(0),
+        Value::Uint(0),
+        Value::Uint(0),
+        Value::Uint(1),
+        Value::Str(String::new()),
+        Value::Uint(3),
+    ];
+    assert!(
+        matches!(parse_ui2(&fields), Some(RpcEvent::Ui2 { windows, .. })
+        if windows.command == Some(1001) && windows.dialog.is_none())
+    );
+    for invalid in [Value::Uint(1001), Value::Int(-1), Value::Nil] {
+        fields[1] = invalid;
+        assert!(parse_ui2(&fields).is_none());
+    }
+}
+
 fn dispatch_frame(
     frame: &Value,
-    writer: &Arc<Mutex<BatchedWriter>>,
+    writer: &Weak<Mutex<BatchedWriter>>,
     sync_waiters: &Arc<Mutex<HashMap<u64, SyncWaiter>>>,
     events_tx: &mpsc::Sender<RpcEvent>,
 ) -> bool {
@@ -397,6 +588,36 @@ fn dispatch_frame(
         // Notification: [2, method, params]
         2 if arr.len() >= 3 => match (arr[1].as_str(), arr[2].as_array()) {
             (Some("redraw"), Some(params)) => dispatch_redraw(params, events_tx),
+            (Some("nina_ui2"), params) => {
+                let Some(event) = params.and_then(parse_ui2) else {
+                    tracing::warn!("ignored malformed ui2 observation");
+                    return false;
+                };
+                events_tx.send(event).is_ok()
+            }
+            (Some("nina_popup_option"), Some([Value::Str(name), value]))
+                if matches!(
+                    (name.as_str(), value),
+                    (
+                        "pumheight" | "pumwidth" | "pummaxwidth",
+                        Value::Int(_) | Value::Uint(_)
+                    ) | ("pumborder" | "fillchars", Value::Str(_))
+                        | ("rightleft", Value::Bool(_))
+                ) =>
+            {
+                events_tx
+                    .send(RpcEvent::PopupOption(name.clone(), value_to_option(value)))
+                    .is_ok()
+            }
+            (Some("nina_language_map"), Some([Value::Bool(active)])) => {
+                events_tx.send(RpcEvent::LanguageMap(*active)).is_ok()
+            }
+            (Some("nina_terminal"), Some(params)) => {
+                parse_terminal(params).is_some_and(|event| events_tx.send(event).is_ok())
+            }
+            (Some("nina_sidebar_focus"), Some([])) => {
+                events_tx.send(RpcEvent::SidebarFocusRequest).is_ok()
+            }
             (Some("nina_nvim_leaving"), Some([status, reason])) => {
                 let _ = events_tx.send(RpcEvent::NvimLeaving {
                     success: status.as_i64() == Some(0),
@@ -416,7 +637,9 @@ fn dispatch_frame(
                     Value::Str("nina does not accept server-initiated RPC requests".into()),
                     Value::Nil,
                 ]);
-                if let Ok(mut guard) = writer.lock() {
+                if let Some(writer) = writer.upgrade()
+                    && let Ok(mut guard) = writer.lock()
+                {
                     guard.stage(|buf| encode(&reply, buf));
                     let _ = guard.flush();
                 }
@@ -438,7 +661,21 @@ fn dispatch_redraw(params: &[Value], events_tx: &mpsc::Sender<RpcEvent>) -> bool
     let mut events = Vec::new();
     let mut wake = false;
     for (name, calls) in redraw_groups(params) {
-        if name == "restart" {
+        if name == "connect" {
+            wake |= send_redraw(std::mem::take(&mut events));
+            for call in calls {
+                if let Some(endpoint) = call
+                    .as_array()
+                    .and_then(|args| args.first())
+                    .and_then(Value::as_str)
+                {
+                    let _ = events_tx.send(RpcEvent::Connect {
+                        endpoint: endpoint.into(),
+                    });
+                    wake = true;
+                }
+            }
+        } else if name == "restart" {
             wake |= send_redraw(std::mem::take(&mut events));
             for call in calls {
                 let args = call.as_array().unwrap_or_default().to_vec();
@@ -659,6 +896,7 @@ fn decode_single_redraw(name: &str, args: &[Value]) -> Option<RedrawEvent> {
                             cursor_shape,
                             cell_percentage,
                             attr_id: number("attr_id"),
+                            attr_id_lm: m.map_get("attr_id_lm").and_then(Value::as_u64),
                             blinkwait: interval("blinkwait"),
                             blinkon: interval("blinkon"),
                             blinkoff: interval("blinkoff"),

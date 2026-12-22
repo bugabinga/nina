@@ -1,7 +1,33 @@
-= Nugu Code 0.2.0
+= Nugu Font 0.2.0
 
-The four static TTFs are unmodified files from the link:https://pkg.bugabinga.net/releases/nugu-font/eb0c9b067bb78eda4f0dfd1a1102d0146c1f6db7/nugu-font-0.2.0.zip[published archive] for the signed `v0.2.0` tag.
-The three notices come from the same archive, with whitespace normalized in the IBM notice.
+Nina embeds all 161 desktop TTFs from the link:https://pkg.bugabinga.net/releases/nugu-font/eb0c9b067bb78eda4f0dfd1a1102d0146c1f6db7/nugu-font-0.2.0.zip[published archive] for the signed `v0.2.0` tag.
 Archive SHA-256: `e08290b3f7b6dbe430834ab092be6bb319a947574d7cf61adca85b6231478370`.
-The static faces provide regular, bold, italic and bold italic without relying on variable-font axes in the rasterizer.
+The archive's `manifest.json` records upstream sources, checksums, axes and licenses for each face.
+The three notices here come from the same archive, with whitespace normalized in the IBM notice.
+The release ZIP carries them under `licenses/` and Nina prints them with `--font-licenses`.
+
+== Desktop inventory
+
+[cols="3,2,1",options="header"]
+|===
+|Families |Static faces per family |Variable alternatives per family
+|Nugu Code, Nugu Mono, Nugu Sans, Nugu Serif |8 upright, 8 italic |Roman, italic
+|Nugu Sans Condensed |8 upright, 8 italic |None
+|Nugu Sans Arabic, Nugu Sans Devanagari, Nugu Sans Hebrew, Nugu Sans JP, Nugu Sans KR, Nugu Sans SC, Nugu Sans TC, Nugu Sans Thai, Nugu Sans Thai Looped |8 upright |None
+|Nugu Math |Regular |None
+|===
+
+Static weights are 100, 200, 300, 400, 450 (Text), 500, 600 and 700.
+Nina registers the 153 static faces for families absent from the host, with Regular first for fallback.
+The eight variable alternatives are available separately through `nina_gpui::nugu::FACES`.
+Upstream advises against registering both representations under the same family name.
+OTF and WOFF2 are alternative formats, not additional styles.
 Symbols Nerd Font Mono remains a separate fallback for icons outside Nugu Code's small built-in set.
+
+== Offline builds
+
+`mise run fonts` downloads and verifies `target/nugu-font-0.2.0.zip` without installing any fonts.
+The first desktop build does this automatically if the archive is missing.
+For an offline build, retain the archive or copy it to the same path in a fresh checkout before building with `CARGO_NET_OFFLINE=true`.
+A mismatched archive fails verification instead of silently downloading a replacement.
+The executable needs neither the archive nor a network connection.

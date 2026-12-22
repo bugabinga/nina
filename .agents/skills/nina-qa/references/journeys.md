@@ -13,13 +13,18 @@ Vary the tasks across campaigns instead of scripting the same tour.
 
 For a full campaign cover all four discovery perspectives, including navigation, interrupted work and recovery.
 Include a real language server when available, a refused operation and an intentional Neovim `:restart` with work to return to.
+Assign an owned restart with a live bounded terminal job and a separate attached session with a dirty edit across frontend loss.
+Include a pointer target with a plausible wrong neighbor in at least one journey.
+Use the [desktop guide](desktop.md) for all three probes; record blocked paths explicitly.
 Name the process in the brief, especially when another job runs inside the editor.
 Rerunning a build or reopening Nina does not test editor handoff.
 Try a cold and a late repetition in the same process, after unrelated output, changed focus or layout.
 Do not start a fresh editor to make a confusing result disappear.
 If another frontend is the control, match Nvim, fixture, options, size and font as closely as possible and name differences.
 A test of one code action does not clear an unidentified action.
-Use the normal release profile and a representative customized fixture where available, never the user's live project or unrestricted init.
+For full Linux campaigns repeat one edit, completion, split, tab switch and save journey with the same fixture and binary under `clean` and [sandboxed bugabinga](desktop.md#personal-profile).
+Compare effective settings, rendered frames, accessibility and final bytes; report unavailable profile coverage separately.
+Never use the user's live project or unrestricted init.
 Compare an older revision only in its own isolated environment.
 
 ## Keep discovery independent

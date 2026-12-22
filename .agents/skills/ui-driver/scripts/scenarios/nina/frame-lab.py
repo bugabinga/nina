@@ -1,9 +1,11 @@
 """Nina Frame lab in a live dev session: tuning, objects, overlay and pick mode.
 
-Requires `NINA_DEV=1` and the two-tab fixture (`alpha.txt` holding `A界Z`, `beta.txt`).
+Requires `NINA_DEV=1` and the three-tab fixture (`alpha.txt` holding `A界Z`, two views of `beta.txt`).
 """
 
 import time
+
+from native_frame import checkpoint
 
 WINDOW = "Nina · Frame lab"
 
@@ -55,6 +57,7 @@ def run(s):
 
     s.step("palette verdict is shown")
     s.wait(role="label", name="Sidebar · 0 automatic color substitutions")
+    checkpoint("baseline")
 
     s.step("one value steps, reports overridden, and resets alone")
     check_override(s, "Header scale", "0.80 · baseline 0.80", "0.85 · baseline 0.80")
@@ -100,6 +103,7 @@ def run(s):
         before=displayed,
         after=moved,
     )
+    checkpoint("override")
     s.act("activate", role="button", name="Reset experiment")
     for _ in range(40):
         tree = s.tree()
@@ -122,12 +126,14 @@ def run(s):
     s.step("picking arms and disarms without touching the editor")
     s.act("activate", role="button", name="Pick in editor")
     s.wait(role="label", name="armed · next click selects, nothing reaches Nvim")
+    checkpoint("armed")
     s.act("activate", role="button", name="Cancel pick")
     s.wait(role="label", name="idle")
     s.check(
         s.text(role="entry", name=active["name"]) == before,
         "arming the inspector changed the editor rows",
     )
+    checkpoint("idle")
 
 
 def end_session(s):
@@ -136,3 +142,4 @@ def end_session(s):
     s.step("ending the session from the lab finalizes the capture")
     s.act("activate", role="button", name="End session")
     s.exited()
+    checkpoint("ended")

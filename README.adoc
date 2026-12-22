@@ -2,21 +2,21 @@
 
 image::assets/brand/docs/imprint.svg[Nina,200,169]
 
-== For Neovim users
-
-Nina is my personal, experimental Neovim GUI.
+Nina is my experimental Neovim GUI for Linux, macOS and Windows.
 I want to recognize a tab by the splits I left open, not by its number.
-And when I have three buffers called `init.lua`, I want the part of the path that tells them apart to catch my eye.
-Those are the kinds of UI choices I’m trying out in Nina.
+When I have three buffers called `init.lua`, I want the part of the path that tells them apart to catch my eye.
 
-The target is Neovim 0.13 or later with ui2 enabled, on Linux, macOS and Windows.
+== Get started
 
-Press `Ctrl+Shift+Tab` to focus the sidebar, use the arrow keys to choose a tab or buffer, and press `Enter` to open it.
-Press `Esc` to return to editing.
+https://github.com/bugabinga/nina/releases/latest[Download Nina] and extract the whole ZIP.
+You need Neovim 0.13 or later with https://bugabinga.github.io/nina/help/sessions.html[ui2 enabled].
+Run `nina notes.md` to edit a file or `nina --manual` to open the offline manual.
 
-Read the https://bugabinga.github.io/nina/help/[User manual] for setup and usage.
-When an installable release is published, its downloads will be on the https://github.com/bugabinga/nina/releases/latest[latest release page].
-Nina is licensed under the link:LICENSE[MIT License].
+Run `:NinaSidebar` to pick a tab or buffer with `j` and `k` or the arrow keys.
+Press `Enter` to open it or `Esc` to go back without switching.
+Nina leaves `Ctrl+Shift+Tab` to your mappings.
+
+https://bugabinga.github.io/nina/help/[User manual] · link:LICENSE[MIT License]
 
 == For developers
 
@@ -27,6 +27,10 @@ To launch Nina from a trusted checkout, use https://mise.jdx.dev/[mise]:
 mise run run -- README.adoc
 ----
 
+The first desktop build needs Python 3.11 or later as `python` and downloads the link:crates/nina-gpui/fonts/nugu/README.adoc[pinned Nugu archive] (305 MiB).
+Use `mise run fonts` to cache it before going offline.
+Nina embeds the fonts in the executable without installing them on your system.
+
 Check formatting, run lints and run the test suites before submitting a change:
 
 [source,nu]
@@ -34,13 +38,7 @@ Check formatting, run lints and run the test suites before submitting a change:
 mise run check
 ----
 
-Open Nina Workshop with `mise run dev` in a terminal at least 46 columns wide and 12 rows tall.
-Press `/` to search by task name or description, or `v` to inspect UI verification directly.
-Enter runs the displayed task unless it says “CLI only”.
-Workshop keeps the output open after the task finishes.
-Press `r` to rerun or Esc to return to the board.
-Ctrl+C interrupts the running task and exits Workshop.
+Use `mise tasks` for a list of commands or `mise run dev` for Nina Workshop.
+In Workshop, press `/` to search or `v` for UI verification.
 
-Use `mise tasks` for a plain list of development commands.
-See how to link:docs/manual.adoc[preview the manual from this checkout] without building Nina.
-See the link:docs/debugging.adoc[debugging guide] for logs and replay, the link:docs/branding.adoc[brand guide] for artwork, and the link:CONTRIBUTING.md[contribution guide] for pull requests.
+link:docs/manual.adoc[Preview the manual] · link:docs/debugging.adoc[Debugging] · link:docs/branding.adoc[Artwork] · link:CONTRIBUTING.md[Contributing]

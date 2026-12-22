@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use super::scene::Tuning;
+use super::scene::{MotionMode, Tuning};
 use crate::state::{Grid, PresentedFrame, ViewportState, scroll_window};
 
 /// One window's displacement from its published grid, in displayed rows.
@@ -13,6 +13,9 @@ pub struct ScrollMotion {
     win: i64,
     rows: f32,
     age_ms: u64,
+    // Time between overlapping editor displacements, never a frame count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interval_ms: Option<u16>,
     outgoing: Option<Arc<Grid>>,
 }
 
@@ -23,6 +26,7 @@ impl ScrollMotion {
             win,
             rows: rows.clamp(-1.0, 1.0),
             age_ms: 0,
+            interval_ms: None,
             outgoing: None,
         }
     }
@@ -33,7 +37,8 @@ impl ScrollMotion {
     }
 
     pub(crate) fn active(&self, tuning: Tuning) -> bool {
-        self.age_ms < self.hold_ms(tuning) + u64::from(tuning.scroll_settle_ms)
+        tuning.motion_mode != MotionMode::None
+            && self.age_ms < self.hold_ms(tuning) + u64::from(tuning.scroll_settle_ms)
     }
 
     fn hold_ms(&self, tuning: Tuning) -> u64 {
@@ -54,7 +59,12 @@ impl ScrollMotion {
         }
         let elapsed = u16::try_from(elapsed).unwrap_or(duration).min(duration);
         let remaining = 1.0 - f32::from(elapsed) / f32::from(duration);
-        self.rows * remaining.powi(3)
+        // Starting every repeat from the entire previous grid hides the newest
+        // row indefinitely under continuous input. Shorten only the visible
+        // offset, not the old grid's alignment with the new one.
+        let interval = self.interval_ms.unwrap_or(duration).min(duration);
+        let fraction = f32::from(interval) / f32::from(duration);
+        self.rows * fraction * remaining.powi(3)
     }
 
     pub(crate) fn viewport(
@@ -93,6 +103,7 @@ impl ScrollMotion {
             win: next.win,
             rows: -f32::from(shift),
             age_ms: 0,
+            interval_ms: active.and_then(|s| u16::try_from(s.age_ms).ok()),
             outgoing: Some(Arc::clone(old_grid)),
         })
     }

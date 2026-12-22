@@ -10,14 +10,17 @@ use gpui::{
 };
 use nina_core::inspection::{Inspection, Object, ObjectId, Provenance};
 use nina_core::presentation::ChromeRole;
-use nina_core::presentation::scene::{EffectsConfig, MotionMode, PresentationScene, Tuning};
+use nina_core::presentation::scene::{EffectsConfig, MotionMode, PresentationScene, Rect, Tuning};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::replay::{
-    Capture, CompletionReveal, PopupmenuReceipt, replay_with_completion_duration,
+    Capture, CompletionReveal, PopupmenuReceipt, ReplayRun, replay_with_tuning, scene_at_step,
 };
-use nina_core::state::{CursorPosition, HitTarget, PresentedFrame};
+use nina_core::state::{CoreInput, CursorPosition, HitTarget, PresentedFrame};
+use nina_core::typography::Reason;
 
-use crate::cell_painter::{FontEvidence, GridFont, resolve_cell_colors};
+use crate::cell_painter::{
+    CellEvidence, ChromeSample, FontEvidence, GridFont, resolve_cell_colors,
+};
 use crate::workspace_view::NinaWorkspaceView;
 
 const LIME: u32 = 0x00c8_f487;
@@ -30,22 +33,29 @@ struct Control(&'static str, &'static str, Value);
 
 const COMPLETION_FADE: Control =
     Control("motion-duration", "Completion fade", Value::MotionDuration);
+const POPUP_SCALE: Control = Control(
+    "popupmenu-scale",
+    "Popup scale",
+    Value::Scale(ChromeRole::Popupmenu),
+);
+const MOTION: Control = Control("motion", "Motion", Value::Motion);
+const REPLAY_CONTROLS: &[Control] = &[POPUP_SCALE, MOTION, COMPLETION_FADE];
 const CONTROLS: &[Control] = {
     use self::Contrast::{Base, Distinguishing, Remaining};
     use self::Effect::{
-        BellRipple, BusyShimmer, ChangeGlow, CursorTrail, Elevation, FocusDim, ModeTint,
+        BellRipple, BusyShimmer, ChangeGlow, CursorTrail, Elevation, FocusDim, Interline, ModeTint,
         ScrollFade, TypingGhost,
     };
     use self::Response::{CursorGlide, GlowLimit, ScrollHold, ScrollSettle};
-    use ChromeRole::{Header, Label, Popupmenu, Status, Title};
-    use Value::{Contrast, Effect, Motion, Response, Scale, SidebarScale};
+    use ChromeRole::{Header, Label, Status, Title};
+    use Value::{Contrast, Effect, Response, Scale, SidebarScale};
 
     &[
         Control("title-scale", "Title scale", Scale(Title)),
         Control("label-scale", "Label scale", Scale(Label)),
         Control("header-scale", "Header scale", Scale(Header)),
         Control("status-scale", "Status scale", Scale(Status)),
-        Control("popupmenu-scale", "Popup scale", Scale(Popupmenu)),
+        POPUP_SCALE,
         Control("sidebar-scale", "Sidebar scale", SidebarScale),
         Control("contrast-base", "Contrast floor · base", Contrast(Base)),
         Control(
@@ -58,7 +68,7 @@ const CONTROLS: &[Control] = {
             "Contrast floor · remaining",
             Contrast(Remaining),
         ),
-        Control("motion", "Motion", Motion),
+        MOTION,
         COMPLETION_FADE,
         Control("scroll-hold", "Wheel hold", Response(ScrollHold)),
         Control("scroll-settle", "Scroll settle", Response(ScrollSettle)),
@@ -68,6 +78,7 @@ const CONTROLS: &[Control] = {
         Control("focus-dim", "Focus dim", Effect(FocusDim)),
         Control("mode-tint", "Mode tint", Effect(ModeTint)),
         Control("elevation", "Elevation", Effect(Elevation)),
+        Control("interline", "Interline inspection", Effect(Interline)),
         Control("scroll-fade", "Scroll fade", Effect(ScrollFade)),
         Control("busy-shimmer", "Busy shimmer", Effect(BusyShimmer)),
         Control("bell-ripple", "Bell ripple", Effect(BellRipple)),
@@ -93,6 +104,7 @@ enum Effect {
     FocusDim,
     ModeTint,
     Elevation,
+    Interline,
     ScrollFade,
     BusyShimmer,
     BellRipple,
@@ -107,6 +119,7 @@ impl Effect {
             Self::FocusDim => &mut effects.focus_dim,
             Self::ModeTint => &mut effects.mode_tint,
             Self::Elevation => &mut effects.elevation,
+            Self::Interline => &mut effects.interline,
             Self::ScrollFade => &mut effects.scroll_fade,
             Self::BusyShimmer => &mut effects.busy_shimmer,
             Self::BellRipple => &mut effects.bell_ripple,
@@ -166,9 +179,8 @@ impl Response {
 }
 
 impl Value {
-    /// `true` when the value differs from its built-in baseline.
-    fn overridden(self, tuning: &Tuning) -> bool {
-        let base = Tuning::default();
+    /// `true` when the value differs from its launch baseline.
+    fn overridden(self, tuning: &Tuning, base: Tuning) -> bool {
         match self {
             Self::Scale(role) => differs(
                 f64::from(tuning.type_scale().factor(role)),
@@ -189,8 +201,7 @@ impl Value {
     }
 
     /// Current and baseline values rendered as text.
-    fn describe(self, tuning: &Tuning) -> String {
-        let base = Tuning::default();
+    fn describe(self, tuning: &Tuning, base: Tuning) -> String {
         match self {
             Self::Scale(role) => format!(
                 "{:.2} · baseline {:.2}",
@@ -232,8 +243,7 @@ impl Value {
     }
 
     /// Restores only this value.
-    fn reset(self, tuning: &mut Tuning) {
-        let base = Tuning::default();
+    fn reset(self, tuning: &mut Tuning, base: Tuning) {
         match self {
             Self::SidebarScale => tuning.sidebar_scale = base.sidebar_scale,
             Self::Scale(role) => {
@@ -261,9 +271,12 @@ impl Value {
             }
             Self::Motion => {
                 tuning.motion_mode = match (delta, tuning.motion_mode) {
-                    (1 | 0, MotionMode::Auto) => MotionMode::Reduced,
+                    (1 | 0, MotionMode::Auto) => MotionMode::Full,
+                    (1 | 0, MotionMode::Full) => MotionMode::Reduced,
                     (1 | 0, MotionMode::Reduced) => MotionMode::None,
+                    (_, MotionMode::Auto) if delta < 0 => MotionMode::None,
                     (_, MotionMode::None) if delta < 0 => MotionMode::Reduced,
+                    (_, MotionMode::Reduced) if delta < 0 => MotionMode::Full,
                     _ => MotionMode::Auto,
                 };
             }
@@ -342,9 +355,11 @@ struct Run {
     last: usize,
     highlight: u64,
     requested: Option<(Rgb, Rgb)>,
-    resolved: (Rgb, Rgb),
+    resolved: Option<(Rgb, Rgb)>,
     font_request: String,
     font_evidence: FontEvidence,
+    /// Resolution reasons of the role's ink plus the painted ink's own notes.
+    reasons: Vec<String>,
     styles: String,
 }
 
@@ -374,7 +389,12 @@ pub(crate) fn sample_cell(
     frame: &PresentedFrame,
     picked: Option<PickedCell>,
 ) -> Option<CursorPosition> {
-    picked.map(|pick| pick.position).or(frame.cursor)
+    let Some(pick) = picked else {
+        return frame.cursor;
+    };
+    let position = pick.position;
+    let owner = frame.placements.get(&position.grid).map(|p| p.win);
+    (owner == pick.win).then_some(position)
 }
 
 #[derive(PartialEq)]
@@ -384,6 +404,7 @@ struct Sample {
     target: Option<CursorPosition>,
     picked: Option<PickedCell>,
     runs: Vec<Run>,
+    chrome: Option<ChromeSample>,
     substitutions: usize,
 }
 
@@ -392,7 +413,7 @@ impl Sample {
         frame: &PresentedFrame,
         scene: &PresentationScene,
         font: GridFont<'_>,
-        evidence: &[FontEvidence],
+        evidence: &[CellEvidence],
         picked: Option<PickedCell>,
     ) -> Self {
         let mut sample = Self {
@@ -401,6 +422,7 @@ impl Sample {
             target: None,
             picked,
             runs: Vec::new(),
+            chrome: None,
             substitutions: scene.sidebar.theme.substitutions.len(),
         };
         let Some(target) = sample_cell(frame, picked) else {
@@ -429,15 +451,39 @@ impl Sample {
             return sample;
         }
         sample.target = Some(target);
+        let role = nina_core::typography::Role::window(
+            win.and_then(|id| frame.split_buffers.get(&id)?.kind),
+            scene
+                .floats
+                .iter()
+                .find(|f| f.grid == target.grid)
+                .map(|f| f.role),
+        );
+        let font = font.for_role(frame, role, None);
+        let role_reasons: Vec<String> = font
+            .ink
+            .iter()
+            .flat_map(|ink| ink.reasons.iter().map(Reason::describe))
+            .collect();
         let request_at = |col: usize| {
             let is_wide = if row[col].text.is_empty() {
                 col > 0 && !row[col - 1].text.is_empty()
             } else {
                 row.get(col + 1).is_some_and(|next| next.text.is_empty())
             };
-            font.for_span(is_wide)
+            let (family, size, face) = font.for_span(is_wide, frame.hl_attrs.get(&row[col].hl_id));
+            let requested = font
+                .ink
+                .filter(|_| !is_wide || font.wide.is_none())
+                .and_then(|ink| {
+                    ink.requested_faces
+                        .get(&face.into())
+                        .or_else(|| ink.requested_families.first())
+                });
+            (requested.map_or(family, String::as_str), size, face)
         };
-        let evidence_at = |col| evidence.get(col).unwrap_or(&FontEvidence::Unknown);
+        let unknown = CellEvidence::default();
+        let evidence_at = |col| evidence.get(col).unwrap_or(&unknown);
         let mut first = 0;
         while first < row.len() {
             let highlight = row[first].hl_id;
@@ -463,7 +509,7 @@ impl Sample {
                 Some(resolved)
             };
             let mut styles = Vec::new();
-            let face = base_face.highlighted(attr);
+            let face = base_face;
             if face.bold {
                 styles.push("Bold");
             }
@@ -485,14 +531,24 @@ impl Sample {
                 }
             }
             let font = attr.and_then(|a| a.font.as_deref()).unwrap_or(family);
+            let mut reasons = role_reasons.clone();
+            if let FontEvidence::Shaped {
+                reasons: painted, ..
+            } = &seen.font
+            {
+                reasons.extend(painted.iter().map(Reason::describe));
+            }
+            reasons.sort();
+            reasons.dedup();
             sample.runs.push(Run {
                 first,
                 last: end - 1,
                 highlight,
                 requested,
-                resolved,
+                resolved: seen.colors,
                 font_request: format!("{font} · {size:.1} px"),
-                font_evidence: seen.clone(),
+                font_evidence: seen.font.clone(),
+                reasons,
                 styles: if styles.is_empty() {
                     "Regular".into()
                 } else {
@@ -510,6 +566,7 @@ pub(crate) struct Inspector {
     sample: Option<Sample>,
     index: usize,
     tuning: Tuning,
+    baseline: Tuning,
     objects: Option<Inspection>,
     baseline_objects: Option<Inspection>,
     selected: Option<ObjectId>,
@@ -524,20 +581,80 @@ pub(crate) struct Inspector {
 
 /// A recorded capture opened for scrubbing.
 struct Replay {
-    run: nina_core::replay::ReplayRun,
+    run: ReplayRun,
     capture: Arc<Capture>,
-    recorded_reveal: Vec<Option<CompletionReveal>>,
-    /// `None` while the comparison is replaying on the background executor.
-    comparison_reveal: Option<Vec<Option<CompletionReveal>>>,
+    recorded_completion: Option<ReplayCompletion>,
+    comparison: Option<ReplayRun>,
+    compared_frame: Option<ReplayFrame>,
     // Dropping this task cancels a stale or closed window's pending comparison.
     comparison_task: Option<Task<()>>,
     tuning_inputs: Vec<usize>,
+    tracks: [Vec<usize>; 3],
+}
+
+struct ReplayFrame {
+    objects: Inspection,
+    completion: Option<ReplayCompletion>,
+}
+
+#[derive(Clone, Copy)]
+struct ReplayCompletion {
+    reveal: CompletionReveal,
+    bounds: Option<Rect>,
+}
+
+impl ReplayFrame {
+    fn at_step(run: &ReplayRun, step: usize) -> Option<Self> {
+        let (frame, scene) = scene_at_step(run, step)?;
+        Some(Self {
+            objects: Inspection::build(frame, &scene),
+            completion: frame.popupmenu.as_ref().map(|_| ReplayCompletion {
+                reveal: CompletionReveal {
+                    duration_ms: frame.tuning.motion_duration_ms,
+                    opacity: frame.menu_alpha,
+                },
+                // The shared layout shrinks only insert-menu entrances; other menus fade
+                // without changing their bounds. This is a logical envelope, not sampled ink.
+                bounds: scene
+                    .popupmenu
+                    .as_ref()
+                    .filter(|_| frame.menu_alpha > 0.0)
+                    .map(|menu| menu.reveal(frame.menu_alpha)),
+            }),
+        })
+    }
+}
+
+fn override_fields(mut recorded: Tuning, requested: Tuning, launch: Tuning) -> Tuning {
+    for &Control(_, _, value) in REPLAY_CONTROLS {
+        if value.overridden(&requested, launch) {
+            value.reset(&mut recorded, requested);
+        }
+    }
+    recorded
+}
+
+// One-based step numbers, not flush numbers. Index once so scrubbing through
+// long runs of paint acknowledgements never scans the entire recording.
+fn event_tracks(inputs: &[CoreInput]) -> [Vec<usize>; 3] {
+    let mut tracks = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, input) in inputs.iter().enumerate() {
+        let lane = match input {
+            CoreInput::UserAction { .. } => 0,
+            CoreInput::RedrawBatch { .. } => 1,
+            CoreInput::FrameTick { .. } | CoreInput::WheelOffset { .. } => 2,
+            _ => continue,
+        };
+        tracks[lane].push(i + 1);
+    }
+    tracks
 }
 
 /// Creates the lab without a window, so an owner can attach to it.
 pub(crate) fn attach(
     owner: WeakEntity<NinaWorkspaceView>,
     tuning: Tuning,
+    baseline: Tuning,
     cx: &mut App,
 ) -> gpui::Entity<Inspector> {
     cx.new(|cx| {
@@ -554,6 +671,7 @@ pub(crate) fn attach(
             sample: None,
             index: 0,
             tuning,
+            baseline,
             objects: None,
             baseline_objects: None,
             selected: None,
@@ -569,10 +687,11 @@ pub(crate) fn attach(
 pub(crate) fn open(
     owner: WeakEntity<NinaWorkspaceView>,
     tuning: Tuning,
+    baseline: Tuning,
     cx: &mut Context<'_, NinaWorkspaceView>,
 ) -> WeakEntity<Inspector> {
     let workspace = cx.entity();
-    let inspector = attach(owner, tuning, cx);
+    let inspector = attach(owner, tuning, baseline, cx);
     let weak = inspector.downgrade();
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
     let opening = cx.open_window(
@@ -608,10 +727,11 @@ fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
     let tuning_inputs: Vec<usize> = run
         .steps
         .iter()
+        .skip(usize::from(run.launch_tuning.is_some()))
         .filter(|step| {
             matches!(
                 capture.inputs.get(step.step_index),
-                Some(nina_core::state::CoreInput::Tuning { .. })
+                Some(CoreInput::Tuning { .. })
             )
         })
         .map(|step| step.step_index + 1)
@@ -620,7 +740,8 @@ fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
         focus: cx.focus_handle(),
         sample: None,
         index: 0,
-        tuning: Tuning::default(),
+        tuning: run.launch_tuning.unwrap_or_default(),
+        baseline: run.launch_tuning.unwrap_or_default(),
         objects: None,
         baseline_objects: None,
         selected: None,
@@ -628,11 +749,13 @@ fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
         owner: None,
         replay: Some(Replay {
             capture: Arc::new(capture.clone()),
-            recorded_reveal: run.completion_reveals().collect(),
-            comparison_reveal: None,
+            recorded_completion: None,
+            comparison: None,
+            compared_frame: None,
             comparison_task: None,
             run,
             tuning_inputs,
+            tracks: event_tracks(&capture.inputs),
         }),
         unpublished_tuning: None,
         flush: 0,
@@ -648,7 +771,6 @@ pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
     inspector.update(cx, |view, cx| {
         let last = view.replay.as_ref().map_or(0, |r| r.run.steps.len());
         view.scrub(last, cx);
-        view.compare_completion(cx);
     });
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
     let opening = cx.open_window(
@@ -679,12 +801,24 @@ pub(crate) fn publish(
     frame: &PresentedFrame,
     scene: &PresentationScene,
     baseline: &PresentationScene,
-    (font, evidence): (GridFont<'_>, &[FontEvidence]),
+    (font, evidence, chrome): (GridFont<'_>, &[CellEvidence], Option<ChromeSample>),
     picked: Option<PickedCell>,
     cx: &mut App,
 ) {
     let Some(view) = view.upgrade() else { return };
-    let sample = Sample::painted(frame, scene, font, evidence, picked);
+    let sample = if chrome.is_some() {
+        Sample {
+            flush: frame.flush_index,
+            high_contrast: frame.high_contrast,
+            target: None,
+            picked: None,
+            runs: Vec::new(),
+            chrome,
+            substitutions: scene.sidebar.theme.substitutions.len(),
+        }
+    } else {
+        Sample::painted(frame, scene, font, evidence, picked)
+    };
     let objects = Inspection::build(frame, scene);
     let baseline_objects = Inspection::build(frame, baseline);
     cx.defer(move |cx| {
@@ -733,16 +867,29 @@ fn font_evidence_text(evidence: &FontEvidence) -> String {
     match evidence {
         FontEvidence::Unknown => "Resolved font · unknown (no shaped glyph observed)".into(),
         FontEvidence::MissingGlyph => "Resolved font · none (missing-glyph marker)".into(),
-        FontEvidence::Shaped { faces, size } => {
+        FontEvidence::Shaped { faces, reasons } => {
             let faces = faces
                 .iter()
-                .map(|(id, family)| {
+                .map(|(id, family, size, percent)| {
                     let family = family.as_deref().unwrap_or("unknown family");
-                    format!("{family} (face #{})", id.0)
+                    format!(
+                        "{family} (face #{}) · {percent}% → {:.1} px",
+                        id.0,
+                        f32::from(*size)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(" + ");
-            format!("Resolved font · {faces} · {:.1} px", f32::from(*size))
+            let reasons = reasons
+                .iter()
+                .map(Reason::describe)
+                .collect::<Vec<_>>()
+                .join("; ");
+            if reasons.is_empty() {
+                format!("Resolved font · {faces}")
+            } else {
+                format!("Resolved font · {faces} · {reasons}")
+            }
         }
     }
 }
@@ -791,15 +938,15 @@ impl Inspector {
 
     fn reset_value(&mut self, value: Option<Value>, cx: &mut Context<'_, Self>) {
         match value {
-            None => self.tuning = Tuning::default(),
-            Some(value) => value.reset(&mut self.tuning),
+            None => self.tuning = self.baseline,
+            Some(value) => value.reset(&mut self.tuning, self.baseline),
         }
         self.push(cx);
     }
 
     fn push(&mut self, cx: &mut Context<'_, Self>) {
         if self.replay.is_some() {
-            self.compare_completion(cx);
+            self.compare_replay(cx);
             return;
         }
         let tuning = self.tuning;
@@ -812,31 +959,42 @@ impl Inspector {
         });
     }
 
-    fn compare_completion(&mut self, cx: &mut Context<'_, Self>) {
+    fn compare_replay(&mut self, cx: &mut Context<'_, Self>) {
         let Some(replay) = &mut self.replay else {
             return;
         };
-        replay.comparison_reveal = None;
-        let capture = Arc::clone(&replay.capture);
-        let duration = self.tuning.motion_duration_ms;
+        replay.comparison_task = None;
+        replay.comparison = None;
+        replay.compared_frame = None;
+        let requested = self.tuning;
+        let launch = self.baseline;
         cx.notify();
+        if override_fields(launch, requested, launch) == launch {
+            // No override: use the original branch, including all its recorded tuning.
+            return;
+        }
+        let capture = Arc::clone(&replay.capture);
         let comparison = cx.background_executor().spawn(async move {
-            replay_with_completion_duration(&capture, duration)
-                .completion_reveals()
-                .collect()
+            replay_with_tuning(&capture, |recorded| {
+                override_fields(recorded, requested, launch)
+            })
         });
         replay.comparison_task = Some(cx.spawn(async move |this, cx| {
-            let reveals = comparison.await;
-            let _ = this.update(cx, |view, cx| {
-                // A later click may already have changed the requested duration.
-                if view.tuning.motion_duration_ms == duration
-                    && let Some(replay) = &mut view.replay
-                {
-                    replay.comparison_reveal = Some(reveals);
-                    cx.notify();
-                }
-            });
+            let run = comparison.await;
+            let _ = this.update(cx, |view, cx| view.finish_comparison(requested, run, cx));
         }));
+    }
+
+    fn finish_comparison(&mut self, requested: Tuning, run: ReplayRun, cx: &mut Context<'_, Self>) {
+        if self.tuning == requested
+            && let Some(replay) = &mut self.replay
+        {
+            // Scrubbing can continue while replay runs; resolve at the current step.
+            replay.compared_frame = ReplayFrame::at_step(&run, self.flush);
+            replay.comparison = Some(run);
+            replay.comparison_task = None;
+            cx.notify();
+        }
     }
 
     /// Takes the outcome of a click in the editor while picking was armed.
@@ -858,6 +1016,13 @@ impl Inspector {
         let sample = self.sample.as_ref()?;
         sample.picked?;
         Some((sample.target?, sample.runs.get(self.index)?.highlight))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn label_sample(&self) -> Option<&ChromeSample> {
+        let sample = self.sample.as_ref()?;
+        assert!(sample.runs.is_empty() && sample.target.is_none());
+        sample.chrome.as_ref()
     }
 
     /// Whether the lab still waits for a click in the editor.
@@ -901,23 +1066,23 @@ impl Inspector {
         });
     }
 
-    /// Shows observed geometry and separately reports received redraws. Step `0` precedes input.
+    /// Resolves both replay branches at the same step. Step `0` precedes input.
     fn scrub(&mut self, step: usize, cx: &mut Context<'_, Self>) {
-        let Some(Replay { run, .. }) = &self.replay else {
+        let Some(replay) = &mut self.replay else {
             return;
         };
-        self.flush = step.min(run.steps.len());
+        self.flush = step.min(replay.run.steps.len());
         self.unpublished_tuning = self
             .flush
             .checked_sub(1)
-            .and_then(|i| run.steps[i].retained_tuning);
-        if let Some((frame, scene, baseline)) = nina_core::replay::scenes_at_step(run, self.flush) {
-            self.objects = Some(Inspection::build(frame, &scene));
-            self.baseline_objects = Some(Inspection::build(frame, &baseline));
-        } else {
-            self.objects = None;
-            self.baseline_objects = None;
-        }
+            .and_then(|i| replay.run.steps[i].retained_tuning);
+        let recorded = ReplayFrame::at_step(&replay.run, self.flush);
+        replay.recorded_completion = recorded.as_ref().and_then(|frame| frame.completion);
+        self.objects = recorded.map(|frame| frame.objects);
+        replay.compared_frame = replay
+            .comparison
+            .as_ref()
+            .and_then(|run| ReplayFrame::at_step(run, self.flush));
         cx.notify();
     }
 
@@ -935,6 +1100,10 @@ impl Inspector {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
         match event.keystroke.key.as_str() {
+            "left" if self.replay.is_some() => self.scrub(self.flush.saturating_sub(1), cx),
+            "right" if self.replay.is_some() => self.scrub(self.flush + 1, cx),
+            "home" if self.replay.is_some() => self.scrub(0, cx),
+            "end" if self.replay.is_some() => self.scrub(usize::MAX, cx),
             "left" => self.step_row(-1, cx),
             "right" => self.step_row(1, cx),
             "escape" => window.remove_window(),
@@ -946,7 +1115,7 @@ impl Inspector {
 fn completion_comparison(
     replay: &Replay,
     step: usize,
-    tuning: &Tuning,
+    inspector: &Inspector,
     cx: &mut Context<'_, Inspector>,
 ) -> impl IntoElement {
     let at = step.checked_sub(1);
@@ -956,11 +1125,24 @@ fn completion_comparison(
             |r| format!("{} ms · {:.1}% opacity", r.duration_ms, 100.0 * r.opacity),
         )
     };
-    let recorded = reveal_text(at.and_then(|i| replay.recorded_reveal[i]));
-    let comparison = replay.comparison_reveal.as_ref().map_or_else(
-        || "Replaying recorded inputs…".into(),
-        |reveals| reveal_text(at.and_then(|i| reveals[i])),
+    let recorded = reveal_text(
+        replay
+            .recorded_completion
+            .map(|completion| completion.reveal),
     );
+    let comparison = if replay.comparison_task.is_some() {
+        "Replaying recorded inputs…".into()
+    } else if replay.comparison.is_none() {
+        recorded.clone()
+    } else {
+        reveal_text(
+            replay
+                .compared_frame
+                .as_ref()
+                .and_then(|frame| frame.completion)
+                .map(|completion| completion.reveal),
+        )
+    };
     let tick = at.map_or(0, |i| replay.run.steps[i].virtual_time_ms);
     div()
         .id("completion-comparison")
@@ -997,16 +1179,25 @@ fn completion_comparison(
                         .child(label("compared-reveal", comparison)),
                 ),
         )
-        .child(experiment_row(COMPLETION_FADE, tuning, cx))
+        .children(
+            REPLAY_CONTROLS
+                .iter()
+                .copied()
+                .map(|control| experiment_row(control, inspector, cx)),
+        )
+        .child(div().child(button("Reset all", "reset-all", cx, |lab, cx| {
+            lab.reset_value(None, cx);
+        })))
 }
 
 /// Builds one experiment row: title, current vs baseline, step controls and per-value reset.
 fn experiment_row(
     Control(id, name, value): Control,
-    tuning: &Tuning,
+    inspector: &Inspector,
     cx: &mut Context<'_, Inspector>,
 ) -> AnyElement {
-    let changed = value.overridden(tuning);
+    let tuning = &inspector.tuning;
+    let changed = value.overridden(tuning, inspector.baseline);
     let step = |delta: i16| {
         move |this: &mut Inspector, cx: &mut Context<'_, Inspector>| {
             this.step_value(value, delta, cx);
@@ -1058,7 +1249,7 @@ fn experiment_row(
                 .items_center()
                 .gap_3()
                 .child(div().w(px(140.)).child(name))
-                .child(label("value", value.describe(tuning)))
+                .child(label("value", value.describe(tuning, inspector.baseline)))
                 .child(label(
                     "status",
                     if changed { "overridden" } else { "baseline" },
@@ -1071,7 +1262,8 @@ fn experiment_row(
 #[cfg(test)]
 #[test]
 fn response_controls_reset_only_the_selected_value() {
-    let mut tuning = Tuning::default();
+    let base = Tuning::default();
+    let mut tuning = base;
     for &Control(_, _, value) in CONTROLS {
         if let Value::Response(_) = value {
             value.step(&mut tuning, 1);
@@ -1087,7 +1279,7 @@ fn response_controls_reset_only_the_selected_value() {
         ),
         (100, 140, 105, 80),
     );
-    Value::Response(Response::CursorGlide).reset(&mut tuning);
+    Value::Response(Response::CursorGlide).reset(&mut tuning, base);
     assert_eq!(
         tuning,
         Tuning {
@@ -1095,8 +1287,106 @@ fn response_controls_reset_only_the_selected_value() {
             ..stepped
         }
     );
-    assert!(!Value::Response(Response::CursorGlide).overridden(&tuning));
-    assert!(Value::Response(Response::ScrollSettle).overridden(&tuning));
+    assert!(!Value::Response(Response::CursorGlide).overridden(&tuning, base));
+    assert!(Value::Response(Response::ScrollSettle).overridden(&tuning, base));
+}
+
+fn event_mark(
+    name: &str,
+    target: usize,
+    selected: bool,
+    glyph: &'static str,
+    cx: &mut Context<'_, Inspector>,
+) -> AnyElement {
+    let weak = cx.entity().downgrade();
+    let title = format!("{name} · step {target}");
+    div()
+        .id(SharedString::from(title.clone()))
+        .role(Role::Button)
+        .aria_label(title)
+        .aria_selected(selected)
+        .flex_1()
+        .text_center()
+        .bg(rgb(if selected { LIME } else { 0x0037_423d }))
+        .text_color(rgb(if selected { PANEL } else { LIME }))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x008c_ccf1)).text_color(rgb(PANEL)))
+        .on_click(cx.listener(move |lab, _, _, cx| lab.scrub(target, cx)))
+        .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+            let _ = weak.update(cx, |lab, cx| lab.scrub(target, cx));
+        })
+        .child(glyph)
+        .into_any_element()
+}
+
+fn timeline(replay: &Replay, step: usize, cx: &mut Context<'_, Inspector>) -> impl IntoElement {
+    const WIDTH: usize = 12;
+    let total = replay.capture.inputs.len();
+    let start = step
+        .saturating_sub(WIDTH / 2)
+        .min(total.saturating_sub(WIDTH))
+        + 1;
+    let end = (start + WIDTH).min(total + 1);
+    let mut panel = div().flex_none().flex().flex_col().gap_1();
+    if total == 0 {
+        return panel;
+    }
+    let tick = step
+        .checked_sub(1)
+        .map_or(0, |i| replay.run.steps[i].virtual_time_ms);
+    let event = match step.checked_sub(1).map(|i| &replay.capture.inputs[i]) {
+        None => "Start".into(),
+        Some(CoreInput::FrameTick { delta_ms }) => format!("Motion tick +{delta_ms} ms"),
+        Some(CoreInput::WheelOffset { grid, .. }) => format!("Wheel · grid {grid}"),
+        Some(CoreInput::UserAction { .. }) => "User input".into(),
+        Some(CoreInput::RedrawBatch { .. }) => "Redraw batch".into(),
+        Some(CoreInput::Tuning { .. }) => "Presentation settings".into(),
+        Some(CoreInput::AsyncCompletion { .. }) => "Async observation".into(),
+        Some(_) => "Host observation".into(),
+    };
+    panel = panel.child(label(
+        "track-range",
+        format!("Steps {start}–{} · {tick} ms · {event}", end - 1),
+    ));
+    for (name, marks) in ["Input", "Redraw", "Motion"]
+        .into_iter()
+        .zip(&replay.tracks)
+    {
+        let earlier = marks.partition_point(|&mark| mark < start);
+        let later = marks.partition_point(|&mark| mark < end);
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().w(px(66.)).child(name));
+        let blank = || {
+            div()
+                .flex_1()
+                .h(px(3.))
+                .bg(rgb(0x0037_423d))
+                .into_any_element()
+        };
+        row = row.child(
+            earlier
+                .checked_sub(1)
+                .map_or_else(blank, |i| event_mark(name, marks[i], false, "‹", cx)),
+        );
+        for target in start..end {
+            row = row.child(if marks[earlier..later].contains(&target) {
+                event_mark(name, target, step == target, "●", cx)
+            } else {
+                blank()
+            });
+        }
+        panel = panel.child(
+            row.child(
+                marks
+                    .get(later)
+                    .map_or_else(blank, |&next| event_mark(name, next, false, "›", cx)),
+            ),
+        );
+    }
+    panel
 }
 
 /// Compact evidence: how many events, which kinds once each, newest last.
@@ -1119,19 +1409,23 @@ fn provenance_text(source: Provenance) -> &'static str {
     }
 }
 
-fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) -> AnyElement {
-    let id = object.id;
-    let name = format!(
+fn object_name(object: &Object) -> String {
+    format!(
         "{} · {}",
         object.role,
         match object.id {
-            ObjectId::Window { grid } | ObjectId::Float { grid } => format!("grid {grid}"),
+            ObjectId::Window { grid, .. } | ObjectId::Float { grid, .. } => format!("grid {grid}"),
             ObjectId::Tab { tab } => format!("tab {tab}"),
             ObjectId::Buffer { buffer } => format!("buffer {buffer}"),
             ObjectId::Popupmenu { occurrence } => format!("popupmenu {occurrence}"),
             ObjectId::Cursor => "cursor".into(),
         }
-    );
+    )
+}
+
+fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) -> AnyElement {
+    let id = object.id;
+    let name = object_name(object);
     let weak = cx.entity().downgrade();
     div()
         .id(SharedString::from(format!("object-{name}")))
@@ -1153,7 +1447,186 @@ fn object_row(object: &Object, selected: bool, cx: &mut Context<'_, Inspector>) 
         .into_any_element()
 }
 
-fn rect_text(rect: Option<nina_core::presentation::scene::Rect>) -> String {
+/// Uniform transform for the replay layout diagram and its inverse pointer mapping.
+#[derive(Clone, Copy)]
+struct SceneMap {
+    left: f32,
+    top: f32,
+    scale: f32,
+}
+
+impl SceneMap {
+    fn fit(bounds: Bounds<gpui::Pixels>, scene: &Inspection) -> Option<Self> {
+        let viewport = scene.viewport;
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        if viewport.width <= 0.0 || viewport.height <= 0.0 {
+            return None;
+        }
+        let scale = (width / viewport.width).min(height / viewport.height);
+        (scale.is_finite() && scale > 0.0).then_some(Self {
+            left: f32::from(bounds.origin.x) + (width - viewport.width * scale) / 2.0
+                - viewport.x * scale,
+            top: f32::from(bounds.origin.y) + (height - viewport.height * scale) / 2.0
+                - viewport.y * scale,
+            scale,
+        })
+    }
+
+    fn bounds(self, rect: Rect) -> Bounds<gpui::Pixels> {
+        Bounds::new(
+            gpui::point(
+                px(self.left + self.scale * rect.x),
+                px(self.top + self.scale * rect.y),
+            ),
+            size(px(self.scale * rect.width), px(self.scale * rect.height)),
+        )
+    }
+
+    fn pick(self, scene: &Inspection, point: gpui::Point<gpui::Pixels>) -> Option<ObjectId> {
+        scene
+            .pick(
+                (f32::from(point.x) - self.left) / self.scale,
+                (f32::from(point.y) - self.top) / self.scale,
+            )
+            .map(|object| object.id)
+    }
+    fn paint(
+        self,
+        window: &mut Window,
+        scene: &Inspection,
+        [recorded, compared]: [Option<Rect>; 2],
+    ) {
+        let viewport = self.bounds(scene.viewport);
+        window.with_content_mask(Some(gpui::ContentMask { bounds: viewport }), |window| {
+            window.paint_quad(gpui::fill(viewport, rgb(0x0010_1312)));
+            for object in &scene.objects {
+                let color = match object.id {
+                    ObjectId::Window { .. } => 0x0027_3335,
+                    ObjectId::Float { .. } => 0x0052_506e,
+                    ObjectId::Popupmenu { .. } => 0x0045_6382,
+                    ObjectId::Cursor => 0x00ff_ffff,
+                    ObjectId::Buffer { .. } | ObjectId::Tab { .. } => 0x0040_4942,
+                };
+                let clips = object.motion_clips.unwrap_or([object.rect, None, None]);
+                for rect in clips.into_iter().chain([object.panel_rect]).flatten() {
+                    let b = self.bounds(rect);
+                    window.paint_quad(gpui::fill(b, rgb(color)));
+                    window.paint_quad(gpui::outline(
+                        b,
+                        rgb(0x0080_948b),
+                        gpui::BorderStyle::default(),
+                    ));
+                }
+            }
+            for (bounds, color) in [
+                (recorded, 0x00b5_f694),
+                (compared.filter(|rect| Some(*rect) != recorded), 0x00ff_c675),
+            ] {
+                if let Some(rect) = bounds {
+                    window.paint_quad(gpui::outline(
+                        self.bounds(rect),
+                        rgb(color),
+                        gpui::BorderStyle::default(),
+                    ));
+                }
+            }
+        });
+    }
+}
+
+impl Inspector {
+    /// Both outlines use the selected recorded identity at the current step. The map's
+    /// selectable objects stay on the recorded branch, including a published menu at 0% reveal.
+    fn comparison_bounds(&self, id: ObjectId) -> [Option<Rect>; 2] {
+        let Some(replay) = &self.replay else {
+            return [None, None];
+        };
+        let bounds = |scene: Option<&Inspection>, completion: Option<ReplayCompletion>| {
+            let object = scene?.get(id)?;
+            if matches!(id, ObjectId::Popupmenu { .. }) {
+                completion?.bounds
+            } else {
+                object.rect
+            }
+        };
+        let recorded = bounds(self.objects.as_ref(), replay.recorded_completion);
+        let compared = if replay.comparison_task.is_some() {
+            None
+        } else if replay.comparison.is_none() {
+            recorded
+        } else {
+            replay
+                .compared_frame
+                .as_ref()
+                .and_then(|frame| bounds(Some(&frame.objects), frame.completion))
+        };
+        [recorded, compared]
+    }
+}
+
+fn replay_map(
+    lab: &Inspector,
+    objects: &Inspection,
+    cx: &mut Context<'_, Inspector>,
+) -> impl IntoElement {
+    let transform = std::rc::Rc::new(std::cell::Cell::new(None::<SceneMap>));
+    let painted = transform.clone();
+    let selected = lab.selected;
+    let outlines = selected.map_or([None, None], |id| lab.comparison_bounds(id));
+    let scene = objects.clone();
+    let step = lab.flush;
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .bg(rgb(PANEL))
+        .child(label(
+            "layout-key",
+            match selected.and_then(|id| objects.get(id)) {
+                Some(object) => {
+                    format!(
+                        "{} · green recorded · amber comparison",
+                        object_name(object)
+                    )
+                }
+                None => "Pick recorded geometry to compare bounds".into(),
+            },
+        ))
+        .child(
+            div()
+                .id("scene-map")
+                .w_full()
+                .h(px(208.))
+                .cursor_crosshair()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |lab, event: &gpui::MouseDownEvent, _, cx| {
+                        if lab.flush == step
+                            && let (Some(map), Some(objects)) = (transform.get(), &lab.objects)
+                        {
+                            lab.select_object(map.pick(objects, event.position), cx);
+                        }
+                    }),
+                )
+                .child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            let map = SceneMap::fit(bounds, &scene);
+                            painted.set(map);
+                            let Some(map) = map else { return };
+                            map.paint(window, &scene, outlines);
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
+}
+
+fn rect_text(rect: Option<Rect>) -> String {
     rect.map_or("no geometry".into(), |r| {
         format!(
             "x {:.0} · y {:.0} · {:.0}×{:.0} px",
@@ -1250,24 +1723,34 @@ fn objects_panel(lab: &Inspector, cx: &mut Context<'_, Inspector>) -> AnyElement
     }
     match lab.selection_detail() {
         SelectionDetail::Presented(object) => {
-            let before = lab
-                .baseline_objects
-                .as_ref()
-                .and_then(|b| b.get(object.id))
-                .and_then(|o| o.rect);
+            let (displayed, other) = if let Some(replay) = &lab.replay {
+                let [recorded, compared] = lab.comparison_bounds(object.id);
+                let comparison = if replay.comparison_task.is_some() {
+                    "Replaying recorded inputs…".into()
+                } else {
+                    rect_text(compared)
+                };
+                (
+                    format!("Recorded bounds   {}", rect_text(recorded)),
+                    format!("Comparison bounds   {comparison}"),
+                )
+            } else {
+                let baseline = lab
+                    .baseline_objects
+                    .as_ref()
+                    .and_then(|b| b.get(object.id)?.rect);
+                (
+                    format!("Displayed   {}", rect_text(object.rect)),
+                    format!("Baseline    {}", rect_text(baseline)),
+                )
+            };
             panel = panel
                 .child(label(
                     "detail-role",
                     format!("{} · {}", object.role, provenance_text(object.role_source)),
                 ))
-                .child(label(
-                    "detail-rect",
-                    format!("Displayed   {}", rect_text(object.rect)),
-                ))
-                .child(label(
-                    "detail-baseline",
-                    format!("Baseline    {}", rect_text(before)),
-                ))
+                .child(label("detail-rect", displayed))
+                .child(label("detail-baseline", other))
                 .child(label(
                     "detail-source",
                     format!("Geometry · {}", provenance_text(object.rect_source)),
@@ -1276,6 +1759,9 @@ fn objects_panel(lab: &Inspector, cx: &mut Context<'_, Inspector>) -> AnyElement
                     "detail-cells",
                     match object.cells_source {
                         Some(source) => format!("Cells · {}", provenance_text(source)),
+                        None if matches!(object.id, ObjectId::Popupmenu { .. }) => {
+                            "Cells · unknown".into()
+                        }
                         None => "Cells · none reported".to_string(),
                     },
                 ))
@@ -1291,6 +1777,9 @@ fn objects_panel(lab: &Inspector, cx: &mut Context<'_, Inspector>) -> AnyElement
                     "detail-anchor",
                     match object.anchor_cell {
                         Some((row, col)) => format!("Anchor cell row {row} · column {col}"),
+                        None if matches!(object.id, ObjectId::Popupmenu { .. }) => {
+                            "Anchor unknown".into()
+                        }
                         None => "No anchor reported".into(),
                     },
                 ))
@@ -1347,14 +1836,18 @@ impl Render for Inspector {
 }
 
 impl Inspector {
-    /// Recorded capture: scrub flushes, inspect objects, compare with the built-in baseline.
+    /// Recorded capture: scrub flushes, inspect objects, compare with the launch baseline.
     fn render_replay(&mut self, cx: &mut Context<'_, Self>) -> AnyElement {
         let Some(replay) = self.replay.as_ref() else {
             return div().child("Not in replay mode").into_any_element();
         };
         let total = replay.run.steps.len();
         let step = self.flush;
-        let tuned_here = replay.tuning_inputs.contains(&step);
+        let marks = &replay.tuning_inputs;
+        let earlier = marks.partition_point(|&mark| mark < step);
+        let tuned_here = marks.get(earlier) == Some(&step);
+        let previous = earlier.checked_sub(1).map(|i| marks[i]);
+        let next = marks.get(earlier + usize::from(tuned_here)).copied();
         let (received, flushed, frame_index) = if step == 0 {
             (Vec::new(), false, 0)
         } else {
@@ -1366,6 +1859,7 @@ impl Inspector {
             .role(Role::Group)
             .aria_label("Frame lab")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
             .size_full()
             .overflow_y_scroll()
             .bg(rgb(0x0014_1716))
@@ -1394,6 +1888,8 @@ impl Inspector {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .flex_none()
                     .items_center()
                     .gap_3()
                     .p_4()
@@ -1415,11 +1911,22 @@ impl Inspector {
                         let target = this.flush + 1;
                         this.scrub(target, cx);
                     }))
-                    .child(label(
+                    .children(previous.map(|target| {
+                        button("Previous change", "tuning-previous", cx, move |this, cx| {
+                            this.scrub(target, cx);
+                        })
+                    }))
+                    .children(next.map(|target| {
+                        button("Next change", "tuning-next", cx, move |this, cx| {
+                            this.scrub(target, cx);
+                        })
+                    }))
+                    .child(div().w_full().child(label(
                         "tuning-marks",
-                        format!("Tuning changes at steps {:?}", replay.tuning_inputs),
-                    )),
+                        format!("Tuning changes at steps {marks:?}"),
+                    ))),
             )
+            .child(timeline(replay, step, cx))
             .child(label(
                 "evidence",
                 if step > 0 && self.unpublished_tuning.is_some() {
@@ -1431,7 +1938,7 @@ impl Inspector {
                     format!("{what} · tuning applied to the retained frame, not yet published")
                 } else {
                     match (received.is_empty(), flushed, frame_index) {
-                        (true, _, 0) => "No input yet".to_string(),
+                        (true, _, 0) if step == 0 => "No input yet".to_string(),
                         (true, false, _) => "No redraw events".to_string(),
                         (true, true, _) => format!("Flush · published frame {frame_index}"),
                         (false, false, _) => {
@@ -1446,7 +1953,7 @@ impl Inspector {
                     }
                 },
             ));
-        let root = root.child(completion_comparison(replay, step, &self.tuning, cx));
+        let root = root.child(completion_comparison(replay, step, self, cx));
         let Some(objects) = self.objects.as_ref() else {
             return root
                 .child(label("state", "Before the first flush"))
@@ -1455,22 +1962,23 @@ impl Inspector {
         };
         let shown = &replay.run.published_frames[objects.flush_index - 1];
         let tuning = self.unpublished_tuning.unwrap_or(shown.tuning);
-        root.child(label(
-            "state",
-            format!(
-                "Frame {} · tuning sidebar {} · motion {:?}{}",
-                objects.flush_index,
-                tuning.sidebar_scale,
-                tuning.motion_mode,
-                if self.unpublished_tuning.is_some() {
-                    " · not yet published"
-                } else {
-                    ""
-                }
-            ),
-        ))
-        .child(objects_panel(self, cx))
-        .into_any_element()
+        root.child(replay_map(self, objects, cx))
+            .child(label(
+                "state",
+                format!(
+                    "Recorded frame {} · tuning sidebar {} · motion {:?}{}",
+                    objects.flush_index,
+                    tuning.sidebar_scale,
+                    tuning.motion_mode,
+                    if self.unpublished_tuning.is_some() {
+                        " · not yet published"
+                    } else {
+                        ""
+                    }
+                ),
+            ))
+            .child(objects_panel(self, cx))
+            .into_any_element()
     }
 
     fn render_live(&mut self, cx: &mut Context<'_, Self>) -> impl IntoElement {
@@ -1478,7 +1986,7 @@ impl Inspector {
         let mut rows = Vec::new();
         let any_override = CONTROLS
             .iter()
-            .any(|Control(_, _, value)| value.overridden(&tuning));
+            .any(|Control(_, _, value)| value.overridden(&tuning, self.baseline));
         let root = div()
             .id("frame-lab")
             .role(Role::Group)
@@ -1548,7 +2056,39 @@ impl Inspector {
                 format!("Input · frame {flush} · grid {grid}{window} · row {row} · col {col}"),
             ));
         }
-        if let (Some(CursorPosition { grid, row, col }), Some(run)) =
+        if let Some(chrome) = &sample.chrome {
+            let target = match chrome.id {
+                ObjectId::Tab { tab } => format!("Tab {tab}"),
+                ObjectId::Buffer { buffer } => format!("Buffer {buffer}"),
+                ObjectId::Popupmenu { occurrence } => match chrome.choice {
+                    Some(index) => format!("Completion {occurrence} · item {index}"),
+                    None => format!("Completion {occurrence} · no item selected for inspection"),
+                },
+                _ => unreachable!("only chrome objects request a label sample"),
+            };
+            panel = panel.child(label(
+                "chrome-target",
+                format!("Input · frame {} · {target}", sample.flush),
+            ));
+            if let Some(ink) = &chrome.ink {
+                let highlight = match (chrome.id, ink.active) {
+                    (ObjectId::Popupmenu { .. }, true) => "PmenuSel",
+                    (ObjectId::Popupmenu { .. }, false) => "Pmenu",
+                    (_, true) => "TabLineSel",
+                    (_, false) => "TabLine",
+                };
+                panel = panel
+                    .child(label("chrome-highlight", format!("Label · {highlight}")))
+                    .child(label(
+                        "font-request",
+                        format!("Submitted font · {} · {:.1} px", ink.submitted, ink.size),
+                    ))
+                    .child(label("font", font_evidence_text(&ink.font)))
+                    .child(colors("Label palette · before blending", Some(ink.colors)));
+            } else {
+                panel = panel.child("No label observed for this target in this frame");
+            }
+        } else if let (Some(CursorPosition { grid, row, col }), Some(run)) =
             (sample.target, sample.runs.get(self.index))
         {
             if sample.picked.is_none() {
@@ -1571,13 +2111,21 @@ impl Inspector {
                     format!("Requested font · {}", run.font_request),
                 ))
                 .child(label("font", font_evidence_text(&run.font_evidence)))
+                .child(label(
+                    "fallback-reasons",
+                    if run.reasons.is_empty() {
+                        "Fallback reasons · none".to_owned()
+                    } else {
+                        format!("Fallback reasons · {}", run.reasons.join("; "))
+                    },
+                ))
                 .child(
                     div()
                         .text_color(rgb(MUTED))
                         .child("Cell ink / paper · before overlays"),
                 )
                 .child(colors("Requested", run.requested))
-                .child(colors("Displayed", Some(run.resolved)));
+                .child(colors("Grid palette", run.resolved));
             panel = panel.child(
                 div()
                     .flex()
@@ -1599,7 +2147,7 @@ impl Inspector {
             });
         }
         for &control in CONTROLS {
-            rows.push(experiment_row(control, &tuning, cx));
+            rows.push(experiment_row(control, self, cx));
         }
         let experiment = div()
             .flex()
@@ -1703,6 +2251,7 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
                 |_, _, _| {},
                 move |_, (), window, _| {
                     let font = GridFont {
+                        ink: None,
                         fallbacks: None,
                         family: DEFAULT_FONT_FAMILY,
                         size_px: 15.0,
@@ -1735,7 +2284,7 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
                         &frame.hl_attrs,
                     );
                     let sample =
-                        Sample::painted(&frame, &scene, font, &cache.take_font_sample(), None);
+                        Sample::painted(&frame, &scene, font, &cache.take_row_sample(), None);
                     assert_eq!(
                         sample
                             .runs
@@ -1778,6 +2327,28 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
                     assert_ne!(line.runs[0].font_id, line.runs[1].font_id);
                     assert_eq!(sample.runs[2].font_evidence, FontEvidence::Unknown);
                     assert_eq!(sample.runs[3].font_evidence, FontEvidence::MissingGlyph);
+                    let off_white = Rgb(0xf0_f0_f0);
+                    let black = Rgb(0);
+                    cache.sample_row(&frame, frame.cursor.unwrap());
+                    paint_grid(
+                        window,
+                        &mut cache,
+                        &frame.grids[&1],
+                        scene.editor_rect,
+                        (0, 0),
+                        None,
+                        metrics,
+                        font,
+                        off_white,
+                        black,
+                        GridPaint::Inactive(black),
+                        &frame.hl_attrs,
+                    );
+                    let inactive =
+                        Sample::painted(&frame, &scene, font, &cache.take_row_sample(), None);
+                    // Inactive gray on black retains (1 + 0.65)/2 of 240 = 198.
+                    assert_eq!(inactive.runs[0].resolved, Some((Rgb(0xc6_c6_c6), black)));
+                    assert_eq!(inactive.runs[2].resolved, inactive.runs[0].resolved);
                     checked.set(true);
                 },
             )
@@ -1843,6 +2414,177 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
     assert!(checked.get(), "the sampled row must have been painted");
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn inspector_lists_fallback_reasons_from_resolution_and_paint() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use crate::cell_painter::{
+        DEFAULT_FONT_FAMILY, GlyphCache, GridPaint, install_fonts, paint_grid,
+    };
+    use nina_core::config::LaunchMode;
+    use nina_core::presentation::scene::{CellMetrics, PresentationMemory, SceneParams};
+    use nina_core::protocol::{GridLineCell, OptionValue, RedrawEvent};
+    use nina_core::state::{CoreInput, SessionCore};
+    use nina_core::typography::{Ink, Reason};
+
+    struct Checked(Rc<Cell<bool>>);
+    impl Render for Checked {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            let checked = self.0.clone();
+            let ink = INK.with(Arc::clone);
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    let frame = FRAME
+                        .with(|frame| frame.borrow().clone())
+                        .expect("the frame is set before the view exists");
+                    let font = GridFont {
+                        ink: Some(&ink),
+                        fallbacks: None,
+                        family: DEFAULT_FONT_FAMILY,
+                        size_px: 15.0,
+                        face: nina_core::font::GridFace::default(),
+                        wide: None,
+                    };
+                    // Rows of 12 px cannot hold 15 px ink: the shared grid clamps it.
+                    let metrics = CellMetrics {
+                        cell_width: 20.0,
+                        line_height: 12.0,
+                    };
+                    let scene = PresentationScene::build(
+                        &frame,
+                        &mut PresentationMemory::new(),
+                        SceneParams::baseline(400.0, 100.0, metrics),
+                    );
+                    let mut cache = GlyphCache::new();
+                    cache.sample_row(&frame, frame.cursor.unwrap());
+                    paint_grid(
+                        window,
+                        &mut cache,
+                        &frame.grids[&1],
+                        scene.editor_rect,
+                        (0, 0),
+                        None,
+                        metrics,
+                        font,
+                        scene.default_fg,
+                        scene.default_bg,
+                        GridPaint::Opacity(1.0),
+                        &frame.hl_attrs,
+                    );
+                    let sample =
+                        Sample::painted(&frame, &scene, font, &cache.take_row_sample(), None);
+                    let run = |col: usize| {
+                        sample
+                            .runs
+                            .iter()
+                            .find(|run| run.first == col)
+                            .unwrap_or_else(|| panic!("no run at {col}"))
+                    };
+                    // Bold: the requested weight is ignored; the ink is still fitted.
+                    assert!(
+                        run(0)
+                            .reasons
+                            .iter()
+                            .any(|r| r.starts_with("wght ignored under bold")),
+                        "{:?}",
+                        run(0).reasons
+                    );
+                    assert!(
+                        run(0).reasons.iter().any(|r| r.starts_with("ink fitted to")
+                            && r.ends_with("taller than the row")),
+                        "{:?}",
+                        run(0).reasons
+                    );
+                    // Regular text keeps its weight request: only the fitting note applies,
+                    // and the role's resolution reasons travel with every run.
+                    assert_eq!(run(1).last, 2);
+                    assert_eq!(
+                        run(1).reasons,
+                        [
+                            "axis wdth=75 is not supported by the text backend",
+                            "ink fitted to 62%: taller than the row"
+                        ]
+                    );
+                    checked.set(true);
+                },
+            )
+            .size_full()
+        }
+    }
+    thread_local! {
+        static FRAME: RefCell<Option<Arc<PresentedFrame>>> = const { RefCell::new(None) };
+        static INK: Arc<Ink> = Arc::new(Ink {
+            axes: [("wght".to_string(), 550), ("wdth".to_string(), 75)]
+                .into_iter()
+                .collect(),
+            reasons: vec![Reason::AxisUnsupported {
+                axis: "wdth".into(),
+                value: 75,
+            }],
+            ..Ink::default()
+        });
+    }
+    let mut core = SessionCore::new(
+        LaunchMode::Owned {
+            executable: None,
+            args: vec![],
+        },
+        3,
+        1,
+    );
+    core.step(CoreInput::RedrawBatch {
+        events: vec![
+            RedrawEvent::HlAttrDefine {
+                id: 7,
+                sign_column: false,
+                rgb_attr: [("bold".into(), OptionValue::Bool(true))].into(),
+            },
+            RedrawEvent::GridResize {
+                grid: 1,
+                width: 3,
+                height: 1,
+            },
+            RedrawEvent::GridLine {
+                grid: 1,
+                row: 0,
+                col_start: 0,
+                wrap: false,
+                cells: [(Some(7), "A"), (None, "B"), (None, "C")]
+                    .map(|(hl_id, text)| GridLineCell {
+                        text: text.into(),
+                        hl_id: hl_id.or(Some(0)),
+                        repeat: 1,
+                    })
+                    .into(),
+            },
+            RedrawEvent::GridCursorGoto {
+                grid: 1,
+                row: 0,
+                col: 1,
+            },
+            RedrawEvent::Flush,
+        ],
+    });
+    FRAME.with(|frame| *frame.borrow_mut() = Some(core.presented_frame_arc()));
+
+    let backend =
+        gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY);
+    let mut cx = gpui::TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        Arc::new(backend),
+    );
+    install_fonts(cx.text_system());
+    let checked = Rc::new(Cell::new(false));
+    let (_, cx) = cx.add_window_view(|_, _| Checked(checked.clone()));
+    cx.run_until_parked();
+    assert!(checked.get(), "the sampled row must have been painted");
+}
+
 #[cfg(test)]
 mod replay_tests {
     use super::*;
@@ -1852,6 +2594,120 @@ mod replay_tests {
     use nina_core::protocol::RedrawEvent;
     use nina_core::replay::Recorder;
     use nina_core::state::CoreInput;
+
+    #[gpui::test]
+    fn scrub_resolves_only_placed_anchors_and_keeps_window_owners(cx: &mut TestAppContext) {
+        use nina_core::protocol::PopupmenuItem;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "late placement and reused grids",
+        );
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 2,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 8,
+                    height: 2,
+                },
+                RedrawEvent::PopupmenuShow {
+                    items: vec![PopupmenuItem {
+                        word: "read".into(),
+                        kind: String::new(),
+                        menu: String::new(),
+                        info: String::new(),
+                    }],
+                    selected: 0,
+                    row: 2,
+                    col: 4,
+                    grid: 2,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
+        for win in [1000, 2000] {
+            recorder.record(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::WinPos {
+                        grid: 2,
+                        win,
+                        start_row: 3,
+                        start_col: 7,
+                        width: 40,
+                        height: 10,
+                    },
+                    RedrawEvent::WinFloatPos {
+                        grid: 3,
+                        win: win + 1,
+                        anchor: "NW".into(),
+                        anchor_grid: 1,
+                        anchor_row: 1.0,
+                        anchor_col: 1.0,
+                        focusable: true,
+                        zindex: 50,
+                        compindex: Some(1),
+                        screen_row: Some(1),
+                        screen_col: Some(1),
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        lab.update(cx, |lab, cx| {
+            lab.scrub(1, cx);
+            let menu = ObjectId::Popupmenu { occurrence: 1 };
+            lab.select_object(Some(menu), cx);
+            let SelectionDetail::Presented(unplaced) = lab.selection_detail() else {
+                panic!("missing menu")
+            };
+            assert!(unplaced.rect.is_some());
+            assert_eq!(unplaced.anchor_cell, None);
+            assert_eq!(unplaced.anchor_point, None);
+            assert_eq!(unplaced.cells_source, None);
+            lab.scrub(2, cx);
+            let SelectionDetail::Presented(placed) = lab.selection_detail() else {
+                panic!("missing menu")
+            };
+            assert_eq!(placed.anchor_cell, Some((5, 11)));
+            assert!(placed.anchor_point.is_some());
+
+            for (id, replacement) in [
+                (
+                    ObjectId::Window { grid: 2, win: 1000 },
+                    ObjectId::Window { grid: 2, win: 2000 },
+                ),
+                (
+                    ObjectId::Float { grid: 3, win: 1001 },
+                    ObjectId::Float { grid: 3, win: 2001 },
+                ),
+            ] {
+                lab.select_object(Some(id), cx);
+                lab.scrub(3, cx);
+                assert!(lab.objects.as_ref().unwrap().get(replacement).is_some());
+                assert!(matches!(
+                    lab.selection_detail(),
+                    SelectionDetail::Absent(old) if old == id
+                ));
+                lab.scrub(2, cx);
+                assert!(matches!(
+                    lab.selection_detail(),
+                    SelectionDetail::Presented(object) if object.id == id
+                ));
+            }
+        });
+    }
 
     #[gpui::test]
     fn scrub_keeps_completion_selection_on_its_opening(cx: &mut TestAppContext) {
@@ -1902,7 +2758,14 @@ mod replay_tests {
                 .find(|obj| matches!(obj.id, ObjectId::Popupmenu { .. }))
                 .unwrap()
                 .id;
-            lab.select_object(Some(id), cx);
+            let objects = lab.objects.as_ref().unwrap();
+            let menu = objects.get(id).unwrap().rect.unwrap();
+            let host = Bounds::new(gpui::point(px(20.), px(130.)), size(px(740.), px(200.)));
+            let map = SceneMap::fit(host, objects).unwrap();
+            assert_eq!(map.pick(objects, host.origin), None, "letterbox margin");
+            let hit = map.pick(objects, map.bounds(menu).center());
+            assert_eq!(hit, Some(id));
+            lab.select_object(hit, cx);
             for step in [2, 1, 0, 3, 4, 5, 6, 4] {
                 lab.scrub(step, cx);
                 match (step, lab.selection_detail()) {
@@ -1917,6 +2780,277 @@ mod replay_tests {
                     _ => panic!("wrong evidence for selected menu at step {step}"),
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn launch_settings_survive_overrides_resets_and_scrubbing(cx: &mut TestAppContext) {
+        let launch = Tuning {
+            motion_mode: MotionMode::None,
+            compact_sidebar: true,
+            effects: EffectsConfig {
+                interline: false,
+                ..EffectsConfig::default()
+            },
+            ..Tuning::default()
+        };
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "configured",
+            "compact sidebar at double font size",
+        );
+        for input in [
+            CoreInput::Tuning { value: launch },
+            CoreInput::Presentation {
+                layout: LayoutParams {
+                    font_size_px: 30.0,
+                    ..LayoutParams::default()
+                },
+            },
+            CoreInput::RedrawBatch {
+                events: vec![RedrawEvent::Flush],
+            },
+            CoreInput::FrameTick { delta_ms: 17 },
+            CoreInput::Tuning {
+                value: Tuning::default(),
+            },
+            CoreInput::FrameTick { delta_ms: 23 },
+            CoreInput::Tuning { value: launch },
+        ] {
+            recorder.record(input);
+        }
+        let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
+        lab.update(cx, |lab, cx| {
+            let replay = lab.replay.as_ref().unwrap();
+            assert_eq!(replay.tuning_inputs, [5, 7]);
+            for step in [4, 5, 6, 7, 4] {
+                let (_, shown, baseline) =
+                    nina_core::replay::scenes_at_step(&replay.run, step).unwrap();
+                assert_eq!(baseline.editor_rect.x, 260.0);
+                assert!(!baseline.feedback.interactive_motion);
+                if matches!(step, 5 | 6) {
+                    assert_eq!(shown.editor_rect.x, 520.0);
+                    assert!(shown.feedback.interactive_motion);
+                } else {
+                    assert_eq!(shown, baseline);
+                }
+            }
+
+            let motion = Value::Motion;
+            let interline = Value::Effect(Effect::Interline);
+            assert!(!motion.overridden(&lab.tuning, lab.baseline));
+            assert_eq!(
+                interline.describe(&lab.tuning, lab.baseline),
+                "off · baseline off"
+            );
+            lab.step_value(motion, 1, cx);
+            lab.step_value(interline, 0, cx);
+            assert!(motion.overridden(&lab.tuning, lab.baseline));
+            lab.reset_value(Some(motion), cx);
+            assert_eq!(lab.tuning.motion_mode, MotionMode::None);
+            assert!(lab.tuning.effects.interline);
+            lab.reset_value(None, cx);
+            assert_eq!(lab.tuning, launch);
+        });
+    }
+
+    #[gpui::test]
+    fn comparison_map_tracks_scale_and_motion_on_the_recorded_ticks(cx: &mut TestAppContext) {
+        use nina_core::protocol::PopupmenuItem;
+
+        let launch = Tuning {
+            motion_duration_ms: 100,
+            ..Tuning::default()
+        };
+        let later = Tuning {
+            popupmenu_scale: launch.popupmenu_scale * 0.75,
+            sidebar_scale: 1.25,
+            ..launch
+        };
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "completion comparison map",
+        );
+        let show = |word: &str| RedrawEvent::PopupmenuShow {
+            items: vec![PopupmenuItem {
+                word: word.into(),
+                kind: String::new(),
+                menu: String::new(),
+                info: String::new(),
+            }],
+            selected: 0,
+            row: 1,
+            col: 1,
+            grid: 1,
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        for input in [
+            CoreInput::Tuning { value: launch },
+            CoreInput::Presentation {
+                layout: LayoutParams {
+                    metrics: CellMetrics {
+                        cell_width: 10.0,
+                        line_height: 20.0,
+                    },
+                    ..LayoutParams::default()
+                },
+            },
+            redraw(vec![
+                RedrawEvent::ModeChange {
+                    mode: "insert".into(),
+                    mode_idx: 0,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 1,
+                    row: 1,
+                    col: 2,
+                },
+                show("read_exact"),
+            ]),
+            redraw(vec![RedrawEvent::Flush]),
+            CoreInput::FrameTick { delta_ms: 50 },
+            redraw(vec![show("read"), RedrawEvent::Flush]),
+            CoreInput::Tuning { value: later },
+            redraw(vec![RedrawEvent::Flush]),
+        ] {
+            recorder.record(input);
+        }
+        let capture = recorder.finish();
+        let original = nina_core::replay::replay_capture(&capture);
+        let lab = cx.update(|cx| attach_replay(&capture, cx));
+        let scale = Value::Scale(ChromeRole::Popupmenu);
+        let popup_id = |lab: &Inspector| {
+            lab.objects
+                .as_ref()
+                .unwrap()
+                .objects
+                .iter()
+                .find(|obj| matches!(obj.id, ObjectId::Popupmenu { .. }))
+                .unwrap()
+                .id
+        };
+        let (id, first) = lab.update(cx, |lab, cx| {
+            lab.scrub(5, cx);
+            let id = popup_id(lab);
+            lab.select_object(Some(id), cx);
+            let half = Some(Rect::new(270.0, 40.0, 168.0, 14.0));
+            assert_eq!(lab.comparison_bounds(id), [half, half]);
+            lab.step_value(scale, 1, cx);
+            let first = lab.tuning;
+            lab.step_value(scale, 1, cx);
+            assert_eq!(lab.tuning.motion_duration_ms, first.motion_duration_ms);
+            assert_eq!(
+                lab.comparison_bounds(id),
+                [half, None],
+                "never show a stale outline while pending"
+            );
+            (id, first)
+        });
+        cx.run_until_parked();
+        let (larger, refreshed_id) = lab.update(cx, |lab, cx| {
+            let [before, compared] = lab.comparison_bounds(id).map(Option::unwrap);
+            assert!(compared.width > before.width && compared.height > before.height);
+            // Deliver the older result after the newer one. Same duration, different geometry.
+            let older_run = replay_with_tuning(&capture, |t| override_fields(t, first, launch));
+            lab.finish_comparison(first, older_run, cx);
+            assert_eq!(lab.comparison_bounds(id), [Some(before), Some(compared)]);
+            lab.scrub(3, cx);
+            assert_eq!(
+                lab.comparison_bounds(id),
+                [None, None],
+                "received, not published"
+            );
+            lab.scrub(7, cx);
+            let refreshed_id = popup_id(lab);
+            assert_ne!(refreshed_id, id);
+            assert_eq!(lab.comparison_bounds(id), [None, None]);
+            lab.select_object(Some(refreshed_id), cx);
+            let [recorded_after, compared_after] =
+                lab.comparison_bounds(refreshed_id).map(Option::unwrap);
+            assert_eq!(recorded_after.x, 335.0);
+            assert_eq!(
+                compared_after.x, recorded_after.x,
+                "unrelated recorded sidebar tuning survives"
+            );
+            assert!(
+                recorded_after.width < before.width,
+                "recorded scale change forgets the wide word"
+            );
+            assert_eq!(
+                compared_after.width, compared.width,
+                "comparison kept its own remembered width"
+            );
+            lab.scrub(8, cx);
+            assert_eq!(
+                lab.comparison_bounds(refreshed_id),
+                [Some(recorded_after), Some(compared_after)]
+            );
+            lab.scrub(5, cx);
+            lab.select_object(Some(id), cx);
+            lab.step_value(Value::Motion, -1, cx);
+            (compared, refreshed_id)
+        });
+        cx.run_until_parked();
+        lab.update(cx, |lab, cx| {
+            let [_, compared] = lab.comparison_bounds(id);
+            assert_eq!(
+                compared,
+                Some(Rect::new(
+                    larger.x,
+                    larger.y,
+                    larger.width,
+                    2.0 * larger.height
+                ))
+            );
+            let replay = lab.replay.as_ref().unwrap();
+            assert_eq!(
+                replay
+                    .compared_frame
+                    .as_ref()
+                    .unwrap()
+                    .completion
+                    .unwrap()
+                    .reveal
+                    .opacity,
+                1.0
+            );
+            lab.reset_value(Some(scale), cx);
+        });
+        cx.run_until_parked();
+        lab.update(cx, |lab, cx| {
+            lab.scrub(7, cx);
+            lab.select_object(Some(refreshed_id), cx);
+            let [before, compared] = lab.comparison_bounds(refreshed_id).map(Option::unwrap);
+            assert_eq!(
+                compared.width, before.width,
+                "reset restores the recorded scale changes"
+            );
+            assert_eq!(
+                compared.height,
+                2.0 * before.height,
+                "motion override remains"
+            );
+            lab.reset_value(None, cx);
+            assert_eq!(
+                lab.comparison_bounds(refreshed_id),
+                [Some(before), Some(before)]
+            );
+            let replay = lab.replay.as_ref().unwrap();
+            assert!(replay.comparison.is_none());
+            assert_eq!(replay.recorded_completion.unwrap().reveal.opacity, 0.5);
+            assert_eq!(replay.run, original);
+            assert_eq!(replay.capture.as_ref(), &capture);
         });
     }
 
@@ -1979,32 +3113,39 @@ mod replay_tests {
                     ..layout
                 },
             },
+            CoreInput::UserAction {
+                action: nina_core::state::UserAction::SidebarFocusRequest,
+            },
         ] {
             recorder.record(input);
         }
         let lab = cx.update(|cx| attach_replay(&recorder.finish(), cx));
-        // Sidebar origins: 390 tuned, 260 baseline. Split starts 2 columns and
-        // 2 rows in. The 100px jump advances 48.8px after 17 of 85ms (cubic ease-out).
-        for (step, x, baseline_x, y, w, h) in [
-            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
-            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
-            (6, 510.0, 380.0, 60.0, 10.0, 20.0),
-            (7, 510.0, 380.0, 60.0, 10.0, 20.0),
-            (8, 534.0, 404.0, 72.0, 12.0, 24.0),
-            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
-            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
+        lab.read_with(cx, |lab, _| {
+            let tracks = &lab.replay.as_ref().unwrap().tracks;
+            assert_eq!(tracks[0], [9]);
+            assert_eq!(tracks[1], [3, 4, 7]); // Includes the unpublished cursor move.
+            assert_eq!(tracks[2], [5, 6]);
+        });
+        // Recorded sidebar origin: 390. Split starts 2 columns and 2 rows in.
+        // The 100px jump advances 48.8px after 17 of 85ms (cubic ease-out).
+        for (step, x, y, w, h) in [
+            (4, 410.0, 60.0, 10.0, 20.0),
+            (5, 458.8, 60.0, 10.0, 20.0),
+            (6, 510.0, 60.0, 10.0, 20.0),
+            (7, 510.0, 60.0, 10.0, 20.0),
+            (8, 534.0, 72.0, 12.0, 24.0),
+            (5, 458.8, 60.0, 10.0, 20.0),
+            (4, 410.0, 60.0, 10.0, 20.0),
         ] {
             lab.update(cx, |lab, cx| {
                 lab.scrub(step, cx);
-                for (inspection, expected_x) in
-                    [(&lab.objects, x), (&lab.baseline_objects, baseline_x)]
-                {
-                    let cursor = inspection.as_ref().unwrap().get(ObjectId::Cursor).unwrap();
-                    let rect = cursor.rect.unwrap();
-                    assert!((rect.x - expected_x).abs() < 0.001, "step {step}: {rect:?}");
-                    assert_eq!(rect, Rect::new(rect.x, y, w, h), "step {step}");
-                    assert_eq!(cursor.anchor_cell, Some((1, 10)), "step {step}");
-                }
+                let cursor = lab.objects.as_ref().unwrap().get(ObjectId::Cursor).unwrap();
+                let [bounds, compared] =
+                    lab.comparison_bounds(ObjectId::Cursor).map(Option::unwrap);
+                assert!((bounds.x - x).abs() < 0.001, "step {step}: {bounds:?}");
+                assert_eq!(bounds, Rect::new(bounds.x, y, w, h), "step {step}");
+                assert_eq!(compared, bounds, "no override uses the recorded branch");
+                assert_eq!(cursor.anchor_cell, Some((1, 10)), "step {step}");
             });
         }
     }

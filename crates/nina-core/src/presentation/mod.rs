@@ -5,7 +5,10 @@
 //! live here so headless tests, replay, and native GPU renderers (such as GPUI) execute
 //! identical layout and hit-testing rules.
 
+pub mod blend;
 pub mod feedback;
+pub(crate) mod interline;
+mod motion;
 pub mod scene;
 pub mod scroll;
 pub mod sidebar;

@@ -1,0 +1,51 @@
+<article id="NINA-SPEC-YFWXLKEE">
+<h1>Neovim mappings and sidebar keyboard focus</h1>
+<p>Let users reach Nina’s sidebar from Normal mode without giving up a key or adding a window to their session.
+The sidebar is a picker, not another Vim mode.</p>
+<figure><img src="assets/focus.svg" alt="Focus starts on main.rs. Two j steps outline lib.rs while main.rs stays selected. Enter activates lib.rs; Escape leaves main.rs active."><figcaption>Fill follows Nvim’s selection.
+Outline follows keyboard focus.
+Only activation requests a switch.</figcaption></figure>
+<h2>Entry belongs to the user</h2>
+<p>Offer <code>:NinaSidebar</code> without configuration and <code>require('nina').sidebar.focus()</code> for mappings.
+Both request focus, never toggle it.
+Keep <code>vim.g.nina</code> for startup settings and owned-session detection.</p>
+<pre><code>if vim.g.nina then
+  vim.keymap.set('n', '&lt;leader&gt;b', function()
+    require('nina').sidebar.focus()
+  end, { desc = 'Focus Nina sidebar' })
+end</code></pre>
+<p>This binding is an example, not a default.
+Stop reserving <kbd>Ctrl+Shift+Tab</kbd> in the editor.
+Leave split navigation, user mappings and existing commands alone.
+Support owned and attached sessions without requiring changes to the user’s config.
+If no unique Nina target exists, report that instead of guessing or focusing multiple UIs.
+Never take focus from an active prompt.</p>
+<h2>While focused</h2>
+<table><thead><tr><th>Input</th><th>Result</th></tr></thead><tbody>
+<tr><td><kbd>j</kbd> / <kbd>k</kbd> or ↓ / ↑</td><td>Move down / up in visual order across tab cards and buffers.
+A positive count multiplies the move; stop at either end.</td></tr>
+<tr><td><kbd>gg</kbd> / <kbd>G</kbd> or Home / End</td><td>First / last item.</td></tr>
+<tr><td>Enter</td><td>Activate once using the <a href="../NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html">workspace activation policy</a>, then return to the editor.</td></tr>
+<tr><td><kbd>q</kbd> / Esc</td><td>Return without activating, even mid-count or after a single <kbd>g</kbd>.</td></tr>
+</tbody></table>
+<p>Start on the current buffer, otherwise the current tab.
+Reveal the focused item without changing Nvim’s cursor, window history or layout.
+Keep focus on the same live item through renames and reordering.
+If it disappears, cancel rather than activating its replacement.
+Consume unrecognized input locally and discard incomplete motions on exit.
+No scratch buffers, synthetic splits, search language or general Vim emulation.</p>
+<h2>Acceptance</h2>
+<ul>
+<li>With clean and configured profiles, enter by command and by a user mapping respectively.
+Verify the old chord reaches a user mapping and <kbd>Ctrl+w h</kbd> still navigates splits.</li>
+<li>On a dirty buffer, try <kbd>2j</kbd>, <kbd>gg</kbd>, <kbd>G</kbd>, arrows and cancellation.
+Check rendered focus and native accessibility focus independently of selection.
+The next editor key arrives once, without a leaked prefix.</li>
+<li>Activate a tab, duplicate buffer view and terminal by keyboard.
+Compare with pointer activation, including a refused switch.
+Remove the focused target before Enter and verify no substitute opens.</li>
+<li>Attach, detach and reattach without stale actions, extra buffers or windows.
+With two Nina clients, verify an ambiguous request moves neither.
+Replay the same focus and activation sequence with identical targets.</li>
+</ul>
+</article>

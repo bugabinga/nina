@@ -155,6 +155,12 @@ pub struct StepObservation {
     pub hit_target: Option<HitTarget>,
     /// Virtual clock after this step.
     pub virtual_time_ms: u64,
+    /// Effective display scale in thousandths and window focus after this input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_environment: Option<(u32, bool)>,
+    /// Resource name and resolved identifier after a resource observation, including absence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_resource: Option<(String, Option<String>)>,
 }
 
 /// Protocol evidence for a menu opening that is not yet a presented object.
@@ -173,6 +179,10 @@ pub struct PopupmenuReceipt {
 /// Complete deterministic output of replaying a [`Capture`] through [`SessionCore`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayRun {
+    /// Effective launch tuning, absent for default launches without an override.
+    /// Later tuning inputs are experiments, even before the first flush.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_tuning: Option<crate::presentation::scene::Tuning>,
     /// Initial effects from [`SessionCore::begin_launch`] when `emit_initial_attach` is `true`.
     pub initial_effects: Vec<CoreEffect>,
     /// Per-input step observations in exact order.
@@ -249,6 +259,17 @@ pub enum Expectation {
     AccessibleNode {
         /// One-based published frame number.
         flush: usize,
+        /// Child indices starting at the application root (empty for root).
+        path: Vec<usize>,
+        /// Expected role, identity, state and complete subtree.
+        expected: Box<crate::accessibility::Node>,
+    },
+    /// Like [`Expectation::AccessibleNode`], after a one-based input step. Includes observations
+    /// applied to the retained frame between flushes, such as buffer metadata or a disconnect,
+    /// exactly as the live view projects them.
+    AccessibleNodeAfterStep {
+        /// One-based input step.
+        step: usize,
         /// Child indices starting at the application root (empty for root).
         path: Vec<usize>,
         /// Expected role, identity, state and complete subtree.
@@ -389,49 +410,73 @@ pub enum CaptureError {
 
 /// Snake-case name of a redraw event's kind, as Nvim spells it (`popupmenu_show`, `grid_line`).
 fn event_kind(event: &RedrawEvent) -> String {
-    let debug = format!("{event:?}");
-    let camel = debug.split(['(', ' ']).next().unwrap_or(&debug);
-    let mut out = String::with_capacity(camel.len() + 4);
-    for (index, ch) in camel.chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if index > 0 {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
+    // A grid line or completion list can contain a large private payload.
+    // Never format that payload just to find the event's name.
+    match event {
+        RedrawEvent::GridResize { .. } => "grid_resize",
+        RedrawEvent::GridClear { .. } => "grid_clear",
+        RedrawEvent::GridDestroy { .. } => "grid_destroy",
+        RedrawEvent::GridLine { .. } => "grid_line",
+        RedrawEvent::GridScroll { .. } => "grid_scroll",
+        RedrawEvent::GridCursorGoto { .. } => "grid_cursor_goto",
+        RedrawEvent::WinPos { .. } => "win_pos",
+        RedrawEvent::WinFloatPos { .. } => "win_float_pos",
+        RedrawEvent::WinHide { .. } => "win_hide",
+        RedrawEvent::WinClose { .. } => "win_close",
+        RedrawEvent::WinViewport { .. } => "win_viewport",
+        RedrawEvent::WinViewportMargins { .. } => "win_viewport_margins",
+        RedrawEvent::OptionSet { .. } => "option_set",
+        RedrawEvent::DefaultColorsSet { .. } => "default_colors_set",
+        RedrawEvent::HlAttrDefine { .. } => "hl_attr_define",
+        RedrawEvent::HlGroupSet { .. } => "hl_group_set",
+        RedrawEvent::ModeInfoSet { .. } => "mode_info_set",
+        RedrawEvent::ModeChange { .. } => "mode_change",
+        RedrawEvent::WinExternalPos { .. } => "win_external_pos",
+        RedrawEvent::SetTitle { .. } => "set_title",
+        RedrawEvent::MouseOn => "mouse_on",
+        RedrawEvent::MouseOff => "mouse_off",
+        RedrawEvent::Bell => "bell",
+        RedrawEvent::VisualBell => "visual_bell",
+        RedrawEvent::TablineUpdate { .. } => "tabline_update",
+        RedrawEvent::PopupmenuShow { .. } => "popupmenu_show",
+        RedrawEvent::PopupmenuSelect { .. } => "popupmenu_select",
+        RedrawEvent::PopupmenuHide => "popupmenu_hide",
+        RedrawEvent::BusyStart => "busy_start",
+        RedrawEvent::BusyStop => "busy_stop",
+        RedrawEvent::Flush => "flush",
+        RedrawEvent::Unknown { name } => name.as_str(),
     }
-    out
+    .to_owned()
 }
 
 /// Replays `capture` from a fresh [`SessionCore`] with zero Nvim, window, GPU, or OS queries.
 pub fn replay_capture(capture: &Capture) -> ReplayRun {
-    replay(capture, None)
+    replay_with_tuning(capture, |tuning| tuning)
 }
 
-/// Reruns the trace with a different completion opening duration, without editing the capture.
-/// The replacement applies from the start and survives subsequent tuning inputs. Other tuning,
-/// recorded host observations and ticks are unchanged and processed in the original order.
-/// Motion policy still applies; a duration of zero compares against the built-in instant reveal.
+/// Replays a comparison branch without changing the capture. `override_tuning` receives
+/// each recorded effective tuning in order, or the default before input for captures without
+/// an explicit launch tuning. Replace only the fields under experiment so the other recorded
+/// changes still take effect. Recorded host observations and ticks are consumed unchanged.
 #[must_use]
-pub fn replay_with_completion_duration(capture: &Capture, duration_ms: u32) -> ReplayRun {
-    replay(capture, Some(duration_ms))
-}
+pub fn replay_with_tuning<F>(capture: &Capture, override_tuning: F) -> ReplayRun
+where
+    F: Fn(crate::presentation::scene::Tuning) -> crate::presentation::scene::Tuning,
+{
+    use crate::presentation::scene::Tuning;
 
-fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
     let mut core = SessionCore::new(
         capture.launch_mode.clone(),
         capture.initial_columns,
         capture.initial_lines,
     );
-    if let Some(motion_duration_ms) = duration_ms {
-        core.step(CoreInput::Tuning {
-            value: crate::presentation::scene::Tuning {
-                motion_duration_ms,
-                ..Default::default()
-            },
-        });
+    let mut launch_tuning = None;
+    if !matches!(capture.inputs.first(), Some(CoreInput::Tuning { .. })) {
+        let value = override_tuning(Tuning::default());
+        if value != Tuning::default() {
+            core.step(CoreInput::Tuning { value });
+            launch_tuning = Some(value);
+        }
     }
     let initial_effects = if capture.emit_initial_attach {
         core.begin_launch()
@@ -442,11 +487,14 @@ fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
     let mut steps = Vec::with_capacity(capture.inputs.len());
     let mut published_frames = Vec::new();
     let mut published_layout = Vec::new();
-    let mut tuning_transitions: Vec<Vec<crate::presentation::scene::Tuning>> = Vec::new();
+    let mut tuning_transitions: Vec<Vec<Tuning>> = Vec::new();
 
     for (step_index, mut input) in capture.inputs.iter().cloned().enumerate() {
-        if let (Some(duration_ms), CoreInput::Tuning { value }) = (duration_ms, &mut input) {
-            value.motion_duration_ms = duration_ms;
+        if let CoreInput::Tuning { value } = &mut input {
+            *value = override_tuning(*value);
+            if step_index == 0 {
+                launch_tuning = Some(*value);
+            }
         }
         let received = match &input {
             CoreInput::RedrawBatch { events } => events
@@ -463,6 +511,10 @@ fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
         }
         let mut redraw_boundaries = match &input {
             CoreInput::RedrawBatch { events } => Some(Vec::with_capacity(events.len())),
+            _ => None,
+        };
+        let resource_name = match &input {
+            CoreInput::ResourceResolution { name, .. } => Some(name.clone()),
             _ => None,
         };
         let (effects, published) = core.step_with_boundaries(input, |flush, count| {
@@ -505,10 +557,21 @@ fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
             layout: non_redraw.then(|| core.layout()),
             hit_target: core.last_hit_target().cloned(),
             virtual_time_ms: core.virtual_time_ms(),
+            window_environment: Some((
+                core.environment().scale_factor_milli,
+                core.environment().focused,
+            )),
+            observed_resource: resource_name.and_then(|name| {
+                core.resources()
+                    .get(&name)
+                    .cloned()
+                    .map(|value| (name, value))
+            }),
         });
     }
 
     ReplayRun {
+        launch_tuning,
         initial_effects,
         steps,
         published_frames,
@@ -553,6 +616,29 @@ pub fn verify_expectations(
                     .iter()
                     .try_fold(&root, |parent, &index| parent.children.get(index));
                 compare_node(*flush, &mut path.clone(), Some(expected), actual)?;
+            }
+            Expectation::AccessibleNodeAfterStep {
+                step,
+                path,
+                expected,
+            } => {
+                let missing = || FirstDivergence {
+                    step_index: step.checked_sub(1),
+                    flush_index: None,
+                    subject: "published frame after step".to_string(),
+                    expected: format!("a frame after step {step}"),
+                    actual: format!("{} steps, first publication later", run.steps.len()),
+                };
+                let (frame, scene, _) = scenes_at_step(run, *step).ok_or_else(missing)?;
+                let root = crate::accessibility::tree(frame, &scene, None);
+                let actual = path
+                    .iter()
+                    .try_fold(&root, |parent, &index| parent.children.get(index));
+                compare_node(frame.flush_index, &mut path.clone(), Some(expected), actual)
+                    .map_err(|err| FirstDivergence {
+                        step_index: step.checked_sub(1),
+                        ..err
+                    })?;
             }
             Expectation::CellEquals {
                 flush,
@@ -745,6 +831,7 @@ fn compare_node(
         id,
         role,
         name,
+        description,
         selected,
         modified,
         count,
@@ -779,7 +866,22 @@ fn compare_node(
     Ok(())
 }
 
-/// Rebuilds the displayed and built-in scenes at a one-based input step.
+/// Rebuilds the displayed scene at a one-based input step with this run's own presentation
+/// history. Returns `None` before the first publication or for a step outside the run.
+#[must_use]
+pub fn scene_at_step(
+    run: &ReplayRun,
+    step: usize,
+) -> Option<(
+    &PresentedFrame,
+    crate::presentation::scene::PresentationScene,
+)> {
+    let (frame, scene, _, _) = rebuild_scene_at_step(run, step)?;
+    Some((frame, scene))
+}
+
+/// Rebuilds the displayed and launch-baseline scenes at a one-based input step.
+/// The launch baseline relays out the displayed frame, not an independent replay branch.
 ///
 /// Applies measured layouts and retained frame changes in observation order, without
 /// using the final layout of a flush or exposing redraw data that has not been published.
@@ -793,21 +895,47 @@ pub fn scenes_at_step(
     crate::presentation::scene::PresentationScene,
     crate::presentation::scene::PresentationScene,
 )> {
-    use crate::presentation::scene::{LayoutParams, PresentationMemory, PresentationScene, Tuning};
+    use crate::presentation::scene::PresentationScene;
+
+    let (frame, scene, mut memory, layout) = rebuild_scene_at_step(run, step)?;
+    let mut baseline = scene.clone();
+    PresentationScene::build_into(
+        frame,
+        &mut memory,
+        observed_scene_params(frame, layout).with_tuning(run.launch_tuning.unwrap_or_default()),
+        &mut baseline,
+    );
+    Some((frame, scene, baseline))
+}
+
+fn observed_scene_params(
+    frame: &PresentedFrame,
+    layout: crate::presentation::scene::LayoutParams,
+) -> crate::presentation::scene::SceneParams {
+    let mut params = layout.scene_params(None);
+    params.os_reduce_motion = frame.feedback.reduce_motion;
+    params.pending_redraw_backlog = frame.feedback.backlog;
+    params
+}
+
+fn rebuild_scene_at_step(
+    run: &ReplayRun,
+    step: usize,
+) -> Option<(
+    &PresentedFrame,
+    crate::presentation::scene::PresentationScene,
+    crate::presentation::scene::PresentationMemory,
+    crate::presentation::scene::LayoutParams,
+)> {
+    use crate::presentation::scene::{LayoutParams, PresentationMemory, PresentationScene};
 
     let mut memory = PresentationMemory::new();
     let mut layout = LayoutParams::default();
     let mut shown = None;
     let mut scene = None;
     let mut published = 0;
-    let params = |frame: &PresentedFrame, layout: LayoutParams| {
-        let mut params = layout.scene_params(None);
-        params.os_reduce_motion = frame.feedback.reduce_motion;
-        params.pending_redraw_backlog = frame.feedback.backlog;
-        params
-    };
     let mut show = |frame: &PresentedFrame, layout| {
-        let params = params(frame, layout);
+        let params = observed_scene_params(frame, layout);
         if let Some(scene) = &mut scene {
             PresentationScene::build_into(frame, &mut memory, params, scene);
         } else {
@@ -836,16 +964,7 @@ pub fn scenes_at_step(
             shown = Some(frame);
         }
     }
-    let frame = shown?;
-    let scene = scene?;
-    let mut baseline = scene.clone();
-    PresentationScene::build_into(
-        frame,
-        &mut memory,
-        params(frame, layout).with_tuning(Tuning::default()),
-        &mut baseline,
-    );
-    Some((frame, scene, baseline))
+    Some((shown?, scene?, memory, layout))
 }
 
 /// Scenes for every published flush of `run`, each built with the tuning recorded on that
@@ -994,6 +1113,20 @@ pub fn accessible_tree(
         None,
     );
     Ok(crate::accessibility::tree(frame, &scene, None))
+}
+
+/// Rebuilds the semantic tree the live view projects after a one-based input step.
+///
+/// Unlike [`accessible_tree`], this includes observations that repaint the retained frame
+/// without a flush, such as buffer metadata, split buffers or a disconnect. Returns `None`
+/// before the first publication or for a step outside the run.
+#[must_use]
+pub fn accessible_tree_after_step(
+    run: &ReplayRun,
+    step: usize,
+) -> Option<crate::accessibility::Node> {
+    let (frame, scene, _) = scenes_at_step(run, step)?;
+    Some(crate::accessibility::tree(frame, &scene, None))
 }
 
 fn get_flush(run: &ReplayRun, flush: usize) -> Result<&PresentedFrame, FirstDivergence> {
@@ -1175,6 +1308,20 @@ pub fn compare_observable_runs(
                 "retained frame",
                 format!("{:?}", before.retained_frame),
                 format!("{:?}", after.retained_frame),
+            ));
+        }
+        if before.window_environment != after.window_environment {
+            return Err(mismatch(
+                "window environment",
+                format!("{:?}", before.window_environment),
+                format!("{:?}", after.window_environment),
+            ));
+        }
+        if before.observed_resource != after.observed_resource {
+            return Err(mismatch(
+                "resource resolution",
+                format!("{:?}", before.observed_resource),
+                format!("{:?}", after.observed_resource),
             ));
         }
         let state = |s: &StepObservation| (s.lifecycle, s.virtual_time_ms);
@@ -1397,6 +1544,8 @@ fn req_u32(arr: &[serde_json::Value], idx: usize, event: &str) -> Result<u32, Ca
 }
 
 #[cfg(test)]
+mod interline_cases;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{BufferEntry, TabEntry};
@@ -1405,7 +1554,7 @@ mod tests {
         SystemBackground, UserAction,
     };
 
-    fn active_owned_prefix() -> Vec<CoreInput> {
+    pub(super) fn active_owned_prefix() -> Vec<CoreInput> {
         vec![
             CoreInput::AsyncCompletion {
                 completion: AsyncCompletion::UiAttached,
@@ -1417,6 +1566,125 @@ mod tests {
                 },
             },
         ]
+    }
+
+    #[test]
+    fn repeated_line_shares_storage_until_text_or_inherited_highlights_change() {
+        let mut core = SessionCore::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+        );
+        for input in active_owned_prefix() {
+            core.step(input);
+        }
+        let line = |hl, text: &str| RedrawEvent::GridLine {
+            grid: 3,
+            row: 0,
+            col_start: 1,
+            wrap: false,
+            cells: vec![
+                GridLineCell {
+                    text: "界".into(),
+                    hl_id: Some(5),
+                    repeat: 1,
+                },
+                GridLineCell {
+                    text: String::new(),
+                    hl_id: None,
+                    repeat: 1,
+                },
+                GridLineCell {
+                    text: "ignored".into(),
+                    hl_id: Some(hl),
+                    repeat: 0,
+                },
+                GridLineCell {
+                    text: text.into(),
+                    hl_id: None,
+                    repeat: u32::MAX,
+                },
+            ],
+        };
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 5,
+                    height: 1,
+                },
+                line(7, "x"),
+                RedrawEvent::Flush,
+            ],
+        });
+        let first = core.presented_frame_arc();
+        core.step(CoreInput::RedrawBatch {
+            events: vec![line(7, "x"), RedrawEvent::Flush],
+        });
+        let second = core.presented_frame_arc();
+        assert_eq!(second.flush_index, first.flush_index + 1);
+        assert!(std::sync::Arc::ptr_eq(&first.grids[&3], &second.grids[&3]));
+        core.step(CoreInput::RedrawBatch {
+            events: vec![line(9, "x"), RedrawEvent::Flush],
+        });
+        let third = core.presented_frame_arc();
+        assert_eq!(first.grids[&3].cell(0, 4).unwrap().hl_id, 7);
+        assert_eq!(third.grids[&3].cell(0, 4).unwrap().hl_id, 9);
+        core.step(CoreInput::RedrawBatch {
+            events: vec![line(9, "y"), RedrawEvent::Flush],
+        });
+        assert_eq!(third.cell_text(3, 0, 4), Some("x"));
+        assert_eq!(core.presented_frame().cell_text(3, 0, 4), Some("y"));
+    }
+
+    #[test]
+    fn startup_observes_new_floats_once_per_flush_across_redraw_chunks() {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "startup",
+            "floats",
+        );
+        recorder.record(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        let float = |grid, win| RedrawEvent::WinFloatPos {
+            grid,
+            win,
+            anchor: "NW".into(),
+            anchor_grid: 1,
+            anchor_row: 2.0,
+            anchor_col: 4.0,
+            focusable: true,
+            zindex: 50,
+            compindex: None,
+            screen_row: None,
+            screen_col: None,
+        };
+        recorder.record(CoreInput::RedrawBatch {
+            events: vec![
+                float(3, 1001),
+                float(4, 1002),
+                RedrawEvent::Flush,
+                float(5, 1003),
+                RedrawEvent::Flush,
+            ],
+        });
+        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        assert_eq!(
+            run.all_effects
+                .iter()
+                .filter(|e| matches!(e, CoreEffect::ObserveUi2 { subscribe: false }))
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1523,6 +1791,20 @@ mod tests {
         assert_eq!(divergence.step_index, Some(1));
         assert!(divergence.subject.starts_with("retained frame"));
 
+        let mut altered = capture.clone();
+        let CoreInput::EnvironmentChange {
+            scale_factor_milli, ..
+        } = &mut altered.inputs[1]
+        else {
+            panic!("expected a host environment observation");
+        };
+        *scale_factor_milli = 1500;
+        let actual = replay_capture(&altered);
+        assert_eq!(actual.steps[1].window_environment, Some((1500, true)));
+        let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
+        assert_eq!(divergence.step_index, Some(1));
+        assert!(divergence.subject.starts_with("window environment"));
+
         let mut altered = capture;
         let CoreInput::Presentation { layout } = &mut altered.inputs[2] else {
             panic!("expected a host layout observation");
@@ -1533,6 +1815,44 @@ mod tests {
         let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
         assert_eq!(divergence.step_index, Some(2));
         assert!(divergence.subject.starts_with("layout"));
+    }
+
+    #[test]
+    fn reports_transient_resource_divergence_without_resolving_local_fonts() {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "font observations",
+        );
+        for resolved in [Some("Synthetic Font".into()), None] {
+            recorder.record(CoreInput::ResourceResolution {
+                name: "guifontwide".into(),
+                resolved,
+            });
+        }
+        let mut capture = recorder.finish();
+        let expected = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        assert_eq!(
+            expected.steps[0].observed_resource,
+            Some(("guifontwide".into(), Some("Synthetic Font".into())))
+        );
+        assert_eq!(
+            expected.steps[1].observed_resource,
+            Some(("guifontwide".into(), None))
+        );
+        let CoreInput::ResourceResolution { resolved, .. } = &mut capture.inputs[0] else {
+            unreachable!()
+        };
+        *resolved = None;
+        let actual = replay_capture(&capture);
+        let divergence = compare_observable_runs(&expected, &actual).unwrap_err();
+        assert_eq!(divergence.step_index, Some(0));
+        assert!(divergence.subject.starts_with("resource resolution"));
     }
 
     #[test]
@@ -1579,11 +1899,13 @@ mod tests {
         let without_layout = recorder.finish();
         let expect_options = |visible: std::ops::Range<usize>| Expectation::AccessibleNode {
             flush: 2,
-            path: vec![2],
+            // No tab cards: only the buffer list precedes completion.
+            path: vec![1],
             expected: Box::new(Node {
                 id: Id::Completion,
                 role: Role::ListBox,
                 name: "Completion, 10 items".into(),
+                description: None,
                 value: String::new(),
                 styles: vec![],
                 omitted_cells: 0,
@@ -1596,6 +1918,7 @@ mod tests {
                         id: Id::Item(index),
                         role: Role::Option,
                         name: format!("choice {index}"),
+                        description: None,
                         value: String::new(),
                         styles: vec![],
                         omitted_cells: 0,
@@ -2016,8 +2339,8 @@ mod tests {
         });
         assert_eq!(core.menu_alpha(), 0.0);
 
-        // An unflushed show must not change what is presented: the old menu keeps its opacity
-        // until the flush that publishes the new one.
+        // An unflushed refresh must not change the published menu; publishing the
+        // replacement list still must not restart its settled entrance.
         let mut pending = core_with(120);
         pending.step(CoreInput::FrameTick { delta_ms: 120 });
         assert_eq!(pending.menu_alpha(), 1.0);
@@ -2045,10 +2368,11 @@ mod tests {
             events: vec![RedrawEvent::Flush],
         });
         assert_eq!(
-            pending.menu_alpha(),
-            0.0,
-            "the published menu starts its fade"
+            pending.presented_frame().popupmenu.as_ref().unwrap().items[0].word,
+            "write"
         );
+        assert_eq!(pending.menu_alpha(), 1.0, "refresh keeps the settled pose");
+        assert!(!pending.motion_active());
 
         // Built-in values and reduced motion are instant.
         assert_eq!(core_with(0).menu_alpha(), 1.0);
@@ -2187,9 +2511,14 @@ mod tests {
         recorder.record(CoreInput::FrameTick { delta_ms: 50 });
         let capture = recorder.finish();
         let original = replay_capture(&capture);
-        let default =
-            replay_with_completion_duration(&capture, Tuning::default().motion_duration_ms);
-        let slower = replay_with_completion_duration(&capture, 200);
+        let compare = |motion_duration_ms| {
+            replay_with_tuning(&capture, |recorded| Tuning {
+                motion_duration_ms,
+                ..recorded
+            })
+        };
+        let default = compare(Tuning::default().motion_duration_ms);
+        let slower = compare(200);
 
         for (run, intermediate, settled) in [
             (&original, 0.5, 1.0),
@@ -2746,7 +3075,7 @@ mod tests {
         assert_eq!(divergence.step_index, Some(click));
 
         let root = accessible_tree(&run, 1).unwrap();
-        let right = &root.children[3];
+        let right = &root.children[2];
         assert_eq!(right.id, crate::accessibility::Id::Window(1001));
         assert_eq!(right.role, crate::accessibility::Role::MultilineText);
         assert_eq!(right.value.lines().next().unwrap().trim_end(), "n界Z");
@@ -2888,6 +3217,12 @@ mod tests {
             CoreInput::FramePainted,
             click,
             redraw(vec![RedrawEvent::BusyStop, RedrawEvent::Flush]),
+            redraw(vec![RedrawEvent::Flush; limit]),
+            redraw(vec![RedrawEvent::Bell, RedrawEvent::Flush]),
+            CoreInput::FramePainted,
+            redraw(vec![RedrawEvent::Flush]),
+            CoreInput::FrameTick { delta_ms: 599 },
+            CoreInput::FrameTick { delta_ms: 1 },
         ]) {
             recorder.record(input);
         }
@@ -2914,10 +3249,22 @@ mod tests {
         assert!(under_load.interactive_motion);
         assert_eq!(under_load.busy_indicator, BusyIndicator::StaticBar);
         assert!(!under_load.bell_ripple);
-        assert_eq!(
-            scenes.last().unwrap().feedback.busy_indicator,
-            BusyIndicator::Hidden
+        assert!(!under_load.bell_marker, "silent visually while busy");
+        let (_, bell, _) = scenes_at_step(&run, run.steps.len() - 4).unwrap();
+        assert!(bell.feedback.effects_shed);
+        assert!(bell.feedback.bell_marker);
+        assert!(!bell.feedback.bell_ripple);
+        assert_eq!(bell.feedback.busy_indicator, BusyIndicator::Hidden);
+        let (_, held, _) = scenes_at_step(&run, run.steps.len() - 1).unwrap();
+        let (_, expired, _) = scenes_at_step(&run, run.steps.len()).unwrap();
+        assert!(!held.feedback.effects_shed);
+        assert!(
+            held.feedback.bell_marker,
+            "held after recovery without a ripple"
         );
+        assert!(!held.feedback.bell_ripple);
+        assert!(!expired.feedback.bell_marker);
+        assert!(!expired.feedback.bell_ripple);
 
         let click_targets: Vec<_> = run
             .steps
@@ -3053,6 +3400,28 @@ mod tests {
             click.clone(),
             redraw(vec![RedrawEvent::Flush]),
             click,
+            redraw(vec![
+                RedrawEvent::PopupmenuSelect { selected: 0 },
+                RedrawEvent::Flush,
+            ]),
+            CoreInput::FramePainted,
+            // Same label, position and selection, but the first press was on opening 1.
+            CoreInput::UserAction {
+                action: UserAction::AcceptCompletion {
+                    item: 0,
+                    flush_index: 3,
+                    generation: 1,
+                    external_grid: None,
+                },
+            },
+            CoreInput::UserAction {
+                action: UserAction::AcceptCompletion {
+                    item: 0,
+                    flush_index: 3,
+                    generation: 2,
+                    external_grid: None,
+                },
+            },
         ]);
         for input in inputs {
             recorder.record(input);
@@ -3060,10 +3429,218 @@ mod tests {
         let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
         assert_eq!(
             run.steps[4].effects,
-            [CoreEffect::SelectPopupmenuItem { item: 0 }]
+            [CoreEffect::SelectPopupmenuItem {
+                item: 0,
+                accept: false,
+            }]
         );
         assert_eq!(run.steps[6].effects, []);
         assert_eq!(run.steps[8].effects, []);
+        assert_eq!(run.steps[11].effects, []);
+        assert_eq!(
+            run.steps[12].effects,
+            [CoreEffect::SelectPopupmenuItem {
+                item: 0,
+                accept: true
+            }]
+        );
+    }
+
+    #[test]
+    fn accessible_completion_keeps_selection_acceptance_and_menu_identity_distinct() {
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "accessible completion actions",
+        );
+        let menu = RedrawEvent::PopupmenuShow {
+            items: vec![
+                crate::protocol::PopupmenuItem {
+                    word: "same".into(),
+                    kind: "F".into(),
+                    menu: "same source".into(),
+                    info: String::new(),
+                };
+                2
+            ],
+            selected: -1,
+            row: 1,
+            col: 0,
+            grid: 3,
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        let action = |generation, external_grid, accept| CoreInput::UserAction {
+            action: UserAction::AccessibleCompletion {
+                item: 1,
+                generation,
+                external_grid,
+                accept,
+            },
+        };
+        let no = vec![];
+        let select = vec![CoreEffect::SelectPopupmenuItem {
+            item: 1,
+            accept: false,
+        }];
+        let accept = vec![CoreEffect::SelectPopupmenuItem {
+            item: 1,
+            accept: true,
+        }];
+        let cases = [
+            (redraw(vec![menu.clone(), RedrawEvent::Flush]), None),
+            (action(1, None, false), Some(select.clone())),
+            (action(1, None, true), Some(no.clone())),
+            (
+                redraw(vec![
+                    RedrawEvent::PopupmenuSelect { selected: 1 },
+                    RedrawEvent::Flush,
+                ]),
+                None,
+            ),
+            (action(1, None, true), Some(accept.clone())),
+            // Even before flush, a new show with identical items invalidates the old handles.
+            (redraw(vec![menu]), None),
+            (action(1, None, false), Some(no.clone())),
+            (
+                redraw(vec![
+                    RedrawEvent::WinExternalPos { grid: 3, win: 1003 },
+                    RedrawEvent::Flush,
+                ]),
+                None,
+            ),
+            (action(1, Some(3), false), Some(no.clone())),
+            (action(2, None, false), Some(no.clone())),
+            (action(2, Some(3), false), Some(select)),
+            (
+                redraw(vec![
+                    RedrawEvent::PopupmenuSelect { selected: 1 },
+                    RedrawEvent::Flush,
+                ]),
+                None,
+            ),
+            (action(2, Some(3), true), Some(accept)),
+            (
+                redraw(vec![RedrawEvent::PopupmenuSelect { selected: 0 }]),
+                None,
+            ),
+            (action(2, Some(3), true), Some(no.clone())),
+            (redraw(vec![RedrawEvent::PopupmenuHide]), None),
+            (action(2, Some(3), false), Some(no)),
+        ];
+        let prefix = active_owned_prefix();
+        let start = prefix.len();
+        for input in prefix
+            .into_iter()
+            .chain(cases.iter().map(|(input, _)| input.clone()))
+        {
+            recorder.record(input);
+        }
+        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        for (index, (_, expected)) in cases.into_iter().enumerate() {
+            if let Some(expected) = expected {
+                assert_eq!(run.steps[start + index].effects, expected, "case {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn mousefocus_replays_only_eligible_painted_split_entries_without_clicks() {
+        use crate::protocol::OptionValue;
+
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "hover",
+        );
+        for input in active_owned_prefix() {
+            recorder.record(input);
+        }
+        let place = |grid, win, start_col| RedrawEvent::WinPos {
+            grid,
+            win,
+            start_row: 0,
+            start_col,
+            width: 10,
+            height: 2,
+        };
+        let option = |enabled| RedrawEvent::OptionSet {
+            name: "mousefocus".into(),
+            value: OptionValue::Bool(enabled),
+        };
+        let mode = |name: &str| RedrawEvent::ModeChange {
+            mode: name.into(),
+            mode_idx: 0,
+        };
+        let hover = CoreInput::UserAction {
+            action: UserAction::HoverSplit { grid: 4, win: 41 },
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        for input in [
+            redraw(vec![
+                RedrawEvent::GridResize {
+                    grid: 3,
+                    width: 10,
+                    height: 2,
+                },
+                RedrawEvent::GridResize {
+                    grid: 4,
+                    width: 10,
+                    height: 2,
+                },
+                place(3, 31, 0),
+                place(4, 41, 11),
+                RedrawEvent::GridCursorGoto {
+                    grid: 3,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::MouseOff,
+                RedrawEvent::Flush,
+            ]),
+            CoreInput::FramePainted,
+            hover.clone(),
+            redraw(vec![option(true), RedrawEvent::Flush]),
+            CoreInput::FramePainted,
+            hover.clone(),
+            redraw(vec![mode("visual"), RedrawEvent::Flush]),
+            hover.clone(),
+            redraw(vec![mode("normal"), place(4, 42, 11), RedrawEvent::Flush]),
+            hover.clone(),
+            redraw(vec![place(4, 41, 11), option(false), RedrawEvent::Flush]),
+            hover,
+        ] {
+            recorder.record(input);
+        }
+        let capture = recorder.finish();
+        let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        let entries: Vec<_> = capture
+            .inputs
+            .iter()
+            .zip(&run.steps)
+            .filter_map(|(input, step)| {
+                matches!(input, CoreInput::UserAction { .. }).then_some(step.effects.as_slice())
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                &[][..],
+                &[CoreEffect::FocusHoveredSplit { win: 41 }],
+                &[],
+                &[],
+                &[],
+            ]
+        );
     }
 
     #[test]
@@ -3220,6 +3797,8 @@ mod tests {
                     (
                         1000,
                         SplitBuffer {
+                            inspection: None,
+                            kind: None,
                             buffer: left_buffer,
                             name: left_name.into(),
                         },
@@ -3227,8 +3806,10 @@ mod tests {
                     (
                         1001,
                         SplitBuffer {
+                            inspection: None,
                             buffer: 1,
                             name: "right.txt".into(),
+                            kind: None,
                         },
                     ),
                 ]),
@@ -3290,6 +3871,32 @@ mod tests {
                 assert_eq!(split.name, name, "window {win} at flush {flush}");
             }
         }
+        // The live view projects the retained frame as soon as the reply repaints it.
+        let after_reply = run.steps.len() - 2;
+        let live = accessible_tree_after_step(&run, after_reply).unwrap();
+        let left = live.children.iter().position(|n| n.id == Id::Window(1000));
+        let left = left.unwrap();
+        assert_eq!(live.children[left].name, "new.txt");
+        let mut wrong = live.children[left].clone();
+        wrong.name = "old.txt".into();
+        let err = verify_expectations(
+            &run,
+            &[Expectation::AccessibleNodeAfterStep {
+                step: after_reply,
+                path: vec![left],
+                expected: Box::new(wrong),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.step_index, err.flush_index),
+            (Some(after_reply - 1), Some(3))
+        );
+        assert!(
+            err.subject.ends_with("Window(1000)): name"),
+            "{}",
+            err.subject
+        );
         assert_eq!(
             run.all_effects
                 .iter()
@@ -3329,6 +3936,14 @@ mod tests {
                     RedrawEvent::Flush,
                 ],
             },
+            CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::Ui2Windows {
+                    windows: crate::state::Ui2Windows {
+                        dialog: Some(1010),
+                        ..Default::default()
+                    },
+                },
+            },
             // While both metadata replies are still pending, a modal prompt float renders and user answers 'y'.
             CoreInput::RedrawBatch {
                 events: vec![
@@ -3345,7 +3960,7 @@ mod tests {
                         anchor_row: 10.0,
                         anchor_col: 5.0,
                         focusable: true,
-                        zindex: 199,
+                        zindex: 61,
                         compindex: Some(1),
                         screen_row: Some(10),
                         screen_col: Some(5),
@@ -3452,11 +4067,12 @@ mod tests {
 
         let check = |name: &str| Expectation::AccessibleNode {
             flush: 1,
-            path: vec![1, 0],
+            path: vec![0, 0],
             expected: Box::new(Node {
                 id: Id::Buffer(1),
                 role: Role::Option,
                 name: name.into(),
+                description: None,
                 selected: Some(true),
                 modified: None,
                 active: None,
@@ -3472,16 +4088,20 @@ mod tests {
         assert_eq!(err.flush_index, Some(1));
         assert!(err.subject.contains("Buffer(1)"));
         let mut subtree = accessible_tree(&run, 1).unwrap();
-        subtree.children[1].children[1].id = Id::Buffer(999);
+        subtree.children[0].children[1].id = Id::Buffer(999);
         let wrong = Expectation::AccessibleNode {
             flush: 1,
             path: vec![],
             expected: Box::new(subtree),
         };
         let err = verify_expectations(&run, &[wrong]).unwrap_err();
-        assert!(err.subject.contains("[1, 1]"));
+        assert!(err.subject.contains("[0, 1]"));
         assert_eq!(err.actual, "Buffer(2)");
-        // Prompt rendered at flush 2 and accepted 'y' at step 4 BEFORE any metadata completion arrived!
+        // The dialog is identified before either buffer lookup completes.
+        assert_eq!(
+            run.published_frames[1].ui2_windows.role(1010),
+            Some(crate::presentation::scene::FloatRole::Dialog)
+        );
         verify_expectations(
             &run,
             &[
@@ -3493,7 +4113,7 @@ mod tests {
                     expected: "?".into(),
                 },
                 Expectation::EffectEmittedAtStep {
-                    step: 4,
+                    step: 5,
                     expected: CoreEffect::SendInput { keys: "y".into() },
                 },
                 Expectation::FinalBufferMetadata {
@@ -3641,11 +4261,35 @@ mod tests {
             );
         }
         assert_eq!(core.presented_frame().buffer_metadata, last_good);
-        assert_eq!(
-            queries(core.step(redraw(10))).len(),
-            3,
-            "a failure must release its slot"
-        );
+        let retry = queries(core.step(redraw(10)));
+        assert_eq!(retry.len(), 3, "a failure must release its slot");
+        let version = core.presented_frame().buffer_metadata_version;
+        for (buffer, request, _) in retry {
+            core.step(reply(request, Ok(last_good[&buffer].clone())));
+        }
+        assert_eq!(core.presented_frame().buffer_metadata_version, version);
+        assert!(Arc::ptr_eq(
+            &core.presented_frame().buffer_metadata,
+            &last_good
+        ));
+
+        // A reply for an unflushed rename must not change the old row's modified marker.
+        let CoreInput::RedrawBatch { mut events } = redraw(11) else {
+            unreachable!()
+        };
+        let flush = events.pop().unwrap();
+        let requests = queries(core.step(CoreInput::RedrawBatch { events }));
+        let (buffer, request, _) = requests[0];
+        let mut changed = last_good[&buffer].clone();
+        changed.modified = !changed.modified;
+        changed.full_name = "/work/revision-11-1.rs".into();
+        core.step(reply(request, Ok(changed.clone())));
+        assert_eq!(core.presented_frame().buffer_metadata, last_good);
+        core.step(CoreInput::RedrawBatch {
+            events: vec![flush],
+        });
+        assert_eq!(core.presented_frame().buffer_metadata[&buffer], changed);
+        assert_eq!(core.presented_frame().buffer_metadata_version, version + 1);
 
         let log = log.0.lock().unwrap();
         let log = String::from_utf8_lossy(&log);
@@ -3756,6 +4400,210 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_retry_keeps_the_lost_session_explained_and_retry_offered() {
+        use crate::state::{DisconnectInfo, RetryStatus, SessionLifecycle};
+
+        let endpoint = "/tmp/lost.sock".to_string();
+        let mut core = SessionCore::new(
+            LaunchMode::Attach {
+                endpoint: endpoint.clone(),
+            },
+            80,
+            24,
+        );
+        let complete = |core: &mut SessionCore, completion| {
+            core.step(CoreInput::AsyncCompletion { completion })
+        };
+        let retry = |core: &mut SessionCore| {
+            core.step(CoreInput::UserAction {
+                action: UserAction::RequestRetry,
+            })
+        };
+        let disconnected = |core: &SessionCore| -> DisconnectInfo {
+            let SessionLifecycle::Disconnected { info } = core.lifecycle() else {
+                panic!("expected Disconnected, got {:?}", core.lifecycle());
+            };
+            assert_eq!(core.presented_frame().disconnected.as_ref(), Some(info));
+            assert!(!core.presented_frame().editable);
+            info.clone()
+        };
+        for input in active_owned_prefix() {
+            core.step(input);
+        }
+        let cause = DisconnectCause::ServerStateUnknown {
+            endpoint: endpoint.clone(),
+            detail: "EOF".into(),
+        };
+        complete(
+            &mut core,
+            AsyncCompletion::TransportLost {
+                cause: cause.clone(),
+            },
+        );
+        let lost = disconnected(&core);
+        assert_eq!(lost.retry_status, RetryStatus::Offered);
+
+        // While pending, the window still names the lost session.
+        let offer = RetryOffer::RetryServer {
+            endpoint: endpoint.clone(),
+        };
+        assert_eq!(
+            retry(&mut core),
+            vec![CoreEffect::RetrySession {
+                offer: offer.clone()
+            }]
+        );
+        assert_eq!(core.lifecycle(), &SessionLifecycle::Starting);
+        let pending = core.presented_frame().disconnected.clone().unwrap();
+        assert_eq!(pending.cause, cause);
+        assert_eq!(pending.retry_status, RetryStatus::Pending);
+
+        // Unreachable replacement: still disconnected from the original session.
+        complete(
+            &mut core,
+            AsyncCompletion::StartupFailed {
+                reason: crate::protocol::RefusalReason::UnreachableEndpoint {
+                    endpoint: endpoint.clone(),
+                    reason: "connection refused".into(),
+                },
+            },
+        );
+        let failed = disconnected(&core);
+        assert_eq!(failed.cause, cause);
+        assert!(matches!(&failed.retry_status,
+            RetryStatus::Failed { detail } if detail.contains("connection refused")));
+
+        // Ineligible replacement: refused, detached, and recovery is offered again.
+        assert_eq!(
+            retry(&mut core),
+            vec![CoreEffect::RetrySession {
+                offer: offer.clone()
+            }]
+        );
+        complete(&mut core, AsyncCompletion::TransportReady);
+        complete(&mut core, AsyncCompletion::UiAttached);
+        assert_eq!(core.presented_frame().disconnected, None);
+        let effects = complete(
+            &mut core,
+            AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: crate::protocol::Ui2ProbeStatus::Inactive {
+                    module_loaded: false,
+                    reason: "not loaded".into(),
+                },
+            },
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [CoreEffect::RefuseAndClose {
+                detach_only: true,
+                ..
+            }]
+        ));
+        let refused = disconnected(&core);
+        assert_eq!(refused.cause, cause);
+        assert!(matches!(&refused.retry_status,
+            RetryStatus::Failed { detail } if detail.contains("ui2 is inactive")));
+
+        // A replacement lost before eligibility is another failed retry.
+        retry(&mut core);
+        complete(&mut core, AsyncCompletion::TransportReady);
+        complete(
+            &mut core,
+            AsyncCompletion::TransportLost {
+                cause: DisconnectCause::ServerStateUnknown {
+                    endpoint: endpoint.clone(),
+                    detail: "reset".into(),
+                },
+            },
+        );
+        let dropped = disconnected(&core);
+        assert_eq!(dropped.cause, cause);
+        assert!(matches!(&dropped.retry_status,
+            RetryStatus::Failed { detail } if detail.contains("reset")));
+
+        // Success ends the recovery; a later loss is a new disconnect.
+        retry(&mut core);
+        for input in active_owned_prefix() {
+            core.step(input);
+        }
+        assert_eq!(core.lifecycle(), &SessionLifecycle::Active);
+        assert_eq!(core.presented_frame().disconnected, None);
+        complete(
+            &mut core,
+            AsyncCompletion::TransportLost {
+                cause: cause.clone(),
+            },
+        );
+        assert_eq!(disconnected(&core).retry_status, RetryStatus::Offered);
+    }
+
+    #[test]
+    fn attach_uses_the_servers_size_until_eligible_and_without_it_nina_size() {
+        let attach = |server_size: Option<(u16, u16)>, ui2| {
+            let mut inputs = Vec::new();
+            if let Some((columns, lines)) = server_size {
+                inputs.push(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::ServerSize { columns, lines },
+                });
+            }
+            inputs.extend([
+                CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::TransportReady,
+                },
+                CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::UiAttached,
+                },
+                CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::EligibilityChecked {
+                        version: NvimVersion::new(0, 13, 0, false),
+                        ui2,
+                    },
+                },
+            ]);
+            let capture = Capture {
+                schema_version: CAPTURE_SCHEMA_VERSION,
+                nina_version: crate::VERSION.to_string(),
+                nvim_version: Some(NvimVersion::new(0, 13, 0, false)),
+                config_identity: "attach-size".to_string(),
+                fixture_provenance: "unit:attach-size".to_string(),
+                launch_mode: LaunchMode::Attach {
+                    endpoint: "/tmp/size.sock".into(),
+                },
+                initial_columns: 132,
+                initial_lines: 40,
+                emit_initial_attach: false,
+                inputs,
+            };
+            // Through JSON, as a recorded capture would be.
+            let json = serde_json::to_string(&capture).unwrap();
+            let run = replay_capture(&serde_json::from_str(&json).unwrap());
+            run.all_effects
+                .into_iter()
+                .filter_map(|effect| match effect {
+                    CoreEffect::AttachUi { width, height, .. } => Some(("attach", width, height)),
+                    CoreEffect::ResizeUi { width, height } => Some(("resize", width, height)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let inactive = || crate::protocol::Ui2ProbeStatus::Inactive {
+            module_loaded: false,
+            reason: "not loaded".into(),
+        };
+        let active = || crate::protocol::Ui2ProbeStatus::Active;
+
+        assert_eq!(
+            attach(Some((80, 24)), active()),
+            [("attach", 80, 24), ("resize", 132, 40)]
+        );
+        assert_eq!(attach(Some((80, 24)), inactive()), [("attach", 80, 24)]);
+        assert_eq!(attach(Some((132, 40)), active()), [("attach", 132, 40)]);
+        // Captures recorded before the server size was observed replay as before.
+        assert_eq!(attach(None, active()), [("attach", 132, 40)]);
+    }
+
+    #[test]
     fn unsupported_version_refuses_and_marks_attach_detach_only() {
         let capture = Capture {
             schema_version: CAPTURE_SCHEMA_VERSION,
@@ -3786,6 +4634,7 @@ mod tests {
             run.all_effects,
             vec![CoreEffect::RefuseAndClose {
                 reason: crate::protocol::RefusalReason::UnsupportedVersion {
+                    session: "/tmp/old.sock".into(),
                     observed: NvimVersion::new(0, 12, 9, false),
                     minimum: "0.13.0".into(),
                 },

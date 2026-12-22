@@ -17,15 +17,36 @@ use nina_core::presentation::scene::{CellMetrics, Rect, TiledWindowSurface};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::protocol::HlAttr;
 use nina_core::state::{CursorPosition, Grid, GridCell, PresentedFrame};
+use nina_core::typography::Ink;
 use smol_str::SmolStr;
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+
+// One immutable snapshot per resolved role. Keep it alive while cached so
+// cell lookups never hash whole style maps or alias a reused allocation.
+#[derive(Debug, Clone)]
+struct InkKey(Arc<Ink>);
+
+impl PartialEq for InkKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for InkKey {}
+
+impl std::hash::Hash for InkKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.0), state);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GlyphKey {
     family: SmolStr,
     fallbacks: [Option<SmolStr>; 2],
     user_fallbacks: Option<FontFallbacks>,
+    ink: Option<InkKey>,
     bold: bool,
     italic: bool,
     size_bits: u32,
@@ -36,7 +57,8 @@ struct GlyphKey {
 struct CachedGlyph {
     line: ShapedLine,
     missing: bool,
-    icon_fit: Option<(IconCell, Option<IconFit>)>,
+    scales: Vec<(FontId, u16)>,
+    ink_fit: Option<(InkCell, Option<InkFit>)>,
 }
 
 /// Native rasterizer shared by GPUI's text system and Nina's icon fitting.
@@ -45,14 +67,14 @@ pub struct GridRasterizer(pub Arc<dyn gpui::PlatformTextSystem>);
 impl gpui::Global for GridRasterizer {}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct IconCell {
+struct InkCell {
     dpi: f32,
     span: Size<f32>,
     dilation: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct IconFit {
+struct InkFit {
     size: Pixels,
     offset: Point<f32>,
 }
@@ -64,16 +86,42 @@ pub(crate) enum FontEvidence {
     Unknown,
     MissingGlyph,
     Shaped {
-        faces: Vec<(FontId, Option<SharedString>)>,
-        size: Pixels,
+        faces: Vec<(FontId, Option<SharedString>, Pixels, u16)>,
+        /// Why the painted ink differs from the request: fitted to the cell, a weight
+        /// that the host rounded to another installed face, `wght` under bold.
+        reasons: Vec<nina_core::typography::Reason>,
     },
 }
 
+/// Palette and shaping observed at the grid layer, before cursor and effect overlays.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CellEvidence {
+    pub(crate) font: FontEvidence,
+    pub(crate) colors: Option<(Rgb, Rgb)>,
+}
+
+/// A single inspector-selected chrome label. Never retain the shaped text.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ChromeSample {
+    pub id: nina_core::inspection::ObjectId,
+    pub choice: Option<usize>,
+    pub ink: Option<ChromeInk>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct ChromeInk {
+    pub submitted: SharedString,
+    pub size: f32,
+    pub font: FontEvidence,
+    pub active: bool,
+    pub colors: (Rgb, Rgb),
+}
+
 #[derive(Debug)]
-struct RowFontSample {
+struct RowSample {
     grid: Arc<Grid>,
     row: u32,
-    evidence: Vec<FontEvidence>,
+    evidence: Vec<CellEvidence>,
 }
 
 /// Bounded per-cell shaped-glyph cache eliminating redundant `shape_line` calls on steady frames.
@@ -81,7 +129,8 @@ struct RowFontSample {
 pub struct GlyphCache {
     entries: HashMap<GlyphKey, CachedGlyph>,
     installed: Option<Vec<String>>,
-    row_sample: Option<RowFontSample>,
+    row_sample: Option<RowSample>,
+    pub(crate) chrome_sample: Option<ChromeSample>,
     rasterizer: Option<Arc<dyn gpui::PlatformTextSystem>>,
 }
 
@@ -98,16 +147,16 @@ impl GlyphCache {
     pub(crate) fn sample_row(&mut self, frame: &PresentedFrame, target: CursorPosition) {
         self.row_sample = frame.grids.get(&target.grid).and_then(|grid| {
             let row = grid.row_slice(target.row)?;
-            Some(RowFontSample {
+            Some(RowSample {
                 grid: Arc::clone(grid),
                 row: target.row,
-                evidence: vec![FontEvidence::Unknown; row.len()],
+                evidence: vec![CellEvidence::default(); row.len()],
             })
         });
     }
 
     /// Ends the current observation, leaving skipped cells unknown.
-    pub(crate) fn take_font_sample(&mut self) -> Vec<FontEvidence> {
+    pub(crate) fn take_row_sample(&mut self) -> Vec<CellEvidence> {
         self.row_sample
             .take()
             .map_or_else(Vec::new, |sample| sample.evidence)
@@ -136,6 +185,7 @@ impl GlyphCache {
                 family,
                 [None, None],
                 None,
+                None,
                 GridFace { bold, italic },
                 font_size_px,
                 text,
@@ -151,7 +201,7 @@ impl GlyphCache {
         is_wide: bool,
         text: &SmolStr,
     ) -> &mut CachedGlyph {
-        let (family, size, face) = grid_font.for_span(is_wide);
+        let (family, size, face) = grid_font.for_span(is_wide, attr);
         // GPUI falls back to its own default when the requested family cannot load,
         // bypassing that family's custom cascade. Skip uninstalled highlight families.
         let highlight = attr.and_then(|attr| attr.font.as_deref()).and_then(|name| {
@@ -161,7 +211,7 @@ impl GlyphCache {
                 .find(|installed| installed.eq_ignore_ascii_case(name))
                 .map(SmolStr::new)
         });
-        let regular = grid_font.wide.filter(|_| is_wide).map(|_| grid_font.family);
+        let regular = (family != grid_font.family).then_some(grid_font.family);
         let (family, fallbacks) = if let Some(highlight) = highlight.as_deref() {
             (highlight, [Some(family), regular])
         } else {
@@ -172,7 +222,8 @@ impl GlyphCache {
             family,
             fallbacks,
             grid_font.fallbacks,
-            face.highlighted(attr),
+            grid_font.ink,
+            face,
             size,
             text,
         )
@@ -185,6 +236,7 @@ impl GlyphCache {
         family: &str,
         fallbacks: [Option<&str>; 2],
         user_fallbacks: Option<&FontFallbacks>,
+        ink: Option<&Arc<Ink>>,
         face: GridFace,
         font_size_px: f32,
         text: &SmolStr,
@@ -193,6 +245,7 @@ impl GlyphCache {
             family: SmolStr::new(family),
             fallbacks: fallbacks.map(|name| name.map(SmolStr::new)),
             user_fallbacks: user_fallbacks.cloned(),
+            ink: ink.cloned().map(InkKey),
             bold: face.bold,
             italic: face.italic,
             size_bits: font_size_px.to_bits(),
@@ -202,7 +255,7 @@ impl GlyphCache {
             self.entries.clear();
         }
         self.entries.entry(key).or_insert_with(|| {
-            let mut font = make_font(family, face.bold, face.italic);
+            let mut font = configured_font(family, face, ink.map(AsRef::as_ref));
             if fallbacks[0].is_some() || user_fallbacks.is_some() {
                 font.fallbacks = Some(FontFallbacks::from_fonts(
                     fallbacks
@@ -220,6 +273,23 @@ impl GlyphCache {
                         .collect(),
                 ));
             }
+            // GPUI only reverse-maps directly resolved descriptors. Register the
+            // configured fallback faces without nested cascades, then trust only
+            // actual shaped run IDs, never codepoint ranges or fallback position.
+            let scales = ink.filter(|ink| !ink.fallback_scales.is_empty());
+            if let Some(ink) = scales {
+                for name in font.fallbacks.iter().flat_map(FontFallbacks::fallback_list) {
+                    if ink.fallback_scales.contains_key(name) {
+                        let mut probe = configured_font(name, GridFace::default(), None);
+                        probe.fallbacks = None;
+                        probe.features = font.features.clone();
+                        system.resolve_font(&probe);
+                        probe.weight = font.weight;
+                        probe.style = font.style;
+                        system.resolve_font(&probe);
+                    }
+                }
+            }
             let run = TextRun {
                 len: text.len(),
                 font,
@@ -236,16 +306,28 @@ impl GlyphCache {
             );
             let mut glyphs = line.runs.iter().flat_map(|run| &run.glyphs).peekable();
             let missing = glyphs.peek().is_none() || glyphs.any(|glyph| glyph.id.0 == 0);
+            let mut matched = Vec::new();
+            if let Some(ink) = scales {
+                for run in &line.runs {
+                    if let Some(actual) = system.get_font_for_id(run.font_id)
+                        && !actual.family.eq_ignore_ascii_case(family)
+                        && let Some(&pct) = ink.fallback_scales.get(actual.family.as_str())
+                    {
+                        matched.push((run.font_id, pct));
+                    }
+                }
+            }
             CachedGlyph {
                 line,
                 missing,
-                icon_fit: None,
+                scales: matched,
+                ink_fit: None,
             }
         })
     }
 }
 
-fn icon_raster_bounds(
+fn ink_raster_bounds(
     rasterizer: &dyn gpui::PlatformTextSystem,
     params: &gpui::RenderGlyphParams,
 ) -> Option<Bounds<gpui::DevicePixels>> {
@@ -258,68 +340,112 @@ fn icon_raster_bounds(
     Some(bounds)
 }
 
-// Fit ink, not advance or ascent/descent: a symbol face can reserve an em of
-// advance for an outline much narrower than that. Never exceed the requested size.
-fn fit_icon(
+/// A ratio at or below one as whole percent, for the inspector's fitting note.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a ratio in 0..=1 rounded to a whole percent"
+)]
+fn whole_percent(ratio: f32) -> u16 {
+    (ratio.clamp(0.0, 1.0) * 100.0).round() as u16
+}
+
+fn run_percent(scales: &[(FontId, u16)], id: FontId) -> u16 {
+    scales
+        .iter()
+        .find(|(font, _)| *font == id)
+        .map_or(100, |(_, pct)| *pct)
+}
+
+fn run_size(base: Pixels, percent: u16) -> Pixels {
+    base * (f32::from(percent) / 100.0)
+}
+
+fn device_offset(position: Point<Pixels>, size: Pixels, base: Pixels, dpi: f32) -> Point<f32> {
+    let factor = f32::from(size) / f32::from(base) * dpi;
+    position.map(|p| (f32::from(p) * factor).round())
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "glyph extents are small device pixel counts"
+)]
+fn cluster_bounds(
     rasterizer: &dyn gpui::PlatformTextSystem,
-    font_id: FontId,
-    glyph_id: gpui::GlyphId,
-    cell: IconCell,
-    max_size: Pixels,
-) -> Option<IconFit> {
-    let mut params = gpui::RenderGlyphParams {
-        font_id,
-        glyph_id,
-        font_size: max_size,
-        subpixel_variant: point(0, 0),
-        scale_factor: cell.dpi,
-        is_emoji: false,
-        subpixel_rendering: false,
-        dilation: cell.dilation,
-    };
-    let mut lo = px(0.0);
-    let mut hi = max_size;
-    let mut best = None;
-    for _ in 0..8 {
-        params.subpixel_rendering = false;
-        let bounds = icon_raster_bounds(rasterizer, &params).and_then(|bounds| {
-            // GPUI can switch to grayscale on nonopaque windows or unsupported displays.
-            if rasterizer.recommended_rendering_mode(font_id, params.font_size)
-                == gpui::TextRenderingMode::Subpixel
+    line: &ShapedLine,
+    scales: &[(FontId, u16)],
+    cell: InkCell,
+    base: Pixels,
+) -> Option<Bounds<f32>> {
+    let mut union: Option<Bounds<f32>> = None;
+    for run in &line.runs {
+        let font_size = run_size(base, run_percent(scales, run.font_id));
+        for glyph in &run.glyphs {
+            let mut params = gpui::RenderGlyphParams {
+                font_id: run.font_id,
+                glyph_id: glyph.id,
+                font_size,
+                subpixel_variant: point(0, 0),
+                scale_factor: cell.dpi,
+                is_emoji: glyph.is_emoji,
+                subpixel_rendering: false,
+                dilation: cell.dilation,
+            };
+            let mut ink = ink_raster_bounds(rasterizer, &params)?;
+            if !glyph.is_emoji
+                && rasterizer.recommended_rendering_mode(run.font_id, font_size)
+                    == gpui::TextRenderingMode::Subpixel
             {
                 params.subpixel_rendering = true;
-                Some(bounds.union(&icon_raster_bounds(rasterizer, &params)?))
-            } else {
-                Some(bounds)
+                ink = ink.union(&ink_raster_bounds(rasterizer, &params)?);
             }
-        });
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "icon extents are small device pixel counts"
-        )]
-        if let Some(bounds) = bounds {
-            let w = bounds.size.width.0 as f32;
-            let h = bounds.size.height.0 as f32;
+            let bounds = Bounds {
+                origin: ink.origin.map(|p| p.0 as f32)
+                    + device_offset(glyph.position, font_size, line.font_size, cell.dpi),
+                size: ink.size.map(|p| p.0 as f32),
+            };
+            union = Some(union.map_or(bounds, |previous| previous.union(&bounds)));
+        }
+    }
+    union
+}
+
+// Measure all runs together so combining marks retain their offsets and a
+// large fallback cannot spill into a continuation or a neighboring cell.
+fn fit_ink(
+    rasterizer: &dyn gpui::PlatformTextSystem,
+    line: &ShapedLine,
+    scales: &[(FontId, u16)],
+    cell: InkCell,
+) -> Option<InkFit> {
+    let mut lo = px(0.0);
+    let mut hi = line.font_size;
+    let mut candidate = hi;
+    let mut best = None;
+    for _ in 0..8 {
+        if let Some(bounds) = cluster_bounds(rasterizer, line, scales, cell, candidate) {
+            let w = bounds.size.width;
+            let h = bounds.size.height;
             if w <= cell.span.width && h <= cell.span.height {
-                best = Some(IconFit {
-                    size: params.font_size,
+                best = Some(InkFit {
+                    size: candidate,
                     offset: point(
-                        ((cell.span.width - w) * 0.5).floor() - bounds.origin.x.0 as f32,
-                        ((cell.span.height - h) * 0.5).floor() - bounds.origin.y.0 as f32,
+                        ((cell.span.width - w) * 0.5).floor() - bounds.origin.x,
+                        ((cell.span.height - h) * 0.5).floor() - bounds.origin.y,
                     ),
                 });
-                lo = params.font_size;
+                lo = candidate;
             } else {
-                hi = params.font_size;
+                hi = candidate;
             }
         } else {
             // At a tiny size hinting can erase a glyph; try larger, not smaller.
-            lo = params.font_size;
+            lo = candidate;
         }
         if hi - lo <= px(0.25 / cell.dpi) {
             break;
         }
-        params.font_size = (lo + hi) * 0.5;
+        candidate = (lo + hi) * 0.5;
     }
     best
 }
@@ -347,19 +473,16 @@ pub fn rect_to_bounds(rect: Rect) -> Bounds<Pixels> {
 
 const ICON_FAMILY: &str = "Symbols Nerd Font Mono";
 
-/// Register the bundled `Nugu Code` and `Symbols Nerd Font Mono` faces before opening a window.
+/// Register all bundled static Nugu families and `Symbols Nerd Font Mono` faces before opening a window.
 /// Installed families take precedence. A platform rejection leaves system fallback available.
 pub fn install_fonts(system: &gpui::TextSystem) {
     use std::borrow::Cow;
     let installed = system.all_font_names();
     let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
-    if !installed.iter().any(|name| name == DEFAULT_FONT_FAMILY) {
-        fonts.extend([
-            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-Regular.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-Bold.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-Italic.ttf").as_slice()),
-            Cow::Borrowed(include_bytes!("../fonts/nugu/NuguCode-BoldItalic.ttf").as_slice()),
-        ]);
+    for face in crate::nugu::FACES {
+        if !face.variable && !installed.iter().any(|name| name == face.family) {
+            fonts.push(Cow::Borrowed(face.bytes()));
+        }
     }
     if !installed.iter().any(|name| name == ICON_FAMILY) {
         fonts.push(Cow::Borrowed(include_bytes!(
@@ -395,11 +518,31 @@ pub fn make_font(family: &str, bold: bool, italic: bool) -> Font {
     }
 }
 
+fn configured_font(family: &str, face: GridFace, ink: Option<&Ink>) -> Font {
+    let mut font = make_font(family, face.bold, face.italic);
+    if let Some(ink) = ink {
+        if let Some(weight) = ink.weight(face) {
+            font.weight = FontWeight(f32::from(weight));
+        }
+        if !ink.features.is_empty() {
+            font.features = FontFeatures(Arc::new(
+                ink.features
+                    .iter()
+                    .map(|(tag, enabled)| (tag.clone(), u32::from(*enabled)))
+                    .collect(),
+            ));
+        }
+    }
+    font
+}
+
 /// Host-selected grid font. All cells retain the measured primary advance.
 #[derive(Clone, Copy)]
 pub struct GridFont<'a> {
     /// Installed primary family.
     pub family: &'a str,
+    /// Host-resolved options for this role. Absent for legacy sessions.
+    pub ink: Option<&'a Arc<Ink>>,
     /// Logical text size.
     pub size_px: f32,
     /// Base emphasis before highlight attributes.
@@ -412,18 +555,67 @@ pub struct GridFont<'a> {
 }
 
 impl<'a> GridFont<'a> {
-    /// Base font request for a narrow or wide span, before highlight and fallback.
-    pub(crate) fn for_span(self, is_wide: bool) -> (&'a str, f32, GridFace) {
-        match self.wide.filter(|_| is_wide) {
-            Some(font) => (
+    /// Apply the role's recorded ink without changing the grid's metrics or wide face.
+    pub(crate) fn for_role(
+        self,
+        frame: &'a PresentedFrame,
+        role: nina_core::typography::Role,
+        fallbacks: Option<&'a FontFallbacks>,
+    ) -> Self {
+        use nina_core::typography::Role;
+        if let Some(font) = frame.role_fonts.get(&role)
+            && let Some(family) = font.families.first()
+        {
+            Self {
+                family,
+                ink: Some(&font.ink),
+                size_px: font.size_px,
+                face: font.face,
+                fallbacks,
+                ..self
+            }
+        } else if frame.role_fonts.is_empty() && matches!(role, Role::Sidebar | Role::Completion) {
+            // With no declarations, keep the original regular chrome face.
+            Self {
+                face: GridFace::default(),
+                fallbacks: None,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    /// Family for the final emphasis, before explicit wide and highlight font overrides.
+    fn family_for(self, face: GridFace) -> &'a str {
+        self.ink
+            .and_then(|ink| ink.faces.get(&face.into()))
+            .map_or(self.family, String::as_str)
+    }
+
+    pub(crate) fn styled(self, bold: bool) -> Font {
+        let face = GridFace {
+            bold: bold || self.face.bold,
+            ..self.face
+        };
+        configured_font(self.family_for(face), face, self.ink.map(AsRef::as_ref))
+    }
+
+    /// Base font request after emphasis, before the highlight family override.
+    pub(crate) fn for_span(self, is_wide: bool, attr: Option<&HlAttr>) -> (&'a str, f32, GridFace) {
+        if let Some(font) = self.wide.filter(|_| is_wide) {
+            (
                 font.family.as_str(),
                 font.height_pt.map_or(self.size_px, |pt| pt * 4.0 / 3.0),
                 GridFace {
                     bold: font.bold,
                     italic: font.italic,
-                },
-            ),
-            None => (self.family, self.size_px, self.face),
+                }
+                .highlighted(attr),
+            )
+        } else {
+            let face = self.face.highlighted(attr);
+            (self.family_for(face), self.size_px, face)
         }
     }
 }
@@ -434,8 +626,21 @@ pub fn measure_cell_metrics(
     grid_font: GridFont<'_>,
     linespace_px: f32,
 ) -> CellMetrics {
-    let font_size_px = grid_font.size_px;
-    let font = make_font(grid_font.family, grid_font.face.bold, grid_font.face.italic);
+    measure_font_metrics(
+        window,
+        grid_font.styled(false),
+        grid_font.size_px,
+        linespace_px,
+    )
+}
+
+/// Measures the nominal advance and row pitch of a configured surface font.
+pub(crate) fn measure_font_metrics(
+    window: &Window,
+    font: Font,
+    font_size_px: f32,
+    linespace_px: f32,
+) -> CellMetrics {
     let run = TextRun {
         len: 1,
         font,
@@ -545,7 +750,18 @@ pub fn layout_row_cells(
 
 /// Distinguishes translucent surfaces from opaque, muted editor splits.
 #[derive(Clone, Copy)]
-pub enum GridPaint {
+pub enum GridPaint<'a> {
+    /// Resolve blended ordinary cells against lower scene layers, not the panel fill.
+    Float {
+        /// Geometry for this paint.
+        scene: &'a nina_core::presentation::scene::PresentationScene,
+        /// Published grids and highlights for this scene.
+        frame: &'a PresentedFrame,
+        /// Ordinary float being drawn.
+        surface: &'a nina_core::presentation::scene::FloatingSurface,
+        /// Completion span, only on its own row.
+        word: Option<nina_core::presentation::scene::CompletionWord>,
+    },
     /// Preserve highlight colors at this opacity (0 to 1).
     Opacity(f32),
     /// Desaturate against the workspace canvas without showing underlying grids.
@@ -561,13 +777,20 @@ pub enum GridPaint {
     },
 }
 
-impl GridPaint {
-    fn color(self, rgb: Rgb) -> Hsla {
+impl GridPaint<'_> {
+    fn palette(self, rgb: Rgb) -> Rgb {
         match self {
-            Self::Completing(_) => rgb_to_hsla(rgb, 1.0),
-            Self::Opacity(alpha) | Self::Cursor { alpha, .. } => rgb_to_hsla(rgb, alpha),
-            Self::Inactive(canvas) => rgb_to_hsla(rgb.inactive(canvas), 1.0),
+            Self::Inactive(canvas) => rgb.inactive(canvas),
+            _ => rgb,
         }
+    }
+
+    fn color(self, rgb: Rgb) -> Hsla {
+        let alpha = match self {
+            Self::Opacity(alpha) | Self::Cursor { alpha, .. } => alpha,
+            _ => 1.0,
+        };
+        rgb_to_hsla(self.palette(rgb), alpha)
     }
 }
 
@@ -660,7 +883,7 @@ pub fn paint_grid_row(
     grid_font: GridFont<'_>,
     default_ink: Rgb,
     default_canvas: Rgb,
-    paint: GridPaint,
+    paint: GridPaint<'_>,
     hl_attrs: &std::collections::BTreeMap<u64, HlAttr>,
 ) {
     let start_idx = col_start as usize;
@@ -675,60 +898,131 @@ pub fn paint_grid_row(
     let dpi = window.scale_factor();
     // Match the exact grid row, not similar text in another panel or an outgoing scroll row.
     let mut sample = glyph_cache.row_sample.take_if(|sample| {
-        sample
-            .grid
-            .row_slice(sample.row)
-            .is_some_and(|target| std::ptr::eq(row, target))
+        !matches!(paint, GridPaint::Cursor { .. })
+            && sample
+                .grid
+                .row_slice(sample.row)
+                .is_some_and(|target| std::ptr::eq(row, target))
     });
 
+    let colors = RowColors {
+        hl_attrs,
+        ink: default_ink,
+        canvas: default_canvas,
+        last: std::cell::Cell::new(None),
+    };
+    // Converting a color is costly next to painting one cell; runs share it.
+    let mut last_background: Option<(Rgb, Hsla)> = None;
+    let mut background_color = |bg: Rgb| match last_background {
+        Some((rgb, color)) if rgb == bg => color,
+        _ => {
+            let color = paint.color(bg);
+            last_background = Some((bg, color));
+            color
+        }
+    };
+    let mut last_ink: Option<(Rgb, Hsla)> = None;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "grid column indices fit cleanly in exact f32 integer range"
+    )]
+    let x_of = |rel_idx: usize| row_origin_x + (rel_idx as f32) * metrics.cell_width;
+    // Columns before this one lie under an already painted background run.
+    let mut covered = 0;
+    let mut transmitted_tail = false;
     for (rel_idx, cell) in slice.iter().enumerate() {
-        if cell.text.is_empty() {
+        if std::mem::take(&mut transmitted_tail) || cell.text.is_empty() {
             continue;
         }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "grid column indices fit cleanly in exact f32 integer range"
-        )]
-        let cell_x = row_origin_x + (rel_idx as f32) * metrics.cell_width;
-        let is_wide = row
-            .get(start_idx + rel_idx + 1)
-            .is_some_and(|next| next.text.is_empty());
-        let span_w = if is_wide {
-            metrics.cell_width * 2.0
-        } else {
-            metrics.cell_width
-        };
-
-        let attr = hl_attrs.get(&cell.hl_id);
-        let (fg_rgb, bg_opt) = match paint {
-            GridPaint::Cursor { foreground, .. } => (foreground, None),
-            _ => resolve_cell_colors(attr, default_ink, default_canvas),
-        };
-        let background = match paint {
-            GridPaint::Completing(word)
-                if (word.start as usize..word.end as usize).contains(&(start_idx + rel_idx))
-                    && !attr.is_some_and(|a| a.reverse) =>
-            {
-                Some(word.background)
-            }
-            _ => bg_opt,
-        };
-        if let Some(bg_rgb) = background {
-            window.paint_quad(fill(
-                Bounds {
-                    origin: point(px(cell_x), px(row_origin_y)),
-                    size: size(px(span_w + 0.5), px(metrics.line_height)),
-                },
-                paint.color(bg_rgb),
-            ));
+        let cell_x = x_of(rel_idx);
+        let r = colors.resolve(
+            row,
+            start_idx + rel_idx,
+            cell_x,
+            row_origin_y,
+            metrics,
+            paint,
+        );
+        transmitted_tail = r.transmits_tail;
+        let span_w = r.span(metrics);
+        // One quad per run of equal background, painted before the run's
+        // glyphs: a quad per cell made up most of a frame's primitives, each
+        // inserted into GPUI's bounds tree. The run covers the same area as
+        // the cells' former quads, but no longer clips ink overhanging into
+        // the next cell of the run, as default-background text never did.
+        if rel_idx >= covered
+            && let Some(bg) = r.background
+        {
+            let color = background_color(bg);
+            let (next, last, last_wide) = background_run(slice, rel_idx, r.is_wide, |col| {
+                let n = colors.resolve(
+                    row,
+                    start_idx + col,
+                    x_of(col),
+                    row_origin_y,
+                    metrics,
+                    paint,
+                );
+                (n.background.map(&mut background_color) == Some(color)).then_some(n.is_wide)
+            });
+            let end = x_of(last)
+                + if last_wide {
+                    metrics.cell_width * 2.0
+                } else {
+                    metrics.cell_width
+                };
+            paint_background(window, cell_x, end, row_origin_y, metrics, color);
+            covered = next;
         }
+        let (cell, attr, is_wide, fg_rgb, background, special) = (
+            r.cell,
+            r.attr,
+            r.is_wide,
+            r.foreground,
+            r.background,
+            r.special,
+        );
+        if let Some(sample) = &mut sample {
+            let colors = (
+                paint.palette(fg_rgb),
+                paint.palette(background.unwrap_or(default_canvas)),
+            );
+            let col = start_idx + rel_idx;
+            sample.evidence[col].colors = Some(colors);
+            if is_wide {
+                sample.evidence[col + 1].colors = Some(colors);
+            }
+        }
+        // Lines overlap the next cell by half a pixel against seams, but only
+        // where they continue: the run's background no longer covers them.
+        let lines = |attr: Option<&HlAttr>| attr.map(|a| (a.underline, a.strikethrough));
+        let overlap = if lines(attr).is_some_and(|l| l != (false, false)) {
+            let next = rel_idx + if is_wide { 2 } else { 1 };
+            let continues = slice.get(next).is_some_and(|cell| !cell.text.is_empty())
+                && lines(
+                    colors
+                        .resolve(
+                            row,
+                            start_idx + next,
+                            x_of(next),
+                            row_origin_y,
+                            metrics,
+                            paint,
+                        )
+                        .attr,
+                ) == lines(attr);
+            if continues { 0.5 } else { 0.0 }
+        } else {
+            0.0
+        };
         paint_cell_decorations(
             window,
             attr,
             cell_x,
             row_origin_y,
             span_w,
-            fg_rgb,
+            overlap,
+            special.unwrap_or(fg_rgb),
             metrics,
             paint,
         );
@@ -737,7 +1031,14 @@ pub fn paint_grid_row(
             continue;
         }
 
-        let color = paint.color(fg_rgb);
+        let color = match last_ink {
+            Some((rgb, color)) if rgb == fg_rgb => color,
+            _ => {
+                let color = paint.color(fg_rgb);
+                last_ink = Some((fg_rgb, color));
+                color
+            }
+        };
         if cell.text == "▒" {
             let bounds = Rect::new(cell_x, row_origin_y, span_w, metrics.line_height);
             for tile in shade_tiles(bounds, dpi) {
@@ -781,60 +1082,79 @@ pub fn paint_grid_row(
         // Fit fallback ink to its protocol span without changing cell geometry.
         let advance = f32::from(shaped.width);
         let height = f32::from(shaped.ascent + shaped.descent);
-        let scale = 1.0_f32
-            .min(span_w / advance)
-            .min(metrics.line_height / height);
-        let mut glyph_size = shaped.font_size * scale;
-        let mut icon_origin = None;
+        let by_width = span_w / advance;
+        let by_height = metrics.line_height / height;
+        let clamp = 1.0_f32.min(by_width).min(by_height);
+        let mut glyph_size = shaped.font_size * clamp;
+        let mut fitted_origin = None;
+        let icon = cell
+            .text
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10fffd}'))
+            && matches!(&*shaped.runs, [r] if matches!(&*r.glyphs, [g] if !g.is_emoji));
         if let Some(rasterizer) = rasterizer.as_deref()
-            && cell
-                .text
-                .chars()
-                .next()
-                .is_some_and(|c| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10fffd}'))
-            && let [run] = shaped.runs.as_slice()
-            && let [icon] = &*run.glyphs
-            && !icon.is_emoji
+            && (icon || !glyph.scales.is_empty())
         {
-            // Snapped spans can vary by one device pixel. Size to the smallest,
-            // and paint at an integer device origin to match the measured raster.
-            let cell = IconCell {
+            // Reserve the smaller of the two possible snapped widths.
+            let cell = InkCell {
                 dpi,
                 span: size((span_w * dpi).floor(), (metrics.line_height * dpi).floor()),
                 dilation: rasterizer.glyph_dilation_for_color(color),
             };
-            if glyph.icon_fit.is_none_or(|(cached, _)| cached != cell) {
-                let fit = fit_icon(rasterizer, run.font_id, icon.id, cell, shaped.font_size);
-                glyph.icon_fit = Some((cell, fit));
+            if glyph.ink_fit.is_none_or(|(cached, _)| cached != cell) {
+                let fit = fit_ink(rasterizer, shaped, &glyph.scales, cell);
+                glyph.ink_fit = Some((cell, fit));
             }
-            if let Some((_, Some(fit))) = glyph.icon_fit {
+            if let Some((_, Some(fit))) = glyph.ink_fit {
                 glyph_size = fit.size;
-                icon_origin = Some(point(
-                    px(((cell_x * dpi).round() + fit.offset.x) / dpi),
-                    px(((row_origin_y * dpi).round() + fit.offset.y) / dpi),
-                ));
+                fitted_origin =
+                    Some(point((cell_x * dpi).round(), (row_origin_y * dpi).round()) + fit.offset);
             }
         }
+        let size_for = |id| {
+            let percent = run_percent(&glyph.scales, id);
+            if fitted_origin.is_some() {
+                run_size(glyph_size, percent)
+            } else {
+                // No measured bounds: respect the conservative advance/height cap.
+                glyph_size.min(run_size(shaped.font_size, percent))
+            }
+        };
         let scale = f32::from(glyph_size) / f32::from(shaped.font_size);
         if let Some(sample) = &mut sample {
+            use nina_core::typography::Reason;
             let mut faces = Vec::new();
             for run in shaped.runs.iter().filter(|run| !run.glyphs.is_empty()) {
                 let id = run.font_id;
-                if !faces.iter().any(|(face, _)| *face == id) {
+                if !faces.iter().any(|(face, _, _, _)| *face == id) {
                     let family = window
                         .text_system()
                         .get_font_for_id(id)
                         .map(|font| font.family);
-                    faces.push((id, family));
+                    faces.push((id, family, size_for(id), run_percent(&glyph.scales, id)));
                 }
+            }
+            let mut reasons = Vec::new();
+            if clamp < 1.0 - 1.0 / 256.0 {
+                reasons.push(Reason::Fitted {
+                    percent: whole_percent(clamp),
+                    taller_than_row: by_height <= by_width,
+                });
+            }
+            if let Some(ink) = grid_font.ink
+                && ink
+                    .axes
+                    .get("wght")
+                    .is_some_and(|weight| (1..=1000).contains(weight))
+                && grid_font.for_span(is_wide, attr).2.bold
+            {
+                reasons.push(Reason::WeightUnderBold);
             }
             sample.record(
                 start_idx + rel_idx,
                 is_wide,
-                FontEvidence::Shaped {
-                    faces,
-                    size: glyph_size,
-                },
+                FontEvidence::Shaped { faces, reasons },
             );
         }
         let extra_x = if is_wide {
@@ -849,13 +1169,18 @@ pub fn paint_grid_row(
 
         let draw = |window: &mut Window| {
             for shaped_run in &shaped.runs {
+                let glyph_size = size_for(shaped_run.font_id);
                 for glyph in &shaped_run.glyphs {
-                    let origin = icon_origin.unwrap_or_else(|| {
+                    let origin = if let Some(origin) = fitted_origin {
+                        let offset =
+                            device_offset(glyph.position, glyph_size, shaped.font_size, dpi);
+                        (origin + offset).map(|p| px(p / dpi))
+                    } else {
                         point(
                             px(cell_x + extra_x) + glyph.position.x * scale,
                             px(baseline_y) + glyph.position.y * scale,
                         )
-                    });
+                    };
                     if glyph.is_emoji {
                         let _ =
                             window.paint_emoji(origin, shaped_run.font_id, glyph.id, glyph_size);
@@ -875,6 +1200,7 @@ pub fn paint_grid_row(
         if is_wide
             || !cell.text.is_ascii()
             || attr.is_some_and(|a| a.font.is_some())
+            || fitted_origin.is_some()
             || advance > span_w
         {
             // GPUI expands fractional masks outward. Snap both edges to the same
@@ -901,12 +1227,160 @@ pub fn paint_grid_row(
     }
 }
 
-impl RowFontSample {
+/// Highlights and default colors shared by one row's cells.
+struct RowColors<'a> {
+    hl_attrs: &'a std::collections::BTreeMap<u64, HlAttr>,
+    ink: Rgb,
+    canvas: Rgb,
+    /// Neighboring cells mostly share a highlight.
+    last: std::cell::Cell<Option<(u64, Option<&'a HlAttr>)>>,
+}
+
+/// One cell as painted: possibly a blended glyph from a lower layer.
+struct ResolvedCell<'a> {
+    cell: &'a GridCell,
+    attr: Option<&'a HlAttr>,
+    is_wide: bool,
+    foreground: Rgb,
+    background: Option<Rgb>,
+    special: Option<Rgb>,
+    /// A wide glyph from below covers the next cell, which paints nothing.
+    transmits_tail: bool,
+}
+
+impl ResolvedCell<'_> {
+    fn span(&self, metrics: CellMetrics) -> f32 {
+        if self.is_wide {
+            metrics.cell_width * 2.0
+        } else {
+            metrics.cell_width
+        }
+    }
+}
+
+impl<'a> RowColors<'a> {
+    fn attr(&self, id: u64) -> Option<&'a HlAttr> {
+        match self.last.get() {
+            Some((last, attr)) if last == id => attr,
+            _ => {
+                let attr = self.hl_attrs.get(&id);
+                self.last.set(Some((id, attr)));
+                attr
+            }
+        }
+    }
+
+    fn resolve(
+        &self,
+        row: &'a [GridCell],
+        col: usize,
+        cell_x: f32,
+        row_origin_y: f32,
+        metrics: CellMetrics,
+        paint: GridPaint<'a>,
+    ) -> ResolvedCell<'a> {
+        let cell = &row[col];
+        let is_wide = row.get(col + 1).is_some_and(|next| next.text.is_empty());
+        let attr = self.attr(cell.hl_id);
+        let blended = match paint {
+            GridPaint::Float {
+                scene,
+                frame,
+                surface,
+                ..
+            } if attr.is_some_and(|a| a.blend.unwrap_or_default() > 0) => scene.float_cell(
+                frame,
+                surface,
+                cell_x + metrics.cell_width * 0.5,
+                row_origin_y + metrics.line_height * 0.5,
+            ),
+            _ => None,
+        };
+        let mut resolved = if let Some(b) = blended {
+            ResolvedCell {
+                cell: b.cell,
+                attr: b.attr,
+                is_wide: b.wide,
+                foreground: b.foreground,
+                background: Some(b.background),
+                special: b.special,
+                transmits_tail: b.wide && !is_wide,
+            }
+        } else {
+            let (foreground, background) = match paint {
+                GridPaint::Cursor { foreground, .. } => (foreground, None),
+                _ => resolve_cell_colors(attr, self.ink, self.canvas),
+            };
+            ResolvedCell {
+                cell,
+                attr,
+                is_wide,
+                foreground,
+                background,
+                special: attr.and_then(|a| a.special).map(Rgb),
+                transmits_tail: false,
+            }
+        };
+        if let GridPaint::Completing(word)
+        | GridPaint::Float {
+            word: Some(word), ..
+        } = paint
+            && (word.start as usize..word.end as usize).contains(&col)
+            && !resolved.attr.is_some_and(|a| a.reverse)
+        {
+            resolved.background = Some(word.background);
+        }
+        resolved
+    }
+}
+
+/// Extends a background run from the painted cell at `start` while
+/// `continues(col)` reports the next painted cell's width flag, stepping over
+/// wide continuations as the painter does. Returns the column after the run
+/// and its last cell with that cell's width flag.
+fn background_run(
+    cells: &[GridCell],
+    start: usize,
+    start_wide: bool,
+    mut continues: impl FnMut(usize) -> Option<bool>,
+) -> (usize, usize, bool) {
+    let mut last = (start, start_wide);
+    let mut next = start + if start_wide { 2 } else { 1 };
+    while cells.get(next).is_some_and(|cell| !cell.text.is_empty()) {
+        let Some(wide) = continues(next) else {
+            break;
+        };
+        last = (next, wide);
+        next += if wide { 2 } else { 1 };
+    }
+    (next, last.0, last.1)
+}
+
+/// Fills cells from `start` to `end`, overlapping the next by half a pixel as
+/// each cell's quad did, so no seam shows at fractional positions.
+fn paint_background(
+    window: &mut Window,
+    start: f32,
+    end: f32,
+    row_origin_y: f32,
+    metrics: CellMetrics,
+    color: Hsla,
+) {
+    window.paint_quad(fill(
+        Bounds {
+            origin: point(px(start), px(row_origin_y)),
+            size: size(px(end - start + 0.5), px(metrics.line_height)),
+        },
+        color,
+    ));
+}
+
+impl RowSample {
     fn record(&mut self, col: usize, is_wide: bool, evidence: FontEvidence) {
         if is_wide {
-            self.evidence[col + 1] = evidence.clone();
+            self.evidence[col + 1].font = evidence.clone();
         }
-        self.evidence[col] = evidence;
+        self.evidence[col].font = evidence;
     }
 }
 
@@ -951,9 +1425,40 @@ pub fn paint_text_line(
     font_size_px: f32,
     color: Hsla,
 ) -> f32 {
+    paint_label_line(
+        window,
+        cx,
+        text,
+        origin_x,
+        origin_y,
+        line_height,
+        font,
+        font_size_px,
+        color,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chrome line with optional inspector observation"
+)]
+pub(crate) fn paint_label_line(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    origin_x: f32,
+    origin_y: f32,
+    line_height: f32,
+    font: Font,
+    font_size_px: f32,
+    color: Hsla,
+    sample: Option<(&mut ChromeSample, bool, Rgb, Rgb)>,
+) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
+    let submitted = sample.as_ref().map(|_| font.family.clone());
     let run = TextRun {
         len: text.len(),
         font,
@@ -968,6 +1473,30 @@ pub fn paint_text_line(
         &[run],
         None,
     );
+    if let (Some((sample, active, fg, bg)), Some(submitted)) = (sample, submitted) {
+        let mut faces = Vec::new();
+        for run in shaped.runs.iter().filter(|r| !r.glyphs.is_empty()) {
+            let id = run.font_id;
+            if !faces.iter().any(|(face, _, _, _)| *face == id) {
+                let family = window.text_system().get_font_for_id(id).map(|f| f.family);
+                faces.push((id, family, shaped.font_size, 100));
+            }
+        }
+        sample.ink = Some(ChromeInk {
+            submitted,
+            size: font_size_px,
+            font: if faces.is_empty() {
+                FontEvidence::Unknown
+            } else {
+                FontEvidence::Shaped {
+                    faces,
+                    reasons: Vec::new(),
+                }
+            },
+            active,
+            colors: (fg, bg),
+        });
+    }
     let width = f32::from(shaped.width);
     let _ = shaped.paint(
         point(px(origin_x), px(origin_y)),
@@ -990,7 +1519,7 @@ pub(crate) fn paint_scrolling_grid(
     metrics: CellMetrics,
     font: GridFont<'_>,
     (fg, bg): (Rgb, Rgb),
-    style: GridPaint,
+    style: GridPaint<'_>,
 ) {
     let Some(grid) = frame.grids.get(&surface.grid) else {
         return;
@@ -1064,6 +1593,46 @@ pub(crate) fn paint_scrolling_grid(
     );
 }
 
+/// Paint a disjoint live piece without drawing cells outside its mask.
+/// Source indices account for a wide glyph whose continuation is at the left clip edge.
+#[expect(clippy::too_many_arguments, reason = "explicit grid paint inputs")]
+pub fn paint_grid_piece(
+    window: &mut Window,
+    glyph_cache: &mut GlyphCache,
+    grid: &Grid,
+    piece: nina_core::presentation::scene::TilePiece,
+    settled: Rect,
+    metrics: CellMetrics,
+    font: GridFont<'_>,
+    (ink, background, canvas): (Rgb, Rgb, Rgb),
+    style: GridPaint<'_>,
+    attrs: &std::collections::BTreeMap<u64, HlAttr>,
+) {
+    let (origin, start) = piece.paint_region(settled, metrics);
+    window.with_content_mask(
+        Some(gpui::ContentMask {
+            bounds: rect_to_bounds(piece.clip),
+        }),
+        |window| {
+            window.paint_quad(fill(rect_to_bounds(piece.clip), rgb_to_hsla(canvas, 1.0)));
+            paint_grid(
+                window,
+                glyph_cache,
+                grid,
+                origin,
+                start,
+                None,
+                metrics,
+                font,
+                ink,
+                background,
+                style,
+                attrs,
+            );
+        },
+    );
+}
+
 /// Paints a grid from the first visible `(row, column)`, moving only rows inside the viewport.
 #[expect(
     clippy::too_many_arguments,
@@ -1080,7 +1649,7 @@ pub fn paint_grid(
     grid_font: GridFont<'_>,
     default_ink: Rgb,
     default_canvas: Rgb,
-    style: GridPaint,
+    style: GridPaint<'_>,
     hl_attrs: &std::collections::BTreeMap<u64, HlAttr>,
 ) {
     let max_cols = if metrics.cell_width > 0.0 {
@@ -1115,6 +1684,19 @@ pub fn paint_grid(
             }
             let mut paint = |window: &mut Window| {
                 let style = match style {
+                    GridPaint::Float {
+                        scene,
+                        frame,
+                        surface,
+                        word,
+                    } => GridPaint::Float {
+                        scene,
+                        frame,
+                        surface,
+                        word: word.filter(|w| {
+                            w.row.checked_sub(row_start).map(|r| r as usize) == Some(row_idx)
+                        }),
+                    },
                     GridPaint::Completing(word)
                         if word.row.checked_sub(row_start).map(|r| r as usize) != Some(row_idx) =>
                     {
@@ -1173,9 +1755,10 @@ fn paint_cell_decorations(
     cell_x: f32,
     row_origin_y: f32,
     span_w: f32,
+    overlap: f32,
     ink: Rgb,
     metrics: CellMetrics,
-    paint: GridPaint,
+    paint: GridPaint<'_>,
 ) {
     let Some(attr) = attr else {
         return;
@@ -1183,7 +1766,7 @@ fn paint_cell_decorations(
     if !(attr.underline || attr.undercurl || attr.strikethrough) {
         return;
     }
-    let color = paint.color(attr.special.map_or(ink, Rgb));
+    let color = paint.color(ink);
     let thickness = decoration_thickness(metrics);
     if attr.underline {
         window.paint_quad(fill(
@@ -1192,7 +1775,7 @@ fn paint_cell_decorations(
                     px(cell_x),
                     px(row_origin_y + metrics.line_height - thickness),
                 ),
-                size: size(px(span_w + 0.5), px(thickness)),
+                size: size(px(span_w + overlap), px(thickness)),
             },
             color,
         ));
@@ -1204,7 +1787,7 @@ fn paint_cell_decorations(
                     px(cell_x),
                     px(row_origin_y + metrics.line_height * 0.5 - thickness * 0.5),
                 ),
-                size: size(px(span_w + 0.5), px(thickness)),
+                size: size(px(span_w + overlap), px(thickness)),
             },
             color,
         ));
@@ -1237,22 +1820,7 @@ fn paint_cell_decorations(
     }
 }
 
-pub(crate) fn resolve_cell_colors(
-    attr: Option<&HlAttr>,
-    default_ink: Rgb,
-    default_canvas: Rgb,
-) -> (Rgb, Option<Rgb>) {
-    let Some(a) = attr else {
-        return (default_ink, None);
-    };
-    let fg = a.foreground.map_or(default_ink, Rgb);
-    let bg = a.background.map(Rgb);
-    if a.reverse {
-        (bg.unwrap_or(default_canvas), Some(fg))
-    } else {
-        (fg, bg)
-    }
-}
+pub(crate) use nina_core::presentation::blend::resolve_cell_colors;
 
 /// Computes deterministic `Size<Pixels>` from logical pixel dimensions.
 pub fn size_px(width: f32, height: f32) -> Size<Pixels> {
@@ -1261,6 +1829,43 @@ pub fn size_px(width: f32, height: f32) -> Size<Pixels> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_runs_join_equal_cells_and_step_over_wide_tails() {
+        use super::{GridCell, background_run};
+        // Background per column; wide cells are followed by an empty tail.
+        let row: Vec<GridCell> = ["a", "界", "", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|text| GridCell {
+                text: text.into(),
+                hl_id: 0,
+            })
+            .collect();
+        let backgrounds = [1, 1, 1, 1, 2, 2, 1];
+        let run = |start: usize| {
+            let wide = row.get(start + 1).is_some_and(|c| c.text.is_empty());
+            background_run(&row, start, wide, |col| {
+                (backgrounds[col] == backgrounds[start])
+                    .then(|| row.get(col + 1).is_some_and(|c| c.text.is_empty()))
+            })
+        };
+        assert_eq!(run(0), (4, 3, false), "a, wide 界 and b join one run");
+        assert_eq!(run(1), (4, 3, false), "a wide start steps over its tail");
+        assert_eq!(run(4), (6, 5, false), "a change of color ends a run");
+        assert_eq!(run(6), (7, 6, false), "the row end ends a run");
+        let gap: Vec<GridCell> = ["a", "", "b"]
+            .into_iter()
+            .map(|text| GridCell {
+                text: text.into(),
+                hl_id: 0,
+            })
+            .collect();
+        assert_eq!(
+            background_run(&gap, 0, false, |_| Some(false)),
+            (1, 0, false),
+            "a stray empty cell, painted by nothing, ends a run"
+        );
+    }
+
     use std::collections::BTreeMap;
 
     use gpui::TestAppContext;
@@ -1414,6 +2019,7 @@ mod tests {
                 DEFAULT_FONT_FAMILY,
                 [None, None],
                 None,
+                None,
                 GridFace::default(),
                 15.0,
                 &"\u{f0214}".into(),
@@ -1428,19 +2034,13 @@ mod tests {
             (2.0, 18.0, 44.0),
             (1.0, 9.0, 6.0),
         ] {
-            let cell = IconCell {
+            let cell = InkCell {
                 dpi,
                 span: size(width, height),
                 dilation: 0,
             };
-            let fit = fit_icon(
-                platform.as_ref(),
-                run.font_id,
-                glyph_id,
-                cell,
-                line.font_size,
-            )
-            .expect("the file icon should fit at a legible size");
+            let fit = fit_ink(platform.as_ref(), line, &[], cell)
+                .expect("the file icon should fit at a legible size");
             assert!(fit.size <= line.font_size);
             let advance_cap = line.font_size * (width / dpi / f32::from(line.width));
             if height > width {
@@ -1495,7 +2095,17 @@ mod tests {
         };
         let from = utf16(DEFAULT_FONT_FAMILY);
         let to = utf16(wide_family);
-        let mut bytes = include_bytes!("../fonts/nugu/NuguCode-Regular.ttf").to_vec();
+        let mut bytes = crate::nugu::FACES
+            .iter()
+            .find(|face| {
+                face.family == DEFAULT_FONT_FAMILY
+                    && face.weight == 400
+                    && !face.italic
+                    && !face.variable
+            })
+            .unwrap()
+            .bytes()
+            .to_vec();
         let names = bytes
             .windows(from.len())
             .enumerate()
@@ -1513,6 +2123,7 @@ mod tests {
             italic: false,
         };
         let font = GridFont {
+            ink: None,
             family: DEFAULT_FONT_FAMILY,
             size_px: 15.0,
             face: GridFace::default(),
@@ -1573,6 +2184,348 @@ mod tests {
                     .shape_cell(&text, font, None, is_wide, &"\u{10ffff}".into())
                     .missing
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configured_grid_ink_uses_actual_faces_features_and_fitted_fallback_ink() {
+        use gpui::PlatformTextSystem as _;
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+        use nina_core::typography::Role;
+
+        let platform = Arc::new(
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+        );
+        let system = Arc::new(gpui::TextSystem::new(platform.clone()));
+        install_fonts(&system);
+        let installed = system.all_font_names();
+        let text = gpui::WindowTextSystem::new(system);
+        let mut cache = GlyphCache::new();
+        let mut zeros = Vec::new();
+        let mut alternates = Vec::new();
+        let mut heights = Vec::new();
+        for (enabled, weight, pct) in [(false, 100_u16, 65), (true, 100, 150), (true, 700, 150)] {
+            let config = resolve_launch_config_from_parts(
+                &CliConfigOverrides {
+                    typography: Some(format!(
+                        r#"[{{
+                        "role":"editor","size":22,
+                        "families":["Nugu Sans Condensed","Nugu Sans Arabic","Nugu Sans Hebrew"],
+                        "faces":{{"regular":"Nugu Code","bold":"Nugu Serif","italic":"Nugu Mono",
+                                 "bold-italic":"Nugu Sans"}},
+                        "features":{{"zero":{enabled},"ss01":{enabled}}},
+                        "axes":{{"wght":{weight},"XXXX":42}},
+                        "fallback-scales":{{"Nugu Sans Arabic":{pct},"Nugu Sans Hebrew":85,
+                                            "Nugu Code":60}}
+                    }}]"#
+                    )),
+                    ..CliConfigOverrides::default()
+                },
+                &BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+            let fonts = config.typography.value.resolve(
+                &nina_core::font::EffectiveFont::default_with_scale(1.0),
+                &installed,
+            );
+            let editor = &fonts[&Role::Editor];
+            let fallbacks = FontFallbacks::from_fonts(editor.families[1..].to_vec());
+            let font = GridFont {
+                family: &editor.families[0],
+                ink: Some(&editor.ink),
+                size_px: editor.size_px,
+                face: editor.face,
+                fallbacks: Some(&fallbacks),
+                wide: None,
+            };
+            for (bold, italic, family) in [
+                (false, false, "Nugu Code"),
+                (true, false, "Nugu Serif"),
+                (false, true, "Nugu Mono"),
+                (true, true, "Nugu Sans"),
+            ] {
+                let attr = HlAttr {
+                    bold,
+                    italic,
+                    ..HlAttr::default()
+                };
+                let glyph = cache.shape_cell(&text, font, Some(&attr), false, &"0".into());
+                assert_eq!(glyph.scales, []);
+                let run = &glyph.line.runs[0];
+                assert_eq!(
+                    text.get_font_for_id(run.font_id).unwrap().family.as_str(),
+                    family
+                );
+                let (actual_weight, style) = platform.font_weight_and_style(run.font_id).unwrap();
+                assert_eq!(style == FontStyle::Italic, italic);
+                assert_eq!(
+                    actual_weight,
+                    FontWeight(if bold { 700.0 } else { f32::from(weight) })
+                );
+                if !bold && !italic {
+                    zeros.push(run.glyphs[0].id);
+                }
+            }
+            // Nugu Code's alternate zero has a different ID but the same outline.
+            // Verify an actual pixel change for the single-storey a instead.
+            let glyph = cache.shape_cell(&text, font, None, false, &"a".into());
+            let run = &glyph.line.runs[0];
+            let params = gpui::RenderGlyphParams {
+                font_id: run.font_id,
+                glyph_id: run.glyphs[0].id,
+                font_size: glyph.line.font_size,
+                subpixel_variant: point(0, 0),
+                scale_factor: 2.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = platform.glyph_raster_bounds(&params).unwrap();
+            let (_, pixels) = platform.rasterize_glyph(&params, bounds).unwrap();
+            assert!(pixels.iter().any(|byte| *byte != 0));
+            alternates.push(pixels);
+            for (sample, expected, scale) in [
+                ("م", "Nugu Sans Arabic", pct),
+                ("א", "Nugu Sans Hebrew", 85),
+            ] {
+                let glyph = cache.shape_cell(&text, font, None, false, &sample.into());
+                let run = &glyph.line.runs[0];
+                assert_eq!(glyph.scales, [(run.font_id, scale)]);
+                assert_eq!(
+                    text.get_font_for_id(run.font_id).unwrap().family.as_str(),
+                    expected
+                );
+                for dpi in [1.0, 2.0] {
+                    let cell = InkCell {
+                        dpi,
+                        span: size(14.0 * dpi, 32.0 * dpi),
+                        dilation: 0,
+                    };
+                    let fit = fit_ink(platform.as_ref(), &glyph.line, &glyph.scales, cell).unwrap();
+                    let params = gpui::RenderGlyphParams {
+                        font_id: run.font_id,
+                        glyph_id: run.glyphs[0].id,
+                        font_size: run_size(fit.size, scale),
+                        subpixel_variant: point(0, 0),
+                        scale_factor: dpi,
+                        is_emoji: false,
+                        subpixel_rendering: false,
+                        dilation: 0,
+                    };
+                    let bounds = platform.glyph_raster_bounds(&params).unwrap();
+                    let (_, bitmap) = platform.rasterize_glyph(&params, bounds).unwrap();
+                    assert!(bitmap.iter().any(|byte| *byte != 0));
+                    #[expect(clippy::cast_precision_loss, reason = "small device pixel counts")]
+                    let start = fit.offset + bounds.origin.map(|p| p.0 as f32);
+                    #[expect(clippy::cast_precision_loss, reason = "small device pixel counts")]
+                    let end = fit.offset + bounds.bottom_right().map(|p| p.0 as f32);
+                    assert!(start.x >= 0.0 && start.y >= 0.0);
+                    assert!(end.x <= cell.span.width && end.y <= cell.span.height);
+                    if sample == "م" && dpi > 1.0 {
+                        heights.push(bounds.size.height.0);
+                    }
+                }
+            }
+        }
+        assert_ne!(zeros[0], zeros[1], "zero must substitute a different glyph");
+        assert_ne!(alternates[0], alternates[1], "ss01 must change raster ink");
+        assert!(heights[1] > heights[0], "same Arabic face: {heights:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workshop_shapes_role_faces_without_system_fonts_or_stale_terminal_ink() {
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+        use nina_core::state::WindowKind;
+        use nina_core::typography::Role;
+
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides::default(),
+            &BTreeMap::new(),
+            Some((
+                std::path::Path::new("workshop.kdl"),
+                include_str!("../../../docs/workshop.kdl"),
+            )),
+        )
+        .unwrap();
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+        )));
+        install_fonts(&system);
+        let fonts = config.typography.value.resolve(
+            &nina_core::font::EffectiveFont::default_with_scale(1.0),
+            &system.all_font_names(),
+        );
+        let mut core = SessionCore::new(config.launch_mode(), 80, 24);
+        core.step(CoreInput::Typography {
+            fonts: fonts.into(),
+        });
+        let text = gpui::WindowTextSystem::new(system);
+        let mut cache = GlyphCache::new();
+        let base = GridFont {
+            ink: None,
+            family: DEFAULT_FONT_FAMILY,
+            size_px: DEFAULT_FONT_SIZE_PX,
+            face: GridFace::default(),
+            fallbacks: None,
+            wide: None,
+        };
+        for (role, family, size) in [
+            (
+                Role::window(Some(WindowKind::Terminal), None),
+                "Nugu Mono",
+                19.2,
+            ),
+            (Role::window(None, None), "Nugu Code", 24.0),
+            (Role::Sidebar, "Nugu Sans", 15.0),
+            (Role::Signature, "Nugu Sans Condensed", 21.6),
+        ] {
+            let ink = base.for_role(core.presented_frame(), role, None);
+            let glyph = cache.shape_cell(&text, ink, None, false, &"M".into());
+            let actual = text.get_font_for_id(glyph.line.runs[0].font_id).unwrap();
+            assert_eq!(actual.family.as_str(), family);
+            assert_eq!(actual.weight == FontWeight::BOLD, role == Role::Signature);
+            assert!((f32::from(glyph.line.font_size) - size).abs() < 0.001);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_size_terminal_ink_follows_verified_buffers_between_splits() {
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+        use nina_core::state::{CoreEffect, SplitBuffer, WindowKind};
+        use nina_core::typography::Role;
+
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                typography: Some(r#"[{"role":"terminal","families":["Nugu Mono"]}]"#.into()),
+                ..CliConfigOverrides::default()
+            },
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+        )));
+        install_fonts(&system);
+        let fonts = config.typography.value.resolve(
+            &nina_core::font::EffectiveFont::default_with_scale(1.0),
+            &system.all_font_names(),
+        );
+        let text = gpui::WindowTextSystem::new(system);
+        let mut core = SessionCore::new(config.launch_mode(), 80, 24);
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::UiAttached,
+        });
+        core.step(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::EligibilityChecked {
+                version: NvimVersion::new(0, 13, 0, false),
+                ui2: Ui2ProbeStatus::Active,
+            },
+        });
+        core.step(CoreInput::Typography {
+            fonts: fonts.into(),
+        });
+        let base = GridFont {
+            ink: None,
+            family: DEFAULT_FONT_FAMILY,
+            size_px: DEFAULT_FONT_SIZE_PX,
+            face: GridFace::default(),
+            fallbacks: None,
+            wide: None,
+        };
+        let mut warm = GlyphCache::new();
+        for (stage, displayed) in [[1, 3], [2, 1], [3, 1], [2, 1], [2, 3]]
+            .into_iter()
+            .enumerate()
+        {
+            let mut events = Vec::new();
+            if stage == 0 {
+                for (grid, win, start_col) in [(2, 1000, 0), (3, 1001, 40)] {
+                    events.push(RedrawEvent::GridResize {
+                        grid,
+                        width: 40,
+                        height: 23,
+                    });
+                    events.push(RedrawEvent::WinPos {
+                        grid,
+                        win,
+                        start_row: 0,
+                        start_col,
+                        width: 40,
+                        height: 23,
+                    });
+                }
+            }
+            // Inactive buffer replacement can emit the same tabline payload.
+            events.extend([
+                RedrawEvent::TablineUpdate {
+                    current_tab: 1,
+                    tabs: vec![],
+                    current_buffer: displayed[1],
+                    buffers: vec![],
+                },
+                RedrawEvent::Flush,
+            ]);
+            let effects = core.step(CoreInput::RedrawBatch { events });
+            let (epoch, windows) = effects
+                .iter()
+                .find_map(|effect| match effect {
+                    CoreEffect::QuerySplitBuffers { epoch, windows } => Some((*epoch, windows)),
+                    _ => None,
+                })
+                .expect("request fresh split identities");
+            assert_eq!(windows, &[1000, 1001]);
+            let check = |frame: &PresentedFrame, warm: &mut GlyphCache, verified: bool| {
+                for (win, buffer) in [1000, 1001].into_iter().zip(displayed) {
+                    let metadata = frame.split_buffers.get(&win);
+                    assert_eq!(metadata.map(|b| b.buffer), verified.then_some(buffer));
+                    let role = Role::window(metadata.and_then(|b| b.kind), None);
+                    let font = base.for_role(frame, role, None);
+                    let sample = "M".into();
+                    let shape = |cache: &mut GlyphCache| {
+                        let line = &cache.shape_cell(&text, font, None, false, &sample).line;
+                        (line.runs[0].font_id, line.font_size)
+                    };
+                    let (id, size) = shape(warm);
+                    assert_eq!((id, size), shape(&mut GlyphCache::new()));
+                    assert_eq!(size, px(DEFAULT_FONT_SIZE_PX));
+                    assert_eq!(
+                        text.get_font_for_id(id).unwrap().family.as_str(),
+                        if verified && buffer == 3 {
+                            "Nugu Mono"
+                        } else {
+                            "Nugu Code"
+                        }
+                    );
+                }
+            };
+            check(core.presented_frame(), &mut warm, false);
+            let result = [1000, 1001]
+                .into_iter()
+                .zip(displayed)
+                .map(|(win, buffer)| {
+                    (
+                        win,
+                        SplitBuffer {
+                            buffer,
+                            kind: (buffer == 3).then_some(WindowKind::Terminal),
+                            name: String::new(),
+                            inspection: None,
+                        },
+                    )
+                })
+                .collect();
+            core.step(CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::SplitBuffers {
+                    epoch,
+                    result: Some(result),
+                },
+            });
+            check(core.presented_frame(), &mut warm, true);
         }
     }
 
@@ -1680,6 +2633,7 @@ mod tests {
                 italic: false,
             };
             let font = GridFont {
+                ink: None,
                 family: DEFAULT_FONT_FAMILY,
                 size_px: DEFAULT_FONT_SIZE_PX,
                 face: GridFace::default(),

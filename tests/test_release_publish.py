@@ -222,6 +222,30 @@ class AuthorizationTests(unittest.TestCase):
 REVISION = "c" * 40
 RUN = 209
 TAG = "v0.1.1"
+CHECK_CONTEXTS = ("nina/release-classification", "rust", "nushell", "Replay / offline CLI",
+                  "Native / Linux", "Native / macOS", "Native / Windows")
+MAIN_RULESET = {"id": 1, "name": "Protect main", "enforcement": "active", "target": "branch", "bypass_actors": [],
+                "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                "rules": [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"],
+                                                                  "required_review_thread_resolution": True}},
+                          {"type": "required_status_checks",
+                           "parameters": {"strict_required_status_checks_policy": True,
+                                          "required_status_checks": [{"context": name, "integration_id": 15368}
+                                                                     for name in CHECK_CONTEXTS]}}]}
+TAG_RULESET = {"id": 2, "name": "Prevent release tag changes", "enforcement": "active",
+               "target": "tag", "bypass_actors": [],
+               "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+               "rules": [{"type": "update", "parameters": None}, {"type": "deletion", "parameters": None}]}
+CREATION_RULESET = {"id": 3, "target": "tag", "enforcement": "active",
+                    "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+                    "bypass_actors": [{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}],
+                    "rules": [{"type": "creation"}]}
+
+
+def protected_repository():
+    return {rs["id"]: copy.deepcopy(rs) for rs in (MAIN_RULESET, TAG_RULESET, CREATION_RULESET)}
+
+
 TRIPLES = {
     "nina-linux-x86_64.zip": "x86_64-unknown-linux-gnu",
     "nina-macos-aarch64.zip": "aarch64-apple-darwin",
@@ -246,6 +270,8 @@ class PublicationGitHub(release.GitHub):
                       "head_sha": REVISION, "status": "completed", "conclusion": "success"}
         self.runs = [self.build]
         self.gate = {"name": "authorize", "run_attempt": 1, "conclusion": "success"}
+        self.rulesets = protected_repository()
+        self.permission = "admin"
 
     def api(self, path, *, paginate=False):
         match path, paginate:
@@ -256,6 +282,13 @@ class PublicationGitHub(release.GitHub):
                 return {"protected": True, "commit": {"sha": "d" * 40}}
             case "immutable-releases", False:
                 return {"enabled": True}
+            case "rulesets?per_page=100", True:
+                entries = [{"id": key} for key in self.rulesets]
+                return [entries[:2], entries[2:]]
+            case path, False if path.startswith("rulesets/"):
+                return self.rulesets[int(path.removeprefix("rulesets/"))]
+            case "collaborators/publisher/permission", False:
+                return {"permission": self.permission, "role_name": self.permission}
             case path, True if path == (
                 f"actions/workflows/release-publish.yml/runs?event=push&branch=main&head_sha={REVISION}&per_page=100"
             ):
@@ -350,8 +383,8 @@ class PublicationTests(unittest.TestCase):
         def command(*args):
             return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
                     ("git", "branch"): "main", ("git", "rev-parse"): "d" * 40, ("git", "log"): REVISION,
-                    ("gh", "user"): '{"id":42,"type":"User"}',
-                    ("gh", "repos/bugabinga/nina"): '{"id":7}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
+                    ("gh", "user"): '{"id":42,"type":"User","login":"publisher"}',
+                    ("gh", "repos/bugabinga/nina"): '{"id":7,"default_branch":"main"}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
 
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py"]), \
                 patch.object(release, "GitHub", return_value=self.gh), patch.object(release, "command", command), \
@@ -381,8 +414,104 @@ class PublicationTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "changed during verification"):
                 release.main()
             self.assertIsNone(self.gh.tag)
-            release.main()
+            with patch.object(release, "publish_manual", side_effect=ValueError("Pages unavailable")), \
+                    self.assertRaisesRegex(SystemExit, "Release is public, but manual refresh failed"):
+                release.main()
             self.assertEqual(set(self.gh.public), PUBLIC_FILES)
+            with patch.object(release, "publish_manual") as refresh:
+                release.main()
+                refresh.assert_called_once()
+            self.assertEqual(set(self.gh.public), PUBLIC_FILES)
+
+    def test_manual_refresh_updates_only_help_and_never_rolls_back_a_newer_release(self):
+        repo = self.directory / "local repository"
+        repo.mkdir()
+        original = release.command
+
+        def local(*args, **kwargs):
+            if args[0] == "git":
+                kwargs.setdefault("cwd", repo)
+                args = tuple(str(repo) if a == f"https://github.com/{REPO}.git" else a for a in args)
+            return original(*args, **kwargs)
+
+        local("git", "init", "-b", "main")
+        local("git", "config", "user.name", "Fixture")
+        local("git", "config", "user.email", "fixture@example.invalid")
+        for name in ("mise-tasks/manual.py", "assets/brand/docs/seal.svg"):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, repo / name)
+        shutil.copytree(ROOT / "docs/manual", repo / "docs/manual")
+        (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.1"\n')
+        local("git", "add", ".")
+        local("git", "commit", "-m", "Release")
+        proof = dict(self.proof, commit=local("git", "rev-parse", "HEAD").strip())
+        local("git", "switch", "--orphan", "gh-pages")
+        (repo / ".nojekyll").touch()
+        (repo / "index.html").write_text("landing")
+        local("git", "add", ".")
+        local("git", "commit", "-m", "Existing site")
+        local("git", "switch", "main")
+
+        def api(path):
+            return {"pages": {"build_type": "legacy", "source": {"branch": "gh-pages", "path": "/"}},
+                    "releases/latest": {"tag_name": TAG},
+                    "git/ref/heads/gh-pages": {"object": {"sha": local("git", "rev-parse", "gh-pages").strip()}}}[path]
+
+        with patch.object(release, "command", local), patch.object(self.gh, "api", api):
+            release.publish_manual(self.gh, self.directory, proof)
+            self.assertIn("Version 0.1.1", local("git", "show", "gh-pages:help/index.html"))
+            self.assertEqual(local("git", "show", "gh-pages:index.html"), "landing")
+            published = local("git", "rev-parse", "gh-pages")
+            release.publish_manual(self.gh, self.directory, proof)
+            with self.assertRaisesRegex(ValueError, "newer release"):
+                release.publish_manual(self.gh, self.directory, dict(proof, version="0.1.0"))
+            self.assertEqual(local("git", "rev-parse", "gh-pages"), published)
+            self.assertEqual(local("git", "status", "--porcelain"), "")
+
+    def test_refuses_to_publish_without_up_to_date_protection_immutable_tags_or_admin(self):
+        def command(*args):
+            return {("git", "status"): "", ("git", "remote"): "git@github.com:bugabinga/nina.git",
+                    ("git", "branch"): "main", ("git", "rev-parse"): "d" * 40, ("git", "log"): REVISION,
+                    ("gh", "user"): '{"id":42,"type":"User","login":"publisher"}',
+                    ("gh", "repos/bugabinga/nina"): '{"id":7,"default_branch":"main"}'}[(args[0], args[-1] if args[0] == "gh" else args[1])]
+
+        def strict(value):
+            self.gh.rulesets[1]["rules"][1]["parameters"]["strict_required_status_checks_policy"] = value
+
+        cases = [
+            ("up to date", lambda: strict(False)),
+            ("refs/tags/v*", lambda: self.gh.rulesets[2]["rules"].pop()),
+            ("refs/tags/v*", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update({"include": ["refs/main/*"]})),
+            ("refs/tags/v*", lambda: self.gh.rulesets[2].update({"enforcement": "disabled"})),
+            ("administrator", lambda: setattr(self.gh, "permission", "write")),
+            ("creation restriction", lambda: self.gh.rulesets.pop(3)),
+            ("creation restriction", lambda: self.gh.rulesets[3]["bypass_actors"][0].update(actor_id=2)),
+            ("creation restriction", lambda: self.gh.rulesets[3]["bypass_actors"].append({"actor_type": "Team"})),
+            ("without bypass", lambda: self.gh.rulesets[2].pop("bypass_actors")),
+            ("without bypass", lambda: self.gh.rulesets[2].update(bypass_actors=CREATION_RULESET["bypass_actors"])),
+            ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(include=["refs/tags/v0.0.0"])),
+            ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(exclude=["refs/tags/v0.1.1"])),
+            ("squash-only", lambda: self.gh.rulesets[1]["rules"][0]["parameters"]["allowed_merge_methods"].append("merge")),
+            ("resolved review", lambda: self.gh.rulesets[1]["rules"][0]["parameters"].pop("required_review_thread_resolution")),
+            ("GitHub Actions", lambda: self.gh.rulesets[1]["rules"][1]["parameters"]["required_status_checks"].pop()),
+            ("GitHub Actions", lambda: self.gh.rulesets[1]["rules"][1]["parameters"]["required_status_checks"][0].update(integration_id=7)),
+        ]
+        for message, break_setting in cases:
+            with self.subTest(message=message):
+                self.gh.rulesets = protected_repository()
+                self.gh.permission = "admin"
+                break_setting()
+                with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["publish.py"]), \
+                        patch.object(release, "GitHub", return_value=self.gh), patch.object(release, "command", command), \
+                        self.assertRaisesRegex(ValueError, message):
+                    release.main()
+                self.assertIsNone(self.gh.tag)
+        # The documented configuration passes only when main is the default branch.
+        self.gh.rulesets = protected_repository()
+        self.gh.permission = "admin"
+        with self.assertRaisesRegex(ValueError, "covering main"):
+            release.verify_repository_settings(self.gh, "publisher", default_branch="other")
+        release.verify_repository_settings(self.gh, "publisher", default_branch="main")
 
     def test_refuses_another_publishers_draft(self):
         self.prepare()

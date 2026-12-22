@@ -20,4 +20,15 @@ man /absolute/path/to/preview/share/man/man1/nina.1
 Edit the topic TOML files in `docs/manual/`, then rerun the same task and refresh the browser.
 Put command examples in `example` blocks so they stay verbatim.
 `reference.toml` supplies both the HTML command reference and `nina(1)`; edit it once to change both.
-Use `mise run --skip-tools test:manual` to check the generated artifacts.
+Use `mise run --skip-tools test:manual` to check the generated artifacts and the Pages refresh against a fixture site.
+
+== Hosted manual
+
+The https://bugabinga.github.io/nina/help/[hosted manual] follows the latest published release, not `main`.
+After publication, `release:publish` regenerates the manual from the verified release commit in a temporary worktree.
+It replaces only `help/` on `gh-pages`, preserving the landing page and other assets.
+
+Keep Pages configured to deploy from the root of `gh-pages`.
+GitHub does not start a branch-source Pages build for pushes made with the Actions `GITHUB_TOKEN`.
+The publisher uses the maintainer’s existing local `gh` login instead.
+See link:releasing.adoc[Release Nina] for verification and retries.

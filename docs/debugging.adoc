@@ -83,7 +83,7 @@ Nina does not select a colorscheme; if Neovim changes or clears the scheme when 
 Development captures record `SystemBackground` with `light`, `dark`, or `null` (no suggestion).
 Replay emits the same logical `SyncBackground` request without querying the desktop or changing an editor; recorded redraw events, not the preference itself, supply the colors.
 
-== Correlation fields (for diagnosis and future :NinaBug)
+== Correlation fields
 
 Keep structured field names stable across crates so log lines match replay traces:
 `flush`, `grid`, `win`, `row`, `col`, `tab`, `current_tab`, `buffer`, `current_buffer`, `epoch`, `request_id`, `writer`.
@@ -174,9 +174,7 @@ Tracy is not in the mise registry; it comes from the system `tracy` package (`tr
 
 == Build cache (mbx) and CI
 
-`mise.toml` pins `rust = { version = "1.100.1", mr_boxington = true }` plus `mr-boxington = "1.30.0"`, so `cargo` runs through mbx under `mise exec`, tasks, and shims with no `mbx setup`.
-Calls that bypass mise (rustup's `cargo` proxy, a toolchain's `cargo` binary) do not use mbx; run Cargo through `mise`.
+`mise.toml` pins Rust and mr-boxington (mbx).
+Run Cargo through mise to use the cache without `mbx setup`.
 `mbx analyze` explains a cold build (changed `--out-dir`, `--cfg`, profile, or features keep separate cache entries).
-CI (`.github/workflows/ci.yml`) has two lanes: `rust` (lint, test, deps with the full toolchain and pinned Neovim 0.13.0) and `nushell` (replay, record, preview, brand with `install_args: nushell` only).
-Do not shuttle mbx bundles through `actions/cache`: one exported dependency closure is multi-GiB (over the 10 GiB cache limit) and re-keys on a different target directory.
-Use mbx's native remote cache (`remote.url` `s3://` or HTTPS with GitHub OIDC, `id-token: write`) once a bucket or cache server exists.
+Keep mbx bundles out of `actions/cache`: an exported dependency closure can exceed 10 GiB and re-keys on a different target directory.

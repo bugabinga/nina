@@ -4,6 +4,8 @@
 - Verify Nvim behavior against the targeted version’s documentation and source; distinguish verified facts, heuristics and experimental APIs.
 - Treat Nvim as the authority on editor state and input semantics; never infer semantic controls by parsing rendered cells.
 - Prefer protocol metadata and identify extra API calls explicitly.
+- Identify window roles from Nvim metadata, never from stacking order, geometry or rendered cells.
+- Compose specialized presentation with effective Nvim options; preserve user choices and fall back to ordinary grid rendering when identity is unknown.
 - Keep diagnostic controls separate from the rendered workspace.
 - Use the same state and presentation logic for live events and replay; pass external observations explicitly.
 - Preserve observable event order, input targets and effects when batching or coalescing.
@@ -19,14 +21,31 @@
 
 ## Issues
 
-- In Nina, `/system issue` means GitHub first: verify and reuse a supplied issue URL or number; otherwise search Nina’s GitHub repo for a match.
-- If no match exists, the invocation authorizes creating the issue in Nina’s GitHub repo only.
-- Keep symptom, impact, reproduction or evidence, and discussion on GitHub.
-- Only after verifying the canonical GitHub URL, create or reuse exactly one System issue for it; retain only the required title, `data-specs` and link.
-- If lookup or creation fails, stop rather than creating a local-only issue.
-- Before reporting or reconciling mirror state, check GitHub: open or reopened → `open`; closed as completed → `done`; closed as not planned → `dropped`.
-- If GitHub is unavailable or the closure reason is ambiguous, leave mirror state unchanged and report why.
-- Never close or reopen a GitHub issue merely to match the System board.
+GitHub is the source of truth.
+`.system/issues/` lists mirrors, not open issues.
+**Keep the directory when an issue closes.**
+Update its state on the System board and reuse the same mirror if reopened.
+
+### `/system issue`
+
+1. Verify and reuse the supplied GitHub issue number or URL, otherwise search Nina’s repository.
+2. If no match exists, this command authorizes creating an issue only in Nina’s repository.
+3. Stop if lookup, creation or URL verification fails.
+4. Create or reuse exactly one mirror per verified GitHub URL, containing only the title, `data-specs` and link.
+
+Keep symptoms, impact, reproduction, evidence and discussion on GitHub.
+
+### Reporting and syncing
+
+Check GitHub before reporting or updating issue state.
+Never close or reopen a GitHub issue just to match the board.
+
+| GitHub | System board |
+| --- | --- |
+| Open or reopened | `open` |
+| Closed as completed | `done` |
+| Closed as not planned | `dropped` |
+| Unavailable or closure reason unclear | Leave unchanged and report why |
 
 ## Commits, PRs and changelog
 

@@ -1,23 +1,137 @@
 {
 	"schemaVersion": 0,
 	"items": {
+		"NINA-ISSUE-0BWYE4WE": {
+			"state": "done",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
+			"note": "GitHub #101 closed as completed; inactive buffer markers shipped in 6cadfad."
+		},
+		"NINA-ISSUE-1G5QMYYB": {
+			"state": "done",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
+			"note": "GitHub #110 closed as completed; verify:ui-driver confirms parent selection vs item activation."
+		},
+		"NINA-ISSUE-9FAKQIGP": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T07:03:12.270Z",
+			"note": "GitHub #104 verified closed as completed."
+		},
+		"NINA-ISSUE-BALIMKKM": {
+			"state": "done",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
+			"note": "GitHub #107 closed as completed; verify:ui-driver reads native buffer descriptions."
+		},
+		"NINA-ISSUE-CRWWMRJL": {
+			"state": "done",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
+			"note": "GitHub #14 closed as completed; dialog handling shipped in 681a03c."
+		},
+		"NINA-ISSUE-E0ZOQD1V": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T07:03:12.270Z",
+			"note": "GitHub #109 verified closed as completed."
+		},
+		"NINA-ISSUE-EZIHK3YU": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T07:03:12.270Z",
+			"note": "GitHub #105 verified closed as completed."
+		},
+		"NINA-ISSUE-EZUEGXS0": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T07:03:12.270Z",
+			"note": "GitHub #103 verified closed as completed."
+		},
+		"NINA-ISSUE-GBQR4UMC": {
+			"state": "done",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
+			"note": "GitHub #108 closed as completed; manual warns that terminal commands rerun on restart. test:manual passed."
+		},
+		"NINA-ISSUE-LAUORNVN": {
+			"state": "done",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
+			"note": "GitHub #100 closed as completed; offline reference documents Ctrl+Shift+Tab. test:manual passed."
+		},
+		"NINA-ISSUE-OT6_ORQC": {
+			"state": "done",
+			"source": "agent",
+			"updatedAt": "2026-12-17T07:03:12.270Z",
+			"note": "GitHub #111 verified closed as completed."
+		},
+		"NINA-ISSUE-ZLSJAXUS": {
+			"state": "done",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
+			"note": "GitHub #102 closed as completed; distinguishing path segments shipped in 6cadfad."
+		},
+		"NINA-ISSUE-ZSLKQQUF": {
+			"state": "dropped",
+			"source": "agent",
+			"updatedAt": "2026-12-17T07:03:12.270Z",
+			"note": "GitHub #106 verified closed as not planned."
+		},
+		"NINA-PLAN-KS5FMOOE": {
+			"state": "todo",
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"source": "agent",
+			"note": "7a48ca9 + 11a6a42: read-only CI builds, local gh publication, admin-only tags. 14 publisher fixtures and preview pass. Hosted publication and retry not exercised."
+		},
+		"NINA-SPEC-JUFOGQCC": {
+			"state": "todo",
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"source": "agent",
+			"note": "d17cf41 + 6de8598: Weston frames, interruption, interline above/below, diagnostics, pointer and AT-SPI verified. 60/144 Hz repaint proxies measured; 144 Hz cadence uneven, physical latency unverified."
+		},
 		"NINA-SPEC-LJZHA2XM": {
 			"state": "done",
 			"updatedAt": "2026-12-13T04:59:35.974Z",
 			"source": "agent",
 			"note": "AT-SPI + core tests verify role scale and motion constant (menu fade) with per-value and full reset, pick, overlay, replay with recorded layout, retained tuning"
 		},
+		"NINA-SPEC-NCVDP_IC": {
+			"state": "todo",
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"source": "agent",
+			"note": "Linux profile, restart, replay, package and update checks passed. 39a5e17 adds native macOS and Windows acceptance to CI; hosted runs pending."
+		},
 		"NINA-SPEC-RUIBTQWT": {
 			"state": "done",
-			"source": "agent",
 			"updatedAt": "2026-12-13T23:41:57.123Z",
+			"source": "agent",
 			"note": "Linux f8d8184: 94 tests, 14 tabs/60+ buffers, Weston + AT-SPI at two sizes and cmdheights, native Wayland IME commit/cancel saved bytes, scroll/focus, redraw-load replay. macOS/Windows deferred."
+		},
+		"NINA-SPEC-W_9__STT": {
+			"state": "todo",
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"source": "agent",
+			"note": "Local publisher and retry verified with fixtures. No GitHub App required. Hosted release proof remains outstanding under NINA-PLAN-KS5FMOOE."
+		},
+		"NINA-SPEC-WNSVOUWH": {
+			"state": "todo",
+			"updatedAt": "2026-12-17T06:00:47.539Z",
+			"source": "agent",
+			"note": "11a6a42: publisher refreshes only help/ from verified release; local Git retry and manual fixtures pass. Live help still v0.2.0 vs v0.2.1; deployment and native CI unverified."
 		},
 		"NINA-SPEC-XA8JNXMP": {
 			"state": "done",
 			"updatedAt": "2026-12-13T02:01:18.706Z",
 			"source": "agent",
 			"note": "Native AT-SPI (mise qa:ui) verifies tab/buffer activation, cursor, visible text, style ranges across a wide glyph, high contrast, and Frame lab live+replay; 56 tests green"
+		},
+		"NINA-SPEC-XDZTGSKY": {
+			"state": "done",
+			"updatedAt": "2026-12-17T05:05:46.020Z",
+			"source": "agent",
+			"note": "bd7d669: Linux live test verified terminal status, activation, saved bytes under load and replay. Weston frames show mixed and high-contrast rows; native checks passed."
 		}
 	}
 }

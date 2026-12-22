@@ -1,0 +1,97 @@
+<article id="NINA-SPEC-JUFOGQCC" data-research="NINA-RESEARCH-XSRZY2QT NINA-RESEARCH-LLKPJTQS NINA-RESEARCH-VNW_Q_5Z">
+<h1>Animations, morphs and transitions</h1>
+<p>Show what survived, what opened and where input goes next.
+Move the boundary, not the alphabet.
+An edit never waits for a reveal.</p>
+<p>Preserve everything the user has no reason to expect will change.
+Opening a split warrants a spatial transition; filtering candidates or advancing an argument does not.</p>
+<figure><a href="assets/motion.html">Grid Motion: play, reverse or scrub 13 transitions</a><figcaption>Approved reference for tiled windows and ordinary floats.
+Endpoints come from Neovim 0.13.0 redraws with synthetic buffers; motion between endpoints is illustrative.
+The controls and event log belong to the study, not the workspace.</figcaption></figure>
+<h2>Spatial continuity</h2>
+<table><thead><tr><th>Change</th><th>Visual relationship</th></tr></thead><tbody>
+<tr><td>Split or join</td><td>Keep the surviving view legible.
+A straight incision grows both ways along the new separator from the previous cursor’s projection when the source is known.
+The new view opens outward from the cut.
+The darker moving edge traces the actual stepped reveal contour, never a second independent beam.
+Keep corners square and glyphs unscaled.
+On join the surviving rows move together with the retiring divider.
+Rotate the relationship for stacked splits and mirror it for opposite placement.</td></tr>
+<tr><td>Resize or exchange</td><td>Carry a recognizable edge with the same window, never stretch a screenshot.
+During a drag track the hand directly; do not replay acknowledged movement.
+For a two-way exchange, move both views as one strip returning at the opposite edge, without crossing or covering each other.</td></tr>
+<tr><td>Focus, buffer or tab switch</td><td>Hand emphasis from the previous view to the selected destination.
+Keep unchanged splits still.
+Across tabs use the selected tab and destination highlight, not a fictional flight across hidden windows.
+Changing a buffer in place is not moving a window.</td></tr>
+<tr><td>Ordinary float</td><td>Appear at reported bounds with brief edge emphasis, no invented origin, scale change or connector.
+Carry the same surface on relocation.
+Restacking changes occlusion and depth at the overlap, not placement or focus.</td></tr>
+<tr><td>Hide, restore or close</td><td>Remove hidden content immediately; an inert edge may recede.
+Restore the same window in place without replaying creation.
+Close ends the relationship; grid destruction discards the old pixels.</td></tr>
+<tr><td>Completion</td><td>Keep surrounding code still.
+Selection, filtering and documentation updates never restart entrance or open space between rows.
+Follow the reported menu and its anchor, including flips.</td></tr>
+<tr><td>Command, dialog, message or pager</td><td>Light the reported edge in place.
+Deepen the space below a dialog; distinguish pager peek from focus by edge weight and cursorline.
+Expansion carries the existing edge, not a second panel.
+A message never flies to a different corner.</td></tr>
+<tr><td>Typing, scrolling and jumps</td><td>Keep ordinary edits local.
+Scroll once per displacement; never trail across unrelated grids.
+A long jump may leave a tapered trace terminating at the single live caret.</td></tr>
+</tbody></table>
+<p>Use depth to clarify occlusion, not to change stacking.
+Light and shadow borrow the active theme; preserve selection, diagnostic contrast and text proportions throughout.
+No blur over readable text, rubbery type, delayed input or idle loops on settled views.</p>
+<h2>Interline inspection · trial</h2>
+<figure><a href="assets/interline.html">Incision: inspect a symbol at the top, center or bottom</a><figcaption>Synthetic hover demonstrates the spatial exception, not a new mouse binding or evidence that every float has a semantic anchor.</figcaption></figure>
+<p>For a verified inspection, hold the source line stationary and open a temporary gap above it, below if necessary.
+Move only the rows on that side within the source view.
+Connect the information to its origin through alignment, color and a straight illuminated edge, without a roof, stem or redundant role label.</p>
+<p>Try this for LSP hover, signature help and explicitly requested diagnostic details under the <a href="../NINA-SPEC-RUIBTQWT-neovim-workspace-presentation/index.html#interline">workspace eligibility rules</a>.
+Keep one stable opening across updates to the same inspection.
+Parameter changes alone never move rows.
+Collapse without restoring stale scroll positions or undoing intervening edits.</p>
+<h2>Identity and interruption</h2>
+<figure><pre>settled → confirmed change → moving → latest settled view
+                              ↳ same identity → redirect from visible pose
+                              ↳ identity lost → discard old visual
+                              ↳ motion off    → settle immediately</pre><figcaption>No queue of obsolete destinations.</figcaption></figure>
+<p>Use confirmed window identity within the session, not a reused grid number, matching filename, shape or stacking order.
+Infer no causal origin from ambiguous simultaneous changes.
+Without a reliable link or visible anchor, emphasize in place or cut directly.
+Initial display, reattach, font and display-scale changes settle without travel.</p>
+<p>Target 60–100 ms for focus and 100–160 ms for structural changes, with no residual flourish after 180 ms from the last discrete change.
+Repeated input redirects immediately, without a jump back to the previous endpoint.
+A hidden, destroyed or replaced target loses its input, caret and accessibility presence immediately; any exit paint is inert and must not obscure replacement content.</p>
+<h2>Invariants</h2>
+<ul><li>Nvim owns grid geometry, composition order, visibility, content and focus.
+Only the interline trial may temporarily displace reported cells beyond a transition.
+Preserve grid dimensions, wrap, margins, cursor and effective options.
+Never send an editor resize or focus request for an intermediate pose.</li>
+<li>Show the current focus cue, typed text, prompt, selection and IME target immediately.
+Hit-test visible live cells, never moving light, a departing surface or a hidden future destination.
+Keep native accessibility bounds and actions consistent with live targets; announce semantic changes only.</li>
+<li>Direct scroll, drag and cursor tracking are interactive.
+Autonomous morphs, trails, light sweeps and depth transitions are decorative.
+Full permits both; reduced keeps only interactive movement; auto follows OS reduced motion for decoration; none settles immediately without disabling input.
+Respect individual effect switches and preserve static focus cues.</li>
+<li>Same observations and elapsed time yield the same pose in live use and replay, independent of presentation count.
+After a stall show current progress, not missed poses.
+Under load discard decoration before delaying edits, losing redraws or changing the final view.</li></ul>
+<h2>Acceptance</h2>
+<ul><li>Compare before, midway and settled frames for splits on both axes, close during entry and rapid focus reversal.
+The survivor stays identifiable, text stays unscaled, one active caret at most, final cells and targets match motion off.</li>
+<li>Switch between duplicate buffer views and across tabs, then reuse a grid for another window.
+No false continuity, stale content or repeated entry on unrelated redraw.</li>
+<li>Move two overlapping floats, change only their composition order, then hide, restore and close one.
+Verify unaffected cells stay still, hidden grids have no targets and reused handles inherit no exit paint.</li>
+<li>Open completion at both screen edges, type through entry, click a visible item and dismiss a hover as its anchor disappears.
+Selection, committed text and pointer action each occur once at the visible target.</li>
+<li>Compare command heights 0 and 2, dialog, message, pager peek and focus against reported rectangles at narrow and wide sizes.
+No relocation, extra wrapping or unreachable reported cells.</li>
+<li>On Linux inspect actual frames and native accessibility separately.
+Exercise reduced motion, disable motion midway and replay interrupted edits with skipped presentations.
+Compare input latency and missed refreshes with motion off at 60 and 144 Hz where available; report missing coverage and regressions.</li></ul>
+</article>

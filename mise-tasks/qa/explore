@@ -1,6 +1,8 @@
 #!/usr/bin/env -S uv run --no-project --script
 # MISE description="Explore one disposable Nina session on Linux with native keys, AT-SPI and screenshots"
 # USAGE flag "--binary <path>" help="Absolute path to a verified Nina executable instead of target/debug/nina"
+# USAGE flag "--profile <name>" help="Owned editor profile: clean (default) or bugabinga (requires Bubblewrap)"
+# USAGE flag "--attached" help="Attach to a disposable private Nvim server and allow reconnecting"
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["jeepney==0.9.0", "python-xlib==0.33"]
@@ -11,6 +13,7 @@ import json
 import os
 import runpy
 import select
+import shlex
 import signal
 import socket
 import subprocess as sp
@@ -26,11 +29,13 @@ from Xlib.ext import xtest
 ROOT = Path(__file__).resolve().parents[2]
 desktop = runpy.run_path(str(ROOT / 'mise-tasks/verify/ui-driver'))['desktop']
 sys.path.insert(0, str(ROOT / '.agents/skills/ui-driver/scripts'))
+sys.path.insert(0, str(ROOT / 'scripts'))
+import nvim_sandbox
 import scenario
 import session
 
 
-def keyboard(work, env, start, cleanup):
+def input_device(work, env, start, cleanup):
     # XTEST targets only the nested Weston host, never the user's X server.
     # Nina itself is a Wayland client. Keep the cookie outside the fixture.
     def field(data):
@@ -73,16 +78,37 @@ def keyboard(work, env, start, cleanup):
     del env['DISPLAY'], env['XAUTHORITY']
     env['WAYLAND_DISPLAY'] = 'inner'
 
-    def send(chord):
+    def check_focus():
         if server.poll() is not None or inner.poll() is not None or conn.get_input_focus().focus != host:
-            raise RuntimeError('private keyboard focus lost')
+            raise RuntimeError('private input focus lost')
+
+    def click(point):
+        if not isinstance(point, list) or len(point) != 2 or not all(type(v) is int for v in point):
+            raise ValueError
+        x, y = point
+        check_focus()
+        size = host.get_geometry()
+        if not (0 <= x < size.width and 0 <= y < size.height):
+            raise ValueError
+        root = conn.screen().root
+        pos = root.translate_coords(host, x, y)
+        xtest.fake_input(conn, X.MotionNotify, root=root, x=pos.x, y=pos.y)
+        conn.sync()
+        if root.query_pointer().child != host:
+            raise RuntimeError('pointer outside private Weston host')
+        xtest.fake_input(conn, X.ButtonPress, 1)
+        xtest.fake_input(conn, X.ButtonRelease, 1)
+        conn.sync()
+
+    def send(chord):
+        check_focus()
         for event, keys in [(X.KeyPress, chord), (X.KeyRelease, reversed(chord))]:
             for key in keys:
                 xtest.fake_input(conn, event, key)
         conn.sync()
         time.sleep(.015)
 
-    return conn, send
+    return conn, send, click
 
 
 def chords(conn, groups):
@@ -111,7 +137,67 @@ def chords(conn, groups):
             raise ValueError
 
 
+def personal_nvim(work, project):
+    # Recreate the path, not the contents of HOME: installed queries use absolute symlinks.
+    home = Path.home()
+    config = home / '.config/nvim'
+    site = home / '.local/share/nvim/site'
+    if not config.is_dir():
+        raise SystemExit('Missing Nvim config directory')
+    if not os.access('/usr/bin/bwrap', os.X_OK):
+        raise SystemExit('The bugabinga profile requires /usr/bin/bwrap')
+    probe = work / 'probe-data'
+    probe.mkdir()
+    command = [
+        '/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns',
+        '--die-with-parent', '--new-session', '--clearenv', '--setenv', 'HOME', str(home),
+        '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
+        '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
+        '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64',
+        '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+        '--ro-bind', str(config.resolve()), str(config), '--ro-bind-try', str(site.resolve()), str(site),
+        '--bind', str(project), str(project), '--chdir', str(project),
+        '--bind', str(probe), '/run/qa', *nvim_sandbox.sandbox_editor(),
+    ]
+    # Nina inserts --embed immediately after the executable. Forward it to Nvim, not bwrap.
+    wrapper = work / 'nvim-qa'
+    wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
+    wrapper.chmod(0o700)
+    probe.joinpath('observe.lua').write_text("""-- Run before the user init. Never accept a writable config or pre-existing sessions.
+local config, data = vim.fn.stdpath('config'), vim.fn.stdpath('data')
+local function readonly(path)
+  return vim.uv.fs_access(path, 'R') and not vim.uv.fs_access(path, 'W')
+end
+if not readonly(config) or vim.uv.fs_stat(data .. '/sessions')
+    or (vim.uv.fs_stat(data .. '/site') and not readonly(data .. '/site')) then
+  vim.cmd('cquit 1')
+end
+vim.api.nvim_create_autocmd('VimEnter', {
+  once = true, callback = vim.schedule_wrap(function()
+    local ui = package.loaded['vim._core.ui2']
+    -- ui2 can start even when the sandbox lacks the parser for Ex commands.
+    local ok, parsed = pcall(function()
+      return vim.treesitter.get_string_parser('set number', 'vim'):parse()[1] ~= nil
+    end)
+    local settings = {
+      vim_parser = ok and parsed,
+      profile_loaded = vim.env.MYVIMRC ~= nil and vim.fs.dirname(vim.env.MYVIMRC) == config,
+      ui2 = type(ui) == 'table' and ui.cmd ~= nil and ui.msg ~= nil and ui.cfg.enable ~= false,
+      cmdheight = vim.o.cmdheight, showtabline = vim.o.showtabline,
+    }
+    vim.fn.writefile({vim.json.encode(settings)}, '/run/qa/settings.tmp')
+    vim.fn.rename('/run/qa/settings.tmp', '/run/qa/settings.json')
+  end),
+})
+""")
+    return ['--nvim', str(wrapper), '--nvim-arg=--cmd', '--nvim-arg=luafile /run/qa/observe.lua']
+
+
 def main():
+    profile = os.environ.get('usage_profile') or 'clean'
+    attached = os.environ.get('usage_attached') == 'true'
+    if profile not in ('clean', 'bugabinga') or (attached and profile != 'clean'):
+        raise SystemExit('Use clean or bugabinga; --attached supports only clean')
     binary = Path(os.environ.get('usage_binary') or ROOT / 'target/debug/nina')
     if not binary.is_absolute() or not binary.is_file():
         raise SystemExit('Build Nina first or supply --binary with an absolute path')
@@ -128,7 +214,7 @@ def main():
                             'GSETTINGS_BACKEND', 'GIO_USE_VFS'):
                 del env[name]
         env.update(HOME=str(work), PATH='/usr/bin:/bin', LANG='C.UTF-8')
-        conn, send = keyboard(work, env, start, cleanup)
+        conn, send, click = input_device(work, env, start, cleanup)
         project = work / 'project'
         project.mkdir()
         init = work / 'init.lua'
@@ -138,13 +224,49 @@ vim.api.nvim_create_autocmd('UIEnter', {once=true, callback=function()
   vim.cmd.cd(vim.env.HOME .. '/project')
 end})
 """)
-        app = start(binary, '--nvim', '/usr/bin/nvim', '--nvim-arg=--clean',
-                    '--nvim-arg=-u', f'--nvim-arg={init}', stdin=sp.DEVNULL)
+        server = None
+        if profile == 'bugabinga':
+            args = personal_nvim(work, project)
+        elif attached:
+            address = work / 'nvim.sock'
+            server = start(nvim_sandbox.executable(), '--headless', '--clean', '-u', init,
+                           '--listen', address, stdin=sp.DEVNULL)
+            for _ in range(100):
+                if server.poll() is not None:
+                    raise RuntimeError('private Nvim exited')
+                if address.is_socket():
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError('private Nvim socket unavailable')
+            print(f'server_pid={server.pid}', flush=True)
+            args = ['--server', str(address)]
+        else:
+            args = ['--nvim', nvim_sandbox.executable(), '--nvim-arg=--clean',
+                    '--nvim-arg=-u', f'--nvim-arg={init}']
         for name in ('DBUS_SESSION_BUS_ADDRESS', 'AT_SPI_BUS_ADDRESS'):
             os.environ[name] = env[name]
-        ui = scenario.Scenario(session.adapter(app.pid))
-        ui.step('register').ready()
-        print(f'pid={app.pid} project={project} frame={work}/frame.png', flush=True)
+
+        def launch():
+            app = start(binary, *args, stdin=sp.DEVNULL)
+            ui = scenario.Scenario(session.adapter(app.pid))
+            ui.step('register').ready()
+            if profile == 'bugabinga':
+                report = work / 'probe-data/settings.json'
+                for _ in range(150):
+                    if report.is_file() or app.poll() is not None:
+                        break
+                    time.sleep(.05)
+                if not report.is_file():
+                    raise RuntimeError('No bugabinga startup evidence; check sandbox and Nvim init')
+                settings = json.loads(report.read_text())
+                if not all(settings.get(key) is True for key in ('profile_loaded', 'ui2', 'vim_parser')):
+                    raise RuntimeError(f'Incomplete bugabinga profile: {settings}')
+                print('profile=bugabinga', settings, flush=True)
+            print(f'pid={app.pid} project={project} frame={work}/frame.png', flush=True)
+            return app, ui
+
+        app, ui = launch()
         while app.poll() is None:
             time.sleep(.25)
             if app.poll() is not None:
@@ -162,10 +284,22 @@ end})
                 break
             if not line or line.strip() == 'stop':
                 return
+            if line.strip() == '"reconnect"' and server is not None:
+                # Simulate frontend loss, not an orderly window close.
+                app.terminate()
+                app.wait(timeout=5)
+                if server.poll() is not None:
+                    raise RuntimeError('private Nvim did not survive disconnect')
+                app, ui = launch()
+                continue
             try:
-                batch = list(chords(conn, json.loads(line)))
+                action = json.loads(line)
+                if isinstance(action, dict) and action.keys() == {'click'}:
+                    click(action['click'])
+                    continue
+                batch = list(chords(conn, action))
             except (TypeError, ValueError, OverflowError):
-                print('Invalid key batch; nothing sent.', flush=True)
+                print('Invalid input; nothing sent.', flush=True)
                 continue
             for chord in batch:
                 if app.poll() is not None:

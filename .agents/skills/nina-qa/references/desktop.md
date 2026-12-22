@@ -3,7 +3,8 @@
 Use the ui-driver guidance for accessibility and the terminal harness for a private detached PTY.
 This is isolated desktop plumbing, not a filesystem sandbox.
 Only use trusted, disposable fixtures and authorized builds.
-Never point at the user's editor, home, projects, plugins, shell history or display.
+Never point at the user's editor, home, projects, shell history or display.
+Only the sandboxed profile below may read the installed Nvim configuration and plugins.
 
 ## Start
 
@@ -36,13 +37,54 @@ For example:
   The same private frame path is replaced each turn.
   An empty batch refreshes the observation without input.
   Sample again when state is changing; a short delay does not prove completion.
-- The task uses a private XTEST keyboard targeting a nested Weston host, with Nina on Wayland.
+- The task sends XTEST input to a private nested Weston host, with Nina on Wayland.
   It reports PID-scoped AT-SPI role counts and focus, not the contents of the buffer.
-  This is not pointer, IME, timing or physical keyboard coverage.
+  This is not IME, timing or physical device coverage.
+- To left-click, send a standalone object such as `{"click":[750,52]}`.
+  Choose integer pixel coordinates from the latest original frame, relative to its top left, not a crop or scaled preview.
+  Verify the next operation reaches the intended target and leaves its neighbor unchanged.
   Use separate native scenarios for semantic assertions beyond the summary.
 - Verify writes against independent expected bytes in the disposable project before shutdown.
   Record visible consequences and recovery, not raw input, clipboard or private contents.
   Keep any necessary before/after screenshots in an assigned private temporary directory until review.
+
+## Personal profile
+
+Use `mise run --raw qa:explore --profile bugabinga` for an owned editor with the installed profile.
+Pass the same verified `--binary` as for `--profile clean` (default).
+The harness runs Nvim under Bubblewrap with private namespaces, no external network, an empty home at the usual path and read-only mounts for `~/.config/nvim` and `~/.local/share/nvim/site`.
+Only the temporary project and startup probe share writable files with the host.
+Absolute plugin links keep working; saved sessions, credentials, personal projects, user tool shims and the desktop are not mounted.
+Use trusted synthetic files only; Nina itself runs outside Bubblewrap.
+
+Require the `profile=bugabinga` report and a usable workspace before counting coverage.
+The probe checks read-only mounts, no prior sessions, the loaded user init and ui2 handlers, then reports effective `cmdheight` and `showtabline`.
+Verify task-specific mappings and options separately.
+An unloaded init, unavailable required ui2 handlers or denied namespace is a blocker, not permission to load the profile directly or silently substitute clean.
+Use clean for attached sessions and restart probes; their sockets must be reachable outside Nvim's namespace.
+
+## Attached session
+
+Start `mise run --raw qa:explore --attached` for a disposable headless Nvim on a private socket.
+Leave an edit unsaved and check the original bytes on disk.
+Send the standalone JSON string `"reconnect"` to terminate Nina and attach a fresh frontend to the same server.
+Check the printed `server_pid` survives, Nina's PID changes, the edit is still dirty and a subsequent edit saves both changes exactly once.
+Refresh any external accessibility client for the new PID.
+This tests abrupt frontend loss, not graceful detach or Neovim restart.
+Never substitute a personal server.
+
+## Bounded terminal job
+
+In an owned session, stage this `probe.sh` in the disposable project before running `:terminal sh ./probe.sh`:
+
+```sh
+printf '%s\n' "$$" >> "$HOME/project/launches"
+exec sleep 180
+```
+
+The PID survives `exec`; check it is live before invoking `:restart` and compare the launch file and live processes afterward.
+An expired timer makes continuity inconclusive.
+Check for surviving jobs at teardown, including replacements.
 
 ## Stop
 

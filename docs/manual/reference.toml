@@ -25,11 +25,37 @@ nina --version
 [[section]]
 title = "Navigate the sidebar with the keyboard"
 text = [
-  "Press Ctrl+Shift+Tab to move focus from the editor to the sidebar.",
-  "Use Up and Down or Tab and Shift+Tab to move between tabs and buffers; Home and End jump to the first and last item.",
-  "Press Enter to activate the focused tab or buffer.",
-  "Press Esc or Ctrl+Shift+Tab to return focus to the editor, then continue editing.",
-  "While the sidebar has focus, other keys do not reach Neovim.",
+  "Run :NinaSidebar from Normal mode to focus the current buffer, or the current tab if the buffer is not listed.",
+  "The outline moves with you; the fill stays on the current selection until you press Enter.",
+  "Use j and k or Down and Up to move, with a count if you like: 2j moves down two items.",
+  "Use gg or Home for the first item and G or End for the last.",
+  "Press Enter to open the focused item and return to editing.",
+  "Press q or Esc to cancel, even halfway through a count or gg.",
+  "Nina leaves Ctrl+Shift+Tab to Neovim and installs no mapping.",
+  "For a shortcut of your own, add a mapping like the one below to your init.lua.",
+  "If several Nina windows are attached to the same server, Nina refuses to guess which sidebar you meant.",
+  "If the current buffer is not listed and the current tab has no card, nothing gets focus and the message area says so.",
+  "Use :set showtabline=0 to hide tab cards, 1 to show them only with multiple tabs, or 2 to keep them visible.",
+  "The buffer list stays available in all three cases.",
+]
+example = '''
+if vim.g.nina then
+  vim.keymap.set('n', '<leader>b', function()
+    require('nina').sidebar.focus()
+  end, { desc = 'Focus Nina sidebar' })
+end
+'''
+
+[[section]]
+title = "Which window opens when I choose a buffer?"
+text = [
+  "The same rules apply to files and terminal buffers, whether you click, press Enter or use assistive technology.",
+  "If your current window already shows the buffer, you stay there.",
+  "Otherwise Nina looks in this tab first, then in other tabs from most to least recently visited.",
+  "In the first matching tab, Nina returns to the most recently focused window showing that buffer.",
+  "Nina remembers focus since attachment and breaks ties in Neovim’s window order.",
+  "Hidden windows and windows that cannot take focus are skipped.",
+  "If no window qualifies, Nina opens the buffer in your current window.",
 ]
 
 [[section]]
@@ -45,9 +71,39 @@ text = [
   "Use --print-config to see which value wins for each launch setting, without opening a session.",
   "Nina chooses each value in this order: command-line flag, environment variable, per-user KDL file, built-in default.",
   "Use --config <PATH> to read a different KDL file.",
+  "By default the sidebar scales with the editor.",
+  "For presentations, launch with --compact-sidebar true to keep the sidebar at its default size when you enlarge the editor font.",
+  "The equivalent settings are NINA_COMPACT_SIDEBAR=true and compact-sidebar #true in KDL.",
+  "Motion defaults to auto, which follows the desktop’s reduced-motion preference for decorative effects.",
+  "Use --motion full, --motion reduced or --motion none to override it.",
+  "The equivalent settings are NINA_MOTION and motion \"reduced\" in KDL.",
+  "Use --interline false, NINA_INTERLINE=false or interline #false in KDL to keep verified inspection previews in their ordinary float positions.",
 ]
 example = '''
 nina --print-config --columns 100
+'''
+
+[[section]]
+title = "Opt in to interline diagnostic details"
+text = [
+  "Nina never opens a gap for diagnostic signs, virtual text or an unmarked float, including automatic CursorHold floats.",
+  "For an explicit cursor inspection, this optional Neovim mapping opens the builtin diagnostic float and marks the exact request for Nina.",
+  "Change the key to suit your setup; Nina does not install a mapping on your behalf.",
+  "If there is no verified room for the preview, it stays an ordinary Neovim float.",
+]
+example = '''
+vim.keymap.set('n', '<leader>d', function()
+  local api = vim.api
+  local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  local cursor = api.nvim_win_get_cursor(win)
+  local tick = api.nvim_buf_get_changedtick(buf)
+  local float_buf, float_win = vim.diagnostic.open_float({
+    bufnr = buf, scope = 'cursor', pos = { cursor[1] - 1, cursor[2] }, focus = false,
+  })
+  if float_win then
+    vim.w[float_win].nina_diagnostic_inspection = { win, buf, cursor[1], cursor[2], tick, float_buf }
+  end
+end, { desc = 'Inspect the diagnostic at the cursor' })
 '''
 
 [[section]]
@@ -73,14 +129,84 @@ end
 [[section]]
 title = "Editor fonts"
 text = [
-  "Nina bundles Nugu Code, used when guifont is unset, empty, or names no available family.",
+  "Nina bundles all 15 Nugu families, including Nugu Code, Mono, Sans, Sans Condensed, Serif, Math and the script-specific Sans families.",
+  "An installed family takes precedence over its bundled copy.",
+  "Nina uses Nugu Code when guifont is unset, empty, or names no available family.",
   "Set Neovim's guifont to choose the editor family and size; the first available family sets the grid metrics and the base size for native chrome.",
   "Later available guifont families are offered to the graphics backend for missing grid glyphs, at the selected grid size, before bundled and platform fallback.",
   "Exact glyph coverage and fallback of symbols-only families depend on the platform backend.",
+  "If Arabic looks smaller than the surrounding text, the fallback font may be too tall for the row.",
+  "Give that family a fallback scale to fit its actual ink instead of relying on the font’s line height.",
+  "On Linux, try :set guifont=DejaVu\\ Sans\\ Mono:h22 if that family is installed.",
+  "This changes the whole editor font, not just Arabic.",
   "Guifontwide applies only to Neovim's two-cell spans and never sets grid metrics; choose a wide face with matching height and twice the advance.",
   "If the protocol supplies a highlight font, Nina uses the family when installed, but still fits its glyphs to the grid span rather than moving later cells.",
-  "Arbitrary variable-font axes and Nina-specific family syntax are not supported.",
+  "A window whose typography role has its own family or size is drawn with that face’s cells: Nvim wraps its text and places its cursor in the cells Nina paints.",
+  "A terminal at 80% therefore shows more columns and rows in its split; the split frame, status lines and the default grid keep the editor’s cells.",
+  "Floats, including the command line, messages, dialogs and the pager, take their role’s cells too; one that would not fit the workspace is resized to fit.",
+  "Removing a role’s rule hands its grids back to Nvim’s own size.",
+  "Only wght has an effect among variable axes: Nina passes it to the host’s weight matcher, which selects the nearest installed face.",
+  "Other axis requests survive capture, appear as unsupported in the Frame lab and never change the rendering.",
 ]
+
+[[section]]
+title = "Workshop typography"
+text = [
+  "Enlarge the editor, keep the sidebar fixed and let the terminal follow at 80%.",
+  "Try docs/workshop.kdl from the source tree, or pass the same JSON array to --typography or NINA_TYPOGRAPHY.",
+  "The winning list replaces the whole list below it; [] restores native settings.",
+  "Declare a named style before referring to it with use.",
+  "Later rules for the same role replace only the properties they specify.",
+  "Choose families in fallback order, bold and italic as booleans, and either size in logical pixels or scale as a percentage.",
+  "Use whole numbers for sizes and percentages.",
+  "The editor inherits guifont and linespace from Nvim.",
+  "Other roles inherit the effective editor settings, including live changes to settings they do not override.",
+  "Set linespace to a whole number of extra logical pixels per row; 0 adds no padding.",
+  "Only the editor rule sets shared grid spacing; other rules set spacing on their own grids or completion menu rows.",
+  "The sidebar does not accept linespace; an explicit sidebar size or scale overrides compact-sidebar.",
+  "An independent grid can use its role’s size, family or linespace without changing the split frame or the shared grid.",
+  "Grids return to Nvim’s size when the role inherits the editor again, for example after replacing a terminal with source.",
+  "Available roles: editor, terminal, sidebar, completion, hover, signature, diagnostic, command, message, dialog and pager.",
+]
+example = '''
+typography #"""
+    [
+      {"role":"editor","scale":160},
+      {"name":"small","families":["Nugu Sans"],"size":15},
+      {"role":"sidebar","use":"small"},
+      {"role":"completion","use":"small"},
+      {"role":"terminal","families":["Nugu Mono"],"scale":80}
+    ]
+    """#
+'''
+
+[[section]]
+title = "Faces and fallback ink"
+text = [
+  "Use faces to choose a family for regular, bold, italic or bold-italic text.",
+  "An unavailable face falls back to the role’s ordinary family list.",
+  "Later rules override individual face names, feature tags, axis tags and fallback scales.",
+  "Add a fallback to families before setting its percentage in fallback-scales (1 to 400).",
+  "Only grid runs identified as that fallback receive the scale.",
+  "Fallback ink is fitted inside its cell, so a fallback scale is a ceiling for that face, not a promise.",
+  "Use four-character OpenType tags in features.",
+  "Try ss01 on a lowercase a in Nugu Code.",
+  "Grid shaping stays within each cell, so enabling liga cannot join adjacent cells.",
+  "The axes key accepts integer coordinates.",
+  "Nina passes wght from 1 to 1000 to the host weight matcher unless the text is bold; bold selects the bold face and the request is reported as ignored.",
+  "Bundled Nugu uses static faces, not interpolation: the pinned text backend shapes a variable face only at its default weight and exposes no other axis.",
+  "The Frame lab lists the reasons a face differs from the request: unavailable families and faces, dropped fallback scales, unsupported axes, wght under bold and fitted ink.",
+]
+example = '''
+typography #"""
+    [
+      {"role":"editor","families":["Nugu Code","Nugu Sans Arabic"],
+       "fallback-scales":{"Nugu Sans Arabic":150},
+       "faces":{"bold":"Nugu Serif","italic":"Nugu Mono","bold-italic":"Nugu Sans"},
+       "features":{"ss01":true},"axes":{"wght":500}}
+    ]
+    """#
+'''
 
 [[section]]
 title = "Replay"

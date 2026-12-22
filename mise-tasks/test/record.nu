@@ -80,6 +80,7 @@ rm $env.RACE_HOOK
 def --wrapped main [...args: string] {
     if ($args | any {|arg| $arg == "--method" }) {
         let payload = (open --raw /dev/stdin | from json)
+        if $payload.target_url != "https://github.com/owner/nina/actions/runs/918" { exit 3 }
         $"($args.1) ($payload.state) ($payload.context)\n" | save --append $env.STATUS_LOG
         print "{}"
     } else if ($args.1 | str starts-with "repos/owner/nina/pulls?") {
@@ -103,7 +104,7 @@ def --wrapped main [...args: string] {
     let live = ($root | path join pr.json)
     let log = ($root | path join status.log)
     $fix.pull_request | to json --raw | save $live
-    with-env {PATH: ([$bin] | append $env.PATH), LIVE_PR: $live, STATUS_LOG: $log, GITHUB_REPOSITORY: 'owner/nina'} {
+    with-env {PATH: ([$bin] | append $env.PATH), LIVE_PR: $live, STATUS_LOG: $log, GITHUB_REPOSITORY: 'owner/nina', GITHUB_RUN_ID: '918'} {
         let rendered = (preview-live $fix)
         assert ($rendered | str contains 'https://github.com/owner/nina/pull/12')
         let statuses = (open --raw $log)

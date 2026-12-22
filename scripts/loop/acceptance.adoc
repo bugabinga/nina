@@ -1,0 +1,36 @@
+= Final acceptance
+
+`mise run verify:specs` verifies evidence; it does not generate reviews, approve a candidate or publish anything.
+Use `.pi/loop/proof/<full commit>/` as the evidence root.
+Only admit evidence after inspecting the originals and confirming the reviewer identities, independence, tested artifacts and observations.
+Hashes detect changes after review, not whether somebody told the truth.
+
+== Per specification
+
+Use the frozen lines in `specs.nu` as addresses, not as a count of requirements.
+Cover every obligation on each line, including applicable bundled references, the GUI inventory and the release plan.
+For each address, describe what was observed and cite the primary evidence under `objects/<sha256>`.
+A passing test name alone is not an observation.
+Keep the mechanical verification, blind QA and two independent judgments separate.
+Each judge must be fresh, must not have implemented the candidate and must review the applicable quality dimensions independently.
+Disagreement, missing evidence and unresolved defects block acceptance.
+
+The `build` field is a SHA-256 digest, without a prefix.
+For mechanical, QA, comparison and per-spec judge records it identifies the same tested executable for that spec.
+For `linux`, `macos` and `windows`, use the digest of that platform's actual native ZIP from the specified CI run.
+For `hosted`, use the digest of the published `provenance.json`.
+The verifier compares the tested packages with the published assets, provenance and checksums, and checks the live manual against the bundled files.
+
+== Integrated candidate
+
+After the per-spec reviews, two new judges inspect the whole product.
+Record their independent decisions in `integration/claude.json` and `integration/openai.json` with `spec` set to `integration`.
+Use the same receipt format as for per-spec judgments.
+For `build`, use the value of `evidence-set` exported by `specs.nu` for this evidence root.
+It binds the reviews to the per-spec receipts, including their artifact identities and citations.
+
+Cover all seven dimensions plus `cross-spec-behavior`, `release-qa` and `bottleneck-resolution`.
+Check the interactions that individual specs cannot establish, particularly recovery with outstanding edits and input.
+Inspect the exact packaged candidate's QA results and the paired measurements, including absolute latency and missed refresh counts.
+An unchanged bottleneck is not resolved just because the baseline is equally slow.
+`11/11` reports per-spec completion; the gate still fails without both integrated judgments.

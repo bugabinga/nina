@@ -34,6 +34,7 @@ nina = { path = "../nina" }
 nina-core = { path = "../nina-core" }
 profiling = { workspace = true, optional = true }
 serde_json.workspace = true
+unicode-segmentation.workspace = true
 smol_str.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -44,11 +45,24 @@ ashpd = { version = "0.13", default-features = false, features = [
   "settings",
 ] }
 futures-lite = "2"
+raw-window-handle = "0.6"
+x11rb = "0.13"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSAccessibility",
+  "NSWorkspace",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 gpui = { version = "0.3.0", features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
