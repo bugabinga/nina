@@ -1871,7 +1871,8 @@ struct PendingWorkspace {
     bell_count: u64,
     visual_bell_count: u64,
     scrolled_rows: BTreeSet<(u64, u32)>,
-    viewport_updates: BTreeSet<u64>,
+    /// Display rows moved per grid since the previous flush, including repeated updates.
+    viewport_updates: BTreeMap<u64, i64>,
     changed_cells: Vec<(u64, u32, u32)>,
     ime: ImeState,
     sidebar_focus: SidebarFocus,
@@ -1910,7 +1911,7 @@ impl PendingWorkspace {
             bell_count: 0,
             visual_bell_count: 0,
             scrolled_rows: BTreeSet::new(),
-            viewport_updates: BTreeSet::new(),
+            viewport_updates: BTreeMap::new(),
             changed_cells: Vec::new(),
             ime: ImeState::default(),
             sidebar_focus: SidebarFocus::default(),
@@ -2049,6 +2050,8 @@ pub struct SessionCore {
     presented: Arc<PresentedFrame>,
     painted: Option<Arc<PresentedFrame>>,
     external_paints: BTreeMap<u64, Arc<PresentedFrame>>,
+    /// Signed viewport movement published by Nvim since each grid was painted.
+    unpainted_scroll: BTreeMap<u64, i64>,
     grid_pool: Vec<Grid>,
     buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
     buffer_metadata_version: u64,
@@ -2169,6 +2172,7 @@ impl SessionCore {
             presented,
             painted: None,
             external_paints: BTreeMap::new(),
+            unpainted_scroll: BTreeMap::new(),
             grid_pool: Vec::with_capacity(MAX_POOLED_GRIDS),
             buffer_metadata,
             buffer_metadata_version: 0,
@@ -2449,10 +2453,13 @@ impl SessionCore {
                 if painted.feedback.origins != origins {
                     Arc::make_mut(&mut painted).feedback.origins = origins;
                 }
+                self.unpainted_scroll
+                    .retain(|grid, _| painted.external_windows.contains_key(grid));
                 self.painted = Some(painted);
             }
             CoreInput::ExternalFramePainted { grid } => {
                 if self.presented.external_windows.contains_key(&grid) {
+                    self.unpainted_scroll.remove(&grid);
                     self.external_paints
                         .insert(grid, self.presented_frame_arc());
                 }
@@ -3250,7 +3257,17 @@ impl SessionCore {
                 line_count,
                 scroll_delta,
             } => {
-                self.pending.viewport_updates.insert(grid);
+                tracing::trace!(
+                    grid,
+                    win,
+                    topline,
+                    botline,
+                    curline,
+                    scroll_delta,
+                    "viewport update"
+                );
+                let moved = self.pending.viewport_updates.entry(grid).or_default();
+                *moved = moved.saturating_add(scroll_delta.unwrap_or_default());
                 Arc::make_mut(&mut self.pending.viewports).insert(
                     grid,
                     ViewportState {
@@ -3567,7 +3584,15 @@ impl SessionCore {
                     }
                 }
                 let mut scroll = self.presented.scroll.clone();
-                for &grid in &self.pending.viewport_updates {
+                for (&grid, &delta) in &self.pending.viewport_updates {
+                    if delta != 0
+                        && self
+                            .grid_paint(grid)
+                            .is_some_and(|paint| paint.viewports.contains_key(&grid))
+                    {
+                        let moved = self.unpainted_scroll.entry(grid).or_default();
+                        *moved = moved.saturating_add(delta);
+                    }
                     if self.environment.tuning.motion_mode
                         != crate::presentation::scene::MotionMode::None
                         && let Some(&next) = self.pending.viewports.get(&grid)
@@ -3666,6 +3691,8 @@ impl SessionCore {
                 if let Some(target) = next_frame.sidebar_focus.cancelled {
                     next_frame.last_sidebar_cancellation = Some((next_flush, target));
                 }
+                self.unpainted_scroll
+                    .retain(|grid, _| next_frame.viewports.contains_key(grid));
                 self.external_paints.retain(|grid, old| {
                     old.external_windows.get(grid) == next_frame.external_windows.get(grid)
                 });
@@ -3792,6 +3819,31 @@ impl SessionCore {
         self.painted_frame().unwrap_or(&self.presented)
     }
 
+    // A hit stays in painted coordinates for inspection and replay. Only the RPC
+    // uses the new viewport. Buffer line differences cannot account for folds or wraps.
+    fn current_pointer_row(&self, grid: u64, row: u32) -> Option<u32> {
+        let Some(&delta) = self.unpainted_scroll.get(&grid) else {
+            return Some(row);
+        };
+        let rows = |frame: &PresentedFrame| {
+            let margins = frame
+                .viewport_margins
+                .get(&grid)
+                .copied()
+                .unwrap_or_default();
+            let height = frame.grids.get(&grid)?.height;
+            Some(margins.top..height.saturating_sub(margins.bottom))
+        };
+        let painted = rows(self.grid_paint(grid)?)?;
+        if !painted.contains(&row) {
+            return Some(row);
+        }
+        let current = rows(&self.presented)?;
+        let offset = i64::from(row - painted.start).checked_sub(delta)?;
+        let mapped = current.start.checked_add(u32::try_from(offset).ok()?)?;
+        current.contains(&mapped).then_some(mapped)
+    }
+
     fn forward_pointer(
         &mut self,
         hit: Option<HitTarget>,
@@ -3849,6 +3901,18 @@ impl SessionCore {
             );
             return;
         }
+        let row = match action.as_str() {
+            "press" | "drag" => {
+                let Some(mapped) = self.current_pointer_row(grid, row) else {
+                    tracing::debug!(flush, grid, row, "painted row scrolled out of view");
+                    return;
+                };
+                mapped
+            }
+            // Never strand an active gesture if its last row has scrolled away.
+            "release" => self.current_pointer_row(grid, row).unwrap_or(row),
+            _ => row,
+        };
         if button == "left" && matches!(action.as_str(), "press" | "drag") {
             self.left_button_held = true;
             Arc::make_mut(&mut self.presented).feedback.tiles = None;

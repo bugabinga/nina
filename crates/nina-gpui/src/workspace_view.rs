@@ -917,7 +917,7 @@ impl NinaWorkspaceView {
         action: &str,
         modifiers: gpui::Modifiers,
         target: &HitTarget,
-    ) {
+    ) -> bool {
         tracing::debug!(
             grid = target.grid,
             row = target.row,
@@ -926,7 +926,7 @@ impl NinaWorkspaceView {
             action,
             "gpui editor cell event"
         );
-        self.session.send_user_action(UserAction::PointerCellClick {
+        let effects = self.session.send_user_action(UserAction::PointerCellClick {
             button: button.to_string(),
             action: action.to_string(),
             modifier: format_modifiers(modifiers),
@@ -934,6 +934,9 @@ impl NinaWorkspaceView {
             row: target.row,
             col: target.col,
         });
+        effects
+            .iter()
+            .any(|e| matches!(e, nina_core::state::CoreEffect::SendMouse { .. }))
     }
 
     fn handle_key_down(
@@ -1238,6 +1241,10 @@ impl NinaWorkspaceView {
         target: HitTarget,
         cx: &mut Context<'_, Self>,
     ) {
+        // A redraw can already be queued while the previous paint is still on
+        // screen. Dispatch against the updated viewport, not a new hit test.
+        self.poll_session();
+        cx.notify();
         let Some(frame) = self.session.core().grid_paint(target.grid) else {
             return;
         };
@@ -1262,13 +1269,12 @@ impl NinaWorkspaceView {
         let Some(button) = mouse_button_name(event.button) else {
             return;
         };
-        self.send_pointer_event(button, "press", event.modifiers, &target);
-        self.pointer_gesture = Some(PointerGesture {
-            button,
-            last: target,
-        });
-        self.poll_session();
-        cx.notify();
+        if self.send_pointer_event(button, "press", event.modifiers, &target) {
+            self.pointer_gesture = Some(PointerGesture {
+                button,
+                last: target,
+            });
+        }
     }
 
     /// Resolves a pointer target in the frame the user saw.
@@ -5742,6 +5748,15 @@ mod tests {
 
     #[gpui::test]
     fn trackpad_click_uses_painted_row_and_cancel_discards_partial_input(cx: &mut TestAppContext) {
+        trackpad_click(cx, false);
+    }
+
+    #[gpui::test]
+    fn trackpad_click_after_an_unpainted_scroll(cx: &mut TestAppContext) {
+        trackpad_click(cx, true);
+    }
+
+    fn trackpad_click(cx: &mut TestAppContext, advance: bool) {
         use std::time::Duration;
         let (_dir, mut session) = ui2_session(None);
         let timeout = Duration::from_secs(10);
@@ -5773,8 +5788,6 @@ mod tests {
             let scene = scene.as_ref().unwrap();
             (scene.windows[0].grid, scene.metrics.line_height)
         });
-        let top =
-            cx.update(|_, cx| view.read(cx).session.presented_frame().viewports[&grid].topline);
         let pos = point(px(rect.x + 2.0), px(rect.y + 2.75 * h));
         let scroll = |phase, rows: f32| ScrollEvent {
             position: pos,
@@ -5789,6 +5802,36 @@ mod tests {
         };
         cx.simulate_event(scroll(gpui::TouchPhase::Started, 0.5));
         assert_eq!(offset(cx), h * 0.5);
+        let top = cx.update(|_, cx| {
+            let paint = view.read(cx).session.core().painted_frame().unwrap();
+            let top = paint.viewports[&grid].topline;
+            let line = (0..3)
+                .map(|col| paint.cell_text(grid, 3, col).unwrap())
+                .collect::<String>();
+            assert_eq!(line, (top + 4).to_string());
+            top
+        });
+        if advance {
+            view.update(cx, |view, _| {
+                use nina::msgpack::Value;
+                // Force the redraw onto the RPC queue without pumping GPUI or painting it.
+                // line('w0') is one-based, win_viewport.topline is zero-based.
+                let scroll = "vim.cmd.normal({args={vim.keycode('<C-e>')}, bang=true})
+                              vim.cmd.redraw()
+                              return vim.fn.line('w0')";
+                let first = view
+                    .session
+                    .rpc_call_sync(
+                        "nvim_exec_lua",
+                        vec![Value::Str(scroll.into()), Value::Array(vec![])],
+                        timeout,
+                    )
+                    .unwrap();
+                assert_eq!(first.as_i64(), i64::try_from(top + 2).ok());
+                let paint = view.session.core().painted_frame().unwrap();
+                assert_eq!(paint.viewports[&grid].topline, top);
+            });
+        }
         cx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::default());
         view.update(cx, |view, _| {
             let hit = &view.pointer_gesture.as_ref().unwrap().last;
