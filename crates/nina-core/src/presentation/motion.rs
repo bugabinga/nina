@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::feedback::{STRUCTURAL_MS, cell_delta, remaining};
-use super::scene::{CellMetrics, Rect, TiledWindowSurface};
-use crate::state::{GridPlacement, PresentedFrame};
+use super::scene::{CellMetrics, Rect, TiledWindowSurface, col_px, row_px};
+use crate::state::{CursorPosition, GridPlacement, PresentedFrame};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Cells {
@@ -112,6 +112,80 @@ fn pair(a: &GridPlacement, b: &GridPlacement) -> Option<(Axis, Cells, bool, u32)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct SplitPose {
+    far_side: bool,
+    projection: u32,
+    rest: f32,
+    caret: Option<CursorPosition>,
+    wide_caret: bool,
+}
+
+impl SplitPose {
+    fn caret_rect(self, rect: Rect, metrics: CellMetrics) -> Option<Rect> {
+        // Structural clips paint unscrolled cells, including the caret.
+        self.caret.map(|c| {
+            Rect::new(
+                rect.x + col_px(c.col, metrics.cell_width),
+                rect.y + row_px(c.row, metrics.line_height),
+                metrics.cell_width,
+                metrics.line_height,
+            )
+        })
+    }
+
+    fn contour(
+        self,
+        axis: Axis,
+        rect: Rect,
+        metrics: CellMetrics,
+        caret: Option<Rect>,
+    ) -> (f32, [Rect; 3]) {
+        let (main, extent, cross_origin, cross_extent) = axis.pixels(rect);
+        let step = axis.step(metrics);
+        let cross = axis.orthogonal().step(metrics);
+        let growth = 1.0 - self.rest;
+        let center = cross_origin
+            + ((cell_delta(self.projection, 0) + 0.5) * cross).clamp(0.0, cross_extent);
+        let (lo, hi, depth) = caret.map_or((center, center, 0.0), |r| {
+            let (edge, cw, y, ch) = axis.pixels(r);
+            (
+                y.min(center),
+                (y + ch).max(center),
+                if self.far_side {
+                    edge + cw * 2.0 - main
+                } else {
+                    main + extent - edge
+                },
+            )
+        });
+        let depth = (extent * growth)
+            .max(step.min(extent))
+            .max(depth)
+            .min(extent);
+        let lo = (lo - cross_extent * growth).max(cross_origin);
+        let hi = (hi + cross_extent * growth).min(cross_origin + cross_extent);
+        let inner_lo = (lo + cross * growth.min(self.rest)).min(hi);
+        let inner_hi = (hi - cross * growth.min(self.rest)).max(inner_lo);
+        let bands = [
+            (lo, inner_lo, depth * 0.67),
+            (inner_lo, inner_hi, depth),
+            (inner_hi, hi, depth * 0.67),
+        ];
+        (
+            center,
+            bands.map(|(a, b, d)| {
+                let left = if self.far_side {
+                    main
+                } else {
+                    main + extent - d
+                };
+                axis.rect(left, d, a, b - a)
+            }),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 enum Change {
     Split {
         new: u64,
@@ -123,6 +197,8 @@ enum Change {
         survivor: u64,
         origin_shift: f32,
         edge_shift: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reveal: Option<SplitPose>,
     },
     Resize {
         lead: u64,
@@ -203,7 +279,7 @@ impl TileMotion {
             ((None, None), (None, None), None, None) => return previous.feedback.tiles,
             ((None, None), (Some(new), None), Some(survivor), None) => {
                 let old = previous.placements.get(&survivor.grid)?;
-                let in_source = |c: &crate::state::CursorPosition| {
+                let in_source = |c: &CursorPosition| {
                     c.grid == survivor.grid && c.row < old.height && c.col < old.width
                 };
                 let cursor = previous.cursor.filter(in_source).or_else(|| {
@@ -242,6 +318,33 @@ impl TileMotion {
                 }
                 let (from, old_width, _, _) = axis.cells(before.into());
                 let (to, width, _, _) = axis.cells(region);
+                // Only the entering pane is clipped by Split. Keep its pose if it
+                // survives this join; the original pane already occupies its full rect.
+                let reveal = previous.feedback.tiles.and_then(|tile| match tile.change {
+                    Change::Split {
+                        new,
+                        far_side,
+                        projection,
+                        ..
+                    } if tile.axis == axis && tile.region == region && new == survivor.grid => {
+                        let caret = previous.cursor.filter(|c| c.grid == survivor.grid);
+                        let wide_caret = caret.is_some_and(|c| {
+                            previous
+                                .grids
+                                .get(&c.grid)
+                                .and_then(|grid| grid.cell(c.row, c.col.saturating_add(1)))
+                                .is_some_and(|cell| cell.text.is_empty())
+                        });
+                        Some(SplitPose {
+                            far_side,
+                            projection,
+                            rest: remaining(tile.age, STRUCTURAL_MS),
+                            caret,
+                            wide_caret,
+                        })
+                    }
+                    _ => None,
+                });
                 (
                     axis,
                     region,
@@ -252,6 +355,7 @@ impl TileMotion {
                             old_width.saturating_add(from),
                             width.saturating_add(to),
                         ),
+                        reveal,
                     },
                 )
             }
@@ -377,11 +481,20 @@ impl TileMotion {
                 projection,
                 gutter,
             } if tile.grid == new => {
-                let growth = 1.0 - rest;
-                let cross = axis.orthogonal().step(metrics);
-                let center = cross_origin
-                    + ((cell_delta(projection, 0) + 0.5) * cross).clamp(0.0, cross_extent);
-                let reach = (growth / 0.9).min(1.0);
+                let pose = SplitPose {
+                    far_side,
+                    projection,
+                    rest,
+                    caret: frame.cursor.filter(|c| c.grid == tile.grid),
+                    wide_caret: false,
+                };
+                let (center, clips) = pose.contour(
+                    axis,
+                    tile.rect,
+                    metrics,
+                    pose.caret_rect(tile.rect, tile.metrics),
+                );
+                let reach = ((1.0 - rest) / 0.9).min(1.0);
                 let cut = if far_side {
                     main - cell_delta(gutter, 0) * step * 0.5
                 } else {
@@ -393,80 +506,80 @@ impl TileMotion {
                     center + (cross_origin - center) * reach,
                     (cross_extent * reach).max(1.0),
                 ));
-                let caret = frame
-                    .cursor
-                    .filter(|c| c.grid == tile.grid)
-                    .map(|c| axis.pixels(tile.own_cell_rect(c.row, c.col)));
-                let (lo, hi, depth) = caret.map_or((center, center, 0.0), |(edge, cw, y, ch)| {
-                    (
-                        y.min(center),
-                        (y + ch).max(center),
-                        if far_side {
-                            edge + cw * 2.0 - main
-                        } else {
-                            main + extent - edge
-                        },
-                    )
-                });
-                let depth = (extent * growth)
-                    .max(step.min(extent))
-                    .max(depth)
-                    .min(extent);
-                let lo = (lo - cross_extent * growth).max(cross_origin);
-                let hi = (hi + cross_extent * growth).min(cross_origin + cross_extent);
-                let inner_lo = (lo + cross * growth.min(rest)).min(hi);
-                let inner_hi = (hi - cross * growth.min(rest)).max(inner_lo);
-                let mut pieces = [None; 3];
-                for (i, (a, b, d)) in [
-                    (lo, inner_lo, depth * 0.67),
-                    (inner_lo, inner_hi, depth),
-                    (inner_hi, hi, depth * 0.67),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let (left_edge, right) = if far_side {
-                        (main, main + d)
-                    } else {
-                        (main + extent - d, main + extent)
-                    };
-                    pieces[i] = piece(left_edge, right, a, b, 0.0);
-                    if a < b {
-                        seam[i] = Some(axis.rect(
-                            if far_side { right - 1.0 } else { left_edge },
-                            1.0,
-                            a,
-                            b - a,
-                        ));
+                std::array::from_fn(|i| {
+                    let clip = clips[i];
+                    let (a, w, c, h) = axis.pixels(clip);
+                    if h > 0.0 {
+                        let edge = if far_side { a + w - 1.0 } else { a };
+                        seam[i] = Some(axis.rect(edge, 1.0, c, h));
                     }
-                }
-                pieces
+                    (w > 0.0 && h > 0.0).then_some(TilePiece {
+                        clip,
+                        offset: [0.0; 2],
+                    })
+                })
             }
             Change::Join {
                 survivor,
                 origin_shift,
                 edge_shift,
+                reveal,
             } if tile.grid == survivor => {
                 let du = origin_shift * step * rest;
-                let left_edge = (main + du).max(start);
-                let right = (main + extent + edge_shift * step * rest).min(end);
-                let edge = if origin_shift > 0.0 {
-                    left_edge
-                } else {
-                    right - 1.0
+                let mut join_piece = |i: usize, a: f32, b: f32, c: f32, d: f32| {
+                    let edge = if origin_shift > 0.0 { a } else { b - 1.0 };
+                    let part = piece(a, b, c, d, du)?;
+                    seam[i] = Some(axis.rect(edge, 1.0, c, d - c));
+                    Some(part)
                 };
-                seam[0] = Some(axis.rect(edge, 1.0, cross_origin, cross_extent));
-                [
-                    piece(
-                        left_edge,
-                        right,
+                let cross_end = cross_origin + cross_extent;
+                let clips = reveal.and_then(|pose| {
+                    let old_rect = axis.rect(
+                        main + origin_shift * step,
+                        extent + (edge_shift - origin_shift) * step,
                         cross_origin,
-                        cross_origin + cross_extent,
-                        du,
-                    ),
-                    None,
-                    None,
-                ]
+                        cross_extent,
+                    );
+                    let caret = pose.caret_rect(old_rect, tile.metrics);
+                    let (_, clips) = pose.contour(axis, old_rect, metrics, caret);
+                    // Match the scene's fallback if the previous reveal could not
+                    // show its caret. In that case the full pane was already visible.
+                    let visible = caret.is_none_or(|r| {
+                        let width = if pose.wide_caret {
+                            r.width * 2.0
+                        } else {
+                            r.width
+                        };
+                        clips.iter().any(|clip| {
+                            clip.contains(r.x + 0.01, r.y + 0.01)
+                                && clip.contains(r.x + width - 0.01, r.y + r.height - 0.01)
+                        })
+                    });
+                    visible.then_some(clips)
+                });
+                if let Some(clips) = clips {
+                    // Adjacent bands keep their shared edges; only the outer edges
+                    // expand across the pane. No overlap or change of cell scale.
+                    let expand = |from, to| from + (to - from) * (1.0 - rest);
+                    std::array::from_fn(|i| {
+                        let (a, w, c, h) = axis.pixels(clips[i]);
+                        let lo = if i == 0 { expand(c, cross_origin) } else { c };
+                        let hi = if i == 2 {
+                            expand(c + h, cross_end)
+                        } else {
+                            c + h
+                        };
+                        join_piece(i, expand(a, main), expand(a + w, main + extent), lo, hi)
+                    })
+                } else {
+                    let left_edge = (main + du).max(start);
+                    let right = (main + extent + edge_shift * step * rest).min(end);
+                    [
+                        join_piece(0, left_edge, right, cross_origin, cross_end),
+                        None,
+                        None,
+                    ]
+                }
             }
             Change::Resize {
                 lead,

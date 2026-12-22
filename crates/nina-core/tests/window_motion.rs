@@ -303,6 +303,98 @@ fn split_reveal_contains_the_new_caret_and_close_during_entry_removes_its_grid()
 }
 
 #[test]
+fn a_join_keeps_the_surviving_split_panes_in_flight_clip() {
+    for axis in [Axis::Across, Axis::Down] {
+        for new_on_far_side in [false, true] {
+            let mut core = workspace(axis, true);
+            let (original, entering) = if new_on_far_side { (0, 5) } else { (5, 0) };
+            let mut split = axis.rect(2, original, 4, "L");
+            split.extend(axis.rect(3, entering, 4, "R"));
+            split.push(RedrawEvent::GridCursorGoto {
+                grid: 3,
+                row: 1,
+                col: 1,
+            });
+            publish(&mut core, split);
+            core.step(CoreInput::FrameTick { delta_ms: 18 });
+            let before = scene(&core);
+            let masked = if new_on_far_side { 8.5 } else { 0.5 };
+            let stepped = if new_on_far_side { 7.5 } else { 1.5 };
+            let retired = if new_on_far_side { 1.5 } else { 7.5 };
+            let caret = before.cursor_rect.unwrap();
+            let before_target = hit(&core, &before, (caret.x + 5.0, caret.y + 5.0));
+            assert_eq!(before_target, Some((3, 1, 1, "R".into())));
+            assert_eq!(hit(&core, &before, axis.point(&before, masked, 1.5)), None);
+            assert_eq!(
+                hit(&core, &before, axis.point(&before, stepped, 0.15)),
+                None
+            );
+            assert_eq!(
+                hit(&core, &before, axis.point(&before, stepped, 1.5))
+                    .unwrap()
+                    .0,
+                3
+            );
+            assert_eq!(
+                hit(&core, &before, axis.point(&before, retired, 1.5))
+                    .unwrap()
+                    .0,
+                2
+            );
+
+            let mut join = axis.rect(3, 0, 9, "R");
+            join.extend([
+                RedrawEvent::WinClose { grid: 2 },
+                RedrawEvent::GridDestroy { grid: 2 },
+                RedrawEvent::GridCursorGoto {
+                    grid: 3,
+                    row: 1,
+                    col: 1,
+                },
+            ]);
+            publish(&mut core, join);
+            let after = scene(&core);
+            assert_eq!(after.windows.len(), 1);
+            assert_eq!(after.windows[0].grid, 3);
+            assert_eq!(hit(&core, &after, axis.point(&after, masked, 1.5)), None);
+            assert_eq!(hit(&core, &after, axis.point(&after, stepped, 0.15)), None);
+            assert_eq!(
+                hit(&core, &after, axis.point(&after, stepped, 1.5))
+                    .unwrap()
+                    .0,
+                3
+            );
+            assert_eq!(hit(&core, &after, axis.point(&after, retired, 1.5)), None);
+            assert_eq!(after.cursor_rect, Some(caret));
+            assert_eq!(
+                hit(&core, &after, (caret.x + 5.0, caret.y + 5.0)),
+                before_target
+            );
+
+            let mut disabled = core.clone();
+            disabled.step(CoreInput::Tuning {
+                value: Tuning {
+                    motion_mode: MotionMode::None,
+                    ..Tuning::default()
+                },
+            });
+            core.step(CoreInput::FrameTick { delta_ms: 72 });
+            let mid = scene(&core);
+            assert_eq!(
+                hit(&core, &mid, axis.point(&mid, masked, 1.5)).unwrap().0,
+                3
+            );
+            core.step(CoreInput::FrameTick { delta_ms: 128 });
+            let end = scene(&core);
+            let off = scene(&disabled);
+            assert!(end.tile_motion_rect.is_none());
+            assert_eq!(end.windows, off.windows);
+            assert_eq!(end.cursor_rect, off.cursor_rect);
+        }
+    }
+}
+
+#[test]
 fn a_direct_drag_never_replays_the_acknowledged_resize() {
     let axis = Axis::Across;
     let mut core = workspace(axis, false);
