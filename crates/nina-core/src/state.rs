@@ -2767,10 +2767,12 @@ impl SessionCore {
                 self.interrupted_geometry.insert(grid);
                 if !placement.floating {
                     self.pending.dormant_tiles.insert(grid, placement);
+                } else if self.pending.cursor.is_some_and(|c| c.grid == grid) {
+                    // The focused float still receives edits on its own grid. Keep
+                    // its last reported placement only while focus confirms it.
+                    Arc::make_mut(&mut self.pending.placements).insert(grid, placement);
                 }
             }
-            // Raw float cells can still arrive without fresh placement in this mode.
-            // Leave them unplaced rather than drawing actionable stale geometry.
             self.split_topology_dirty = true;
             self.settle_next_geometry = true;
             self.pending.last_editor_cursor = None;
@@ -3455,6 +3457,17 @@ impl SessionCore {
             }
             RedrawEvent::Flush => {
                 self.reconcile_resized_tiles();
+                if !self.pending.dormant_tiles.is_empty()
+                    && let Some(previous) = self.presented.cursor
+                    && self.pending.cursor.is_none_or(|c| c.grid != previous.grid)
+                    && self
+                        .pending
+                        .placements
+                        .get(&previous.grid)
+                        .is_some_and(|p| p.floating)
+                {
+                    Arc::make_mut(&mut self.pending.placements).remove(&previous.grid);
+                }
                 self.pending.startup_ui2_requested = false;
                 let next_flush = self.presented.flush_index + 1;
                 let mut splits_changed = self.split_metadata_invalidated();

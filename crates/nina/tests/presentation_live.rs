@@ -2940,13 +2940,13 @@ fn legacy_grid_peer_does_not_withdraw_ninas_linegrid() {
 
 #[cfg(unix)]
 fn check_single_grid_peer(linegrid: bool, focus_float: bool) {
-    let _ = nina::test_logging::init_test_logging();
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
 
     use nina::rpc::RpcClient;
     use nina_core::accessibility::{DEFAULT_GRID_KEY, Id, TextCells, tree_with_cells};
 
+    let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("mixed-grids");
     let init = dir.0.join("init.lua");
     std::fs::write(
@@ -3031,6 +3031,22 @@ fn check_single_grid_peer(linegrid: bool, focus_float: bool) {
     }));
     assert_eq!(tiled_count(&session), 0);
     if focus_float {
+        session.send_user_action(UserAction::KeyInput {
+            keys: "iX<Esc>".into(),
+        });
+        assert!(
+            session.wait_until(timeout, |s| s.presented_frame().cell_text(old_float, 0, 0)
+                == Some("X"))
+        );
+        let frame = session.presented_frame();
+        let scene = PresentationScene::build(frame, &mut PresentationMemory::new(), scene_params());
+        assert!(scene.floats.iter().any(|float| float.grid == old_float));
+        assert!(
+            tree_with_cells(frame, &scene, None, None)
+                .children
+                .iter()
+                .any(|node| node.value.starts_with('X'))
+        );
         session.send_user_action(UserAction::KeyInput {
             keys: ":wincmd p<CR>A?<Esc>".into(),
         });
