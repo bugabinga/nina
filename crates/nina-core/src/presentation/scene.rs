@@ -1629,9 +1629,12 @@ impl PresentationScene {
         let cursor_rect = if frame.busy || frame.active_external_window().is_some() {
             None
         } else {
-            frame.cursor.map(|c| {
-                compute_cursor_rect(c, &out.windows, &out.floats, editor_x, params.metrics)
-            })
+            frame
+                .cursor
+                .filter(|c| c.grid == 1 || frame.placements.contains_key(&c.grid))
+                .map(|c| {
+                    compute_cursor_rect(c, &out.windows, &out.floats, editor_x, params.metrics)
+                })
         };
 
         out.flush_index = frame.flush_index;

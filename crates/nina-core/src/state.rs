@@ -1077,8 +1077,12 @@ impl PresentedFrame {
     /// Resolves an already chosen grid-local cell into a [`HitTarget`] against this frame.
     ///
     /// Used for input the presenter positioned itself (see [`UserAction::PointerCellClick`]);
-    /// `win` is `None` for the default grid `1` and for grids without a window.
+    /// Only the default grid `1` and placed windows can be pointer targets.
     pub fn grid_cell_target(&self, grid: u64, row: u32, col: u32) -> Option<HitTarget> {
+        let win = self.grid_window(grid);
+        if grid != 1 && win.is_none() {
+            return None;
+        }
         let grid_data = self.grids.get(&grid)?;
         let cell = grid_data.cell(row, col)?;
         let is_wide_continuation = cell.text.is_empty()
@@ -1088,7 +1092,7 @@ impl PresentedFrame {
                 .is_some_and(|prev| !prev.text.is_empty());
         Some(HitTarget {
             grid,
-            win: self.grid_window(grid),
+            win,
             row,
             col,
             cell_text: cell.text.to_string(),
@@ -1826,10 +1830,18 @@ fn desired_grid_size(
     )
 }
 
+#[derive(Debug, Clone, Default)]
+struct RootResize {
+    allocated: BTreeSet<u64>,
+    cleared: bool,
+}
+
 #[derive(Debug, Clone)]
 struct PendingWorkspace {
     grids: Arc<BTreeMap<u64, Arc<Grid>>>,
     placements: Arc<BTreeMap<u64, GridPlacement>>,
+    root_resize: Option<RootResize>,
+    dormant_tiles: BTreeMap<u64, GridPlacement>,
     cursor: Option<CursorPosition>,
     last_editor_cursor: Option<CursorPosition>,
     mode: SmolStr,
@@ -1867,6 +1879,8 @@ impl PendingWorkspace {
         Self {
             grids: Arc::new(BTreeMap::new()),
             placements: Arc::new(BTreeMap::new()),
+            root_resize: None,
+            dormant_tiles: BTreeMap::new(),
             cursor: None,
             last_editor_cursor: None,
             mode: SmolStr::new_static("normal"),
@@ -2716,6 +2730,61 @@ impl SessionCore {
         });
     }
 
+    fn reconcile_resized_tiles(&mut self) {
+        let Some(RootResize {
+            allocated,
+            cleared: true,
+        }) = self.pending.root_resize.take()
+        else {
+            return;
+        };
+        // Pinned Nvim sends grid_resize for every allocated tiled grid during
+        // screen_resize. In shared single-grid mode it frees those allocations
+        // without grid_destroy or win_hide. Grid 1 already contains the editor.
+        let mut tiles = self.pending.placements.values().filter(|p| !p.floating);
+        let previously_tiled = tiles.clone().next().is_some();
+        let tiled_repaint = tiles.any(|p| allocated.contains(&p.grid));
+        if previously_tiled && !tiled_repaint {
+            for (grid, placement) in std::mem::take(Arc::make_mut(&mut self.pending.placements)) {
+                self.interrupted_geometry.insert(grid);
+                if !placement.floating {
+                    self.pending.dormant_tiles.insert(grid, placement);
+                }
+            }
+            // Raw float cells can still arrive without fresh placement in this mode.
+            // Leave them unplaced rather than drawing actionable stale geometry.
+            self.split_topology_dirty = true;
+            self.settle_next_geometry = true;
+            self.pending.last_editor_cursor = None;
+        }
+        // On restoration Nvim can reallocate an unchanged tile without a fresh
+        // win_pos. Move/replace/hide events above supersede the retained placement.
+        let unchanged_tiles = !self.pending.dormant_tiles.is_empty()
+            && self
+                .pending
+                .dormant_tiles
+                .keys()
+                .all(|grid| allocated.contains(grid));
+        if tiled_repaint || unchanged_tiles {
+            for (grid, placement) in std::mem::take(&mut self.pending.dormant_tiles) {
+                if allocated.contains(&grid) {
+                    Arc::make_mut(&mut self.pending.placements).insert(grid, placement);
+                    self.split_topology_dirty = true;
+                    self.settle_next_geometry = true;
+                }
+            }
+            if let Some(cursor) = self.pending.cursor
+                && self
+                    .pending
+                    .placements
+                    .get(&cursor.grid)
+                    .is_some_and(|p| !p.floating)
+            {
+                self.pending.last_editor_cursor = Some(cursor);
+            }
+        }
+    }
+
     fn note_window_placement(&mut self, grid: u64, new_placement: Option<(i64, bool)>) {
         // win_gettype() can change when a window becomes tiled or floating in place.
         self.split_topology_dirty |= self
@@ -2845,6 +2914,25 @@ impl SessionCore {
                 width,
                 height,
             } => {
+                if grid == 1 {
+                    self.pending.root_resize = Some(RootResize::default());
+                } else {
+                    // A dormant tile is never resized by itself. A new allocation
+                    // outside a screen resize can be a conversion to a raw float.
+                    if self.pending.dormant_tiles.contains_key(&grid)
+                        && (self.pending.root_resize.is_none()
+                            || self
+                                .pending
+                                .grids
+                                .get(&grid)
+                                .is_none_or(|g| (g.width, g.height) != (width, height)))
+                    {
+                        self.pending.dormant_tiles.remove(&grid);
+                    }
+                    if let Some(resize) = &mut self.pending.root_resize {
+                        resize.allocated.insert(grid);
+                    }
+                }
                 self.pending.snapshot_dirty = true;
                 if let Some(g) = self.pending.grid_mut(grid, &mut self.grid_pool) {
                     g.resize(width, height);
@@ -2886,12 +2974,18 @@ impl SessionCore {
                 }
             }
             RedrawEvent::GridClear { grid } => {
+                if grid == 1
+                    && let Some(resize) = &mut self.pending.root_resize
+                {
+                    resize.cleared = true;
+                }
                 self.pending.snapshot_dirty = true;
                 if let Some(g) = self.pending.grid_mut(grid, &mut self.grid_pool) {
                     g.clear();
                 }
             }
             RedrawEvent::GridDestroy { grid } => {
+                self.pending.dormant_tiles.remove(&grid);
                 self.seen_floats.remove(&grid);
                 self.interrupted_geometry.insert(grid);
                 self.note_window_placement(grid, None);
@@ -3008,6 +3102,7 @@ impl SessionCore {
                 width,
                 height,
             } => {
+                self.pending.dormant_tiles.remove(&grid);
                 self.note_window_placement(grid, Some((win, false)));
                 self.pending.snapshot_dirty = true;
                 if self.pending.external_windows.contains_key(&grid) {
@@ -3046,6 +3141,7 @@ impl SessionCore {
                 screen_row,
                 screen_col,
             } => {
+                self.pending.dormant_tiles.remove(&grid);
                 let unknown = self.presented.ui2_windows.role(win).is_none();
                 self.note_window_placement(grid, unknown.then_some((win, true)));
                 let (width, height) = self
@@ -3103,11 +3199,13 @@ impl SessionCore {
                 );
             }
             RedrawEvent::WinExternalPos { grid, win } => {
+                self.pending.dormant_tiles.remove(&grid);
                 self.note_window_placement(grid, None);
                 Arc::make_mut(&mut self.pending.placements).remove(&grid);
                 Arc::make_mut(&mut self.pending.external_windows).insert(grid, win);
             }
             RedrawEvent::WinHide { grid } | RedrawEvent::WinClose { grid } => {
+                self.pending.dormant_tiles.remove(&grid);
                 if matches!(event, RedrawEvent::WinClose { .. }) {
                     self.seen_floats.remove(&grid);
                 }
@@ -3338,6 +3436,7 @@ impl SessionCore {
                 self.pending.busy = false;
             }
             RedrawEvent::Flush => {
+                self.reconcile_resized_tiles();
                 self.pending.startup_ui2_requested = false;
                 let next_flush = self.presented.flush_index + 1;
                 let mut splits_changed = self.split_metadata_invalidated();
@@ -3674,8 +3773,16 @@ impl SessionCore {
             ..
         } = *target;
         // Never redirect a click to a different window reusing the grid, or clamp
-        // an out-of-bounds click onto a newly resized grid.
+        // an out-of-bounds click onto a newly resized grid. A click on a painted
+        // single-grid editor also cannot be reused after tiling resumes.
         if self.presented.grid_window(grid) != target.win
+            || (grid == 1
+                && !self
+                    .pointer_frame()
+                    .placements
+                    .values()
+                    .any(|p| !p.floating)
+                && self.presented.placements.values().any(|p| !p.floating))
             || self
                 .presented
                 .grids

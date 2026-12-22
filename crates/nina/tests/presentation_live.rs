@@ -2833,6 +2833,218 @@ fn mousefocus_rechecks_visual_selection_and_tab_in_nvim_after_paint() {
 
 #[cfg(unix)]
 #[test]
+fn non_multigrid_peer_keeps_the_editor_visible_and_clickable() {
+    check_single_grid_peer(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_grid_peer_does_not_withdraw_ninas_linegrid() {
+    check_single_grid_peer(false);
+}
+
+#[cfg(unix)]
+fn check_single_grid_peer(linegrid: bool) {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    use nina::rpc::RpcClient;
+
+    let dir = fresh_temp_dir("mixed-grids");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.opt.mouse = 'a'
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+            vim.fn.setline(1, 'left buffer')
+            vim.cmd('rightbelow vnew')
+            vim.fn.setline(1, 'right buffer')
+            vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), false,
+                { relative = 'editor', row = 2, col = 3, width = 10, height = 2 })
+        end })
+    ",
+    )
+    .unwrap();
+    let config = presentation_config(&init);
+    let recorder = Recorder::new(config.launch_mode(), 80, 24, "clean+ui2", "mixed grids");
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir.0, None), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    let tiled_count = |s: &LiveSession| {
+        s.presented_frame()
+            .placements
+            .values()
+            .filter(|p| !p.floating)
+            .count()
+    };
+    assert!(session.wait_until(timeout, |s| {
+        let frame = s.presented_frame();
+        tiled_count(s) == 2 && frame.mouse_enabled && frame.placements.values().any(|p| p.floating)
+    }));
+    let frame = session.presented_frame();
+    let old_grid = frame.cursor.unwrap().grid;
+    let old_float = frame.placements.values().find(|p| p.floating).unwrap().grid;
+    let left = frame
+        .placements
+        .values()
+        .find(|p| !p.floating && p.grid != old_grid)
+        .unwrap();
+    let (row, col, left_win) = (left.screen_row, left.screen_col, left.win);
+    session.mark_frame_painted(&[]);
+
+    let address = session
+        .rpc_call_sync(
+            "nvim_get_vvar",
+            vec![Value::Str("servername".into())],
+            timeout,
+        )
+        .unwrap();
+    let address = address.as_str().unwrap();
+    let socket = UnixStream::connect(address).unwrap();
+    let other = RpcClient::start(socket.try_clone().unwrap(), socket.try_clone().unwrap());
+    other
+        .call_sync(
+            "nvim_ui_attach",
+            vec![
+                Value::Uint(80),
+                Value::Uint(24),
+                Value::Map(vec![(
+                    Value::Str("ext_linegrid".into()),
+                    Value::Bool(linegrid),
+                )]),
+            ],
+            timeout,
+        )
+        .unwrap();
+    assert!(session.wait_until(timeout, |s| {
+        let frame = s.presented_frame();
+        frame.cursor.is_some_and(|cursor| cursor.grid == 1)
+            && frame.cell_text(1, row, col) == Some("l")
+    }));
+    let frame = session.presented_frame();
+    assert_eq!(
+        frame.options.get("ext_multigrid"),
+        Some(&OptionValue::Bool(true))
+    );
+    assert_eq!(
+        frame.options.get("ext_linegrid"),
+        Some(&OptionValue::Bool(true))
+    );
+    let scene = PresentationScene::build(frame, &mut PresentationMemory::new(), scene_params());
+    let cell_center = |index| f32::from(u16::try_from(index).unwrap()) + 0.5;
+    let hit = scene.hit_test_px(
+        frame,
+        scene.editor_rect.x + cell_center(col) * scene.metrics.cell_width,
+        scene.editor_rect.y + cell_center(row) * scene.metrics.line_height,
+    );
+    let pointer = |grid, action: &str| UserAction::PointerCellClick {
+        button: "left".into(),
+        action: action.into(),
+        modifier: String::new(),
+        grid,
+        row,
+        col,
+    };
+    assert!(scene.windows.is_empty() && scene.floats.is_empty());
+    for grid in [old_grid, old_float] {
+        assert!(
+            session.send_user_action(pointer(grid, "press")).is_empty(),
+            "retired painted grid {grid} remained addressable"
+        );
+    }
+    let target = hit.and_then(|hit| match hit {
+        SceneHit::EditorCell(cell) => Some((cell.grid, cell.win, cell.row, cell.col)),
+        _ => None,
+    });
+    assert_eq!(target, Some((1, None, row, col)));
+    session.mark_frame_painted(&[]);
+    let effect = session.send_user_action(pointer(1, "press"));
+    assert_eq!(
+        effect,
+        [CoreEffect::SendMouse {
+            button: "left".into(),
+            action: "press".into(),
+            modifier: String::new(),
+            grid: 1,
+            row,
+            col,
+        }]
+    );
+    assert!(session.wait_until(timeout, |s| {
+        s.rpc_call_sync("nvim_eval", vec![Value::Str("win_getid()".into())], timeout)
+            .is_ok_and(|win| win.as_i64() == Some(left_win))
+    }));
+    let release = session.send_user_action(pointer(1, "release"));
+    session.send_user_action(UserAction::KeyInput {
+        keys: "A!<Esc>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        s.presented_frame().cell_text(1, row, col + 11) == Some("!")
+    }));
+    session.mark_frame_painted(&[]);
+
+    // A cold Nina attachment has never received any win_pos for these splits.
+    let attach = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(address.into()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut attached = LiveSession::start(attach, isolated_spawn_env(&dir.0, None), None);
+    assert_eq!(
+        attached.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    assert!(attached.wait_until(timeout, |s| {
+        s.presented_frame().cell_text(1, row, col + 11) == Some("!")
+            && s.presented_frame()
+                .hit_test(col, row)
+                .is_some_and(|hit| hit.grid == 1)
+    }));
+    assert_eq!(
+        attached.send_user_action(UserAction::RequestClose),
+        [CoreEffect::DetachUi]
+    );
+    drop(attached);
+    assert_eq!(
+        other
+            .call_sync("nvim_get_current_line", vec![], timeout)
+            .unwrap()
+            .as_str(),
+        Some("left buffer!")
+    );
+
+    other.call_sync("nvim_ui_detach", vec![], timeout).unwrap();
+    socket.shutdown(Shutdown::Both).unwrap();
+    assert!(session.wait_until(timeout, |s| tiled_count(s) == 2));
+    assert!(
+        session.send_user_action(pointer(1, "press")).is_empty(),
+        "mixed paint outlived its layout"
+    );
+    let capture = session.snapshot_capture().unwrap();
+    let split = nina_core::replay::rebatch_redraws_single_event(&capture);
+    let expected_mouse = [effect, release].concat();
+    for input in [&capture, &split] {
+        let replay = replay_capture(input);
+        let replayed_mouse: Vec<_> = replay
+            .all_effects
+            .into_iter()
+            .filter(|effect| matches!(effect, CoreEffect::SendMouse { .. }))
+            .collect();
+        assert_eq!(replayed_mouse, expected_mouse);
+        assert_eq!(
+            replay.final_frame.placements,
+            session.presented_frame().placements
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn negotiated_off_tabline_and_popupmenu_yield_to_nvims_own_surfaces() {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
