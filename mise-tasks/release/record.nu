@@ -22,7 +22,9 @@ def --wrapped gh [...args: string] {
 }
 
 def status [repo: string, sha: string, state: string, description: string] {
-    let payload = ({state: $state, context: $CONTEXT, description: $description} | to json --raw)
+    let run = ($env.GITHUB_RUN_ID? | default '')
+    let link = if $run =~ '^[0-9]+$' { {target_url: $'https://github.com/($repo)/actions/runs/($run)'} } else { {} }
+    let payload = ({state: $state, context: $CONTEXT, description: $description} | merge $link | to json --raw)
     let result = ($payload | ^gh api $'repos/($repo)/statuses/($sha)' --method POST --input - | complete)
     if $result.exit_code != 0 { fail 'GitHub status write failed' }
 }
@@ -200,7 +202,7 @@ export def preview-live [event: record] {
         } catch {|err| {ok: false, text: $err.msg} })
         require-exclusive-head $repo $number $sha
         if (pr-fingerprint (read-pr $repo $number)) != $fp { continue }
-        if $outcome.ok { status $repo $sha success 'Classification valid' } else { status $repo $sha failure 'Classification invalid' }
+        if $outcome.ok { status $repo $sha success 'Classification valid. See the run summary for the release preview.' } else { status $repo $sha failure 'Classification invalid' }
         let latest = (try { read-pr $repo $number } catch {|err|
             status $repo $sha pending 'Could not recheck PR metadata'
             error make {msg: $err.msg}
