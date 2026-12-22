@@ -1331,6 +1331,12 @@ impl LiveSession {
         let deadline = Instant::now() + Duration::from_millis(25);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match rpc.recv_event_timeout(remaining) {
+                // :connect can precede a clean exit on the old stream. Losing the
+                // handoff here would classify the exit as a request to close Nina.
+                Some(event @ RpcEvent::Connect { .. }) => {
+                    self.handle_rpc_event(event);
+                    return true;
+                }
                 Some(RpcEvent::Restart { args }) => self.restart_args = Some(args),
                 Some(RpcEvent::NvimLeaving {
                     success,
@@ -2520,6 +2526,69 @@ fn parse_atomic_buffer_metadata(result: Result<Value, String>) -> Result<BufferM
 #[cfg(test)]
 mod tests {
     use super::is_named_pipe;
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_connect_survives_a_failed_optional_write() {
+        use super::{
+            LiveSession, RpcClient, SpawnEnv, TransportHandle, Value, encode_notification,
+        };
+        use nina_core::config::{CliConfigOverrides, LaunchMode, resolve_launch_config_from_parts};
+        use std::{io::Write, net::Shutdown, os::unix::net::UnixStream, sync::Arc, time::Duration};
+
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                nvim: Some("/nonexistent/nina-failure-fixture/nvim".into()),
+                ..Default::default()
+            },
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut session = LiveSession::start(config, SpawnEnv::default(), None);
+        session.core = super::SessionCore::new(
+            LaunchMode::Attach {
+                endpoint: "old".into(),
+            },
+            40,
+            10,
+        );
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let shutdown = socket.try_clone().unwrap();
+        let rpc = RpcClient::start(socket.try_clone().unwrap(), socket);
+        let (wake, ready) = std::sync::mpsc::channel();
+        rpc.set_waker(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let endpoint = "/nonexistent/nina-failure-fixture/next.sock";
+        let connect = encode_notification(
+            "redraw",
+            vec![Value::Array(vec![
+                Value::Str("connect".into()),
+                Value::Array(vec![Value::Str(endpoint.into())]),
+            ])],
+        );
+        let mut bytes = Vec::new();
+        crate::msgpack::encode(&connect, &mut bytes);
+        peer.write_all(&bytes).unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        peer.shutdown(Shutdown::Both).unwrap();
+        session.transport = TransportHandle::Socket {
+            endpoint: "old".into(),
+            rpc,
+            shutdown: Box::new(move || {
+                let _ = shutdown.shutdown(Shutdown::Both);
+            }),
+        };
+        assert!(!session.send_batch(&[encode_notification("nvim_get_mode", vec![])], false));
+        assert_eq!(session.restart_count(), 1);
+        assert_eq!(
+            session.core().launch_mode(),
+            &LaunchMode::Attach {
+                endpoint: endpoint.into()
+            }
+        );
+    }
 
     #[cfg(unix)]
     #[test]
