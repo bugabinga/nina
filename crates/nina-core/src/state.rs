@@ -414,6 +414,34 @@ pub struct GridPlacement {
     pub anchor_col: Option<u32>,
 }
 
+impl GridPlacement {
+    fn tile(
+        grid: u64,
+        win: i64,
+        screen_row: u32,
+        screen_col: u32,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            grid,
+            win,
+            screen_row,
+            screen_col,
+            width,
+            height,
+            floating: false,
+            zindex: 0,
+            compindex: 0,
+            focusable: true,
+            anchor: None,
+            anchor_grid: None,
+            anchor_row: None,
+            anchor_col: None,
+        }
+    }
+}
+
 /// Active cursor coordinates in grid space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorPosition {
@@ -1384,6 +1412,19 @@ pub struct PopupShadow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "completion")]
 pub enum AsyncCompletion {
+    /// A current-tab split sampled during attach, used only if Nvim omitted `win_pos`.
+    AttachedTile {
+        /// Nvim window handle, matched against `win_viewport`.
+        win: i64,
+        /// Zero-based screen row.
+        row: u32,
+        /// Zero-based screen column.
+        col: u32,
+        /// Outer width in cells.
+        width: u32,
+        /// Outer height in cells.
+        height: u32,
+    },
     /// Nvim language mapping state, independent of mode and redraw flushes.
     LanguageMap {
         /// True while language mappings are active.
@@ -3155,6 +3196,19 @@ impl SessionCore {
                 width,
                 height,
             } => {
+                // On reattach Nvim 0.13 can reveal a previously hidden tab with
+                // win_pos and grid_line but no grid_resize. Seed the missing grid
+                // from its frame, never resize an existing grid with its own metrics.
+                if !self.pending.grids.contains_key(&grid)
+                    && self
+                        .pending
+                        .grids
+                        .get(&1)
+                        .is_some_and(|root| width <= root.width && height <= root.height)
+                {
+                    Arc::make_mut(&mut self.pending.grids)
+                        .insert(grid, Arc::new(Grid::new(width, height)));
+                }
                 self.pending.dormant_tiles.remove(&grid);
                 self.note_window_placement(grid, Some((win, false)));
                 self.pending.snapshot_dirty = true;
@@ -3163,22 +3217,7 @@ impl SessionCore {
                 }
                 Arc::make_mut(&mut self.pending.placements).insert(
                     grid,
-                    GridPlacement {
-                        grid,
-                        win,
-                        screen_row: start_row,
-                        screen_col: start_col,
-                        width,
-                        height,
-                        floating: false,
-                        zindex: 0,
-                        compindex: 0,
-                        focusable: true,
-                        anchor: None,
-                        anchor_grid: None,
-                        anchor_row: None,
-                        anchor_col: None,
-                    },
+                    GridPlacement::tile(grid, win, start_row, start_col, width, height),
                 );
             }
             RedrawEvent::WinFloatPos {
@@ -4623,6 +4662,37 @@ impl SessionCore {
             return;
         }
         match completion {
+            AsyncCompletion::AttachedTile {
+                win,
+                row,
+                col,
+                width,
+                height,
+            } => {
+                // A fresh frontend has no previous placement to reuse. Never
+                // override a wire placement or publish an unfinished redraw.
+                if !matches!(self.launch_mode, LaunchMode::Attach { .. })
+                    || self.lifecycle != SessionLifecycle::Starting
+                    || self.split_metadata_invalidated()
+                    || !Arc::ptr_eq(&self.pending.placements, &self.presented.placements)
+                {
+                    return;
+                }
+                let Some((&grid, _)) = self.presented.viewports.iter().find(|&(grid, v)| {
+                    *grid != 1
+                        && v.win == win
+                        && self.presented.grids.contains_key(grid)
+                        && !self.presented.placements.contains_key(grid)
+                        && !self.presented.external_windows.contains_key(grid)
+                }) else {
+                    return;
+                };
+                let tile = GridPlacement::tile(grid, win, row, col, width, height);
+                Arc::make_mut(&mut self.pending.placements).insert(grid, tile);
+                Arc::make_mut(&mut self.presented).placements =
+                    Arc::clone(&self.pending.placements);
+                self.pending.snapshot_dirty = true;
+            }
             AsyncCompletion::ServerSize { columns, lines } => {
                 if self.lifecycle == SessionLifecycle::Starting {
                     self.attach_size = Some((columns, lines));

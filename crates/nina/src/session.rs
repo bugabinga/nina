@@ -75,7 +75,21 @@ if #autocmds == 0 then
 end
 -- The UI option event alone cannot distinguish the stock list from a user choice.
 local ok, font = pcall(vim.api.nvim_get_option_info2, 'guifont', {})
+-- A same-size reattach can receive win_viewport and cells without win_pos.
+-- Sample only current-tab splits, without entering windows or resizing the UI.
+local tiles = {}
+if ... then
+  local api = vim.api
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    local cfg = api.nvim_win_get_config(win)
+    if cfg.relative == '' and not cfg.external then
+      local pos = api.nvim_win_get_position(win)
+      tiles[#tiles + 1] = {win, pos[1], pos[2], cfg.width, cfg.height}
+    end
+  end
+end
 return {
+  tiles = tiles,
   status = 'active', loaded = true, reason = 'ui2 handlers and autocmds active',
   inherited_guifont = ok and not font.was_set and font.default or nil,
 }
@@ -1388,6 +1402,15 @@ impl LiveSession {
                         }
                     }
                     PendingRpc::Ui2Probe { version } => {
+                        if let Ok(value) = &result
+                            && let Some(tiles) = value.map_get("tiles").and_then(Value::as_array)
+                        {
+                            for tile in tiles {
+                                if let Some(completion) = attached_tile(tile) {
+                                    self.feed_core_input(CoreInput::AsyncCompletion { completion });
+                                }
+                            }
+                        }
                         let inherited_guifont = result
                             .as_ref()
                             .ok()
@@ -1702,7 +1725,7 @@ impl LiveSession {
                 "nvim_exec_lua",
                 vec![
                     Value::Str(READ_ONLY_UI2_PROBE_LUA.to_string()),
-                    Value::Array(vec![]),
+                    Value::Array(vec![Value::Bool(!self.is_owned())]),
                 ],
             )
         {
@@ -2161,6 +2184,19 @@ fn parse_api_info_version(val: &Value) -> Result<NvimVersion, String> {
 enum ParsedUi2Probe {
     Pending,
     Final(Ui2ProbeStatus),
+}
+
+fn attached_tile(value: &Value) -> Option<AsyncCompletion> {
+    let [win, row, col, width, height] = value.as_array()? else {
+        return None;
+    };
+    Some(AsyncCompletion::AttachedTile {
+        win: win.as_i64()?,
+        row: row.as_u32()?,
+        col: col.as_u32()?,
+        width: width.as_u32()?,
+        height: height.as_u32()?,
+    })
 }
 
 fn parse_ui2_probe_result(
