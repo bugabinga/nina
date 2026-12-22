@@ -2034,7 +2034,10 @@ fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
                         && f.cursor.is_some_and(|c| (c.row, c.col) == (0, 13))
                 }),
             ),
-            ("n".into(), Box::new(|f| f.mode == "normal")),
+            (
+                "n".into(),
+                Box::new(move |f| f.mode == "normal" && rows(f, FloatRole::Dialog).is_none()),
+            ),
             (
                 ":echomsg repeat('h', 100)<CR>g<lt>".into(),
                 Box::new(move |f| {
@@ -2042,7 +2045,12 @@ fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
                         .is_some_and(|(w, r)| w == 60 && r.ends_with(&wrapped("h")))
                 }),
             ),
-            ("q".into(), Box::new(|f| f.mode == "normal")),
+            // The pager itself can be in normal mode. Until it disappears, ui2
+            // routes the next typed command's output there instead of to cmd.
+            (
+                "q".into(),
+                Box::new(move |f| f.mode == "normal" && rows(f, FloatRole::Pager).is_none()),
+            ),
         ];
         let mut from = session.snapshot_capture().unwrap().inputs.len();
         for (keys, settled) in steps {
@@ -2149,6 +2157,12 @@ fn ui2_lays_out_its_full_width_windows_at_the_editor_width() {
             columns: 70,
             lines: 20,
         });
+        assert!(session.wait_until(Duration::from_secs(5), |s| {
+            s.presented_frame()
+                .grids
+                .get(&1)
+                .is_some_and(|g| g.width == 70)
+        }));
         session.send_user_action(UserAction::KeyInput {
             keys: ":echo repeat('w', 100)<CR>".into(),
         });
