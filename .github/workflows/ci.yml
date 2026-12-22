@@ -117,6 +117,7 @@ jobs:
       - run: mise run test:replay
       - run: mise run test:record
       - run: mise run test:preview
+      - run: mise run --skip-tools ./tests/test_fonts.py
       - run: mise run --skip-tools ./tests/test_release_publish.py
       - run: mise run test:brand
       - run: mise run replay

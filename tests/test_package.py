@@ -52,6 +52,7 @@ class BundleTest(unittest.TestCase):
                         "licenses/IBM-Plex.txt",
                         "licenses/OFL-1.1.txt",
                         "licenses/Code-icons.txt",
+                        "licenses/NotoMath.txt",
                         "licenses/SymbolsNerdFontMono-LICENSE",
                     ])
                     for entry, content in expected.items():

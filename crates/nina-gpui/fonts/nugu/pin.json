@@ -1,0 +1,16 @@
+{
+  "version": "0.3.0",
+  "commit": "c151ef7fd1c8b241cec052146276babf0cf0176f",
+  "sha256": "8ffff91e17408cfbff16f85ba836bb5814ec8e37ea3115a95a38f9951e7e6188",
+  "inventory": {
+    "archive_bytes": 333548087,
+    "ttf_bytes": 215731304,
+    "desktop_faces": 161,
+    "licenses": [
+      "Code-icons.txt",
+      "IBM-Plex.txt",
+      "NotoMath.txt",
+      "OFL-1.1.txt"
+    ]
+  }
+}
