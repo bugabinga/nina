@@ -7,8 +7,21 @@ local title_timer, progress_timer
 local pending_progress, progress_order = {}, 0
 local active = true
 
+local function flush_progress()
+  if not active or not next(pending_progress) then return end
+  local batch = vim.tbl_values(pending_progress)
+  pending_progress = {}
+  table.sort(batch, function(a, b) return a[4] < b[4] end)
+  for _, update in ipairs(batch) do
+    vim.rpcnotify(channel, 'nina_terminal', update[1], 'progress', update[2], update[3])
+  end
+end
+
 local function send(buf, event, ...)
-  if active then vim.rpcnotify(channel, 'nina_terminal', buf, event, ...) end
+  if not active then return end
+  -- A later observation ends the coalescing interval, even on another buffer.
+  flush_progress()
+  vim.rpcnotify(channel, 'nina_terminal', buf, event, ...)
 end
 
 local function bounded(text)
@@ -101,10 +114,7 @@ local function progress(buf, state, percent)
   if not progress_timer then
     progress_timer = vim.fn.timer_start(50, function()
       progress_timer = nil
-      local batch = vim.tbl_values(pending_progress)
-      pending_progress = {}
-      table.sort(batch, function(a, b) return a[4] < b[4] end)
-      for _, update in ipairs(batch) do send(update[1], 'progress', update[2], update[3]) end
+      flush_progress()
     end)
   end
 end
@@ -143,7 +153,6 @@ api.nvim_create_autocmd('TermRequest', {
     elseif osc == '133' then
       local mark, suffix = payload:match('^([ABCD])(.*)$')
       if not mark or (suffix ~= '' and suffix:sub(1, 1) ~= ';') then return end
-      pending_progress[buf] = nil
       -- B followed by D without C can mean aborted input, even with a status.
       local accept_result = terminal.accept_result
       terminal.accept_result = mark == 'C'
@@ -215,7 +224,6 @@ api.nvim_create_autocmd('TermClose', {
     elseif type(status) == 'number' and status >= 0 then
       if terminal and terminal.has_job then
         terminal.closed = true
-        pending_progress[event.buf] = nil
         send(event.buf, 'exit', status)
       elseif api.nvim_buf_is_valid(event.buf) and vim.bo[event.buf].buftype ~= 'terminal' then
         -- Nvim can deliver TermClose before TermOpen for a short-lived job.

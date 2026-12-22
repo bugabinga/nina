@@ -95,6 +95,52 @@ a.nvim_chan_send(vim.g.review_channel, '\027]9;4;1;66\007')
     );
 }
 
+// Final state alone cannot distinguish a notification that overtook progress.
+fn check_progress_order(session: &mut LiveSession, job: i64, buffer: i64) {
+    use nina_core::state::{AsyncCompletion, CoreInput};
+    use nina_core::terminal::TerminalUpdate;
+
+    let start = session.snapshot_capture().unwrap().inputs.len();
+    shell(
+        session,
+        job,
+        r"printf '\033]9;4;1;41\007\033]9;review needs a visit\007\033]9;4;1;43\007'",
+    );
+    assert!(session.wait_until(WAIT, |s| {
+        let t = &s.presented_frame().terminals[&buffer];
+        t.unread && t.progress == Some(Progress::Percent(43))
+    }));
+    let capture = session.snapshot_capture().unwrap();
+    let updates: Vec<_> = capture.inputs[start..]
+        .iter()
+        .filter_map(|input| match input {
+            CoreInput::AsyncCompletion {
+                completion:
+                    AsyncCompletion::Terminal {
+                        buffer: handle,
+                        update,
+                    },
+            } if *handle == buffer
+                && matches!(
+                    update,
+                    TerminalUpdate::Attention | TerminalUpdate::Progress(_)
+                ) =>
+            {
+                Some(update.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        updates,
+        [
+            TerminalUpdate::Progress(Some(Progress::Percent(41))),
+            TerminalUpdate::Attention,
+            TerminalUpdate::Progress(Some(Progress::Percent(43))),
+        ]
+    );
+}
+
 #[test]
 fn terminal_sidebar_observes_existing_new_exited_and_removed_jobs() {
     let root = std::env::temp_dir().join(format!("nina-terminals-{}", std::process::id()));
@@ -296,8 +342,7 @@ return {buf, job}"#,
             == Some("/controls")
     }));
     assert!(!session.presented_frame().terminals[&existing].unread);
-    shell(&session, other, r"printf '\033]9;review needs a visit\007'");
-    assert!(session.wait_until(WAIT, |s| s.presented_frame().terminals[&existing].unread));
+    check_progress_order(&mut session, other, existing);
     shell(
         &session,
         job,
