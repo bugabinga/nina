@@ -776,6 +776,64 @@ fn external_completion_border_surrounds_only_visible_choices_in_live_and_replay(
 }
 
 #[test]
+fn rightleft_completion_mirrors_the_gutter_without_reversing_candidate_identity() {
+    let dir = fresh_temp_dir("pum-rightleft");
+    let init = dir.0.join("init.lua");
+    std::fs::write(
+        &init,
+        r"
+        vim.wo.rightleft = true
+        vim.o.pumheight = 2
+        vim.o.fillchars = 'trunc:?,truncrl:!'
+        vim.api.nvim_create_autocmd('UIEnter', { once = true, callback = function()
+            require('vim._core.ui2').enable({})
+        end })
+        vim.keymap.set('i', '<F2>', function()
+            vim.fn.complete(1, {'alpha', 'beta', 'gamma'})
+        end)
+    ",
+    )
+    .unwrap();
+    let config = presentation_config(&init);
+    let recorder = Recorder::new(config.launch_mode(), 80, 24, "ui2", "mirrored menu");
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir.0, None), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: "i<F2>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        let frame = s.presented_frame();
+        frame.options.get("rightleft") == Some(&OptionValue::Bool(true))
+            && frame.options.get("fillchars").and_then(OptionValue::as_str)
+                == Some("trunc:?,truncrl:!")
+            && frame.popupmenu.is_some()
+    }));
+    session.frame_tick(500);
+    let replay = replay_capture(&session.snapshot_capture().unwrap());
+    for frame in [session.presented_frame(), &replay.final_frame] {
+        let menu = PresentationScene::build(frame, &mut PresentationMemory::new(), scene_params())
+            .popupmenu
+            .unwrap();
+        let bar = menu.scrollbar().unwrap();
+        assert_eq!(bar.x, menu.rect.x);
+        let y = menu.first_row_y() + menu.row_height_px * 0.5;
+        assert_eq!(
+            menu.hit_test_px(frame, bar.x + 1.0, y),
+            Some(SceneHit::Completion { item: None })
+        );
+        assert_eq!(
+            menu.hit_test_px(frame, menu.panel().x + menu.panel().width - 1.0, y),
+            Some(SceneHit::Completion { item: Some(0) })
+        );
+        assert_eq!(frame.popupmenu.as_ref().unwrap().items[0].word, "alpha");
+    }
+}
+
+#[test]
 fn changing_completion_options_keeps_the_same_menu_and_selected_target() {
     use nina_core::presentation::scene::{PopupBorderStyle, SceneHit};
 

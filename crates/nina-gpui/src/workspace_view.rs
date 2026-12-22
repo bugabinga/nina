@@ -3081,14 +3081,33 @@ fn completion_field_rects(row: Rect, gap: f32, [word, kind, menu]: [f32; 3]) -> 
     ]
 }
 
-/// The `'fillchars'` `trunc` field as Nvim's own popupmenu draws it, `>` when unset or empty.
-fn trunc_marker(options: &std::collections::BTreeMap<String, OptionValue>) -> &str {
+/// Nvim uses a separate fill character for the left edge of a mirrored popup.
+fn trunc_marker(
+    options: &std::collections::BTreeMap<String, OptionValue>,
+    rightleft: bool,
+) -> &str {
+    let (key, default) = if rightleft {
+        ("truncrl:", "<")
+    } else {
+        ("trunc:", ">")
+    };
     options
         .get("fillchars")
         .and_then(OptionValue::as_str)
-        .and_then(|s| s.split(',').find_map(|part| part.strip_prefix("trunc:")))
+        .and_then(|s| s.split(',').find_map(|part| part.strip_prefix(key)))
         .filter(|s| !s.is_empty())
-        .unwrap_or(">")
+        .unwrap_or(default)
+}
+
+/// Stop before a partially visible grapheme, including any combining marks.
+fn fitting_prefix(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> &str {
+    use unicode_segmentation::UnicodeSegmentation;
+    let ends: Vec<_> = text
+        .grapheme_indices(true)
+        .map(|(i, g)| i + g.len())
+        .collect();
+    let count = ends.partition_point(|&end| measure(&text[..end]) <= width);
+    &text[..ends[..count].last().copied().unwrap_or(0)]
 }
 
 /// Word, kind, menu and truncation-marker rects for one completion row from shaped advances.
@@ -3156,14 +3175,21 @@ fn paint_completion_rows(
                 normal_bg,
             );
         }
-        let marker = trunc_marker(&frame.options);
+        let rtl = pum_surf.rightleft;
+        let marker = trunc_marker(&frame.options, rtl);
         let inset = if pum_surf.border.is_some() {
             0.0
         } else {
             12.0_f32.min(panel.width * 0.1)
         };
         let scrollbar = pum_surf.scrollbar();
-        let gutter = scrollbar.map_or(inset, |bar| inset.max(panel.x + panel.width - bar.x));
+        let gutter = scrollbar.map_or(inset, |bar| {
+            inset.max(if rtl {
+                bar.x + bar.width - panel.x
+            } else {
+                panel.x + panel.width - bar.x
+            })
+        });
         for row_idx in 0..pum_surf.visible_rows {
             let idx = pum_surf.scroll_top + row_idx;
             let Some(item) = pum_data.items.get(idx) else {
@@ -3199,7 +3225,7 @@ fn paint_completion_rows(
                 measure_text_width(window, glyph_cache, font.family, pum_text_px, text)
             });
             let row = Rect::new(
-                panel.x + inset,
+                panel.x + if rtl { gutter } else { inset },
                 row_y,
                 panel.width - inset - gutter,
                 row_height,
@@ -3207,21 +3233,47 @@ fn paint_completion_rows(
             let [word, kind, menu, trunc] =
                 completion_row_rects(row, pum_surf.cell_width_px, pum_surf.cell_width_px, widths);
             let [word_emphasis, kind_emphasis, menu_emphasis] = COMPLETION_FIELD_EMPHASIS;
-            for (text, rect, opacity) in [
-                (fields[0], word, word_emphasis),
-                (fields[1], kind, kind_emphasis),
-                (fields[2], menu, menu_emphasis),
-                (marker, trunc, word_emphasis),
+            for (text, mut rect, opacity, advance) in [
+                (fields[0], word, word_emphasis, widths[0]),
+                (fields[1], kind, kind_emphasis, widths[1]),
+                (fields[2], menu, menu_emphasis, widths[2]),
+                (marker, trunc, word_emphasis, trunc.width),
             ] {
                 if rect.width <= 0.0 || text.is_empty() {
                     continue;
                 }
+                let is_word = rect == word;
+                // Nvim supplies logical strings even when the anchor is already mirrored.
+                // Keep combining marks with their bases and clip excess ink on the left.
+                let measure =
+                    |s: &str| measure_text_width(window, glyph_cache, font.family, pum_text_px, s);
+                let text = if is_word && advance > rect.width {
+                    fitting_prefix(text, rect.width, measure)
+                } else {
+                    text
+                };
+                let reversed;
+                let (text, x) = if rtl {
+                    use unicode_segmentation::UnicodeSegmentation;
+                    reversed = text.graphemes(true).rev().collect::<String>();
+                    let width = measure_text_width(
+                        window,
+                        glyph_cache,
+                        font.family,
+                        pum_text_px,
+                        &reversed,
+                    );
+                    rect.x = row.x + row.width - (rect.x - row.x) - rect.width;
+                    (reversed.as_str(), rect.x + rect.width - width)
+                } else {
+                    (text, rect.x)
+                };
                 let mask = gpui::ContentMask {
                     bounds: rect_to_bounds(rect),
                 };
                 window.with_content_mask(Some(mask), |window| {
                     let probe = glyph_cache.chrome_sample.as_mut().filter(|s| {
-                        rect == word
+                        is_word
                             && s.choice == Some(idx)
                             && s.id
                                 == nina_core::inspection::ObjectId::Popupmenu {
@@ -3232,7 +3284,7 @@ fn paint_completion_rows(
                         window,
                         cx,
                         text,
-                        rect.x,
+                        x,
                         rect.y,
                         rect.height,
                         item_font.clone(),
@@ -4560,13 +4612,23 @@ mod tests {
                     OptionValue::String(value.into()),
                 )])
             });
-            trunc_marker(&options).to_string()
+            trunc_marker(&options, false).to_string()
         };
         assert_eq!(marker(None), ">");
         assert_eq!(marker(Some("vert:|,fold:.,eol:\u{21b5}")), ">");
         assert_eq!(marker(Some("vert:|,trunc:\u{d7},eol:\u{21b5}")), "\u{d7}");
         assert_eq!(marker(Some("trunc:\u{2026}")), "\u{2026}");
         assert_eq!(marker(Some("trunc:")), ">");
+        let options = std::collections::BTreeMap::from([(
+            "fillchars".into(),
+            OptionValue::String("trunc:?,truncrl:!".into()),
+        )]);
+        assert_eq!(trunc_marker(&options, true), "!");
+        assert_eq!(trunc_marker(&std::collections::BTreeMap::new(), true), "<");
+        assert_eq!(
+            fitting_prefix("ae\u{301}x", 2.5, |s| if s.len() > 1 { 3.0 } else { 1.0 }),
+            "a"
+        );
 
         let row = Rect::new(12.0, 0.0, 100.0, 20.0);
         // Wider than 'pummaxwidth' allows: kind and menu go, the last cell holds the marker.

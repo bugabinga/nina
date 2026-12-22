@@ -851,6 +851,9 @@ pub struct PopupmenuSurface {
     pub info_rect: Option<Rect>,
     /// Whether this menu is joined to the active command area with shared background.
     pub joined_to_command: bool,
+    /// A right-to-left source window puts the word at the right and scrollbar at the left.
+    #[serde(default)]
+    pub rightleft: bool,
     /// Whether the menu flipped above its anchor to stay on-screen.
     pub flipped_above: bool,
     /// First visible item index (`0..items.len()`).
@@ -905,24 +908,35 @@ impl PopupmenuSurface {
             .map_or(self.rect, |border| border.panel)
     }
 
-    /// Scrollbar gutter. Use the right border when present, except for shadows.
+    /// Scrollbar gutter. Use the trailing border when present, except for shadows.
     pub fn scrollbar(&self) -> Option<Rect> {
         if !self.has_scrollbar {
             return None;
         }
         let panel = self.panel();
         let right = panel.x + panel.width;
-        let edge = self.rect.x + self.rect.width - right;
+        let edge = if self.rightleft {
+            panel.x - self.rect.x
+        } else {
+            self.rect.x + self.rect.width - right
+        };
         let (x, width) = if edge >= self.cell_width_px * 0.5
             && self
                 .border
                 .as_ref()
                 .is_some_and(|b| b.style != PopupBorderStyle::Shadow)
         {
-            (right, edge)
+            (if self.rightleft { self.rect.x } else { right }, edge)
         } else {
             let width = 8.0_f32.min(panel.width * 0.25);
-            (right - width, width)
+            (
+                if self.rightleft {
+                    panel.x
+                } else {
+                    right - width
+                },
+                width,
+            )
         };
         Some(Rect::new(x, panel.y, width, panel.height))
     }
@@ -946,8 +960,9 @@ impl PopupmenuSurface {
         if revealed.contains(x, y) {
             let start = self.first_row_y();
             let panel = self.panel();
-            let is_row =
-                panel.contains(x, y) && y >= start && self.scrollbar().is_none_or(|bar| x < bar.x);
+            let is_row = panel.contains(x, y)
+                && y >= start
+                && self.scrollbar().is_none_or(|bar| !bar.contains(x, y));
             let item = is_row
                 .then(|| px_to_index(y - start, self.row_height_px) as usize)
                 .filter(|&row| row < self.visible_rows)
@@ -1977,6 +1992,14 @@ fn layout_popupmenu(
         (row_px(u32::try_from(visible_rows).unwrap_or(1), row_height) + padding).min(available);
 
     let joined_to_command = command.is_some();
+    // popupmenu.c mirrors the insert anchor before publishing it, not the item strings.
+    let rightleft = !joined_to_command
+        && !frame.mode.starts_with("cmdline")
+        && frame
+            .options
+            .get("rightleft")
+            .and_then(OptionValue::as_bool)
+            == Some(true);
     let flipped_above = below + ph > editor_rect.height;
     let ay = if flipped_above {
         (above - ph).max(0.0)
@@ -2004,12 +2027,12 @@ fn layout_popupmenu(
             right = pane_right;
         }
     }
-    let rect = Rect::new(
-        (cell.x - left_edge).clamp(left, (right - pw).max(left)),
-        ay,
-        pw,
-        ph,
-    );
+    let anchor_x = if rightleft {
+        cell.x + cell.width + right_edge - pw
+    } else {
+        cell.x - left_edge
+    };
+    let rect = Rect::new(anchor_x.clamp(left, (right - pw).max(left)), ay, pw, ph);
 
     // Attach to one side without covering any choices. Prefer the right when the
     // full panel fits; otherwise use whichever side can show more documentation.
@@ -2056,12 +2079,17 @@ fn layout_popupmenu(
                 && i64::from(c.row) == pum.row
         })
         .and_then(|c| {
-            let start = u32::try_from(pum.col).ok()?;
-            (start < c.col).then_some(CompletionWord {
+            let anchor = u32::try_from(pum.col).ok()?;
+            let (start, end) = if rightleft {
+                (c.col.saturating_add(1), anchor.saturating_add(1))
+            } else {
+                (anchor, c.col)
+            };
+            (start < end).then_some(CompletionWord {
                 grid: c.grid,
                 row: c.row,
                 start,
-                end: c.col,
+                end,
                 background: bg,
             })
         });
@@ -2121,6 +2149,7 @@ fn layout_popupmenu(
         rect,
         info_rect,
         joined_to_command,
+        rightleft,
         flipped_above,
         scroll_top,
         visible_rows,

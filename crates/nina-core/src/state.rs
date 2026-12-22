@@ -3512,6 +3512,7 @@ impl SessionCore {
                             "pumwidth",
                             "pummaxwidth",
                             "pumborder",
+                            "rightleft",
                             "fillchars",
                         ] {
                             effects.push(CoreEffect::QueryOption { name: name.into() });

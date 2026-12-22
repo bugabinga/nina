@@ -77,7 +77,7 @@ Specialized ui2 panels keep their own opacity and do not participate in this com
 * `'pumblend'`: `option_set` supplies the background blend for external completion, with explicit `Pmenu` and `PmenuSel` blend attributes taking precedence, including zero.
 Nina applies it to the backgrounds rather than making text transparent.
 * `'pumheight'`: https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/popupmenu.c#L368-L421[`popupmenu.c:368–421`] emits all external items, selected index and anchor without the internal grid's row limit or borders.
-Nina reads `pumheight`, `pumwidth`, `pummaxwidth`, `pumborder` and `fillchars` with `nvim_get_option_value` once per menu opening and records each reply as an `AsyncCompletion::OptionValue` for replay.
+Nina reads `pumheight`, `pumwidth`, `pummaxwidth`, `pumborder`, `rightleft` and `fillchars` with `nvim_get_option_value` once per menu opening and records each reply as an `AsyncCompletion::OptionValue` for replay.
 The viewport, candidate count and Nina's ten-row cap remain upper bounds.
 While the menu is open, Nina applies changes reported by `OptionSet` without restarting completion.
 Changes that suppress autocommands are sampled on the next opening.
@@ -86,7 +86,11 @@ Nina reports the visible candidate count with `nvim_ui_pum_set_height` for PageU
 * `'pumwidth'` and `'pummaxwidth'`: Nina constrains the menu width in popup font columns, with the maximum taking precedence over the minimum and the menu always fitting the viewport.
 The width limits apply inside the border.
 Nina marks clipped words with `fillchars` `trunc` (default `>`), dropping kind and menu first.
-Right-to-left truncation and exact agreement with Nvim's cell-based truncation are unverified.
+* `'rightleft'`: Nvim already mirrors the insert anchor, but sends the original candidate strings (`popupmenu.c`, `pum_display`).
+Nina aligns the panel to the right of that cell, puts the scrollbar on the left and reverses the displayed graphemes, not the underlying candidate or accessibility text.
+Clipped words use `fillchars` `truncrl` (default `<`) on the left.
+Command completion stays left-to-right.
+Nina fits complete graphemes by shaped width; the exact cutoff may differ from Nvim's cell count.
 * `'pumborder'`: Nina draws single, bold, double, rounded, solid, shadow and eight-entry custom borders around external completion.
 Empty and `none` leave the menu unbordered.
 Border cells consume clicks but never count as candidates; Nina drops the border if it would leave less than one row or column.

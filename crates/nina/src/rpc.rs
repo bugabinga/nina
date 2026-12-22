@@ -602,6 +602,7 @@ fn dispatch_frame(
                         "pumheight" | "pumwidth" | "pummaxwidth",
                         Value::Int(_) | Value::Uint(_)
                     ) | ("pumborder" | "fillchars", Value::Str(_))
+                        | ("rightleft", Value::Bool(_))
                 ) =>
             {
                 events_tx

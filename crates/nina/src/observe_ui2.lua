@@ -144,7 +144,7 @@ local function popup_option(name)
 end
 api.nvim_create_autocmd('OptionSet', {
   group = group,
-  pattern = { 'pumheight', 'pumwidth', 'pummaxwidth', 'pumborder', 'fillchars' },
+  pattern = { 'pumheight', 'pumwidth', 'pummaxwidth', 'pumborder', 'rightleft', 'fillchars' },
   callback = function(event) popup_option(event.match) end,
 })
 api.nvim_create_autocmd('ColorScheme', {

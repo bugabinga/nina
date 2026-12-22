@@ -34,6 +34,7 @@ nina = { path = "../nina" }
 nina-core = { path = "../nina-core" }
 profiling = { workspace = true, optional = true }
 serde_json.workspace = true
+unicode-segmentation.workspace = true
 smol_str.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
