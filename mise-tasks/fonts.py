@@ -2,12 +2,14 @@
 #MISE description="Cache the pinned Nugu release for offline Nina builds (no font installation)"
 
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 from zipfile import ZipFile
@@ -39,6 +41,44 @@ def verify(path, expected):
             raise ValueError(f"Nugu SHA-256 mismatch: {path} ({path.stat().st_size} bytes, got {digest}, expected {expected})")
 
 
+def download(url, path, size):
+    # A bounded read can return EOF without raising IncompleteRead. Only resume
+    # within this temporary download, never append to a cached file.
+    offset = 0
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        request = urllib.request.Request(url)
+        if offset:
+            request.add_header("Range", f"bytes={offset}-")
+        try:
+            with urllib.request.urlopen(request, timeout=120) as source:
+                if source.status == 200:
+                    # No range support: the response replaces the prefix.
+                    offset = 0
+                    if size is None and source.headers.get("Content-Length"):
+                        size = int(source.headers["Content-Length"])
+                elif (source.status != 206 or not offset
+                      or source.headers.get("Content-Range") != f"bytes {offset}-{size - 1}/{size}"):
+                    raise ValueError(f"Unexpected Nugu response at byte {offset}: HTTP {source.status}")
+                with path.open("ab" if offset else "wb") as dest:
+                    shutil.copyfileobj(source, dest)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code not in (502, 503, 504) or attempt == attempts:
+                raise
+        except (ConnectionError, TimeoutError, http.client.IncompleteRead, urllib.error.URLError) as error:
+            if attempt == attempts or (isinstance(error, urllib.error.URLError)
+                                       and not isinstance(error.reason, (ConnectionError, TimeoutError))):
+                raise
+        else:
+            if size is None or path.stat().st_size >= size:
+                return  # Verify the full SHA-256 once, outside the retry loop.
+        offset = path.stat().st_size if size is not None and path.exists() else 0
+        if attempt < attempts:
+            print(f"Nugu transfer interrupted; retrying from byte {offset} of {size or 'unknown'}", file=sys.stderr)
+    raise ValueError(f"Incomplete Nugu download: {offset} of {size} bytes")
+
+
 def bootstrap(pin):
     archive, url = location(pin)
     if archive.exists():
@@ -49,8 +89,7 @@ def bootstrap(pin):
     archive.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=archive.parent) as temp:
         path = Path(temp) / archive.name
-        with urllib.request.urlopen(url, timeout=120) as source, path.open("wb") as dest:
-            shutil.copyfileobj(source, dest)
+        download(url, path, pin.get("inventory", {}).get("archive_bytes"))
         verify(path, pin["sha256"])
         path.replace(archive)
     return archive

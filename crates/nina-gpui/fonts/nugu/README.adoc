@@ -37,5 +37,6 @@ Symbols Nerd Font Mono remains a separate fallback for icons outside Nugu Code's
 `mise run fonts` downloads and verifies `target/nugu-font-<version>.zip` without installing any fonts.
 The first desktop build does this automatically if the archive is missing.
 For an offline build, retain the archive or copy it to the same path in a fresh checkout before building with `CARGO_NET_OFFLINE=true`.
-A mismatched archive fails verification instead of silently downloading a replacement.
+An interrupted download can resume twice within the same run.
+A complete archive with the wrong SHA-256 fails immediately, including on cache hits.
 The executable needs neither the archive nor a network connection.
