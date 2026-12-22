@@ -2743,12 +2743,22 @@ impl SessionCore {
             return;
         };
         // A screen clear without tile allocations also occurs on ordinary attach.
-        // Only retire tiles when Nvim has moved the cursor to the composed grid.
-        // In single-grid mode it frees tiles without grid_destroy or win_hide.
+        // In single-grid mode Nvim frees tiles without grid_destroy or win_hide.
+        // The cursor moves to grid 1 unless a float keeps focus: in that case
+        // Nvim reallocates the float but none of the tiles beneath it.
         let mut tiles = self.pending.placements.values().filter(|p| !p.floating);
         let previously_tiled = tiles.clone().next().is_some();
         let tiled_repaint = tiles.any(|p| allocated.contains(&p.grid));
-        if previously_tiled && !tiled_repaint && self.pending.cursor.is_some_and(|c| c.grid == 1) {
+        let composed = self.pending.cursor.is_some_and(|c| {
+            c.grid == 1
+                || (allocated.contains(&c.grid)
+                    && self
+                        .pending
+                        .placements
+                        .get(&c.grid)
+                        .is_some_and(|p| p.floating))
+        });
+        if previously_tiled && !tiled_repaint && composed {
             for (grid, placement) in std::mem::take(Arc::make_mut(&mut self.pending.placements)) {
                 self.interrupted_geometry.insert(grid);
                 if !placement.floating {

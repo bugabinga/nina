@@ -2923,17 +2923,24 @@ fn mousefocus_rechecks_visual_selection_and_tab_in_nvim_after_paint() {
 #[cfg(unix)]
 #[test]
 fn non_multigrid_peer_keeps_the_editor_visible_and_clickable() {
-    check_single_grid_peer(true);
+    check_single_grid_peer(true, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_multigrid_peer_while_a_float_has_focus() {
+    check_single_grid_peer(true, true);
 }
 
 #[cfg(unix)]
 #[test]
 fn legacy_grid_peer_does_not_withdraw_ninas_linegrid() {
-    check_single_grid_peer(false);
+    check_single_grid_peer(false, false);
 }
 
 #[cfg(unix)]
-fn check_single_grid_peer(linegrid: bool) {
+fn check_single_grid_peer(linegrid: bool, focus_float: bool) {
+    let _ = nina::test_logging::init_test_logging();
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
 
@@ -2980,7 +2987,18 @@ fn check_single_grid_peer(linegrid: bool) {
         .values()
         .find(|p| !p.floating && p.grid != old_grid)
         .unwrap();
-    let (row, col, left_win) = (left.screen_row, left.screen_col, left.win);
+    let (row, col, left_win, left_grid) = (left.screen_row, left.screen_col, left.win, left.grid);
+    if focus_float {
+        let win = frame.placements[&old_float].win;
+        session
+            .rpc_call_sync("nvim_set_current_win", vec![Value::Int(win)], timeout)
+            .unwrap();
+        assert!(session.wait_until(timeout, |s| {
+            s.presented_frame()
+                .cursor
+                .is_some_and(|c| c.grid == old_float)
+        }));
+    }
     session.mark_frame_painted(&[]);
 
     let address = session
@@ -3009,9 +3027,21 @@ fn check_single_grid_peer(linegrid: bool) {
         .unwrap();
     assert!(session.wait_until(timeout, |s| {
         let frame = s.presented_frame();
-        frame.cursor.is_some_and(|cursor| cursor.grid == 1)
-            && frame.cell_text(1, row, col) == Some("l")
+        frame.cell_text(1, row, col) == Some("l")
     }));
+    assert_eq!(tiled_count(&session), 0);
+    if focus_float {
+        session.send_user_action(UserAction::KeyInput {
+            keys: ":wincmd p<CR>A?<Esc>".into(),
+        });
+        assert!(session.wait_until(timeout, |s| {
+            let frame = s.presented_frame();
+            frame
+                .cursor
+                .is_some_and(|c| c.grid == 1 && frame.cell_text(1, c.row, c.col) == Some("?"))
+        }));
+    }
+    assert_eq!(session.presented_frame().cursor.unwrap().grid, 1);
     let frame = session.presented_frame();
     assert_eq!(
         frame.options.get("ext_multigrid"),
@@ -3078,6 +3108,17 @@ fn check_single_grid_peer(linegrid: bool) {
             .is_ok_and(|win| win.as_i64() == Some(left_win))
     }));
     let release = session.send_user_action(pointer(1, "release"));
+    assert_eq!(
+        release,
+        [CoreEffect::SendMouse {
+            button: "left".into(),
+            action: "release".into(),
+            modifier: String::new(),
+            grid: 1,
+            row,
+            col,
+        }]
+    );
     session.send_user_action(UserAction::KeyInput {
         keys: "A!<Esc>".into(),
     });
@@ -3127,9 +3168,30 @@ fn check_single_grid_peer(linegrid: bool) {
         session.send_user_action(pointer(1, "press")).is_empty(),
         "mixed paint outlived its layout"
     );
+    session.mark_frame_painted(&[]);
+    let mut expected_mouse = [effect, release].concat();
+    for action in ["press", "release"] {
+        let restored = session.send_user_action(pointer(left_grid, action));
+        assert_eq!(
+            restored,
+            [CoreEffect::SendMouse {
+                button: "left".into(),
+                action: action.into(),
+                modifier: String::new(),
+                grid: left_grid,
+                row,
+                col,
+            }]
+        );
+        expected_mouse.extend(restored);
+    }
+    assert!(session.wait_until(timeout, |s| {
+        s.presented_frame()
+            .cursor
+            .is_some_and(|c| c.grid == left_grid && c.col == 0)
+    }));
     let capture = session.snapshot_capture().unwrap();
     let split = nina_core::replay::rebatch_redraws_single_event(&capture);
-    let expected_mouse = [effect, release].concat();
     for input in [&capture, &split] {
         let replay = replay_capture(input);
         let replayed_mouse: Vec<_> = replay
