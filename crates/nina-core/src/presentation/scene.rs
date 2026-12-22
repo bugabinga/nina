@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use unicode_width::UnicodeWidthStr;
 
+use crate::presentation::feedback::BellFeedback;
 use crate::presentation::sidebar::{
     MIN_CONTRAST_BASE, MIN_CONTRAST_DISTINGUISHING, MIN_CONTRAST_REMAINING, Rgb, SidebarLayout,
     SidebarTarget,
@@ -188,6 +189,9 @@ pub struct ActiveFeedback {
     pub busy_indicator: BusyIndicator,
     /// Whether bell ripple may animate.
     pub bell_ripple: bool,
+    /// Whether to paint a stationary workspace badge for a bell instead of a ripple.
+    #[serde(default)]
+    pub bell_marker: bool,
     /// Filtered cell coordinates eligible for `change_glow` on this flush.
     pub change_glow_cells: Vec<(u64, u32, u32)>,
     /// Whether typing ghost is active on this flush.
@@ -1321,6 +1325,7 @@ impl PresentationScene {
                 scroll_fade: false,
                 busy_indicator: BusyIndicator::Hidden,
                 bell_ripple: false,
+                bell_marker: false,
                 change_glow_cells: Vec::new(),
                 typing_ghost: false,
             },
@@ -1809,7 +1814,10 @@ fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut 
             .extend_from_slice(&frame.changed_cells);
     }
 
-    let bell_fired = frame.feedback.bell.is_some();
+    let bell = frame
+        .feedback
+        .bell
+        .filter(|_| params.tuning.unwrap_or_default().effects.bell_ripple);
 
     out.interactive_motion = interactive_motion;
     out.decorative_motion = decorative_base;
@@ -1822,8 +1830,8 @@ fn resolve_feedback_into(frame: &PresentedFrame, params: SceneParams, out: &mut 
         && params.tuning.unwrap_or_default().effects.elevation;
     out.scroll_fade = decorative && params.tuning.unwrap_or_default().effects.scroll_fade;
     out.busy_indicator = busy_indicator;
-    out.bell_ripple =
-        decorative && params.tuning.unwrap_or_default().effects.bell_ripple && bell_fired;
+    out.bell_ripple = decorative && matches!(bell, Some(BellFeedback::Ripple(_)));
+    out.bell_marker = !frame.busy && bell.is_some() && !out.bell_ripple;
     out.typing_ghost =
         decorative && params.tuning.unwrap_or_default().effects.typing_ghost && is_insert;
 }
@@ -6660,29 +6668,36 @@ mod tests {
     }
 
     #[test]
-    fn bells_are_announced_without_decorative_motion_contrast_or_load_shed() {
+    fn bells_remain_visible_and_announced_without_decorative_motion() {
         use crate::accessibility::{Announcements, tree};
         struct Case {
             label: &'static str,
             tuning: Tuning,
             high_contrast: bool,
+            reduce_motion: bool,
             backlog: usize,
             events: Vec<RedrawEvent>,
             expected: Vec<&'static str>,
+            ripple: bool,
+            marker: bool,
         }
         let bell = |events: Vec<RedrawEvent>, expected: Vec<&'static str>| Case {
             label: "",
             tuning: Tuning::default(),
             high_contrast: false,
+            reduce_motion: false,
             backlog: 0,
             events,
             expected,
+            ripple: false,
+            marker: true,
         };
         let cases = [
             Case {
                 label: "decorative motion keeps the ripple and still speaks",
-                expected: vec!["Bell"],
-                ..bell(vec![RedrawEvent::Bell], vec![])
+                ripple: true,
+                marker: false,
+                ..bell(vec![RedrawEvent::Bell], vec!["Bell"])
             },
             Case {
                 label: "no motion",
@@ -6704,6 +6719,11 @@ mod tests {
                 )
             },
             Case {
+                label: "OS reduced motion in auto",
+                reduce_motion: true,
+                ..bell(vec![RedrawEvent::Bell], vec!["Bell"])
+            },
+            Case {
                 label: "high contrast",
                 high_contrast: true,
                 ..bell(vec![RedrawEvent::Bell], vec!["Bell"])
@@ -6715,11 +6735,21 @@ mod tests {
             },
             Case {
                 label: "busy defers",
+                reduce_motion: true,
+                marker: false,
                 ..bell(vec![RedrawEvent::BusyStart, RedrawEvent::Bell], vec![])
             },
             Case {
-                label: "busy end",
+                label: "busy end announces but does not show a stale bell",
+                reduce_motion: true,
+                marker: false,
                 ..bell(vec![RedrawEvent::BusyStop], vec!["Bell", "Ready"])
+            },
+            Case {
+                label: "no event under reduced motion",
+                reduce_motion: true,
+                marker: false,
+                ..bell(vec![], vec![])
             },
         ];
         let mut core = active_core();
@@ -6753,11 +6783,21 @@ mod tests {
             label,
             tuning,
             high_contrast,
+            reduce_motion,
             backlog,
             mut events,
             expected,
+            ripple,
+            marker,
         } in cases
         {
+            core.step(CoreInput::FrameTick { delta_ms: 600 });
+            core.step(CoreInput::FramePainted);
+            core.step(CoreInput::EnvironmentChange {
+                scale_factor_milli: 1000,
+                focused: true,
+                reduce_motion,
+            });
             if core.presented_frame().high_contrast != high_contrast {
                 core.step(CoreInput::HighContrast {
                     enabled: high_contrast,
@@ -6771,11 +6811,8 @@ mod tests {
             let frame = core.presented_frame();
             let scene = PresentationScene::build(frame, &mut memory, params);
             let root = tree(frame, &scene, None);
-            assert_eq!(
-                scene.feedback.bell_ripple,
-                label.starts_with("decorative"),
-                "{label}"
-            );
+            assert_eq!(scene.feedback.bell_ripple, ripple, "{label}");
+            assert_eq!(scene.feedback.bell_marker, marker, "{label}");
             assert_eq!(
                 announcements.update(frame, &root, false),
                 expected,

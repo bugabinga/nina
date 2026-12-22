@@ -45,6 +45,29 @@ impl Pulse {
     }
 }
 
+/// Visual feedback from a published Neovim bell event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BellFeedback {
+    /// A fixed workspace badge, held at constant opacity until expiry.
+    Marker {
+        /// Elapsed milliseconds since the bell or since settling a ripple.
+        marker_age_ms: u16,
+    },
+    /// A ripple anchored to the cursor cell at bell publication.
+    Ripple(Pulse),
+}
+
+impl BellFeedback {
+    const MARKER_MS: u16 = 600;
+
+    pub(crate) fn settle(&mut self) {
+        if matches!(self, Self::Ripple(_)) {
+            *self = Self::Marker { marker_age_ms: 0 };
+        }
+    }
+}
+
 /// Time from the latest structural change to its settled pose.
 pub(crate) const STRUCTURAL_MS: u16 = 144;
 
@@ -85,8 +108,8 @@ pub struct FeedbackClock {
     pub backlog: usize,
     /// Cursor position before a move within one editor window.
     pub jump: Option<Pulse>,
-    /// Cursor position at bell publication.
-    pub bell: Option<Pulse>,
+    /// Bell feedback retained until its recorded elapsed time expires.
+    pub bell: Option<BellFeedback>,
     /// Phase within a 1200 ms busy sweep.
     pub sweep_ms: u16,
     /// Localized changed cells or typed cells, in publication order.
@@ -415,10 +438,29 @@ impl FeedbackClock {
                 None
             };
         }
-        if !clock.decorative(mode)
-            || clock.backlog >= super::scene::LOAD_SHED_BACKLOG_THRESHOLD
-            || frame.high_contrast
-        {
+        let decorative = clock.decorative(mode)
+            && clock.backlog < super::scene::LOAD_SHED_BACKLOG_THRESHOLD
+            && !frame.high_contrast;
+        if effects.bell_ripple {
+            let rang = frame.bell_count != previous.bell_count
+                || frame.visual_bell_count != previous.visual_bell_count;
+            clock.bell = if rang {
+                if decorative {
+                    frame.cursor.map(|c| BellFeedback::Ripple(Pulse::new(c)))
+                } else {
+                    Some(BellFeedback::Marker { marker_age_ms: 0 })
+                }
+            } else {
+                previous.feedback.bell
+            };
+            if !decorative && let Some(bell) = &mut clock.bell {
+                bell.settle();
+            }
+            if frame.busy && matches!(clock.bell, Some(BellFeedback::Marker { .. })) {
+                clock.bell = None;
+            }
+        }
+        if !decorative {
             return;
         }
         if !settle_geometry {
@@ -436,15 +478,6 @@ impl FeedbackClock {
         let clock = &mut frame.feedback;
         if frame.busy && effects.busy_shimmer {
             clock.sweep_ms = previous.feedback.sweep_ms;
-        }
-        if effects.bell_ripple {
-            clock.bell = if frame.bell_count != previous.bell_count
-                || frame.visual_bell_count != previous.visual_bell_count
-            {
-                frame.cursor.map(Pulse::new)
-            } else {
-                previous.feedback.bell
-            };
         }
         let insert = frame.mode.starts_with("insert");
         let cell_limit = usize::from(frame.tuning.glow_cell_limit);
@@ -559,11 +592,13 @@ impl FeedbackClock {
             self.jump = None;
             self.glide = None;
         }
-        if self
-            .bell
-            .as_mut()
-            .is_some_and(|p| !advance(p, Pulse::ACCENT_MS))
-        {
+        if self.bell.as_mut().is_some_and(|bell| match bell {
+            BellFeedback::Ripple(p) => !advance(p, Pulse::ACCENT_MS),
+            BellFeedback::Marker { marker_age_ms } => {
+                *marker_age_ms = marker_age_ms.saturating_add(delta);
+                *marker_age_ms >= BellFeedback::MARKER_MS
+            }
+        }) {
             self.bell = None;
         }
         let fade_ms = if insert {

@@ -2328,7 +2328,11 @@ impl SessionCore {
             frame.feedback.settle_geometry();
             frame.feedback.inspection =
                 inspection.and_then(crate::presentation::interline::Inspection::settled);
-            frame.feedback.bell = None;
+            if frame.busy {
+                frame.feedback.bell = None;
+            } else if let Some(bell) = &mut frame.feedback.bell {
+                bell.settle();
+            }
             frame.feedback.cells.clear();
         }
         if frame.tuning.motion_mode == crate::presentation::scene::MotionMode::None {

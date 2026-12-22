@@ -1,7 +1,7 @@
 //! Bounded overlays painted above their own tiled grid, below floats and completion.
 
-use gpui::{ContentMask, Window, fill, outline, px};
-use nina_core::presentation::feedback::Pulse;
+use gpui::{ContentMask, PathBuilder, Window, fill, outline, point, px};
+use nina_core::presentation::feedback::{BellFeedback, Pulse};
 use nina_core::presentation::scene::{BusyIndicator, PresentationScene, Rect, TiledWindowSurface};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::state::{CursorPosition, PresentedFrame};
@@ -69,6 +69,40 @@ pub(crate) fn busy(window: &mut Window, scene: &PresentationScene, frame: &Prese
                 ));
             },
         );
+    }
+}
+
+pub(crate) fn bell_marker(window: &mut Window, scene: &PresentationScene) {
+    let r = scene.editor_rect;
+    if !scene.feedback.bell_marker || r.width < 28.0 || r.height < 28.0 {
+        return;
+    }
+    let (x, y) = (r.x + r.width - 24.0, r.y + 4.0);
+    let canvas = scene.default_bg;
+    let ink = if scene.default_fg.contrast_ratio(canvas) >= 4.5 {
+        scene.default_fg
+    } else if Rgb(0).contrast_ratio(canvas) >= 4.5 {
+        Rgb(0)
+    } else {
+        Rgb(0xff_ff_ff)
+    };
+    let at = |dx, dy| point(px(x + dx), px(y + dy));
+    let mut bell = PathBuilder::stroke(px(1.5));
+    bell.move_to(at(4.0, 13.0));
+    bell.line_to(at(6.0, 11.0));
+    bell.line_to(at(6.0, 9.0));
+    bell.curve_to(at(14.0, 9.0), at(10.0, 1.0));
+    bell.line_to(at(14.0, 11.0));
+    bell.line_to(at(16.0, 13.0));
+    bell.line_to(at(4.0, 13.0));
+    bell.move_to(at(9.0, 16.0));
+    bell.line_to(at(11.0, 16.0));
+    if let Ok(path) = bell.build() {
+        window.paint_quad(fill(
+            rect_to_bounds(Rect::new(x, y, 20.0, 20.0)),
+            rgb_to_hsla(canvas, 1.0),
+        ));
+        window.paint_path(path, rgb_to_hsla(ink, 1.0));
     }
 }
 
@@ -174,7 +208,8 @@ pub(crate) fn tile(
                 }
             }
             if fx.bell_ripple
-                && let Some(p) = clock.bell.filter(|p| p.origin.grid == tile.grid)
+                && let Some(BellFeedback::Ripple(p)) = clock.bell
+                && p.origin.grid == tile.grid
                 && let Some(c) = cell(p.origin)
             {
                 let remaining = p.remaining(Pulse::ACCENT_MS);

@@ -2573,6 +2573,8 @@ fn paint_scene(
         crate::feedback::tile_seam(window, scene, win);
     }
 
+    crate::feedback::bell_marker(window, scene);
+
     // A tall modal dialog or its companion prompt can extend into the sidebar.
     let float_over_sidebar = scene.floats.iter().any(|f| f.rect.x < scene.editor_rect.x);
     if float_over_sidebar {

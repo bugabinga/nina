@@ -3179,6 +3179,12 @@ mod tests {
             CoreInput::FramePainted,
             click,
             redraw(vec![RedrawEvent::BusyStop, RedrawEvent::Flush]),
+            redraw(vec![RedrawEvent::Flush; limit]),
+            redraw(vec![RedrawEvent::Bell, RedrawEvent::Flush]),
+            CoreInput::FramePainted,
+            redraw(vec![RedrawEvent::Flush]),
+            CoreInput::FrameTick { delta_ms: 599 },
+            CoreInput::FrameTick { delta_ms: 1 },
         ]) {
             recorder.record(input);
         }
@@ -3205,10 +3211,22 @@ mod tests {
         assert!(under_load.interactive_motion);
         assert_eq!(under_load.busy_indicator, BusyIndicator::StaticBar);
         assert!(!under_load.bell_ripple);
-        assert_eq!(
-            scenes.last().unwrap().feedback.busy_indicator,
-            BusyIndicator::Hidden
+        assert!(!under_load.bell_marker, "silent visually while busy");
+        let (_, bell, _) = scenes_at_step(&run, run.steps.len() - 4).unwrap();
+        assert!(bell.feedback.effects_shed);
+        assert!(bell.feedback.bell_marker);
+        assert!(!bell.feedback.bell_ripple);
+        assert_eq!(bell.feedback.busy_indicator, BusyIndicator::Hidden);
+        let (_, held, _) = scenes_at_step(&run, run.steps.len() - 1).unwrap();
+        let (_, expired, _) = scenes_at_step(&run, run.steps.len()).unwrap();
+        assert!(!held.feedback.effects_shed);
+        assert!(
+            held.feedback.bell_marker,
+            "held after recovery without a ripple"
         );
+        assert!(!held.feedback.bell_ripple);
+        assert!(!expired.feedback.bell_marker);
+        assert!(!expired.feedback.bell_ripple);
 
         let click_targets: Vec<_> = run
             .steps

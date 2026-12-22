@@ -130,7 +130,8 @@ Without `ext_tabline` the cards and the buffer list disappear, whatever `'showta
 * `'belloff'`, `'visualbell'`: Nvim controls delivery of the `bell` and `visual_bell` events; Nina's feedback is separate from the generation of those events.
 Each event draws a cursor ripple only while decorative motion is active; under reduced or disabled motion, high contrast and load shedding the ripple is absent.
 Nina then still announces `Bell` or `Visual bell` to assistive technology, deferred while Nvim reports busy, which needs neither color nor motion.
-Nina plays no sound: an audible `bell` and a `visual_bell` share this feedback, so a sighted user without assistive technology gets no bell indication in those modes.
+In those modes Nina shows a stationary bell in the upper-right corner for 600 ms instead, unless busy or bell feedback is switched off.
+Both events use the same visual feedback; Nina plays no sound.
 * `ext_*` updates describe negotiated UI capabilities, not style preferences.
 Nvim intersects the capabilities requested by every attached UI (https://github.com/neovim/neovim/blob/16d7f0183c8213197910de9c444f7e918d30cf30/src/nvim/ui.c#L195-L221[`ui.c:195-221`]) and announces the result with `option_set`, so another UI on the same server, such as the TUI, withdraws a capability Nina requested.
 Nina does not send `ui_override`, which would change what the other UI receives.
@@ -140,7 +141,8 @@ Nvim sends a fresh `tabline_update` when it restores the capability, which fills
 Without `ext_popupmenu`, Nvim sends no `popupmenu_hide` for the menu it stops externalizing; Nina hides its menu at that `option_set` and leaves completion to the grid.
 Without `ext_hlstate`, `hl_attr_define` carries no `info`, so sign-column cells join ordinary edit feedback.
 On v0.13.0 a peer without multigrid can leave `ext_multigrid` and `ext_linegrid` active for Nina while Nvim redraws tiled content on grid 1 without destroying the old tiles.
-Nina detects the screen resize and clear without tiled allocations at flush, retires the old placements and forwards grid 1 clicks for Nvim to resolve.
+Nina treats a screen resize and clear without tiled allocations as a switch only when the cursor is on grid 1 at flush.
+It retires the old placements and forwards grid 1 clicks for Nvim to resolve.
 The composed editor becomes one accessible text region because the redraw no longer identifies individual windows.
 Floats without fresh placement have no independent surface or target.
 When tiled allocations return, Nina restores unchanged placements unless a move, hide, close or replacement superseded them.
