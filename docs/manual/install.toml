@@ -3,9 +3,8 @@ title = "Install and update"
 [[section]]
 title = "Get the ZIP"
 text = [
-  "When a release is published, download the ZIP for your system from Latest release.",
-  "Extract the whole ZIP to a new directory you own, not just the executable.",
-  "Keep bin/ beside share/: the executable is in bin/ and the browser manual with its assets is in share/nina/help/.",
+  "Download the ZIP for your system and extract it to a new directory you own.",
+  "Keep bin/ beside share/ so nina --manual can find share/nina/help/.",
   "Linux and macOS also include share/man/man1/nina.1.",
 ]
 link = [
@@ -59,10 +58,9 @@ Expand-Archive .\nina-windows-x86_64.zip -DestinationPath $prefix
 [[section]]
 title = "Start editing"
 text = [
-  "For a local editor, install Neovim 0.13 or later separately, check nvim --version, and enable its experimental ui2 in your Neovim configuration.",
-  "For an existing server, these requirements apply on the server; the client does not need a local Neovim executable.",
-  "Run the same nina command as above without --manual to open the editor.",
-  "Add the extracted bin directory to your user PATH if you want to use short commands.",
+  "Install Neovim 0.13 or later and enable ui2 where Neovim runs, locally or on the server.",
+  "Add the extracted bin directory to your PATH to run nina from any directory.",
+  "Run nina notes.md to edit a local file.",
 ]
 link = [{ label = "Set up ui2 or attach to a server", href = "sessions.html" }]
 

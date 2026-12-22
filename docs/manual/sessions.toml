@@ -76,7 +76,7 @@ text = [
 [[section]]
 title = "Attach to an existing editor"
 text = [
-  "For a local example, start the first command in one terminal and leave it running, then start Nina in another.",
+  "Start Neovim in one terminal and Nina in another.",
   "Keep Neovim RPC on a trusted endpoint; it gives clients control of the editor and does not authenticate them.",
   "Do not expose the RPC port to a network.",
   "For a server on another machine, forward a port through an authenticated tunnel bound to loopback, and give Nina the local forwarded address.",
@@ -86,6 +86,16 @@ example = '''
 nvim --listen 127.0.0.1:6666
 nina --server 127.0.0.1:6666
 '''
+
+[[section]]
+title = "Switch servers or reconnect"
+text = [
+  "Use :connect {address} to switch Nina to another trusted Neovim server.",
+  "Nina attaches to the new server even if it started the original editor.",
+  "On Linux, Nina can follow :restart on a detachable server over an absolute local socket, not a network address.",
+  "If the connection drops, the last frame is read-only. Press Ctrl+Shift+R to retry the connection.",
+  "The frame is not a backup. Reconnecting cannot recover edits lost when a server exits.",
+]
 
 [[section]]
 title = "If Nina refuses the session"

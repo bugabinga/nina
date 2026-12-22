@@ -5,6 +5,9 @@ Never merge a preview.
 . Mark the candidate ready and squash it once all required checks pass on its exact head and GitHub no longer calls it out-of-date.
 After every merge to `main` the bot refreshes the candidate; wait for that refresh instead of updating the branch yourself.
 . Wait for *Release build* on that squash to succeed.
+. Run link:../.agents/skills/nina-qa/SKILL.md[release QA] on the verified package from that build, not a local build.
+Report blockers and missing coverage before publishing.
+Only an explicit waiver from the maintainer skips this step.
 . From a clean, up-to-date `main` checkout, signed into `gh` as an allowlisted administrator, publish once:
 
 [source,console]
