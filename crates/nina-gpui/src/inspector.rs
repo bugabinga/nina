@@ -10,10 +10,10 @@ use gpui::{
 };
 use nina_core::inspection::{Inspection, Object, ObjectId, Provenance};
 use nina_core::presentation::ChromeRole;
-use nina_core::presentation::scene::{EffectsConfig, MotionMode, PresentationScene, Tuning};
+use nina_core::presentation::scene::{EffectsConfig, MotionMode, PresentationScene, Rect, Tuning};
 use nina_core::presentation::sidebar::Rgb;
 use nina_core::replay::{
-    Capture, CompletionReveal, PopupmenuReceipt, replay_with_completion_duration,
+    Capture, CompletionReveal, PopupmenuReceipt, ReplayRun, replay_with_tuning, scene_at_step,
 };
 use nina_core::state::{CoreInput, CursorPosition, HitTarget, PresentedFrame};
 use nina_core::typography::Reason;
@@ -33,6 +33,13 @@ struct Control(&'static str, &'static str, Value);
 
 const COMPLETION_FADE: Control =
     Control("motion-duration", "Completion fade", Value::MotionDuration);
+const POPUP_SCALE: Control = Control(
+    "popupmenu-scale",
+    "Popup scale",
+    Value::Scale(ChromeRole::Popupmenu),
+);
+const MOTION: Control = Control("motion", "Motion", Value::Motion);
+const REPLAY_CONTROLS: &[Control] = &[POPUP_SCALE, MOTION, COMPLETION_FADE];
 const CONTROLS: &[Control] = {
     use self::Contrast::{Base, Distinguishing, Remaining};
     use self::Effect::{
@@ -40,15 +47,15 @@ const CONTROLS: &[Control] = {
         ScrollFade, TypingGhost,
     };
     use self::Response::{CursorGlide, GlowLimit, ScrollHold, ScrollSettle};
-    use ChromeRole::{Header, Label, Popupmenu, Status, Title};
-    use Value::{Contrast, Effect, Motion, Response, Scale, SidebarScale};
+    use ChromeRole::{Header, Label, Status, Title};
+    use Value::{Contrast, Effect, Response, Scale, SidebarScale};
 
     &[
         Control("title-scale", "Title scale", Scale(Title)),
         Control("label-scale", "Label scale", Scale(Label)),
         Control("header-scale", "Header scale", Scale(Header)),
         Control("status-scale", "Status scale", Scale(Status)),
-        Control("popupmenu-scale", "Popup scale", Scale(Popupmenu)),
+        POPUP_SCALE,
         Control("sidebar-scale", "Sidebar scale", SidebarScale),
         Control("contrast-base", "Contrast floor · base", Contrast(Base)),
         Control(
@@ -61,7 +68,7 @@ const CONTROLS: &[Control] = {
             "Contrast floor · remaining",
             Contrast(Remaining),
         ),
-        Control("motion", "Motion", Motion),
+        MOTION,
         COMPLETION_FADE,
         Control("scroll-hold", "Wheel hold", Response(ScrollHold)),
         Control("scroll-settle", "Scroll settle", Response(ScrollSettle)),
@@ -574,15 +581,57 @@ pub(crate) struct Inspector {
 
 /// A recorded capture opened for scrubbing.
 struct Replay {
-    run: nina_core::replay::ReplayRun,
+    run: ReplayRun,
     capture: Arc<Capture>,
-    recorded_reveal: Vec<Option<CompletionReveal>>,
-    /// `None` while the comparison is replaying on the background executor.
-    comparison_reveal: Option<Vec<Option<CompletionReveal>>>,
+    recorded_completion: Option<ReplayCompletion>,
+    comparison: Option<ReplayRun>,
+    compared_frame: Option<ReplayFrame>,
     // Dropping this task cancels a stale or closed window's pending comparison.
     comparison_task: Option<Task<()>>,
     tuning_inputs: Vec<usize>,
     tracks: [Vec<usize>; 3],
+}
+
+struct ReplayFrame {
+    objects: Inspection,
+    completion: Option<ReplayCompletion>,
+}
+
+#[derive(Clone, Copy)]
+struct ReplayCompletion {
+    reveal: CompletionReveal,
+    bounds: Option<Rect>,
+}
+
+impl ReplayFrame {
+    fn at_step(run: &ReplayRun, step: usize) -> Option<Self> {
+        let (frame, scene) = scene_at_step(run, step)?;
+        Some(Self {
+            objects: Inspection::build(frame, &scene),
+            completion: frame.popupmenu.as_ref().map(|_| ReplayCompletion {
+                reveal: CompletionReveal {
+                    duration_ms: frame.tuning.motion_duration_ms,
+                    opacity: frame.menu_alpha,
+                },
+                // The shared layout shrinks only insert-menu entrances; other menus fade
+                // without changing their bounds. This is a logical envelope, not sampled ink.
+                bounds: scene
+                    .popupmenu
+                    .as_ref()
+                    .filter(|_| frame.menu_alpha > 0.0)
+                    .map(|menu| menu.reveal(frame.menu_alpha)),
+            }),
+        })
+    }
+}
+
+fn override_fields(mut recorded: Tuning, requested: Tuning, launch: Tuning) -> Tuning {
+    for &Control(_, _, value) in REPLAY_CONTROLS {
+        if value.overridden(&requested, launch) {
+            value.reset(&mut recorded, requested);
+        }
+    }
+    recorded
 }
 
 // One-based step numbers, not flush numbers. Index once so scrubbing through
@@ -700,8 +749,9 @@ fn attach_replay(capture: &Capture, cx: &mut App) -> gpui::Entity<Inspector> {
         owner: None,
         replay: Some(Replay {
             capture: Arc::new(capture.clone()),
-            recorded_reveal: run.completion_reveals().collect(),
-            comparison_reveal: None,
+            recorded_completion: None,
+            comparison: None,
+            compared_frame: None,
             comparison_task: None,
             run,
             tuning_inputs,
@@ -721,7 +771,6 @@ pub fn open_replay(capture: &Capture, cx: &mut App) -> Result<(), String> {
     inspector.update(cx, |view, cx| {
         let last = view.replay.as_ref().map_or(0, |r| r.run.steps.len());
         view.scrub(last, cx);
-        view.compare_completion(cx);
     });
     let bounds = Bounds::centered(None, size(px(640.), px(980.)), cx);
     let opening = cx.open_window(
@@ -897,7 +946,7 @@ impl Inspector {
 
     fn push(&mut self, cx: &mut Context<'_, Self>) {
         if self.replay.is_some() {
-            self.compare_completion(cx);
+            self.compare_replay(cx);
             return;
         }
         let tuning = self.tuning;
@@ -910,31 +959,42 @@ impl Inspector {
         });
     }
 
-    fn compare_completion(&mut self, cx: &mut Context<'_, Self>) {
+    fn compare_replay(&mut self, cx: &mut Context<'_, Self>) {
         let Some(replay) = &mut self.replay else {
             return;
         };
-        replay.comparison_reveal = None;
-        let capture = Arc::clone(&replay.capture);
-        let duration = self.tuning.motion_duration_ms;
+        replay.comparison_task = None;
+        replay.comparison = None;
+        replay.compared_frame = None;
+        let requested = self.tuning;
+        let launch = self.baseline;
         cx.notify();
+        if override_fields(launch, requested, launch) == launch {
+            // No override: use the original branch, including all its recorded tuning.
+            return;
+        }
+        let capture = Arc::clone(&replay.capture);
         let comparison = cx.background_executor().spawn(async move {
-            replay_with_completion_duration(&capture, duration)
-                .completion_reveals()
-                .collect()
+            replay_with_tuning(&capture, |recorded| {
+                override_fields(recorded, requested, launch)
+            })
         });
         replay.comparison_task = Some(cx.spawn(async move |this, cx| {
-            let reveals = comparison.await;
-            let _ = this.update(cx, |view, cx| {
-                // A later click may already have changed the requested duration.
-                if view.tuning.motion_duration_ms == duration
-                    && let Some(replay) = &mut view.replay
-                {
-                    replay.comparison_reveal = Some(reveals);
-                    cx.notify();
-                }
-            });
+            let run = comparison.await;
+            let _ = this.update(cx, |view, cx| view.finish_comparison(requested, run, cx));
         }));
+    }
+
+    fn finish_comparison(&mut self, requested: Tuning, run: ReplayRun, cx: &mut Context<'_, Self>) {
+        if self.tuning == requested
+            && let Some(replay) = &mut self.replay
+        {
+            // Scrubbing can continue while replay runs; resolve at the current step.
+            replay.compared_frame = ReplayFrame::at_step(&run, self.flush);
+            replay.comparison = Some(run);
+            replay.comparison_task = None;
+            cx.notify();
+        }
     }
 
     /// Takes the outcome of a click in the editor while picking was armed.
@@ -1006,23 +1066,23 @@ impl Inspector {
         });
     }
 
-    /// Shows observed geometry and separately reports received redraws. Step `0` precedes input.
+    /// Resolves both replay branches at the same step. Step `0` precedes input.
     fn scrub(&mut self, step: usize, cx: &mut Context<'_, Self>) {
-        let Some(Replay { run, .. }) = &self.replay else {
+        let Some(replay) = &mut self.replay else {
             return;
         };
-        self.flush = step.min(run.steps.len());
+        self.flush = step.min(replay.run.steps.len());
         self.unpublished_tuning = self
             .flush
             .checked_sub(1)
-            .and_then(|i| run.steps[i].retained_tuning);
-        if let Some((frame, scene, baseline)) = nina_core::replay::scenes_at_step(run, self.flush) {
-            self.objects = Some(Inspection::build(frame, &scene));
-            self.baseline_objects = Some(Inspection::build(frame, &baseline));
-        } else {
-            self.objects = None;
-            self.baseline_objects = None;
-        }
+            .and_then(|i| replay.run.steps[i].retained_tuning);
+        let recorded = ReplayFrame::at_step(&replay.run, self.flush);
+        replay.recorded_completion = recorded.as_ref().and_then(|frame| frame.completion);
+        self.objects = recorded.map(|frame| frame.objects);
+        replay.compared_frame = replay
+            .comparison
+            .as_ref()
+            .and_then(|run| ReplayFrame::at_step(run, self.flush));
         cx.notify();
     }
 
@@ -1065,11 +1125,24 @@ fn completion_comparison(
             |r| format!("{} ms · {:.1}% opacity", r.duration_ms, 100.0 * r.opacity),
         )
     };
-    let recorded = reveal_text(at.and_then(|i| replay.recorded_reveal[i]));
-    let comparison = replay.comparison_reveal.as_ref().map_or_else(
-        || "Replaying recorded inputs…".into(),
-        |reveals| reveal_text(at.and_then(|i| reveals[i])),
+    let recorded = reveal_text(
+        replay
+            .recorded_completion
+            .map(|completion| completion.reveal),
     );
+    let comparison = if replay.comparison_task.is_some() {
+        "Replaying recorded inputs…".into()
+    } else if replay.comparison.is_none() {
+        recorded.clone()
+    } else {
+        reveal_text(
+            replay
+                .compared_frame
+                .as_ref()
+                .and_then(|frame| frame.completion)
+                .map(|completion| completion.reveal),
+        )
+    };
     let tick = at.map_or(0, |i| replay.run.steps[i].virtual_time_ms);
     div()
         .id("completion-comparison")
@@ -1106,7 +1179,15 @@ fn completion_comparison(
                         .child(label("compared-reveal", comparison)),
                 ),
         )
-        .child(experiment_row(COMPLETION_FADE, inspector, cx))
+        .children(
+            REPLAY_CONTROLS
+                .iter()
+                .copied()
+                .map(|control| experiment_row(control, inspector, cx)),
+        )
+        .child(div().child(button("Reset all", "reset-all", cx, |lab, cx| {
+            lab.reset_value(None, cx);
+        })))
 }
 
 /// Builds one experiment row: title, current vs baseline, step controls and per-value reset.
@@ -1392,7 +1473,7 @@ impl SceneMap {
         })
     }
 
-    fn bounds(self, rect: nina_core::presentation::scene::Rect) -> Bounds<gpui::Pixels> {
+    fn bounds(self, rect: Rect) -> Bounds<gpui::Pixels> {
         Bounds::new(
             gpui::point(
                 px(self.left + self.scale * rect.x),
@@ -1414,8 +1495,7 @@ impl SceneMap {
         self,
         window: &mut Window,
         scene: &Inspection,
-        selected: Option<ObjectId>,
-        baseline: Option<nina_core::presentation::scene::Rect>,
+        [recorded, compared]: [Option<Rect>; 2],
     ) {
         let viewport = self.bounds(scene.viewport);
         window.with_content_mask(Some(gpui::ContentMask { bounds: viewport }), |window| {
@@ -1431,27 +1511,57 @@ impl SceneMap {
                 let clips = object.motion_clips.unwrap_or([object.rect, None, None]);
                 for rect in clips.into_iter().chain([object.panel_rect]).flatten() {
                     let b = self.bounds(rect);
-                    let active = Some(object.id) == selected;
-                    window.paint_quad(gpui::fill(b, rgb(if active { 0x0045_7259 } else { color })));
+                    window.paint_quad(gpui::fill(b, rgb(color)));
                     window.paint_quad(gpui::outline(
                         b,
-                        rgb(if active { 0x00b5_f694 } else { 0x0080_948b }),
+                        rgb(0x0080_948b),
                         gpui::BorderStyle::default(),
                     ));
                 }
             }
-            if let Some(before) = baseline
-                && selected
-                    .and_then(|id| scene.get(id)?.rect)
-                    .is_some_and(|now| now != before)
-            {
-                window.paint_quad(gpui::outline(
-                    self.bounds(before),
-                    rgb(0x00ff_c675),
-                    gpui::BorderStyle::default(),
-                ));
+            for (bounds, color) in [
+                (recorded, 0x00b5_f694),
+                (compared.filter(|rect| Some(*rect) != recorded), 0x00ff_c675),
+            ] {
+                if let Some(rect) = bounds {
+                    window.paint_quad(gpui::outline(
+                        self.bounds(rect),
+                        rgb(color),
+                        gpui::BorderStyle::default(),
+                    ));
+                }
             }
         });
+    }
+}
+
+impl Inspector {
+    /// Both outlines use the selected recorded identity at the current step. The map's
+    /// selectable objects stay on the recorded branch, including a published menu at 0% reveal.
+    fn comparison_bounds(&self, id: ObjectId) -> [Option<Rect>; 2] {
+        let Some(replay) = &self.replay else {
+            return [None, None];
+        };
+        let bounds = |scene: Option<&Inspection>, completion: Option<ReplayCompletion>| {
+            let object = scene?.get(id)?;
+            if matches!(id, ObjectId::Popupmenu { .. }) {
+                completion?.bounds
+            } else {
+                object.rect
+            }
+        };
+        let recorded = bounds(self.objects.as_ref(), replay.recorded_completion);
+        let compared = if replay.comparison_task.is_some() {
+            None
+        } else if replay.comparison.is_none() {
+            recorded
+        } else {
+            replay
+                .compared_frame
+                .as_ref()
+                .and_then(|frame| bounds(Some(&frame.objects), frame.completion))
+        };
+        [recorded, compared]
     }
 }
 
@@ -1463,7 +1573,7 @@ fn replay_map(
     let transform = std::rc::Rc::new(std::cell::Cell::new(None::<SceneMap>));
     let painted = transform.clone();
     let selected = lab.selected;
-    let baseline = selected.and_then(|id| lab.baseline_objects.as_ref()?.get(id)?.rect);
+    let outlines = selected.map_or([None, None], |id| lab.comparison_bounds(id));
     let scene = objects.clone();
     let step = lab.flush;
     div()
@@ -1477,9 +1587,12 @@ fn replay_map(
             "layout-key",
             match selected.and_then(|id| objects.get(id)) {
                 Some(object) => {
-                    format!("{} · green selection · amber baseline", object_name(object))
+                    format!(
+                        "{} · green recorded · amber comparison",
+                        object_name(object)
+                    )
                 }
-                None => "Pick recorded geometry · green selection · amber baseline".into(),
+                None => "Pick recorded geometry to compare bounds".into(),
             },
         ))
         .child(
@@ -1505,7 +1618,7 @@ fn replay_map(
                             let map = SceneMap::fit(bounds, &scene);
                             painted.set(map);
                             let Some(map) = map else { return };
-                            map.paint(window, &scene, selected, baseline);
+                            map.paint(window, &scene, outlines);
                         },
                     )
                     .size_full(),
@@ -1513,7 +1626,7 @@ fn replay_map(
         )
 }
 
-fn rect_text(rect: Option<nina_core::presentation::scene::Rect>) -> String {
+fn rect_text(rect: Option<Rect>) -> String {
     rect.map_or("no geometry".into(), |r| {
         format!(
             "x {:.0} · y {:.0} · {:.0}×{:.0} px",
@@ -1610,24 +1723,34 @@ fn objects_panel(lab: &Inspector, cx: &mut Context<'_, Inspector>) -> AnyElement
     }
     match lab.selection_detail() {
         SelectionDetail::Presented(object) => {
-            let before = lab
-                .baseline_objects
-                .as_ref()
-                .and_then(|b| b.get(object.id))
-                .and_then(|o| o.rect);
+            let (displayed, other) = if let Some(replay) = &lab.replay {
+                let [recorded, compared] = lab.comparison_bounds(object.id);
+                let comparison = if replay.comparison_task.is_some() {
+                    "Replaying recorded inputs…".into()
+                } else {
+                    rect_text(compared)
+                };
+                (
+                    format!("Recorded bounds   {}", rect_text(recorded)),
+                    format!("Comparison bounds   {comparison}"),
+                )
+            } else {
+                let baseline = lab
+                    .baseline_objects
+                    .as_ref()
+                    .and_then(|b| b.get(object.id)?.rect);
+                (
+                    format!("Displayed   {}", rect_text(object.rect)),
+                    format!("Baseline    {}", rect_text(baseline)),
+                )
+            };
             panel = panel
                 .child(label(
                     "detail-role",
                     format!("{} · {}", object.role, provenance_text(object.role_source)),
                 ))
-                .child(label(
-                    "detail-rect",
-                    format!("Displayed   {}", rect_text(object.rect)),
-                ))
-                .child(label(
-                    "detail-baseline",
-                    format!("Baseline    {}", rect_text(before)),
-                ))
+                .child(label("detail-rect", displayed))
+                .child(label("detail-baseline", other))
                 .child(label(
                     "detail-source",
                     format!("Geometry · {}", provenance_text(object.rect_source)),
@@ -1843,7 +1966,7 @@ impl Inspector {
             .child(label(
                 "state",
                 format!(
-                    "Frame {} · tuning sidebar {} · motion {:?}{}",
+                    "Recorded frame {} · tuning sidebar {} · motion {:?}{}",
                     objects.flush_index,
                     tuning.sidebar_scale,
                     tuning.motion_mode,
@@ -2737,6 +2860,201 @@ mod replay_tests {
     }
 
     #[gpui::test]
+    fn comparison_map_tracks_scale_and_motion_on_the_recorded_ticks(cx: &mut TestAppContext) {
+        use nina_core::protocol::PopupmenuItem;
+
+        let launch = Tuning {
+            motion_duration_ms: 100,
+            ..Tuning::default()
+        };
+        let later = Tuning {
+            popupmenu_scale: launch.popupmenu_scale * 0.75,
+            sidebar_scale: 1.25,
+            ..launch
+        };
+        let mut recorder = Recorder::new(
+            LaunchMode::Owned {
+                executable: None,
+                args: vec![],
+            },
+            80,
+            24,
+            "clean",
+            "completion comparison map",
+        );
+        let show = |word: &str| RedrawEvent::PopupmenuShow {
+            items: vec![PopupmenuItem {
+                word: word.into(),
+                kind: String::new(),
+                menu: String::new(),
+                info: String::new(),
+            }],
+            selected: 0,
+            row: 1,
+            col: 1,
+            grid: 1,
+        };
+        let redraw = |events| CoreInput::RedrawBatch { events };
+        for input in [
+            CoreInput::Tuning { value: launch },
+            CoreInput::Presentation {
+                layout: LayoutParams {
+                    metrics: CellMetrics {
+                        cell_width: 10.0,
+                        line_height: 20.0,
+                    },
+                    ..LayoutParams::default()
+                },
+            },
+            redraw(vec![
+                RedrawEvent::ModeChange {
+                    mode: "insert".into(),
+                    mode_idx: 0,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 1,
+                    row: 1,
+                    col: 2,
+                },
+                show("read_exact"),
+            ]),
+            redraw(vec![RedrawEvent::Flush]),
+            CoreInput::FrameTick { delta_ms: 50 },
+            redraw(vec![show("read"), RedrawEvent::Flush]),
+            CoreInput::Tuning { value: later },
+            redraw(vec![RedrawEvent::Flush]),
+        ] {
+            recorder.record(input);
+        }
+        let capture = recorder.finish();
+        let original = nina_core::replay::replay_capture(&capture);
+        let lab = cx.update(|cx| attach_replay(&capture, cx));
+        let scale = Value::Scale(ChromeRole::Popupmenu);
+        let popup_id = |lab: &Inspector| {
+            lab.objects
+                .as_ref()
+                .unwrap()
+                .objects
+                .iter()
+                .find(|obj| matches!(obj.id, ObjectId::Popupmenu { .. }))
+                .unwrap()
+                .id
+        };
+        let (id, first) = lab.update(cx, |lab, cx| {
+            lab.scrub(5, cx);
+            let id = popup_id(lab);
+            lab.select_object(Some(id), cx);
+            let half = Some(Rect::new(270.0, 40.0, 168.0, 14.0));
+            assert_eq!(lab.comparison_bounds(id), [half, half]);
+            lab.step_value(scale, 1, cx);
+            let first = lab.tuning;
+            lab.step_value(scale, 1, cx);
+            assert_eq!(lab.tuning.motion_duration_ms, first.motion_duration_ms);
+            assert_eq!(
+                lab.comparison_bounds(id),
+                [half, None],
+                "never show a stale outline while pending"
+            );
+            (id, first)
+        });
+        cx.run_until_parked();
+        let (larger, refreshed_id) = lab.update(cx, |lab, cx| {
+            let [before, compared] = lab.comparison_bounds(id).map(Option::unwrap);
+            assert!(compared.width > before.width && compared.height > before.height);
+            // Deliver the older result after the newer one. Same duration, different geometry.
+            let older_run = replay_with_tuning(&capture, |t| override_fields(t, first, launch));
+            lab.finish_comparison(first, older_run, cx);
+            assert_eq!(lab.comparison_bounds(id), [Some(before), Some(compared)]);
+            lab.scrub(3, cx);
+            assert_eq!(
+                lab.comparison_bounds(id),
+                [None, None],
+                "received, not published"
+            );
+            lab.scrub(7, cx);
+            let refreshed_id = popup_id(lab);
+            assert_ne!(refreshed_id, id);
+            assert_eq!(lab.comparison_bounds(id), [None, None]);
+            lab.select_object(Some(refreshed_id), cx);
+            let [recorded_after, compared_after] =
+                lab.comparison_bounds(refreshed_id).map(Option::unwrap);
+            assert_eq!(recorded_after.x, 335.0);
+            assert_eq!(
+                compared_after.x, recorded_after.x,
+                "unrelated recorded sidebar tuning survives"
+            );
+            assert!(
+                recorded_after.width < before.width,
+                "recorded scale change forgets the wide word"
+            );
+            assert_eq!(
+                compared_after.width, compared.width,
+                "comparison kept its own remembered width"
+            );
+            lab.scrub(8, cx);
+            assert_eq!(
+                lab.comparison_bounds(refreshed_id),
+                [Some(recorded_after), Some(compared_after)]
+            );
+            lab.scrub(5, cx);
+            lab.select_object(Some(id), cx);
+            lab.step_value(Value::Motion, -1, cx);
+            (compared, refreshed_id)
+        });
+        cx.run_until_parked();
+        lab.update(cx, |lab, cx| {
+            let [_, compared] = lab.comparison_bounds(id);
+            assert_eq!(
+                compared,
+                Some(Rect::new(
+                    larger.x,
+                    larger.y,
+                    larger.width,
+                    2.0 * larger.height
+                ))
+            );
+            let replay = lab.replay.as_ref().unwrap();
+            assert_eq!(
+                replay
+                    .compared_frame
+                    .as_ref()
+                    .unwrap()
+                    .completion
+                    .unwrap()
+                    .reveal
+                    .opacity,
+                1.0
+            );
+            lab.reset_value(Some(scale), cx);
+        });
+        cx.run_until_parked();
+        lab.update(cx, |lab, cx| {
+            lab.scrub(7, cx);
+            lab.select_object(Some(refreshed_id), cx);
+            let [before, compared] = lab.comparison_bounds(refreshed_id).map(Option::unwrap);
+            assert_eq!(
+                compared.width, before.width,
+                "reset restores the recorded scale changes"
+            );
+            assert_eq!(
+                compared.height,
+                2.0 * before.height,
+                "motion override remains"
+            );
+            lab.reset_value(None, cx);
+            assert_eq!(
+                lab.comparison_bounds(refreshed_id),
+                [Some(before), Some(before)]
+            );
+            let replay = lab.replay.as_ref().unwrap();
+            assert!(replay.comparison.is_none());
+            assert_eq!(replay.recorded_completion.unwrap().reveal.opacity, 0.5);
+            assert_eq!(replay.run, original);
+            assert_eq!(replay.capture.as_ref(), &capture);
+        });
+    }
+
+    #[gpui::test]
     fn scrub_uses_observed_cursor_ticks_and_layout(cx: &mut TestAppContext) {
         let mut recorder = Recorder::new(
             LaunchMode::Owned {
@@ -2808,28 +3126,26 @@ mod replay_tests {
             assert_eq!(tracks[1], [3, 4, 7]); // Includes the unpublished cursor move.
             assert_eq!(tracks[2], [5, 6]);
         });
-        // Sidebar origins: 390 tuned, 260 baseline. Split starts 2 columns and
-        // 2 rows in. The 100px jump advances 48.8px after 17 of 85ms (cubic ease-out).
-        for (step, x, baseline_x, y, w, h) in [
-            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
-            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
-            (6, 510.0, 380.0, 60.0, 10.0, 20.0),
-            (7, 510.0, 380.0, 60.0, 10.0, 20.0),
-            (8, 534.0, 404.0, 72.0, 12.0, 24.0),
-            (5, 458.8, 328.8, 60.0, 10.0, 20.0),
-            (4, 410.0, 280.0, 60.0, 10.0, 20.0),
+        // Recorded sidebar origin: 390. Split starts 2 columns and 2 rows in.
+        // The 100px jump advances 48.8px after 17 of 85ms (cubic ease-out).
+        for (step, x, y, w, h) in [
+            (4, 410.0, 60.0, 10.0, 20.0),
+            (5, 458.8, 60.0, 10.0, 20.0),
+            (6, 510.0, 60.0, 10.0, 20.0),
+            (7, 510.0, 60.0, 10.0, 20.0),
+            (8, 534.0, 72.0, 12.0, 24.0),
+            (5, 458.8, 60.0, 10.0, 20.0),
+            (4, 410.0, 60.0, 10.0, 20.0),
         ] {
             lab.update(cx, |lab, cx| {
                 lab.scrub(step, cx);
-                for (inspection, expected_x) in
-                    [(&lab.objects, x), (&lab.baseline_objects, baseline_x)]
-                {
-                    let cursor = inspection.as_ref().unwrap().get(ObjectId::Cursor).unwrap();
-                    let rect = cursor.rect.unwrap();
-                    assert!((rect.x - expected_x).abs() < 0.001, "step {step}: {rect:?}");
-                    assert_eq!(rect, Rect::new(rect.x, y, w, h), "step {step}");
-                    assert_eq!(cursor.anchor_cell, Some((1, 10)), "step {step}");
-                }
+                let cursor = lab.objects.as_ref().unwrap().get(ObjectId::Cursor).unwrap();
+                let [bounds, compared] =
+                    lab.comparison_bounds(ObjectId::Cursor).map(Option::unwrap);
+                assert!((bounds.x - x).abs() < 0.001, "step {step}: {bounds:?}");
+                assert_eq!(bounds, Rect::new(bounds.x, y, w, h), "step {step}");
+                assert_eq!(compared, bounds, "no override uses the recorded branch");
+                assert_eq!(cursor.anchor_cell, Some((1, 10)), "step {step}");
             });
         }
     }

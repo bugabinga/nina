@@ -179,7 +179,7 @@ pub struct PopupmenuReceipt {
 /// Complete deterministic output of replaying a [`Capture`] through [`SessionCore`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayRun {
-    /// Launch settings recorded before any other input, absent for default launches.
+    /// Effective launch tuning, absent for default launches without an override.
     /// Later tuning inputs are experiments, even before the first flush.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_tuning: Option<crate::presentation::scene::Tuning>,
@@ -451,31 +451,32 @@ fn event_kind(event: &RedrawEvent) -> String {
 
 /// Replays `capture` from a fresh [`SessionCore`] with zero Nvim, window, GPU, or OS queries.
 pub fn replay_capture(capture: &Capture) -> ReplayRun {
-    replay(capture, None)
+    replay_with_tuning(capture, |tuning| tuning)
 }
 
-/// Reruns the trace with a different completion opening duration, without editing the capture.
-/// The replacement applies from the start and survives subsequent tuning inputs. Other tuning,
-/// recorded host observations and ticks are unchanged and processed in the original order.
-/// Motion policy still applies; a duration of zero compares against the built-in instant reveal.
+/// Replays a comparison branch without changing the capture. `override_tuning` receives
+/// each recorded effective tuning in order, or the default before input for captures without
+/// an explicit launch tuning. Replace only the fields under experiment so the other recorded
+/// changes still take effect. Recorded host observations and ticks are consumed unchanged.
 #[must_use]
-pub fn replay_with_completion_duration(capture: &Capture, duration_ms: u32) -> ReplayRun {
-    replay(capture, Some(duration_ms))
-}
+pub fn replay_with_tuning<F>(capture: &Capture, override_tuning: F) -> ReplayRun
+where
+    F: Fn(crate::presentation::scene::Tuning) -> crate::presentation::scene::Tuning,
+{
+    use crate::presentation::scene::Tuning;
 
-fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
     let mut core = SessionCore::new(
         capture.launch_mode.clone(),
         capture.initial_columns,
         capture.initial_lines,
     );
-    if let Some(motion_duration_ms) = duration_ms {
-        core.step(CoreInput::Tuning {
-            value: crate::presentation::scene::Tuning {
-                motion_duration_ms,
-                ..Default::default()
-            },
-        });
+    let mut launch_tuning = None;
+    if !matches!(capture.inputs.first(), Some(CoreInput::Tuning { .. })) {
+        let value = override_tuning(Tuning::default());
+        if value != Tuning::default() {
+            core.step(CoreInput::Tuning { value });
+            launch_tuning = Some(value);
+        }
     }
     let initial_effects = if capture.emit_initial_attach {
         core.begin_launch()
@@ -486,11 +487,14 @@ fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
     let mut steps = Vec::with_capacity(capture.inputs.len());
     let mut published_frames = Vec::new();
     let mut published_layout = Vec::new();
-    let mut tuning_transitions: Vec<Vec<crate::presentation::scene::Tuning>> = Vec::new();
+    let mut tuning_transitions: Vec<Vec<Tuning>> = Vec::new();
 
     for (step_index, mut input) in capture.inputs.iter().cloned().enumerate() {
-        if let (Some(duration_ms), CoreInput::Tuning { value }) = (duration_ms, &mut input) {
-            value.motion_duration_ms = duration_ms;
+        if let CoreInput::Tuning { value } = &mut input {
+            *value = override_tuning(*value);
+            if step_index == 0 {
+                launch_tuning = Some(*value);
+            }
         }
         let received = match &input {
             CoreInput::RedrawBatch { events } => events
@@ -567,10 +571,7 @@ fn replay(capture: &Capture, duration_ms: Option<u32>) -> ReplayRun {
     }
 
     ReplayRun {
-        launch_tuning: match capture.inputs.first() {
-            Some(CoreInput::Tuning { value }) => Some(*value),
-            _ => None,
-        },
+        launch_tuning,
         initial_effects,
         steps,
         published_frames,
@@ -865,7 +866,22 @@ fn compare_node(
     Ok(())
 }
 
+/// Rebuilds the displayed scene at a one-based input step with this run's own presentation
+/// history. Returns `None` before the first publication or for a step outside the run.
+#[must_use]
+pub fn scene_at_step(
+    run: &ReplayRun,
+    step: usize,
+) -> Option<(
+    &PresentedFrame,
+    crate::presentation::scene::PresentationScene,
+)> {
+    let (frame, scene, _, _) = rebuild_scene_at_step(run, step)?;
+    Some((frame, scene))
+}
+
 /// Rebuilds the displayed and launch-baseline scenes at a one-based input step.
+/// The launch baseline relays out the displayed frame, not an independent replay branch.
 ///
 /// Applies measured layouts and retained frame changes in observation order, without
 /// using the final layout of a flush or exposing redraw data that has not been published.
@@ -879,6 +895,38 @@ pub fn scenes_at_step(
     crate::presentation::scene::PresentationScene,
     crate::presentation::scene::PresentationScene,
 )> {
+    use crate::presentation::scene::PresentationScene;
+
+    let (frame, scene, mut memory, layout) = rebuild_scene_at_step(run, step)?;
+    let mut baseline = scene.clone();
+    PresentationScene::build_into(
+        frame,
+        &mut memory,
+        observed_scene_params(frame, layout).with_tuning(run.launch_tuning.unwrap_or_default()),
+        &mut baseline,
+    );
+    Some((frame, scene, baseline))
+}
+
+fn observed_scene_params(
+    frame: &PresentedFrame,
+    layout: crate::presentation::scene::LayoutParams,
+) -> crate::presentation::scene::SceneParams {
+    let mut params = layout.scene_params(None);
+    params.os_reduce_motion = frame.feedback.reduce_motion;
+    params.pending_redraw_backlog = frame.feedback.backlog;
+    params
+}
+
+fn rebuild_scene_at_step(
+    run: &ReplayRun,
+    step: usize,
+) -> Option<(
+    &PresentedFrame,
+    crate::presentation::scene::PresentationScene,
+    crate::presentation::scene::PresentationMemory,
+    crate::presentation::scene::LayoutParams,
+)> {
     use crate::presentation::scene::{LayoutParams, PresentationMemory, PresentationScene};
 
     let mut memory = PresentationMemory::new();
@@ -886,14 +934,8 @@ pub fn scenes_at_step(
     let mut shown = None;
     let mut scene = None;
     let mut published = 0;
-    let params = |frame: &PresentedFrame, layout: LayoutParams| {
-        let mut params = layout.scene_params(None);
-        params.os_reduce_motion = frame.feedback.reduce_motion;
-        params.pending_redraw_backlog = frame.feedback.backlog;
-        params
-    };
     let mut show = |frame: &PresentedFrame, layout| {
-        let params = params(frame, layout);
+        let params = observed_scene_params(frame, layout);
         if let Some(scene) = &mut scene {
             PresentationScene::build_into(frame, &mut memory, params, scene);
         } else {
@@ -922,16 +964,7 @@ pub fn scenes_at_step(
             shown = Some(frame);
         }
     }
-    let frame = shown?;
-    let scene = scene?;
-    let mut baseline = scene.clone();
-    PresentationScene::build_into(
-        frame,
-        &mut memory,
-        params(frame, layout).with_tuning(run.launch_tuning.unwrap_or_default()),
-        &mut baseline,
-    );
-    Some((frame, scene, baseline))
+    Some((shown?, scene?, memory, layout))
 }
 
 /// Scenes for every published flush of `run`, each built with the tuning recorded on that
@@ -2478,9 +2511,14 @@ mod tests {
         recorder.record(CoreInput::FrameTick { delta_ms: 50 });
         let capture = recorder.finish();
         let original = replay_capture(&capture);
-        let default =
-            replay_with_completion_duration(&capture, Tuning::default().motion_duration_ms);
-        let slower = replay_with_completion_duration(&capture, 200);
+        let compare = |motion_duration_ms| {
+            replay_with_tuning(&capture, |recorded| Tuning {
+                motion_duration_ms,
+                ..recorded
+            })
+        };
+        let default = compare(Tuning::default().motion_duration_ms);
+        let slower = compare(200);
 
         for (run, intermediate, settled) in [
             (&original, 0.5, 1.0),
