@@ -916,11 +916,15 @@ impl LiveSession {
         }
     }
 
-    fn feed_core_input(&mut self, input: CoreInput) -> Vec<CoreEffect> {
+    fn record_and_step(&mut self, input: CoreInput) -> Vec<CoreEffect> {
         if let Some(rec) = &mut self.recorder {
             rec.record(input.clone());
         }
-        let effects = self.core.step(input);
+        self.core.step(input)
+    }
+
+    fn feed_core_input(&mut self, input: CoreInput) -> Vec<CoreEffect> {
+        let effects = self.record_and_step(input);
         self.execute_effects(effects.clone());
         effects
     }
@@ -1378,6 +1382,9 @@ impl LiveSession {
         // lifecycle evidence, never running another effect on this stream while waiting.
         let deadline = Instant::now() + Duration::from_millis(25);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Some(rpc) = self.transport.rpc() else {
+                return false;
+            };
             match rpc.recv_event_timeout(remaining) {
                 // :connect can precede a clean exit on the old stream. Losing the
                 // handoff here would classify the exit as a request to close Nina.
@@ -1400,8 +1407,13 @@ impl LiveSession {
                     self.reader_failed(failure);
                     return true;
                 }
+                // Pending requests retire with this stream. Don't initiate work
+                // from their replies or honor a focus request on the frozen view.
+                Some(RpcEvent::AsyncResponse { .. } | RpcEvent::SidebarFocusRequest) => {}
+                // Preserve the last frame and capture without dispatching
+                // redraw effects back onto the sealed stream.
+                Some(update) => self.process_rpc_event(update, Self::record_and_step),
                 None => break,
-                Some(_) => {}
             }
         }
         false
@@ -1422,9 +1434,17 @@ impl LiveSession {
     }
 
     fn handle_rpc_event(&mut self, event: RpcEvent) {
+        self.process_rpc_event(event, Self::feed_core_input);
+    }
+
+    fn process_rpc_event(
+        &mut self,
+        event: RpcEvent,
+        apply: fn(&mut Self, CoreInput) -> Vec<CoreEffect>,
+    ) {
         match event {
             RpcEvent::Redraw(events) => {
-                self.feed_core_input(CoreInput::RedrawBatch { events });
+                apply(self, CoreInput::RedrawBatch { events });
             }
             RpcEvent::Ui2 {
                 windows,
@@ -1439,36 +1459,51 @@ impl LiveSession {
                     ("laststatus", OptionValue::Int(laststatus)),
                 ] {
                     if self.presented_frame().options.get(name) != Some(&value) {
-                        self.feed_core_input(CoreInput::AsyncCompletion {
-                            completion: AsyncCompletion::OptionValue {
-                                name: name.into(),
-                                value,
+                        apply(
+                            self,
+                            CoreInput::AsyncCompletion {
+                                completion: AsyncCompletion::OptionValue {
+                                    name: name.into(),
+                                    value,
+                                },
                             },
-                        });
+                        );
                     }
                 }
                 if self.presented_frame().ui2_windows != windows {
-                    self.feed_core_input(CoreInput::AsyncCompletion {
-                        completion: AsyncCompletion::Ui2Windows { windows },
-                    });
+                    apply(
+                        self,
+                        CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::Ui2Windows { windows },
+                        },
+                    );
                 }
             }
             RpcEvent::PopupOption(name, value) => {
                 if self.presented_frame().popupmenu.is_some() {
-                    self.feed_core_input(CoreInput::AsyncCompletion {
-                        completion: AsyncCompletion::OptionValue { name, value },
-                    });
+                    apply(
+                        self,
+                        CoreInput::AsyncCompletion {
+                            completion: AsyncCompletion::OptionValue { name, value },
+                        },
+                    );
                 }
             }
             RpcEvent::LanguageMap(active) => {
-                self.feed_core_input(CoreInput::AsyncCompletion {
-                    completion: AsyncCompletion::LanguageMap { active },
-                });
+                apply(
+                    self,
+                    CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::LanguageMap { active },
+                    },
+                );
             }
             RpcEvent::Terminal { buffer, update } => {
-                self.feed_core_input(CoreInput::AsyncCompletion {
-                    completion: AsyncCompletion::Terminal { buffer, update },
-                });
+                apply(
+                    self,
+                    CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::Terminal { buffer, update },
+                    },
+                );
             }
             RpcEvent::Connect { endpoint } => {
                 self.begin_handoff(endpoint.clone());
@@ -2594,31 +2629,33 @@ mod tests {
     use super::is_named_pipe;
 
     #[cfg(unix)]
-    #[test]
-    fn queued_connect_survives_a_failed_optional_write() {
-        use super::{
-            LiveSession, RpcClient, SpawnEnv, TransportHandle, Value, encode_notification,
-        };
-        use nina_core::config::{CliConfigOverrides, LaunchMode, resolve_launch_config_from_parts};
+    fn fail_optional_write(queued: &[super::Value]) -> super::LiveSession {
+        use super::{LiveSession, RpcClient, SpawnEnv, TransportHandle, encode_notification};
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
         use std::{io::Write, net::Shutdown, os::unix::net::UnixStream, sync::Arc, time::Duration};
 
         let config = resolve_launch_config_from_parts(
             &CliConfigOverrides {
-                nvim: Some("/nonexistent/nina-failure-fixture/nvim".into()),
+                server: Some("old".into()),
+                columns: Some("40".into()),
+                lines: Some("10".into()),
                 ..Default::default()
             },
             &std::collections::BTreeMap::new(),
             None,
         )
         .unwrap();
-        let mut session = LiveSession::start(config, SpawnEnv::default(), None);
-        session.core = super::SessionCore::new(
-            LaunchMode::Attach {
-                endpoint: "old".into(),
+        let recorder = super::Recorder::new(config.launch_mode(), 40, 10, "redraw", "socket pair");
+        let mut session = LiveSession::new(config, SpawnEnv::default(), Some(recorder));
+        for completion in [
+            super::AsyncCompletion::UiAttached,
+            super::AsyncCompletion::EligibilityChecked {
+                version: super::NvimVersion::new(0, 13, 0, false),
+                ui2: super::Ui2ProbeStatus::Active,
             },
-            40,
-            10,
-        );
+        ] {
+            session.feed_core_input(super::CoreInput::AsyncCompletion { completion });
+        }
         let (socket, mut peer) = UnixStream::pair().unwrap();
         let shutdown = socket.try_clone().unwrap();
         let rpc = RpcClient::start(socket.try_clone().unwrap(), socket);
@@ -2626,18 +2663,14 @@ mod tests {
         rpc.set_waker(Arc::new(move || {
             let _ = wake.send(());
         }));
-        let endpoint = "/nonexistent/nina-failure-fixture/next.sock";
-        let connect = encode_notification(
-            "redraw",
-            vec![Value::Array(vec![
-                Value::Str("connect".into()),
-                Value::Array(vec![Value::Str(endpoint.into())]),
-            ])],
-        );
         let mut bytes = Vec::new();
-        crate::msgpack::encode(&connect, &mut bytes);
+        for event in queued {
+            crate::msgpack::encode(event, &mut bytes);
+        }
         peer.write_all(&bytes).unwrap();
-        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        for _ in queued {
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
         peer.shutdown(Shutdown::Both).unwrap();
         session.transport = TransportHandle::Socket {
             endpoint: "old".into(),
@@ -2647,6 +2680,67 @@ mod tests {
             }))),
         };
         assert!(!session.send_batch(&[encode_notification("nvim_get_mode", vec![])], false));
+        session
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_redraw_reaches_read_only_frame_and_capture_after_optional_write_failure() {
+        use super::{Value, encode_notification};
+        let redraws = ["A", "B"].map(|text| {
+            encode_notification(
+                "redraw",
+                vec![
+                    Value::Array(vec![
+                        Value::Str("grid_resize".into()),
+                        Value::Array(vec![Value::Uint(1), Value::Uint(40), Value::Uint(10)]),
+                    ]),
+                    Value::Array(vec![
+                        Value::Str("grid_line".into()),
+                        Value::Array(vec![
+                            Value::Uint(1),
+                            Value::Uint(0),
+                            Value::Uint(0),
+                            Value::Array(vec![Value::Array(vec![
+                                Value::Str(text.into()),
+                                Value::Uint(0),
+                            ])]),
+                            Value::Bool(false),
+                        ]),
+                    ]),
+                    Value::Array(vec![Value::Str("flush".into()), Value::Array(vec![])]),
+                ],
+            )
+        });
+        let mut session = fail_optional_write(&redraws);
+        assert!(!session.lifecycle().accepts_input());
+        assert_eq!(session.presented_frame().flush_index, 2);
+        assert_eq!(session.presented_frame().cell_text(1, 0, 0), Some("B"));
+        let capture = session.take_capture().unwrap();
+        assert_eq!(
+            capture
+                .inputs
+                .iter()
+                .filter(|input| matches!(input, super::CoreInput::RedrawBatch { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_connect_survives_a_failed_optional_write() {
+        use super::{Value, encode_notification};
+        use nina_core::config::LaunchMode;
+        let endpoint = "/nonexistent/nina-failure-fixture/next.sock";
+        let connect = encode_notification(
+            "redraw",
+            vec![Value::Array(vec![
+                Value::Str("connect".into()),
+                Value::Array(vec![Value::Str(endpoint.into())]),
+            ])],
+        );
+        let session = fail_optional_write(&[connect]);
         assert_eq!(session.restart_count(), 1);
         assert_eq!(
             session.core().launch_mode(),
