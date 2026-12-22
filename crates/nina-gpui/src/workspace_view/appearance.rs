@@ -203,24 +203,20 @@ mod tests {
     use std::time::Duration;
 
     use ashpd::desktop::settings::Settings;
-    use ashpd::zbus::{
-        self, Connection,
-        object_server::SignalEmitter,
-        zvariant::{OwnedValue, Value},
-    };
+    use ashpd::zbus::{self, Connection, OwnedVariant, Variant, object_server::SignalEmitter};
     use futures_lite::future::block_on;
     use nina_core::state::SystemBackground;
 
     use super::portal::{Desktop, follow};
 
-    type Values = Arc<Mutex<HashMap<(String, String), OwnedValue>>>;
+    type Values = Arc<Mutex<HashMap<(String, String), OwnedVariant>>>;
 
     /// Stand-in for `org.freedesktop.portal.Settings`, which answers only keys it holds.
     struct Portal(Values);
 
     #[zbus::interface(name = "org.freedesktop.portal.Settings", crate = "ashpd::zbus")]
     impl Portal {
-        fn read(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedValue> {
+        fn read(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedVariant> {
             let values = self.0.lock().unwrap();
             let value = values.get(&(namespace.to_owned(), key.to_owned()));
             value
@@ -242,7 +238,7 @@ mod tests {
             emitter: &SignalEmitter<'_>,
             namespace: &str,
             key: &str,
-            value: Value<'_>,
+            value: Variant<'_>,
         ) -> zbus::Result<()>;
     }
 
@@ -290,7 +286,6 @@ mod tests {
 
     async fn connect(address: &str) -> Connection {
         zbus::connection::Builder::address(address)
-            .unwrap()
             .build()
             .await
             .unwrap()
@@ -302,14 +297,14 @@ mod tests {
         const GNOME: &str = "org.gnome.desktop.interface";
         let (_bus, address) = Bus::start();
         let values = Values::default();
-        let set = |namespace: &str, key: &str, value: Value<'_>| {
+        let set = |namespace: &str, key: &str, value: Variant<'_>| {
             values.lock().unwrap().insert(
                 (namespace.to_owned(), key.to_owned()),
                 value.try_to_owned().unwrap(),
             );
         };
         // Dark scheme; neither motion key exists yet, like a portal predating both.
-        set(APPEARANCE, "color-scheme", Value::U32(1));
+        set(APPEARANCE, "color-scheme", Variant::U32(1));
         let server = block_on(async {
             let server = connect(&address).await;
             server
@@ -339,7 +334,7 @@ mod tests {
             }
         });
         let next = || observed.recv_timeout(Duration::from_secs(10)).unwrap();
-        let emit = |namespace: &str, key: &str, value: Value<'_>| {
+        let emit = |namespace: &str, key: &str, value: Variant<'_>| {
             set(namespace, key, value.try_clone().unwrap());
             block_on(async {
                 let emitter =
@@ -355,23 +350,23 @@ mod tests {
         };
 
         assert_eq!(next(), dark(false), "missing keys must not reduce motion");
-        emit(APPEARANCE, "reduced-motion", Value::U32(1));
+        emit(APPEARANCE, "reduced-motion", Variant::U32(1));
         assert_eq!(next(), dark(true));
-        emit(APPEARANCE, "reduced-motion", Value::U32(0));
+        emit(APPEARANCE, "reduced-motion", Variant::U32(0));
         assert_eq!(next(), dark(false));
         // An unrelated key republishes nothing, so the next value comes from GNOME's switch.
-        emit(GNOME, "font-name", Value::from("Sans 11"));
-        emit(GNOME, "enable-animations", Value::Bool(false));
+        emit(GNOME, "font-name", Variant::from("Sans 11"));
+        emit(GNOME, "enable-animations", Variant::Bool(false));
         assert_eq!(
             next(),
             dark(true),
             "GNOME's animation switch also reduces motion"
         );
-        emit(GNOME, "enable-animations", Value::Bool(true));
+        emit(GNOME, "enable-animations", Variant::Bool(true));
         assert_eq!(next(), dark(false));
 
         drop(observed);
-        emit(GNOME, "enable-animations", Value::Bool(false));
+        emit(GNOME, "enable-animations", Variant::Bool(false));
         let result = finished.recv_timeout(Duration::from_secs(10));
         assert!(
             matches!(result, Ok(Ok(()))),
