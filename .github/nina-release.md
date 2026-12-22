@@ -6,7 +6,7 @@
 Proposed version: **1.0.0**
 Baseline: `c9291a8f24cd2b447f85915b4dff7e97bc2debf3` (v0.2.1)
 History through the baseline is excluded prehistory.
-Main: `3d2010b0ed805b954426dcedec71154f44d58f60`
+Main: `c9d1ffb441a4516ab7170fd8d28c6f9c94c13478`
 
 ## Breaking
 
@@ -21,10 +21,15 @@ None.
 
 - Keep trackpad clicks on the line you saw before Neovim scrolled ([#127](https://github.com/bugabinga/nina/pull/127))
 - Follow announced Neovim restarts after a Linux socket reset ([#128](https://github.com/bugabinga/nina/pull/128))
+- Keep edits visible after reconnecting to a Neovim server with multiple tabs ([#135](https://github.com/bugabinga/nina/pull/135))
 
 ## Audit (not release notes)
 
-None.
+- [#134](https://github.com/bugabinga/nina/pull/134)
+- [#125](https://github.com/bugabinga/nina/pull/125)
+- [#126](https://github.com/bugabinga/nina/pull/126)
+- [#136](https://github.com/bugabinga/nina/pull/136)
+- Release QA rejected #124; never publish this squash: `4b2bdc8b0ff7251666295e88f1377f965a71450e`
 
 ## Unclassified first-parent commits
 
