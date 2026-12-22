@@ -454,13 +454,13 @@ fn run_live_session(resolved: ResolvedConfig, capture_path: Option<&Path>) -> Re
         }),
     };
 
-    if let Some(path) = capture_path {
-        if let Err(error) = session.save_capture(path) {
-            if let Err(original) = outcome {
-                let _ = writeln!(io::stderr().lock(), "{}", original.report());
-            }
-            return Err(error.into());
+    if let Some(path) = capture_path
+        && let Err(error) = session.save_capture(path)
+    {
+        if let Err(original) = outcome {
+            let _ = writeln!(io::stderr().lock(), "{}", original.report());
         }
+        return Err(error.into());
     }
 
     stdout(format_args!("{}\n", outcome?))

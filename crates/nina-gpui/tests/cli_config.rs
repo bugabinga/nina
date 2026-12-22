@@ -526,6 +526,26 @@ fn startup_refusals_report_once_without_starting_a_fallback() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn capture_failure_does_not_hide_the_original_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(nina_bin())
+        .env_clear()
+        .args(["--check", "--nvim"])
+        .arg(dir.path().join("missing-nvim"))
+        .arg("--capture")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    let error = String::from_utf8(output.stderr).unwrap();
+    for code in ["nina::session::missing_executable", "nina::capture::write"] {
+        assert_eq!(error.matches(code).count(), 1, "{error}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn unusable_display_is_a_failed_desktop_operation_and_starts_no_nvim() {

@@ -184,7 +184,7 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
         } => {
             assert!(!module_loaded, "ui2 should not be loaded");
             // The refusal names what was checked: the PATH-resolved executable.
-            assert!(reason.to_string().contains("`nvim`"), "{reason}");
+            assert!(reason.to_string().contains("\"nvim\""), "{reason}");
         }
         other => panic!("expected Ui2Inactive(loaded=false), got {other:?}"),
     }
@@ -246,7 +246,7 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
     match s3.wait_for_eligibility(Duration::from_secs(5)) {
         SessionLifecycle::Refused {
             reason: reason @ RefusalReason::Ui2Unverifiable { .. },
-        } => assert!(reason.to_string().contains("`nvim`"), "{reason}"),
+        } => assert!(reason.to_string().contains("\"nvim\""), "{reason}"),
         other => panic!("expected Ui2Unverifiable, got {other:?}"),
     }
     drop(s3);
@@ -597,9 +597,9 @@ fn first_attach_returns_before_the_server_answers_and_wakes_a_late_waker() {
         .expect("the connection outcome must wake the host");
     match session.wait_for_eligibility(Duration::from_secs(1)) {
         SessionLifecycle::Refused {
-            reason: RefusalReason::UnreachableEndpoint { endpoint: e, .. },
-        } => assert_eq!(e, endpoint),
-        other => panic!("expected UnreachableEndpoint, got {other:?}"),
+            reason: RefusalReason::HandshakeFailed { session },
+        } => assert_eq!(session, endpoint),
+        other => panic!("expected HandshakeFailed after accepting TCP, got {other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
