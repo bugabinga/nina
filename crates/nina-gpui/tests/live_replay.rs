@@ -174,7 +174,9 @@ fn live_edit_capture_replays_offline_with_rebatch_and_first_divergence() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("\"Q\"") && stderr.contains("\"Z\""),
+        stderr.contains("differ at byte 1")
+            && !stderr.contains("\"Q\"")
+            && !stderr.contains("\"Z\""),
         "{stderr}"
     );
 }

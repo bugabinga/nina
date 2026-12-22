@@ -380,7 +380,10 @@ pub enum Expectation {
 }
 
 /// First divergence found when verifying a replay against expectations or another replay run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Diagnostic)]
+///
+/// The exact comparison fields and serialized form can contain private session data.
+/// Display and Debug report the location and size of the difference, not the payload.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Diagnostic)]
 #[diagnostic(
     code(nina::replay::divergence),
     help("inspect the step or flush index above against the recorded capture and expectation")
@@ -398,30 +401,36 @@ pub struct FirstDivergence {
     pub actual: String,
 }
 
+impl fmt::Debug for FirstDivergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 impl fmt::Display for FirstDivergence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("first divergence")?;
         match (self.step_index, self.flush_index) {
-            (Some(step), Some(flush)) => write!(
-                f,
-                "first divergence at step {step}, flush {flush} ({}): expected {}, got {}",
-                self.subject, self.expected, self.actual
-            ),
-            (Some(step), None) => write!(
-                f,
-                "first divergence at step {step} ({}): expected {}, got {}",
-                self.subject, self.expected, self.actual
-            ),
-            (None, Some(flush)) => write!(
-                f,
-                "first divergence at flush {flush} ({}): expected {}, got {}",
-                self.subject, self.expected, self.actual
-            ),
-            (None, None) => write!(
-                f,
-                "first divergence ({}): expected {}, got {}",
-                self.subject, self.expected, self.actual
-            ),
+            (Some(step), Some(flush)) => write!(f, " at step {step}, flush {flush}")?,
+            (Some(step), None) => write!(f, " at step {step}")?,
+            (None, Some(flush)) => write!(f, " at flush {flush}")?,
+            (None, None) => {}
         }
+        // Values include arbitrary editor content, even for effects and accessibility trees.
+        let offset = self
+            .expected
+            .bytes()
+            .zip(self.actual.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        write!(
+            f,
+            " ({}): compared representations differ at byte {offset} \
+             (expected {} bytes, got {} bytes); values hidden",
+            self.subject,
+            self.expected.len(),
+            self.actual.len()
+        )
     }
 }
 
@@ -687,7 +696,7 @@ pub fn verify_expectations(
                         flush_index: Some(*flush),
                         subject: format!("grid {grid}, row {row}, col {col}"),
                         expected: format!("{expected:?}"),
-                        actual: format!("{actual:?}"),
+                        actual: actual.map_or_else(|| "absent".into(), |text| format!("{text:?}")),
                     });
                 }
             }

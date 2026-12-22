@@ -240,8 +240,12 @@ fn cli_replay_verifies_canonical_fixture_with_rebatch_and_reports_first_divergen
     let stderr = String::from_utf8(bad_out.stderr).unwrap();
     assert!(stderr.contains("first divergence at flush 7"), "{stderr}");
     assert!(stderr.contains("grid 4, row 0, col 6"), "{stderr}");
-    assert!(stderr.contains("\"Q\""), "{stderr}");
-    assert!(stderr.contains("\"Z\""), "{stderr}");
+    assert!(stderr.contains("expected 3 bytes, got 3 bytes"), "{stderr}");
+    assert!(stderr.contains("differ at byte 1"), "{stderr}");
+    assert!(
+        !stderr.contains("\"Q\"") && !stderr.contains("\"Z\""),
+        "{stderr}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
