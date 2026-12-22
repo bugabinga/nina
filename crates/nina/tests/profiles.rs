@@ -690,6 +690,7 @@ exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
     --ro-bind-try "$PROFILE_SITE" "$PROFILE_HOME/.local/share/nvim/site" \
     --ro-bind "$PROFILE_NVIM" /opt/bin/nvim \
     --ro-bind "$PROFILE_RUNTIME" /opt/share/nvim/runtime \
+    --ro-bind-try "$PROFILE_PARSERS" /opt/lib/nvim/parser \
     --bind "$PROFILE_WORK" /work --chdir /work /opt/bin/nvim "$@"
 "#,
     )
@@ -697,10 +698,13 @@ exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut env = isolated_spawn_env(dir, None);
     let nvim = test_nvim::resolve_real_nvim_path().canonicalize().unwrap();
-    let runtime = nvim.parent().unwrap().join("../share/nvim/runtime");
+    let prefix = nvim.parent().unwrap().parent().unwrap();
+    let runtime = prefix.join("share/nvim/runtime");
+    let parsers = prefix.join("lib/nvim/parser");
     for (name, path) in [
         ("PROFILE_NVIM", nvim),
         ("PROFILE_RUNTIME", runtime.canonicalize().unwrap()),
+        ("PROFILE_PARSERS", parsers),
         ("PROFILE_HOME", home),
         ("PROFILE_CONFIG", config.canonicalize().unwrap()),
         ("PROFILE_SITE", site),
@@ -728,6 +732,12 @@ exec /usr/bin/bwrap --unshare-all --unshare-user --disable-userns \
     );
 
     assert_ui2(&session);
+    // ui2 can activate without the parser and then fail on the first Ex command.
+    let grammar = observe(
+        &session,
+        "return vim.treesitter.get_string_parser('set number', 'vim'):parse()[1] ~= nil",
+    );
+    assert_eq!(grammar.as_bool(), Some(true), "ui2 needs the Vim parser");
     let isolated = observe(
         &session,
         "local config, site = vim.fn.stdpath('config'), vim.fn.stdpath('data') .. '/site'
