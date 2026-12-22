@@ -3583,7 +3583,7 @@ mod tests {
             PresentationScene::build(frame, &mut PresentationMemory::new(), default_params());
         let speech = Announcements::default().update(frame, &tree(frame, &scene, None), false);
         assert_eq!(speech.len(), 1, "{speech:?}");
-        assert!(speech[0].starts_with("DISCONNECTED"), "{speech:?}");
+        assert!(speech[0].contains("Read-only"), "{speech:?}");
     }
 
     #[test]
@@ -3617,7 +3617,11 @@ mod tests {
         assert!(!core.presented_frame().busy);
         let speech = announce(&core, &mut changes, false, None);
         assert_eq!(speech.len(), 1, "{speech:?}");
-        assert!(speech[0].starts_with("DISCONNECTED"), "{speech:?}");
+        assert!(speech[0].contains("Read-only"), "{speech:?}");
+        assert_eq!(
+            announce(&core, &mut changes, false, None),
+            Vec::<String>::new()
+        );
 
         // Refusal detaches from an Nvim that may still be busy.
         let mut core = SessionCore::new(

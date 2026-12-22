@@ -22,8 +22,8 @@ use nina_core::replay::{
 #[cfg(unix)]
 use nina_core::state::RetryStatus;
 use nina_core::state::{
-    AsyncCompletion, CoreEffect, CoreInput, DisconnectCause, SessionLifecycle,
-    SessionLifecycleKind, UserAction,
+    AsyncCompletion, CoreEffect, CoreInput, DisconnectCause, PasteClipboardOutcome,
+    SessionLifecycle, SessionLifecycleKind, UserAction,
 };
 
 fn fresh_temp_dir(label: &str) -> PathBuf {
@@ -184,7 +184,7 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
         } => {
             assert!(!module_loaded, "ui2 should not be loaded");
             // The refusal names what was checked: the PATH-resolved executable.
-            assert!(reason.to_string().contains("`nvim`"), "{reason}");
+            assert!(reason.to_string().contains("\"nvim\""), "{reason}");
         }
         other => panic!("expected Ui2Inactive(loaded=false), got {other:?}"),
     }
@@ -246,7 +246,7 @@ fn eligibility_distinguishes_unloaded_loaded_inactive_and_unverifiable_ui2() {
     match s3.wait_for_eligibility(Duration::from_secs(5)) {
         SessionLifecycle::Refused {
             reason: reason @ RefusalReason::Ui2Unverifiable { .. },
-        } => assert!(reason.to_string().contains("`nvim`"), "{reason}"),
+        } => assert!(reason.to_string().contains("\"nvim\""), "{reason}"),
         other => panic!("expected Ui2Unverifiable, got {other:?}"),
     }
     drop(s3);
@@ -597,9 +597,9 @@ fn first_attach_returns_before_the_server_answers_and_wakes_a_late_waker() {
         .expect("the connection outcome must wake the host");
     match session.wait_for_eligibility(Duration::from_secs(1)) {
         SessionLifecycle::Refused {
-            reason: RefusalReason::UnreachableEndpoint { endpoint: e, .. },
-        } => assert_eq!(e, endpoint),
-        other => panic!("expected UnreachableEndpoint, got {other:?}"),
+            reason: RefusalReason::HandshakeFailed { session },
+        } => assert_eq!(session, endpoint),
+        other => panic!("expected HandshakeFailed after accepting TCP, got {other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1108,26 +1108,46 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
     );
     assert!(!s2.presented_frame().high_contrast);
 
-    // Killing server while attached -> Disconnected with ServerStateUnknown (distinct from ChildExited).
+    #[cfg(unix)]
+    let previous_win = s2
+        .rpc_call_sync("nvim_get_current_win", vec![], timeout)
+        .unwrap();
+    s2.send_user_action(UserAction::KeyInput {
+        keys: "A!<Esc>".into(),
+    });
+    assert!(s2.wait_until(timeout, |s| {
+        s.rpc_call_sync("nvim_get_current_line", vec![], timeout)
+            .is_ok_and(|line| line == Value::Str("unsaved server text!".into()))
+    }));
+    // Even successful notification writes are not correlated acknowledgments.
     let _ = server_guard.child.kill();
     assert!(s2.wait_until(Duration::from_secs(5), |s| {
         matches!(s.lifecycle(), SessionLifecycle::Disconnected { .. })
     }));
-    match s2.lifecycle() {
-        SessionLifecycle::Disconnected { info } => match &info.cause {
-            DisconnectCause::ServerStateUnknown { endpoint, .. } => {
-                assert_eq!(endpoint, &sock.display().to_string());
-            }
-            DisconnectCause::ChildExited { .. } | DisconnectCause::ChildStatusUnknown { .. } => {
-                panic!("expected ServerStateUnknown, got {:?}", info.cause)
-            }
-        },
-        other => panic!("expected Disconnected, got {other:?}"),
-    }
+    let SessionLifecycle::Disconnected { info } = s2.lifecycle() else {
+        panic!("expected Disconnected, got {:?}", s2.lifecycle());
+    };
+    assert!(
+        matches!(&info.cause, DisconnectCause::ServerStateUnknown { endpoint, .. }
+        if endpoint == &sock.display().to_string())
+    );
+    let evidence = info.dispatch.unwrap();
+    assert_eq!(evidence.outcome, None);
+    assert!(evidence.earlier_action_unconfirmed);
     #[cfg(unix)]
     {
         server_guard.child.wait().unwrap();
         let _ = std::fs::remove_file(&sock);
+        s2.send_user_action(UserAction::RequestRetry);
+        let SessionLifecycle::Disconnected { info } = s2.wait_for_eligibility(timeout) else {
+            panic!("missing server was not refused");
+        };
+        assert_eq!(info.dispatch, Some(evidence));
+        assert!(matches!(info.retry_status, RetryStatus::Failed { .. }));
+        let init = write_ui2_init(
+            &ui2_dir,
+            "vim.cmd.vnew(); vim.api.nvim_set_current_line('neighbor'); vim.cmd.wincmd('p')",
+        );
         let (mut replacement, _) = start_headless_server(&ui2_dir, Some(&init));
         s2.send_user_action(UserAction::RequestRetry);
         assert_eq!(s2.lifecycle(), &SessionLifecycle::Starting);
@@ -1143,6 +1163,25 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
                 .unwrap(),
             Value::Str(String::new())
         );
+        assert_eq!(
+            s2.rpc_call_sync("nvim_get_current_win", vec![], timeout)
+                .unwrap(),
+            previous_win
+        );
+        s2.send_user_action(UserAction::KeyInput {
+            keys: "iZ<Esc>".into(),
+        });
+        let read_split_lines = "local other = vim.fn.winbufnr(vim.fn.winnr('#')); \
+            return { vim.api.nvim_get_current_line(), vim.fn.getbufline(other, 1)[1] }";
+        let expected = Value::Array(vec![Value::Str("Z".into()), Value::Str("neighbor".into())]);
+        assert!(s2.wait_until(timeout, |s| {
+            s.rpc_call_sync(
+                "nvim_exec_lua",
+                vec![Value::Str(read_split_lines.into()), Value::Array(vec![])],
+                timeout,
+            )
+            .is_ok_and(|lines| lines == expected)
+        }));
         replacement.child.kill().unwrap();
         replacement.child.wait().unwrap();
         assert!(s2.wait_until(timeout, |s| matches!(
@@ -2990,11 +3029,74 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         SessionLifecycle::Active
     );
 
-    // Hold metadata replies pending, open a second buffer (triggering tabline_update + QueryMetadata),
-    // and open a modal prompt before releasing any metadata reply.
+    let request_paste = |session: &mut LiveSession| {
+        let effects = session.send_user_action(UserAction::RequestPaste);
+        let [CoreEffect::ClipboardRead { request_id }] = effects.as_slice() else {
+            panic!("expected a clipboard read request");
+        };
+        *request_id
+    };
+    let mut paste_effects = Vec::new();
+    let first = request_paste(&mut session);
+    let text = PasteClipboardOutcome::Text("<Esc>界".into());
+    let effects = session.complete_paste_clipboard_read(first, text);
+    assert_eq!(
+        effects,
+        [CoreEffect::Paste {
+            text: "<Esc>界".into()
+        }]
+    );
+    paste_effects.extend(effects);
+    assert!(session.wait_until(Duration::from_secs(5), |s| {
+        s.presented_frame().grids.values().any(|g| {
+            g.rows_iter().any(|row| {
+                row.iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<String>()
+                    .contains("<Esc>界")
+            })
+        })
+    }));
+
+    // Hold a real metadata reply pending across a failed paste and a modal prompt.
     session.set_hold_metadata_replies(true);
     session.send_user_action(UserAction::KeyInput {
-        keys: ":enew<CR>:let g:modal_ans = input('MODAL_LIVE: ')<CR>".into(),
+        keys: ":enew!<CR>".into(),
+    });
+    assert!(session.wait_until(Duration::from_secs(5), |s| s.held_metadata_count() > 0));
+    let denied = request_paste(&mut session);
+    let effects = session.complete_paste_clipboard_read(denied, PasteClipboardOutcome::Failed);
+    assert_eq!(
+        effects,
+        [CoreEffect::PasteClipboardReadFailed { request_id: denied }]
+    );
+    paste_effects.extend(effects);
+    let no_effects: [CoreEffect; 0] = [];
+    assert_eq!(
+        session.complete_paste_clipboard_read(denied, PasteClipboardOutcome::Failed),
+        no_effects
+    );
+
+    let superseded = request_paste(&mut session);
+    let cancelled = request_paste(&mut session);
+    assert_eq!(
+        session.complete_paste_clipboard_read(
+            superseded,
+            PasteClipboardOutcome::Text("superseded".into())
+        ),
+        no_effects
+    );
+    assert_eq!(
+        session.complete_paste_clipboard_read(cancelled, PasteClipboardOutcome::Cancelled),
+        no_effects
+    );
+    let empty = request_paste(&mut session);
+    assert_eq!(
+        session.complete_paste_clipboard_read(empty, PasteClipboardOutcome::Empty),
+        no_effects
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: "inext edit<Esc>:let g:modal_ans = input('MODAL_LIVE: ')<CR>".into(),
     });
 
     let saw_modal = session.wait_until(Duration::from_secs(5), |s| {
@@ -3025,7 +3127,15 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         .as_deref()
             == Some("answered")
     }));
+    assert_eq!(
+        session
+            .rpc_call_sync("nvim_get_current_line", vec![], Duration::from_secs(2))
+            .unwrap(),
+        Value::Str("next edit".into())
+    );
+    assert!(session.held_metadata_count() > 0);
     session.set_hold_metadata_replies(false);
+    let from_lost_session = request_paste(&mut session);
 
     // Unexpected child exit with input outstanding -> Disconnected (ChildExited), drops stale input,
     // and retry starts a fresh session without replaying stale input!
@@ -3047,15 +3157,37 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         keys: "iSTALE_AFTER_CRASH<Esc>".into(),
     });
 
-    let old_flush = session.presented_frame().flush_index;
+    let frozen = session.presented_frame_arc();
     session.send_user_action(UserAction::RequestRetry);
-    assert!(session.presented_frame().grids.is_empty());
-    assert!(session.presented_frame().buffer_metadata.is_empty());
+    let pending = session.presented_frame();
+    assert!(!pending.editable);
+    assert_eq!(
+        pending.grids.keys().collect::<Vec<_>>(),
+        frozen.grids.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(pending.buffer_metadata, frozen.buffer_metadata);
     assert!(session.core().nvim_version().is_none());
-    assert_eq!(session.presented_frame().flush_index, old_flush);
+    assert_eq!(pending.flush_index, frozen.flush_index);
     assert_eq!(
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active
+    );
+    let current = request_paste(&mut session);
+    assert_ne!(from_lost_session, current);
+    assert_eq!(
+        session.complete_paste_clipboard_read(
+            from_lost_session,
+            PasteClipboardOutcome::Text("stale paste".into())
+        ),
+        no_effects
+    );
+    assert_eq!(
+        session.complete_paste_clipboard_read(from_lost_session, PasteClipboardOutcome::Failed),
+        no_effects
+    );
+    assert_eq!(
+        session.complete_paste_clipboard_read(current, PasteClipboardOutcome::Empty),
+        no_effects
     );
     let lines = session
         .rpc_call_sync(
@@ -3085,6 +3217,16 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         2
     );
     assert_eq!(run.final_lifecycle, SessionLifecycleKind::Active);
+    assert_eq!(
+        run.all_effects
+            .into_iter()
+            .filter(|effect| matches!(
+                effect,
+                CoreEffect::Paste { .. } | CoreEffect::PasteClipboardReadFailed { .. }
+            ))
+            .collect::<Vec<_>>(),
+        paste_effects
+    );
 
     // An editor-initiated quit does not go through the native close handler.
     session.send_user_action(UserAction::KeyInput {
@@ -3178,28 +3320,31 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
 
     // 3. Opt-in --capture writes a trace that replays offline with rebatch invariance.
     let capture_path = dir.join("session-capture.json");
-    let captured = Command::new(&nina_bin)
-        .args([
-            "--check",
-            "--nvim",
-            real_nvim.to_str().unwrap(),
-            "--nvim-arg",
-            "--clean",
-            "--nvim-arg",
-            "-u",
-            "--nvim-arg",
-            init.to_str().unwrap(),
-            "--capture",
-            capture_path.to_str().unwrap(),
-        ])
-        .env_clear()
-        .env("HOME", &dir)
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_DATA_HOME", dir.join("data"))
-        .env("XDG_STATE_HOME", dir.join("state"))
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .output()
-        .unwrap();
+    let capture_session = |path: &Path| {
+        Command::new(&nina_bin)
+            .args([
+                "--check",
+                "--nvim",
+                real_nvim.to_str().unwrap(),
+                "--nvim-arg",
+                "--clean",
+                "--nvim-arg",
+                "-u",
+                "--nvim-arg",
+                init.to_str().unwrap(),
+                "--capture",
+            ])
+            .arg(path)
+            .env_clear()
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .output()
+            .unwrap()
+    };
+    let captured = capture_session(&capture_path);
     if !cfg!(debug_assertions) {
         assert!(!captured.status.success());
         assert!(String::from_utf8_lossy(&captured.stderr).contains("development build"));
@@ -3228,6 +3373,16 @@ fn cli_live_session_enforces_ui2_never_persists_by_default_and_replays_opt_in_ca
     let replay_out = String::from_utf8(replayed.stdout).unwrap();
     assert!(replay_out.contains("PASS:"), "{replay_out}");
     assert!(replay_out.contains("rebatch_checked=true"), "{replay_out}");
+
+    // A directory can never be the capture file, including for privileged test users.
+    let failed = capture_session(&dir);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert_eq!(
+        stderr.matches("nina::capture::write").count(),
+        1,
+        "{stderr}"
+    );
 
     // 4. Opt-in JSON file logging writes structured NDJSON without polluting stdout.
     let log_path = dir.join("nina.log.jsonl");

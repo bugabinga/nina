@@ -1,0 +1,32 @@
+<article id="NINA-PLAN-DM9A63XF" data-spec="NINA-SPEC-PZ_N7YDE" data-status="approved" data-depends-on="NINA-PLAN-YSJ1HNBR">
+<h1>Contain worker failures and report fatal defects privately</h1>
+<figure><pre>α NINA-PLAN-YSJ1HNBR → C1 Worker unavailable → C2 Worker dies mid-edit
+                       C3 Fatal defect → private best-effort report</pre>
+<figcaption>Use α’s input stop for unsafe routing.
+C3 needs no live transport; isolate its tests from the editing process.</figcaption></figure>
+<h2>C1 · Report an unavailable worker</h2>
+<p>Exercise nina RPC reader and attach worker creation failures through live_session.
+No panic, leaked session or indefinitely pending launch.
+Preserve the selected endpoint and ownership.</p>
+<h2>C2 · Stop a dead worker from impersonating an idle editor</h2>
+<p>Distinguish an empty queue, transport closure, failed worker creation and unexpected worker death.
+Wake the surviving frontend, end pending waits and use A’s input stop when routing is unsafe.
+Do not infer a server restart from a worker defect.
+</p>
+<p><strong>Touches:</strong> nina RPC reader, attach worker, session wakeups and logging; nina-gpui <code>main</code> and <code>desktop</code>.
+<strong>Proof:</strong> interrupt a reader with input pending; race closure and worker termination.
+Compare with an idle healthy session.
+Require bounded termination or visible containment and one report.</p>
+<h2>C3 · Report a fatal defect privately</h2>
+<p>Exercise nina-gpui process startup and nina logging with an isolated fatal panic and an unavailable reporting destination.
+Attempt a minimal report without trusting damaged state or promising cleanup.
+Check stderr, next launch and filesystem for leaks: no raw panic payload, automatic crash history, marker or upload.
+Explicit local logging stays local.</p>
+<h2>For each slice</h2>
+<p>Document public failure conditions, partial effects and panic preconditions.
+Check outcomes by type, not message parsing; keep private sentinels out of diagnostics.
+For recorded failures, vary wording and rebatch without changing effects or targets.
+Run focused checks and <code>mise run check</code>.
+For visible changes, compare isolated Weston GL frames, native accessibility and actual outcomes separately.
+Update affected help and debugging guidance.</p>
+</article>

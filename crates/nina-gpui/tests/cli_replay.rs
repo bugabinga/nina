@@ -31,6 +31,95 @@ fn canonical_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/split-wide-grid.json")
 }
 
+#[cfg(unix)]
+#[test]
+fn a_closed_consumer_pipe_is_not_a_command_failure() {
+    let fixture = canonical_fixture();
+    for args in [
+        vec!["--help"],
+        vec!["--print-config"],
+        vec!["replay", fixture.to_str().unwrap()],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(nina_bin())
+            .env_clear()
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_result_write_is_an_operation_failure() {
+    let out = Command::new(nina_bin())
+        .env_clear()
+        .arg("--version")
+        .stdout(
+            std::fs::File::options()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nina::output::stdout"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn frame_lab_reports_no_graphical_window_without_faking_success() {
+    let dir = fresh_temp_dir("inspector-window");
+    let input = std::fs::read_to_string(canonical_fixture()).unwrap();
+    let capture =
+        nina_core::replay::capture_from_research_redraw_json(&input, "window-test").unwrap();
+    let path = dir.join("capture.json");
+    std::fs::write(&path, serde_json::to_string(&capture).unwrap()).unwrap();
+    let out = Command::new(nina_bin())
+        .env_clear()
+        .env("NINA_DEV", "1")
+        .arg("--inspect")
+        .arg(path)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        error.matches("nina::desktop::open_window").count(),
+        1,
+        "{error}"
+    );
+    assert!(error.contains("nina replay"), "{error}");
+}
+
+#[test]
+fn malformed_replay_is_invalid_input_without_echoing_its_payload() {
+    let dir = fresh_temp_dir("invalid-replay");
+    let trace = dir.join("bad-capture.json");
+    let sentinel = "private-malformed-replay-value";
+    std::fs::write(&trace, format!(r#"{{"schema_version":"{sentinel}"}}"#)).unwrap();
+    let out = Command::new(nina_bin())
+        .env_clear()
+        .arg("replay")
+        .arg(&trace)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.stdout, Vec::<u8>::new());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("nina::replay::parse_trace"), "{error}");
+    assert!(error.contains("bad-capture.json"), "{error}");
+    assert!(!error.contains(sentinel), "{error}");
+}
+
 #[test]
 fn frame_lab_requires_dev_mode_but_headless_replay_does_not() {
     let fixture = canonical_fixture();
@@ -146,12 +235,17 @@ fn cli_replay_verifies_canonical_fixture_with_rebatch_and_reports_first_divergen
         .env_clear()
         .output()
         .unwrap();
-    assert!(!bad_out.status.success());
+    assert_eq!(bad_out.status.code(), Some(1));
+    assert_eq!(bad_out.stdout, Vec::<u8>::new());
     let stderr = String::from_utf8(bad_out.stderr).unwrap();
     assert!(stderr.contains("first divergence at flush 7"), "{stderr}");
     assert!(stderr.contains("grid 4, row 0, col 6"), "{stderr}");
-    assert!(stderr.contains("\"Q\""), "{stderr}");
-    assert!(stderr.contains("\"Z\""), "{stderr}");
+    assert!(stderr.contains("expected 3 bytes, got 3 bytes"), "{stderr}");
+    assert!(stderr.contains("differ at byte 1"), "{stderr}");
+    assert!(
+        !stderr.contains("\"Q\"") && !stderr.contains("\"Z\""),
+        "{stderr}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

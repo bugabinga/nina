@@ -93,8 +93,10 @@ text = [
   "Use :connect {address} to switch Nina to another trusted Neovim server.",
   "Nina attaches to the new server even if it started the original editor.",
   "On Linux, Nina can follow :restart on a detachable server over an absolute local socket, not a network address.",
-  "If the connection drops, the last frame is read-only. Press Ctrl+Shift+R to retry the connection.",
-  "The frame is not a backup. Reconnecting cannot recover edits lost when a server exits.",
+  "If the connection drops, the last frame is read-only, not a backup.",
+  "Choose Reconnect, then check the active buffer and your last change.",
+  "The same address can lead to a different editor.",
+  "Nina never resends interrupted input, but Neovim may have applied it before the screen updated.",
 ]
 
 [[section]]
@@ -104,6 +106,6 @@ text = [
   "If the reported version is too old or ui2 is inactive, fix the Neovim installation or profile for that session and try again.",
   "If you did not expect to attach to a server, inspect the winning server setting with nina --print-config.",
   "Nina can check ui2 only with its view attached, because Neovim activates ui2 only while a UI is attached.",
-  "A refused attach to a server leaves its screen size as it was, but the server's UIEnter and UILeave autocommands still run once.",
+  "If Nina attaches to check ui2 and then detaches, the server runs UIEnter and UILeave autocommands.",
 ]
 link = [{ label = "Look up launch flags", href = "reference.html" }]

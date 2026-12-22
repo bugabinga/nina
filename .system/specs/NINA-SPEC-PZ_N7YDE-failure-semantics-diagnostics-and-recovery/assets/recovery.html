@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nina · Connection recovery study</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#121212;color:#faf8f6;font:1rem/1.45 system-ui,sans-serif}
+main{max-width:1200px;margin:auto;position:relative;min-height:100vh;background:#171717}
+img{display:block;width:100%;opacity:.59;pointer-events:none}
+section{position:absolute;inset:0 0 auto;background:#301e20;border-bottom:2px solid #ee9086;box-shadow:0 8px 18px #0006;padding:1rem 1.4rem;display:grid;grid-template-columns:1fr auto;align-items:center;gap:.8rem 2rem;overflow-wrap:anywhere}
+h1{font-size:1.15rem;line-height:1.3;margin:0 0 .35rem}
+strong{color:#ffb6a9;font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;display:inline-block;margin-right:1rem}
+p{margin:0}code{font-size:.94em}
+nav{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+button,summary{font:inherit;color:inherit;cursor:pointer}
+button{padding:.52rem .9rem;background:transparent;border:1px solid #bba8a7;border-radius:.32rem}
+#retry{background:#ffcec4;border-color:#ffcec4;color:#271a19;font-weight:600}
+:focus-visible{outline:3px solid #fff;outline-offset:4px}
+details{grid-column:1/-1;color:#f1d7d2}details p{margin-top:.55rem}
+[hidden]{display:none}aside{padding:2rem}
+@media(max-width:850px){section{position:relative;grid-template-columns:1fr;padding:1rem;gap:.75rem}main{display:flex;flex-direction:column}img{order:2;width:100%;height:55vh;object-fit:cover;object-position:30% 50%}}
+</style>
+<main id="view">
+<img src="workspace.png" alt="Last received frame: modified stream.c, packet.c and audit.c in a split with a compiler diagnostic. Not editable.">
+<section aria-label="Session recovery">
+<div role="alert" aria-atomic="true">
+<h1><strong>Read-only</strong> <span id="title">Connection lost · /tmp/editor.sock</span></h1>
+<p id="cause" hidden>Connection refused. Check the address and whether Neovim is listening.</p>
+<p>Nina can’t confirm whether your last edit reached Neovim. It won’t resend the edit.</p>
+</div>
+<nav aria-label="Recovery actions"><button id="retry">Reconnect</button><button id="closeView">Close view</button></nav>
+<details><summary>Details</summary>
+<p id="reason">The connection closed before Neovim replied.</p>
+<p>Server state unknown. The workspace shows the last received frame.</p>
+<code id="code">nina::session::connection_lost</code></details>
+</section>
+</main>
+<aside hidden id="closed"><p>View closed. Nina did not request that the server quit.</p><p><a style="color:inherit" href="recovery.html">Restart study</a></p></aside>
+<script>
+const el=id=>document.getElementById(id);
+el('retry').onclick=()=>{
+ el('title').textContent='Could not reconnect · /tmp/editor.sock';
+ el('cause').hidden=false;
+ el('reason').textContent='The original connection closed before Neovim replied.';
+ el('code').textContent='nina::session::unreachable_endpoint';
+ el('retry').textContent='Retry connection';
+};
+el('closeView').onclick=()=>{el('view').hidden=true;el('closed').hidden=false;el('closed').querySelector('a').focus()};
+</script>
+</html>

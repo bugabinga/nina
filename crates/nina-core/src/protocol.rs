@@ -79,14 +79,50 @@ pub enum Ui2ProbeStatus {
     },
 }
 
+/// Live worker whose failure can prevent opening a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Error)]
+pub enum SessionWorker {
+    /// Demultiplexes Neovim RPC input.
+    #[error("RPC reader")]
+    RpcReader,
+    /// Connects to and verifies the selected Neovim server.
+    #[error("attach worker")]
+    Attach,
+}
+
+/// How a critical live worker failed, distinct from transport closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Error)]
+pub enum WorkerFailure {
+    /// The OS did not create the worker.
+    #[error("could not start")]
+    Unavailable,
+    /// The worker stopped unexpectedly after creation.
+    #[error("stopped unexpectedly")]
+    Stopped,
+}
+
 /// Reason Nina refused a session or failed to start/connect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error, Diagnostic)]
 pub enum RefusalReason {
+    /// Nina could not establish a working transport for the selected session.
+    #[error("Nina's {worker} {failure} for `{session}`")]
+    #[diagnostic(
+        code(nina::session::worker_failed),
+        help("try opening the same session again; if this persists, report it as a Nina failure")
+    )]
+    WorkerFailed {
+        /// Selected executable or server endpoint, without launch arguments.
+        session: String,
+        /// Worker that could not open the transport.
+        worker: SessionWorker,
+        /// Worker outcome, independent of OS diagnostic wording.
+        failure: WorkerFailure,
+    },
     /// Configured or `PATH`-resolved Nvim executable could not be launched.
-    #[error("failed to start Nvim executable `{executable}`: {reason}")]
+    #[error("Could not start Nvim executable {executable:?}: {reason}")]
     #[diagnostic(
         code(nina::session::missing_executable),
-        help("verify the configured `--nvim` / `NINA_NVIM` path or ensure `nvim` is on PATH")
+        help("Check that the selected Nvim is executable, or that `nvim` is on PATH.")
     )]
     MissingExecutable {
         /// Selected executable path or `"nvim"` (when resolved on `PATH`).
@@ -95,10 +131,13 @@ pub enum RefusalReason {
         reason: String,
     },
     /// Configured attach endpoint could not be reached.
-    #[error("failed to connect to Nvim server `{endpoint}`: {reason}")]
+    #[error("Could not connect to Nvim server {endpoint:?}: {reason}")]
     #[diagnostic(
         code(nina::session::unreachable_endpoint),
-        help("confirm the Nvim server is listening on `{endpoint}` and accessible")
+        help(
+            "Check that Nvim is listening at the selected address and that you have access. \
+             Nina did not start a replacement."
+        )
     )]
     UnreachableEndpoint {
         /// Selected server endpoint.
@@ -106,8 +145,28 @@ pub enum RefusalReason {
         /// Transport connection diagnostic.
         reason: String,
     },
+    /// A process or endpoint answered, but the initial Nvim API handshake failed.
+    #[error("Could not complete the Nvim API handshake with {session:?}")]
+    #[diagnostic(
+        code(nina::session::handshake_failed),
+        help("Check that this is a responsive Nvim instance, then launch Nina again.")
+    )]
+    HandshakeFailed {
+        /// Selected executable or endpoint.
+        session: String,
+    },
+    /// Nvim answered the API handshake but did not accept Nina's UI attach request.
+    #[error("Could not attach the Nina UI to Nvim at {session:?}")]
+    #[diagnostic(
+        code(nina::session::ui_attach_failed),
+        help("Check the selected Nvim instance's UI setup and version, then launch Nina again.")
+    )]
+    UiAttachFailed {
+        /// Selected executable or endpoint.
+        session: String,
+    },
     /// Connected Nvim is older than `0.13.0`.
-    #[error("unsupported Nvim version {observed} at `{session}`: Nina requires Nvim >= {minimum}")]
+    #[error("Nvim {observed} at {session:?} is too old for Nina")]
     #[diagnostic(
         code(nina::session::unsupported_version),
         help("install or point Nina at Neovim {minimum} or newer")
@@ -122,15 +181,7 @@ pub enum RefusalReason {
         minimum: String,
     },
     /// Connected Nvim does not have `ui2` active; Nina never enables it automatically.
-    #[error(
-        "Nvim ui2 is inactive at `{session}` ({}): {detail}. \
-         Nina verifies ui2 and never enables it automatically.",
-        if *.module_loaded {
-            "module loaded but not active"
-        } else {
-            "module not loaded"
-        }
-    )]
+    #[error("Nvim ui2 is inactive at {session:?}")]
     #[diagnostic(
         code(nina::session::ui2_inactive),
         help("enable ui2 in your Neovim config via `require('vim._core.ui2').enable({{}})`")
@@ -145,10 +196,7 @@ pub enum RefusalReason {
         detail: String,
     },
     /// Nina could not verify whether `ui2` is active; refuses rather than guessing or enabling.
-    #[error(
-        "Nvim ui2 activation is unverifiable at `{session}`: {detail}. \
-         Refusing session rather than enabling ui2."
-    )]
+    #[error("Could not verify Nvim ui2 activation at {session:?}")]
     #[diagnostic(
         code(nina::session::ui2_unverifiable),
         help("ensure Neovim exposes `vim._core.ui2` and `option_set(ext_messages)` cleanly")

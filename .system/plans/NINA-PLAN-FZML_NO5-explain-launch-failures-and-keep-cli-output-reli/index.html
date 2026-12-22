@@ -1,0 +1,30 @@
+<article id="NINA-PLAN-FZML_NO5" data-spec="NINA-SPEC-PZ_N7YDE" data-status="approved">
+<h1>Explain launch failures and keep CLI output reliable</h1>
+<figure><pre>E1  Closed pipes and unrelated environment data → predictable exit
+E2  Identify the offending setting → E3  Explain refusal on CLI and desktop</pre>
+<figcaption>No plan prerequisites.
+E1 and E2 can ship independently.</figcaption></figure>
+<h2>E1 · Keep command output reliable</h2>
+<p>Handle non-Unicode environment entries and failed output without panicking.
+Reserve stdout for requested results.
+Exercise nina-gpui <code>main</code>, nina CLI and logging through <code>cli_config</code> and <code>cli_replay</code>.
+Close stdout early and deny stderr on an existing failure; preserve the original outcome.</p>
+<h2>E2 · Correct the actual setting</h2>
+<p>Carry the winning source, relevant value, stable code and specific correction through nina-core <code>ConfigError</code> and nina-gpui <code>AppError</code>.
+Compare absent default and missing explicit files; give a bad width via CLI, environment and KDL in turn.
+Exclude neighboring secrets.</p>
+<h2>E3 · Explain a refusal once</h2>
+<p>Keep typed causes in <code>RefusalReason</code> and lifecycle reporting.
+Unify CLI, desktop launch, Frame lab and workspace refusal guidance without logging or rendering the cause twice.
+Leave live disconnect recovery to α (YSJ1HNBR).</p>
+<p>Test missing executable, unreachable server and failed window opening.
+Check one default report, no substitute session and GUI visibility without a terminal where the GUI works.
+Assert exit 0 for success, 1 for failed operations and 2 for invalid input.</p>
+<h2>For each slice</h2>
+<p>Document public failure conditions, partial effects and panic preconditions.
+Check outcomes by type, not message parsing; keep private sentinels out of diagnostics.
+For recorded failures, vary wording and rebatch without changing effects or targets.
+Run focused checks and <code>mise run check</code>.
+For visible changes, compare isolated Weston GL frames, native accessibility and actual outcomes separately.
+Update affected help and debugging guidance.</p>
+</article>

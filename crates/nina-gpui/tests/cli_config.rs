@@ -290,10 +290,11 @@ fn logging_startup_errors_report_the_winning_config_source() {
     let path = dir.join("config.kdl");
     std::fs::write(&path, "log \"[invalid\"\n").unwrap();
     let mut launch = Command::new(nina_bin());
-    launch.env_clear().arg("--config").arg(&path);
+    launch.env_clear().args(["--check", "--config"]).arg(&path);
 
     let invalid_filter = launch.output().unwrap();
-    assert!(!invalid_filter.status.success());
+    assert_eq!(invalid_filter.status.code(), Some(2));
+    assert_eq!(invalid_filter.stdout, Vec::<u8>::new());
     let error = String::from_utf8_lossy(&invalid_filter.stderr);
     for expected in ["`log`", "[invalid", path.to_str().unwrap()] {
         assert!(error.contains(expected), "{error}");
@@ -305,7 +306,8 @@ fn logging_startup_errors_report_the_winning_config_source() {
         .env("NINA_LOG_FILE", &dir)
         .output()
         .unwrap();
-    assert!(!invalid_file.status.success());
+    assert_eq!(invalid_file.status.code(), Some(1));
+    assert_eq!(invalid_file.stdout, Vec::<u8>::new());
     let error = String::from_utf8_lossy(&invalid_file.stderr);
     for expected in ["`log-file`", "env", dir.to_str().unwrap()] {
         assert!(error.contains(expected), "{error}");
@@ -314,30 +316,104 @@ fn logging_startup_errors_report_the_winning_config_source() {
 }
 
 #[test]
-fn invalid_config_exits_nonzero_with_key_source_and_value() {
+fn bad_width_names_the_rejected_setting_and_its_correction_only() {
     let dir = fresh_temp_dir("invalid");
-    let cfg_path = dir.join("bad.kdl");
-    std::fs::write(&cfg_path, "columns \"wide\"\n").unwrap();
-
-    let out = Command::new(nina_bin())
-        .args(["--print-config", "--config", cfg_path.to_str().unwrap()])
+    let path = dir.join("config.kdl");
+    let mut launch = Command::new(nina_bin());
+    launch
         .env_clear()
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("columns"), "{stderr}");
-    assert!(stderr.contains(&cfg_path.display().to_string()), "{stderr}");
-    assert!(stderr.contains("wide"), "{stderr}");
+        .env("UNRELATED_PRIVATE", "env-sentinel")
+        .args(["--print-config", "--config"])
+        .arg(&path);
+    let check = |out: std::process::Output, name: &str, value: &str, remedy: &str| {
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(out.stdout, Vec::<u8>::new());
+        let error = String::from_utf8(out.stderr).unwrap();
+        for expected in ["nina::config::invalid", name, value, remedy] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(!error.contains("sentinel"), "{error}");
+    };
+    std::fs::write(&path, "columns 0; server \"file-sentinel\"\n").unwrap();
+    check(
+        launch.output().unwrap(),
+        path.to_str().unwrap(),
+        "0",
+        "remove the node",
+    );
+    std::fs::write(&path, "columns 80; server \"file-sentinel\"\n").unwrap();
+    check(
+        launch.env("NINA_COLUMNS", "wide").output().unwrap(),
+        "NINA_COLUMNS",
+        "wide",
+        "unset it",
+    );
+    check(
+        launch
+            .env("NINA_COLUMNS", "80")
+            .args(["--columns", "65536"])
+            .output()
+            .unwrap(),
+        "--columns",
+        "65536",
+        "omit --columns",
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
-    let _ = std::fs::remove_dir_all(&dir);
+#[test]
+fn absent_default_is_normal_but_missing_selected_config_is_invalid() {
+    let dir = fresh_temp_dir("absent");
+    let explicit = dir.join("missing.kdl");
+    let mut launch = Command::new(nina_bin());
+    launch
+        .env_clear()
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("APPDATA", &dir)
+        .arg("--print-config");
+    let default = launch.output().unwrap();
+    assert_eq!(default.status.code(), Some(0));
+    assert_eq!(default.stderr, Vec::<u8>::new());
+    assert!(!dir.join("nina").exists());
+    for (selector, output) in [
+        (
+            "NINA_CONFIG",
+            launch.env("NINA_CONFIG", &explicit).output().unwrap(),
+        ),
+        (
+            "--config",
+            launch
+                .env_remove("NINA_CONFIG")
+                .arg("--config")
+                .arg(&explicit)
+                .output()
+                .unwrap(),
+        ),
+    ] {
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        let error = String::from_utf8(output.stderr).unwrap();
+        for expected in [
+            selector,
+            explicit.to_str().unwrap(),
+            "nina::config::invalid",
+            "readable KDL v2 file",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn malformed_kdl_reports_the_offending_line_not_an_unrelated_setting() {
     let dir = fresh_temp_dir("syntax");
     let path = dir.join("bad.kdl");
-    std::fs::write(&path, "server \"private-界\"\r\ncolumns 1.\r\nlines 25\r\n").unwrap();
+    std::fs::write(
+        &path,
+        "// prior-private-界\r\ncolumns 1.; server \"neighbor-private-界\"\r\nlines 25\r\n",
+    )
+    .unwrap();
     let out = Command::new(nina_bin())
         .args(["--print-config", "--config"])
         .arg(&path)
@@ -375,6 +451,151 @@ fn desktop_files_are_literal_and_never_ignored_by_attach_or_diagnostics() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot open files when attaching"));
+}
+
+#[cfg(unix)]
+#[test]
+fn only_relevant_non_unicode_environment_is_diagnosed() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    let non_unicode = OsStr::from_bytes(b"not-UTF8-\xff-sentinel");
+    let mut launch = Command::new(nina_bin());
+    launch
+        .env_clear()
+        .env(OsStr::from_bytes(b"UNRELATED\xff"), "opaque-key-sentinel")
+        .env("UNRELATED_PRIVATE", non_unicode)
+        .arg("--print-config");
+    let out = launch.output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stderr, Vec::<u8>::new());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("sentinel"));
+
+    let refused = launch.env("NINA_SERVER", non_unicode).output().unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(refused.stdout, Vec::<u8>::new());
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        error.contains("NINA_SERVER") && error.contains("UTF-8"),
+        "{error}"
+    );
+    assert!(!error.contains("sentinel"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_refusals_report_once_without_starting_a_fallback() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = fresh_temp_dir("startup");
+    let marker = dir.join("unexpected-nvim");
+    let fallback = dir.join("nvim");
+    std::fs::write(&fallback, "#!/bin/sh\n: > \"$STARTUP_MARKER\"\n").unwrap();
+    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (flag, target, code) in [
+        (
+            "--nvim",
+            dir.join("missing-nvim"),
+            "nina::session::missing_executable",
+        ),
+        (
+            "--server",
+            dir.join("absent.sock"),
+            "nina::session::unreachable_endpoint",
+        ),
+    ] {
+        let output = Command::new(nina_bin())
+            .env_clear()
+            .env("PATH", &dir)
+            .env("STARTUP_MARKER", &marker)
+            .args(["--check", flag])
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(error.matches(code).count(), 1, "{error}");
+        assert_eq!(
+            error.matches(target.to_str().unwrap()).count(),
+            1,
+            "{error}"
+        );
+        assert!(error.contains(flag), "{error}");
+        assert!(!marker.exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn capture_failure_does_not_hide_the_original_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(nina_bin())
+        .env_clear()
+        .args(["--check", "--nvim"])
+        .arg(dir.path().join("missing-nvim"))
+        .arg("--capture")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    let error = String::from_utf8(output.stderr).unwrap();
+    for code in ["nina::session::missing_executable", "nina::capture::write"] {
+        assert_eq!(error.matches(code).count(), 1, "{error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unusable_display_is_a_failed_desktop_operation_and_starts_no_nvim() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = fresh_temp_dir("no-display");
+    let marker = dir.join("spawned");
+    let executable = dir.join("nvim");
+    std::fs::write(&executable, "#!/bin/sh\n: > \"$STARTUP_MARKER\"\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(nina_bin())
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("WAYLAND_DISPLAY", "absent-display")
+        .env("STARTUP_MARKER", &marker)
+        .arg("--nvim")
+        .arg(executable)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        error.matches("nina::desktop::open_window").count(),
+        1,
+        "{error}"
+    );
+    assert!(!marker.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unwritable_stderr_does_not_replace_the_startup_outcome() {
+    use std::fs::File;
+    let dir = fresh_temp_dir("denied-stderr");
+    let missing = dir.join("missing-nvim");
+    let status = Command::new(nina_bin()).env_clear()
+        .args(["--check", "--log", "nina=debug", "--nvim"]).arg(missing)
+        // A valid but read-only descriptor: stdio is present, writes fail.
+        .stderr(File::open("/dev/null").unwrap()).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+    let status = Command::new(nina_bin())
+        .env_clear()
+        .args(["--print-config", "--columns", "0"])
+        .stderr(File::open("/dev/null").unwrap())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]

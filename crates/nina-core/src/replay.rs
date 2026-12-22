@@ -48,6 +48,38 @@ pub struct Capture {
     pub inputs: Vec<CoreInput>,
 }
 
+impl Capture {
+    /// Writes a replayable, pretty-printed JSON capture to `path`, replacing an existing file.
+    ///
+    /// # Errors
+    /// Serialization failure leaves the destination untouched. An I/O failure may leave
+    /// a partial file; the error contains only the OS error kind, not capture data or paths.
+    pub fn write_json(&self, path: &std::path::Path) -> Result<(), CaptureSaveError> {
+        let json = serde_json::to_vec_pretty(self).map_err(|_| CaptureSaveError::Serialize)?;
+        std::fs::write(path, json).map_err(|err| CaptureSaveError::Write(err.kind()))
+    }
+}
+
+/// Why a requested development capture was not saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error, Diagnostic)]
+pub enum CaptureSaveError {
+    /// Capture requested but the session had no recorder to finalize.
+    #[error("No recording was available")]
+    #[diagnostic(code(nina::capture::missing_recorder))]
+    MissingRecorder,
+    /// The capture could not be encoded as JSON. No file was opened.
+    #[error("Could not encode the recording as JSON")]
+    #[diagnostic(code(nina::capture::serialize))]
+    Serialize,
+    /// Writing failed; the destination may contain incomplete data.
+    #[error("Could not write the recording: {0}")]
+    #[diagnostic(
+        code(nina::capture::write),
+        help("Choose a writable file path with --capture for a new recording.")
+    )]
+    Write(std::io::ErrorKind),
+}
+
 /// Opt-in development recorder that appends observed [`CoreInput`] values in order.
 ///
 /// Production launches never instantiate or persist a [`Recorder`] unless explicitly requested.
@@ -348,7 +380,10 @@ pub enum Expectation {
 }
 
 /// First divergence found when verifying a replay against expectations or another replay run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Diagnostic)]
+///
+/// The exact comparison fields and serialized form can contain private session data.
+/// Display and Debug report the location and size of the difference, not the payload.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Diagnostic)]
 #[diagnostic(
     code(nina::replay::divergence),
     help("inspect the step or flush index above against the recorded capture and expectation")
@@ -366,30 +401,36 @@ pub struct FirstDivergence {
     pub actual: String,
 }
 
+impl fmt::Debug for FirstDivergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 impl fmt::Display for FirstDivergence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("first divergence")?;
         match (self.step_index, self.flush_index) {
-            (Some(step), Some(flush)) => write!(
-                f,
-                "first divergence at step {step}, flush {flush} ({}): expected {}, got {}",
-                self.subject, self.expected, self.actual
-            ),
-            (Some(step), None) => write!(
-                f,
-                "first divergence at step {step} ({}): expected {}, got {}",
-                self.subject, self.expected, self.actual
-            ),
-            (None, Some(flush)) => write!(
-                f,
-                "first divergence at flush {flush} ({}): expected {}, got {}",
-                self.subject, self.expected, self.actual
-            ),
-            (None, None) => write!(
-                f,
-                "first divergence ({}): expected {}, got {}",
-                self.subject, self.expected, self.actual
-            ),
+            (Some(step), Some(flush)) => write!(f, " at step {step}, flush {flush}")?,
+            (Some(step), None) => write!(f, " at step {step}")?,
+            (None, Some(flush)) => write!(f, " at flush {flush}")?,
+            (None, None) => {}
         }
+        // Values include arbitrary editor content, even for effects and accessibility trees.
+        let offset = self
+            .expected
+            .bytes()
+            .zip(self.actual.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        write!(
+            f,
+            " ({}): compared representations differ at byte {offset} \
+             (expected {} bytes, got {} bytes); values hidden",
+            self.subject,
+            self.expected.len(),
+            self.actual.len()
+        )
     }
 }
 
@@ -655,7 +696,7 @@ pub fn verify_expectations(
                         flush_index: Some(*flush),
                         subject: format!("grid {grid}, row {row}, col {col}"),
                         expected: format!("{expected:?}"),
-                        actual: format!("{actual:?}"),
+                        actual: actual.map_or_else(|| "absent".into(), |text| format!("{text:?}")),
                     });
                 }
             }
@@ -3330,7 +3371,22 @@ mod tests {
                 keys: "<C-v>".into(),
             },
         });
-        let run = verify_determinism_and_rebatch_invariance(&recorder.finish()).unwrap();
+        let mut capture = recorder.finish();
+        let run = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        for input in &mut capture.inputs {
+            if let CoreInput::AsyncCompletion {
+                completion:
+                    AsyncCompletion::ClipboardRead {
+                        result: Err(detail),
+                        ..
+                    },
+            } = input
+            {
+                *detail = "clipboard access denied".into();
+            }
+        }
+        let reworded = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+        assert_eq!(run.all_effects, reworded.all_effects);
         let relevant: Vec<_> = run
             .all_effects
             .into_iter()
@@ -3339,6 +3395,7 @@ mod tests {
                     e,
                     CoreEffect::ClipboardRead { .. }
                         | CoreEffect::Paste { .. }
+                        | CoreEffect::PasteClipboardReadFailed { .. }
                         | CoreEffect::SendInput { .. }
                 )
             })
@@ -4517,12 +4574,23 @@ mod tests {
         assert!(!run.steps[8].flushed);
         assert_eq!(run.published_frames.len(), 1);
         assert_eq!(run.steps[9].lifecycle, SessionLifecycleKind::Starting);
-        assert!(run.final_frame.grids.is_empty());
+        assert_eq!(run.final_frame.grids[&1].width, 40);
+        assert!(!run.final_frame.editable);
+        assert!(
+            run.final_frame
+                .disconnected
+                .as_ref()
+                .unwrap()
+                .dispatch
+                .is_none()
+        );
     }
 
     #[test]
     fn a_failed_retry_keeps_the_lost_session_explained_and_retry_offered() {
-        use crate::state::{DisconnectInfo, RetryStatus, SessionLifecycle};
+        use crate::state::{
+            DisconnectInfo, DispatchOutcome, InterruptedDispatch, RetryStatus, SessionLifecycle,
+        };
 
         let endpoint = "/tmp/lost.sock".to_string();
         let mut core = SessionCore::new(
@@ -4555,13 +4623,19 @@ mod tests {
             endpoint: endpoint.clone(),
             detail: "EOF".into(),
         };
+        let dispatch = InterruptedDispatch {
+            outcome: Some(DispatchOutcome::PossiblyApplied),
+            earlier_action_unconfirmed: false,
+        };
         complete(
             &mut core,
-            AsyncCompletion::TransportLost {
+            AsyncCompletion::TransportInterrupted {
                 cause: cause.clone(),
+                dispatch,
             },
         );
         let lost = disconnected(&core);
+        assert_eq!(lost.dispatch, Some(dispatch));
         assert_eq!(lost.retry_status, RetryStatus::Offered);
 
         // While pending, the window still names the lost session.
@@ -4591,6 +4665,7 @@ mod tests {
         );
         let failed = disconnected(&core);
         assert_eq!(failed.cause, cause);
+        assert_eq!(failed.dispatch, Some(dispatch));
         assert!(matches!(&failed.retry_status,
             RetryStatus::Failed { detail } if detail.contains("connection refused")));
 
@@ -4603,7 +4678,14 @@ mod tests {
         );
         complete(&mut core, AsyncCompletion::TransportReady);
         complete(&mut core, AsyncCompletion::UiAttached);
-        assert_eq!(core.presented_frame().disconnected, None);
+        assert_eq!(
+            core.presented_frame()
+                .disconnected
+                .as_ref()
+                .unwrap()
+                .dispatch,
+            Some(dispatch)
+        );
         let effects = complete(
             &mut core,
             AsyncCompletion::EligibilityChecked {
@@ -4643,13 +4725,39 @@ mod tests {
         assert!(matches!(&dropped.retry_status,
             RetryStatus::Failed { detail } if detail.contains("reset")));
 
-        // Success ends the recovery; a later loss is a new disconnect.
+        // Eligibility without a fresh target cannot release the old frame or input.
         retry(&mut core);
         for input in active_owned_prefix() {
             core.step(input);
         }
+        let key = |keys: &str| CoreInput::UserAction {
+            action: UserAction::KeyInput { keys: keys.into() },
+        };
+        assert_eq!(core.lifecycle(), &SessionLifecycle::Starting);
+        assert_eq!(core.step(key("stale")), Vec::new());
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 1,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
         assert_eq!(core.lifecycle(), &SessionLifecycle::Active);
         assert_eq!(core.presented_frame().disconnected, None);
+        assert_eq!(
+            core.step(key("fresh")),
+            vec![CoreEffect::SendInput {
+                keys: "fresh".into()
+            }]
+        );
         complete(
             &mut core,
             AsyncCompletion::TransportLost {
@@ -4722,6 +4830,56 @@ mod tests {
         assert_eq!(attach(Some((132, 40)), active()), [("attach", 132, 40)]);
         // Captures recorded before the server size was observed replay as before.
         assert_eq!(attach(None, active()), [("attach", 132, 40)]);
+    }
+
+    #[test]
+    fn recorded_startup_refusal_does_not_dispatch_input_or_choose_another_target() {
+        let endpoint = "/tmp/unavailable.sock".to_string();
+        for wording in ["connection refused", "replacement diagnostic wording"] {
+            let reason = crate::protocol::RefusalReason::UnreachableEndpoint {
+                endpoint: endpoint.clone(),
+                reason: wording.into(),
+            };
+            let capture = Capture {
+                schema_version: CAPTURE_SCHEMA_VERSION,
+                nina_version: crate::VERSION.into(),
+                nvim_version: None,
+                config_identity: "startup-refusal".into(),
+                fixture_provenance: "unit:startup-refusal".into(),
+                launch_mode: LaunchMode::Attach {
+                    endpoint: endpoint.clone(),
+                },
+                initial_columns: 80,
+                initial_lines: 24,
+                emit_initial_attach: false,
+                inputs: vec![
+                    CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::StartupFailed {
+                            reason: reason.clone(),
+                        },
+                    },
+                    CoreInput::RedrawBatch {
+                        events: vec![RedrawEvent::Flush, RedrawEvent::Flush],
+                    },
+                    CoreInput::UserAction {
+                        action: UserAction::KeyInput { keys: "x".into() },
+                    },
+                ],
+            };
+            let record = serde_json::to_string(&capture).unwrap();
+            let run =
+                verify_determinism_and_rebatch_invariance(&serde_json::from_str(&record).unwrap())
+                    .unwrap();
+            assert_eq!(run.final_lifecycle, SessionLifecycleKind::Refused);
+            assert!(!run.final_frame.editable);
+            assert_eq!(
+                run.all_effects,
+                [CoreEffect::RefuseAndClose {
+                    reason,
+                    detach_only: true
+                }]
+            );
+        }
     }
 
     #[test]

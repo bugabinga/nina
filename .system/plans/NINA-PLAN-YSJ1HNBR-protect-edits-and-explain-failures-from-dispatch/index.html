@@ -1,0 +1,46 @@
+<article id="NINA-PLAN-YSJ1HNBR" data-spec="NINA-SPEC-PZ_N7YDE" data-status="approved">
+<h1>Protect edits across dispatch and recovery</h1>
+<p>Input and paste travel as notifications, not requests awaiting replies.
+A successful batch write proves neither execution nor a save.</p>
+<figure><pre>α YSJ1HNBR   A Stop unsafe input → B Recover → δ DM9A63XF
+β FZML_NO5   CLI safety ∥ launch guidance
+γ 5UMR8CDA   Paste failure ∥ capture failure</pre>
+<figcaption>α, β and γ start independently.
+δ can reproduce worker failures immediately but integrates after α.
+Plan IDs abbreviated.</figcaption></figure>
+<h2>A · Stop unsafe input at the first failed send</h2>
+<p>Distinguish definitely unsent, explicitly rejected and possibly applied effects at dispatch.
+On a failed batch, conservatively mark ambiguous effects, retire the transport and stop subsequent sends before another action can slip through.
+Keep the last trustworthy frame read-only and report uncertainty once, even if EOF follows.
+Do not add a round trip per key.</p>
+<p><strong>Touches:</strong> nina <code>LiveSession</code>, <code>RpcClient</code>, both <code>io_batch</code> writers; nina-core <code>CoreEffect</code>, <code>AsyncCompletion</code>, <code>DisconnectInfo</code>, replay; workspace and accessibility disconnect banner.
+<strong>Proof:</strong> interrupt before dispatch, mid-batch and after the peer receives input without returning evidence of execution.
+Compare peer-observed traffic, retained state and user guidance; no guessed success, duplicated prefix or later send.
+Keep explicit rejection on an otherwise healthy connection local.</p>
+<h2>B · Recover without resending</h2>
+<p>Follow the <a href="../../specs/NINA-SPEC-PZ_N7YDE-failure-semantics-diagnostics-and-recovery/assets/recovery.html">recovery study</a>.
+Keep the original uncertainty visible when retry fails; describe a missing reply only for an actual request.
+Distinguish a known child exit, an unknown server and a new owned launch.
+Accept fresh input only after session and target verification, never from the frozen view.</p>
+<p><strong>Touches:</strong> nina session retry, restart and handoff; nina-core lifecycle and accessibility; nina-gpui <code>workspace_view</code>, session panel and native accessibility bridge.
+<strong>Proof:</strong> refuse retry, then reconnect at the same address with reused window IDs.
+Check a busy split with dirty work: old input absent, next fresh edit exactly once in the intended file, neighbor unchanged.
+Compare real frames, native alerts and keyboard actions at narrow width, enlarged text and high contrast.
+Details and close remain reachable; no repeated announcement on redraw.</p>
+<h2>Integration</h2>
+<p>α owns transport retirement, input eligibility and the recovery panel.
+δ reuses that transition, never a second shutdown path.
+One integrator reconciles shared session, workspace and exit paths.
+Independent verification starts on the baseline, then repeats against the combined tree.</p>
+<p>Extend live_session and live_replay.
+Preserve old captures without inventing certainty.
+Check a late clipboard completion during retry, worker death racing EOF and recording failure after disconnect.
+Verify ownership, actual bytes and one report per distinct failure.</p>
+<h2>For each slice</h2>
+<p>Document public failure conditions, partial effects and panic preconditions.
+Check outcomes by type, not message parsing; keep private sentinels out of diagnostics.
+For recorded failures, vary wording and rebatch without changing effects or targets.
+Run focused checks and <code>mise run check</code>.
+For visible changes, compare isolated Weston GL frames, native accessibility and actual outcomes separately.
+Update affected help and debugging guidance.</p>
+</article>

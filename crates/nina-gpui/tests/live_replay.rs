@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use nina::session::LiveSession;
 use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
-use nina_core::replay::{Expectation, Recorder};
-use nina_core::state::{SessionLifecycle, UserAction};
+use nina_core::replay::{
+    CaptureSaveError, Expectation, Recorder, verify_determinism_and_rebatch_invariance,
+};
+use nina_core::state::{AsyncCompletion, CoreInput, DisconnectCause, SessionLifecycle, UserAction};
 
 #[path = "../../../tests/support/nvim.rs"]
 mod test_nvim;
@@ -79,9 +81,48 @@ fn live_edit_capture_replays_offline_with_rebatch_and_first_divergence() {
         .unwrap()
         .grid;
     let flush = frame.flush_index;
-    let capture = session.finish_capture().unwrap();
+    session.kill_owned_child().unwrap();
+    assert!(session.wait_until(Duration::from_secs(5), |s| matches!(
+        s.lifecycle(),
+        SessionLifecycle::Disconnected { .. }
+    )));
+    let capture = session.snapshot_capture().unwrap();
+    let baseline = verify_determinism_and_rebatch_invariance(&capture).unwrap();
+    let loss = baseline.final_frame.disconnected.as_ref().unwrap();
+    assert!(loss.dispatch.unwrap().earlier_action_unconfirmed);
+    assert!(!baseline.final_frame.editable);
+    let mut renamed = capture.clone();
+    let Some(AsyncCompletion::TransportInterrupted { cause, .. }) =
+        renamed.inputs.iter_mut().find_map(|input| match input {
+            CoreInput::AsyncCompletion {
+                completion: completion @ AsyncCompletion::TransportInterrupted { .. },
+            } => Some(completion),
+            _ => None,
+        })
+    else {
+        panic!("capture did not record the interrupted transport");
+    };
+    match cause {
+        DisconnectCause::ChildExited { executable, .. } => {
+            *executable = "synthetic executable label".into();
+        }
+        DisconnectCause::ChildStatusUnknown { detail, .. }
+        | DisconnectCause::ServerStateUnknown { detail, .. } => {
+            *detail = "synthetic transport detail".into();
+        }
+    }
+    let replayed = verify_determinism_and_rebatch_invariance(&renamed).unwrap();
+    assert_eq!(baseline.all_effects, replayed.all_effects);
+    assert_eq!(
+        baseline.final_frame.cell_text(grid, 0, 6),
+        replayed.final_frame.cell_text(grid, 0, 6)
+    );
     let capture_path = dir.join("capture.json");
-    std::fs::write(&capture_path, serde_json::to_vec(&capture).unwrap()).unwrap();
+    session.save_capture(&capture_path).unwrap();
+    assert_eq!(
+        session.save_capture(&capture_path),
+        Err(CaptureSaveError::MissingRecorder)
+    );
     let expectation_path = dir.join("expect.json");
     let cell = |col, expected: &str| Expectation::CellEquals {
         flush,
@@ -133,7 +174,9 @@ fn live_edit_capture_replays_offline_with_rebatch_and_first_divergence() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("\"Q\"") && stderr.contains("\"Z\""),
+        stderr.contains("differ at byte 1")
+            && !stderr.contains("\"Q\"")
+            && !stderr.contains("\"Z\""),
         "{stderr}"
     );
 }

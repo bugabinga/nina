@@ -1,0 +1,92 @@
+<article id="NINA-SPEC-PZ_N7YDE">
+<h1>Failure semantics, diagnostics and recovery</h1>
+<p>Protect the next edit before explaining the last failure.
+Tell me what failed, what happened to my work and what I can safely do next.
+Nina reports its own failures; Nvim owns editor messages, prompts and command outcomes.</p>
+<h2>What can still be trusted?</h2>
+<figure><pre>Operation interrupted
+ ├─ Not sent or explicitly rejected → explain the refusal; no substitute target
+ ├─ Effect uncertain               → say so; never repeat it automatically
+ └─ Confirmed effect               → keep it; retry only the failed remainder if safe
+
+Can Nina still route input correctly?
+ ├─ Yes → keep editing; isolate the failed operation
+ └─ No  → stop affected input → mark retained view read-only
+                               ├─ verified session + current target → resume fresh input
+                               └─ cannot continue safely            → stop, report if possible</pre>
+<figcaption>A missing reply proves neither failure nor success.
+Restoring a connection does not settle the earlier operation.</figcaption></figure>
+<p>Preserve <a href="../NINA-SPEC-NCVDP_IC-session-lifecycle-and-deterministic-replay/index.html">session ownership, launch selection and replay</a>.
+Never resend uncertain input, paste, writes or commands on recovery, even to the same address.
+Distinguish a known child exit from loss of contact with a server.
+A new owned session is not recovery of the previous process.</p>
+<h2>When to interrupt</h2>
+<table><thead><tr><th>Situation</th><th>Required response</th></tr></thead><tbody>
+<tr><td>Normal absence or deliberate cancellation</td><td>No alarm.
+Return control without repeating the action.</td></tr>
+<tr><td>Optional observation fails</td><td>Use the defined fallback, not invented state.
+Do not block input or announce each failed refresh.</td></tr>
+<tr><td>Explicit action fails</td><td>Explain locally without stealing editing focus.
+A requested capture that could not be saved must not look successful, even during shutdown.</td></tr>
+<tr><td>Launch refused</td><td>Identify the selected resource and cause.
+Offer a correction specific to the winning setting, not a tour of every config source.</td></tr>
+<tr><td>Live session unsafe</td><td>Keep the reason and safe actions available until resolved or closed.
+A failed retry updates the same report; it must not reactivate the old frame.</td></tr>
+</tbody></table>
+<figure><a href="assets/recovery.html">Interactive mockup: lost connection → retry refused → inspect details</a>
+<figcaption>Attached session with an outstanding edit.
+The compiler diagnostic belongs to the frozen workspace, not the connection report.</figcaption></figure>
+<h2>One failure, one report</h2>
+<p>Keep cause, affected operation and outcome distinct from their wording.
+Differentiate failures that require different decisions or guidance, even when their underlying cause is identical.
+Callers can distinguish absence, cancellation, rejection and uncertain effects without parsing messages.
+Public operations document failure conditions, partial effects and any panic preconditions.
+Give each actionable failure a stable diagnostic code.
+Keep technical detail secondary; never repeat a cause as both headline and explanation.</p>
+<p>CLI, GUI and <a href="../NINA-SPEC-XA8JNXMP-grid-accessibility-tree-and-high-contrast-presen/index.html">accessibility</a> agree on the facts and next action.
+Announce meaningful changes once, not every redraw.
+Keep actions keyboard reachable at narrow widths and enlarged text.
+Only offer actions still possible; never promise a retry with discarded data.</p>
+<figure><pre>nina --columns 0
+
+  Invalid window width: --columns received 0.
+  Use a positive number or omit --columns to inherit the width.
+  nina::config::invalid</pre><figcaption>CLI example: diagnostic on stderr, stdout empty, exit 2.</figcaption></figure>
+<p>Reserve stdout for requested results.
+Exit 0 for success, 1 for failed operations or sessions, 2 for invalid invocation, configuration or input.
+An intentional end of a consumer’s pipe is not a crash.
+Do not require debug logs or a terminal to discover a failure in a functioning GUI.</p>
+<h2>Defects and privacy</h2>
+<p>Invalid external data, unavailable resources and reporting failures are not programming invariants.
+A panic indicates a defect, not routine control flow.
+Never continue with suspect state or silently substitute an input target.
+If a critical worker dies, the surviving frontend must not accept edits it cannot deliver or wait indefinitely.</p>
+<p>Fatal reporting is best effort, not a promise of a working window, cleanup or saved edits.
+Without explicit opt-in, Nina writes no crash history or next-launch marker and uploads nothing.
+Use stderr when available.
+Enabling local diagnostics does not authorize transmission.
+Even opted-in diagnostics exclude buffer text, keystrokes, clipboard contents and raw payloads, panic messages, configuration or environment dumps.
+Identify the relevant setting locally without exposing unrelated values.
+Development replay captures are separate from diagnostics.</p>
+<h2>Acceptance</h2>
+<ul>
+<li>Compare an absent default config with a missing explicitly selected file.
+Give a bad width via CLI, environment and KDL in turn; identify the offending source and value without revealing a neighboring secret.</li>
+<li>Launch with a missing executable and with an unreachable server.
+Each yields one actionable report by default, not duplicate logs or nested copies of the cause.
+No alternate session starts.</li>
+<li>Pass unrelated non-Unicode environment data where supported; close a consumer pipe; deny diagnostic output.
+No panic, recursive reporting or false success for the original failure.</li>
+<li>Fail a clipboard read and a requested capture write.
+No stale paste, no silent loss of the requested recording, no unrelated editor interruption.</li>
+<li>Drop the connection before dispatch and again after dispatch but before confirmation.
+Distinguish the outcomes, refuse one retry, then reconnect.
+Verify the next fresh edit lands exactly once and no old input crosses sessions.</li>
+<li>In a busy split workspace, compare the rendered recovery view with native accessibility and actual input delivery.
+At narrow width and high contrast, reach recovery and details by keyboard without hiding the consequence.</li>
+<li>Interrupt a critical worker and separately provoke a fatal defect in isolation.
+Check containment where possible, no automatic persistence by default and no private sentinel data in diagnostic outputs.</li>
+<li>Replay recorded failures without live probes.
+Changing human wording must not change recovery, input targets or requested effects.</li>
+</ul>
+</article>
