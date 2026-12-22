@@ -14,9 +14,14 @@ def executable():
 def sandbox_editor():
     # A mise installation lives outside /usr. Never bind its parent or HOME.
     binary = executable()
-    runtime = Path(binary).parent.parent / 'share/nvim/runtime'
+    prefix = Path(binary).parent.parent
+    runtime = prefix / 'share/nvim/runtime'
+    # ui2 parses Ex commands with the bundled Vim grammar. Archive installs
+    # keep the native parsers beside the runtime, not inside it.
+    parsers = prefix / 'lib/nvim/parser'
     return [
         '--ro-bind', binary, '/opt/bin/nvim',
         '--ro-bind', str(runtime.resolve(strict=True)), '/opt/share/nvim/runtime',
+        '--ro-bind-try', str(parsers), '/opt/lib/nvim/parser',
         '/opt/bin/nvim',
     ]
