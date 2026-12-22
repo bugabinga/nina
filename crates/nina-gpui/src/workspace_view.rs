@@ -3156,10 +3156,13 @@ fn session_panel_base(background: Rgb, font_family: SharedString, font_size: Pix
 }
 
 fn session_detail(detail: String, height: Pixels) -> impl IntoElement {
+    let value = detail.clone();
     div()
         .id("session-details")
         .role(gpui::Role::Label)
-        .aria_label(detail.clone())
+        .a11y_synthetic_children(move |builder| {
+            builder.parent_node().set_value(value.as_str());
+        })
         .debug_selector(|| "session-details".to_string())
         .max_h(height * 0.35)
         .overflow_y_scroll()
