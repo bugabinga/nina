@@ -41,12 +41,17 @@ mod pointer_warp;
 /// GPUI entity rendering Nina's workspace presentation and forwarding native input to Neovim.
 pub struct NinaWorkspaceView {
     session: LiveSession,
-    external: std::collections::BTreeSet<(u64, i64)>,
+    external: std::collections::BTreeSet<(u64, i64, u64)>,
     inspector: Option<WeakEntity<crate::inspector::Inspector>>,
     announcements: nina_core::accessibility::Announcements,
     memory: PresentationMemory,
     glyph_cache: Rc<RefCell<GlyphCache>>,
     focus_handle: FocusHandle,
+    recovery_focus: [FocusHandle; 3],
+    recovery_details: bool,
+    recovery_visible: bool,
+    block_old_key_repeat: bool,
+    transport_epoch: u64,
     font_family: SharedString,
     grid_face: nina_core::font::GridFace,
     font_size_px: f32,
@@ -289,6 +294,7 @@ impl NinaWorkspaceView {
         .detach();
 
         let mut view = Self {
+            transport_epoch: session.transport_epoch(),
             session,
             external: std::collections::BTreeSet::new(),
             inspector: None,
@@ -296,6 +302,10 @@ impl NinaWorkspaceView {
             memory: PresentationMemory::new(),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::for_app(cx))),
             focus_handle,
+            recovery_focus: std::array::from_fn(|_| cx.focus_handle()),
+            recovery_details: false,
+            recovery_visible: false,
+            block_old_key_repeat: false,
             font_family: SharedString::new_static(DEFAULT_FONT_FAMILY),
             grid_face: nina_core::font::GridFace::default(),
             font_size_px: DEFAULT_FONT_SIZE_PX,
@@ -607,14 +617,19 @@ impl NinaWorkspaceView {
     }
 
     fn drain_session(&mut self, now: Instant) {
-        let before = self.session.restart_count();
         self.session.poll();
+        self.sync_transport_epoch();
         if self.session.motion_active() {
             self.motion_clock.get_or_insert(now);
         } else {
             self.motion_clock = None;
         }
-        if self.session.restart_count() != before {
+    }
+
+    fn sync_transport_epoch(&mut self) {
+        let epoch = self.session.transport_epoch();
+        if self.transport_epoch != epoch {
+            self.transport_epoch = epoch;
             self.reset_editor_view();
         }
     }
@@ -622,6 +637,8 @@ impl NinaWorkspaceView {
     // Retry, :connect and :restart can reuse every editor handle. Drop captured
     // gestures without sending their release to the replacement editor.
     fn reset_editor_view(&mut self) {
+        self.block_old_key_repeat = true;
+        self.sidebar_exit_key = None;
         self.last_key = None;
         self.paint_hold = None;
         self.deferred_since = None;
@@ -942,11 +959,59 @@ impl NinaWorkspaceView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         self.hovered_split = None;
         let ks = &event.keystroke;
+        if self.recovery_visible || self.session.presented_frame().disconnected.is_some() {
+            if ks.key == "tab"
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+            {
+                if let Some(info) = &self.session.presented_frame().disconnected {
+                    let first = usize::from(matches!(
+                        info.retry_status,
+                        nina_core::state::RetryStatus::Pending
+                    ));
+                    let last = self.recovery_focus.len() - 1;
+                    let current = self
+                        .recovery_focus
+                        .iter()
+                        .position(|focus| focus.is_focused(window));
+                    let next = if ks.modifiers.shift {
+                        current
+                            .filter(|index| *index > first)
+                            .map_or(last, |index| index - 1)
+                    } else {
+                        current
+                            .filter(|index| *index < last)
+                            .map_or(first, |index| (index + 1).max(first))
+                    };
+                    window.focus(&self.recovery_focus[next], cx);
+                }
+                cx.stop_propagation();
+            } else if ks.key == "r"
+                && ks.modifiers.control
+                && ks.modifiers.shift
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && !event.is_held
+            {
+                self.retry_session(cx);
+                cx.stop_propagation();
+            }
+            // No keyboard event used to navigate the frozen frame is editor input.
+            return;
+        }
+        if self.block_old_key_repeat {
+            if event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            self.block_old_key_repeat = false;
+        }
         if event.is_held && self.sidebar_exit_key.as_ref() == Some(ks) {
             // The repeats of the key that left the picker complete that press; they are not
             // the editor's next key (a held q would otherwise start a macro recording).
@@ -954,25 +1019,7 @@ impl NinaWorkspaceView {
             return;
         }
         self.sidebar_exit_key = None;
-        if matches!(
-            self.session.lifecycle(),
-            SessionLifecycle::Disconnected { .. }
-        ) && ks.key == "r"
-            && ks.modifiers.control
-            && ks.modifiers.shift
-            && !ks.modifiers.alt
-            && !ks.modifiers.platform
-            && !event.is_held
-        {
-            self.last_grid_size = (
-                self.session.config().columns.value,
-                self.session.config().lines.value,
-            );
-            self.reset_editor_view();
-            self.session.send_user_action(UserAction::RequestRetry);
-            self.poll_session();
-            cx.notify();
-        } else if is_paste(event) {
+        if is_paste(event) {
             if !event.is_held
                 && self
                     .session
@@ -1057,6 +1104,110 @@ impl NinaWorkspaceView {
         true
     }
 
+    fn retry_session(&mut self, cx: &mut Context<'_, Self>) {
+        if !matches!(
+            self.session.lifecycle(),
+            SessionLifecycle::Disconnected { .. }
+        ) {
+            return;
+        }
+        self.last_grid_size = (
+            self.session.config().columns.value,
+            self.session.config().lines.value,
+        );
+        self.session.send_user_action(UserAction::RequestRetry);
+        self.poll_session();
+        cx.notify();
+    }
+
+    fn recovery_panel(
+        &self,
+        report: nina_core::accessibility::RecoveryReport,
+        height: Pixels,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui::Div {
+        let button =
+            |index: usize,
+             id,
+             label: &'static str,
+             action: fn(&mut Self, &mut Window, &mut Context<'_, Self>)| {
+                let view = cx.weak_entity();
+                div()
+                    .id(id)
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .track_focus(&self.recovery_focus[index])
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(gpui::white())
+                    .rounded_sm()
+                    .focus(|style| style.bg(gpui::white()).text_color(gpui::black()))
+                    .px_2()
+                    .py_1()
+                    .child(label)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.session.presented_frame().disconnected.is_some() {
+                            action(view, window, cx);
+                        }
+                    }))
+                    .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            if view.session.presented_frame().disconnected.is_some() {
+                                action(view, window, cx);
+                            }
+                        });
+                    })
+            };
+        let retry = report.retry.map(|label| {
+            button(0, "recovery-retry", label, |view, window, cx| {
+                // The retry button disappears while pending. Retain a keyboard focus target.
+                window.focus(&view.recovery_focus[1], cx);
+                view.retry_session(cx);
+            })
+            .aria_keyshortcuts("Control+Shift+R")
+        });
+        let close = button(1, "recovery-close", "Close view", |view, window, cx| {
+            if view.handle_window_close(cx) {
+                window.remove_window();
+            }
+        });
+        let details = button(2, "recovery-details", "Details", |view, _, cx| {
+            view.recovery_details = !view.recovery_details;
+            cx.notify();
+        })
+        .aria_expanded(self.recovery_details);
+        let background = if self.session.presented_frame().high_contrast {
+            Rgb(0x0000_0000)
+        } else {
+            ALERT_RED
+        };
+        session_panel_base(background, self.font_family.clone(), px(self.font_size_px))
+            .border_b_1()
+            .border_color(gpui::white())
+            .child(
+                div()
+                    .debug_selector(|| "session-status".to_string())
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(report.heading),
+            )
+            .child(report.consequence)
+            .children(report.guidance)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .py_1()
+                    .children(retry)
+                    .child(close)
+                    .child(details),
+            )
+            .children(
+                self.recovery_details
+                    .then(|| session_detail(report.detail, height)),
+            )
+    }
+
     fn after_sidebar_action(&mut self, cx: &mut Context<'_, Self>) {
         self.poll_session();
         cx.notify();
@@ -1068,6 +1219,9 @@ impl NinaWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.session.presented_frame().editable || self.recovery_visible {
+            return;
+        }
         window.focus(&self.focus_handle, cx);
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
@@ -1210,12 +1364,16 @@ impl NinaWorkspaceView {
         layout: &nina_core::presentation::scene::PopupmenuSurface,
         external_grid: Option<u64>,
         owner: WeakEntity<Self>,
+        transport_epoch: u64,
     ) -> Option<impl IntoElement + use<>> {
         let generation = frame.popupmenu.as_ref()?.generation;
         let invoke = move |item, accept, cx: &mut App| {
             let _ = owner.update(cx, |view, cx| {
                 // Reject already-received replacement redraws before dispatching the index.
                 view.poll_session();
+                if view.session.transport_epoch() != transport_epoch || view.recovery_visible {
+                    return;
+                }
                 view.session
                     .send_user_action(UserAction::AccessibleCompletion {
                         item,
@@ -1455,7 +1613,10 @@ impl NinaWorkspaceView {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if !self.begin_scroll_event(event.touch_phase, cx) {
+        if self.recovery_visible
+            || !self.session.presented_frame().editable
+            || !self.begin_scroll_event(event.touch_phase, cx)
+        {
             return;
         }
         let Some(frame) = self.session.core().painted_frame() else {
@@ -1940,6 +2101,7 @@ impl Focusable for NinaWorkspaceView {
 
 impl Render for NinaWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.sync_transport_epoch();
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -1949,6 +2111,12 @@ impl Render for NinaWorkspaceView {
         self.session
             .set_window_environment(display_scale, cx.reduce_motion());
         let frame = self.session.presented_frame_arc();
+        if std::mem::replace(&mut self.recovery_visible, frame.disconnected.is_some())
+            && !self.recovery_visible
+        {
+            window.focus(&self.focus_handle, cx);
+            self.recovery_details = false;
+        }
         // Pacing uses the executor's clock, which tests can drive.
         let now = cx.background_executor().now();
         self.paint_hold = None;
@@ -2084,22 +2252,21 @@ impl Render for NinaWorkspaceView {
                 .as_ref()
                 .map(|(state, detail)| format!("{state}: {detail}"))
         });
-        let disconnect = frame
-            .disconnected
-            .as_ref()
-            .map(|info| (nina_core::accessibility::disconnect_banner(info), ALERT_RED));
-        let visible_disconnect = disconnect
-            .or(connecting.map(|banner| (banner, STATUS_SLATE)))
-            .map(|((recovery, detail), background)| {
+        let visible_disconnect = if let Some(info) = &frame.disconnected {
+            let report = nina_core::accessibility::recovery_report(info);
+            Some(self.recovery_panel(report, bounds.height, cx))
+        } else {
+            connecting.map(|(status, detail)| {
                 session_panel(
-                    recovery,
+                    status,
                     detail,
-                    background,
+                    STATUS_SLATE,
                     bounds.height,
                     self.font_family.clone(),
                     px(self.font_size_px),
                 )
-            });
+            })
+        };
         let mut text_cells = std::collections::BTreeMap::new();
         let tree = self
             .scene
@@ -2142,6 +2309,7 @@ impl Render for NinaWorkspaceView {
             _ => None,
         };
         let input_focus = self.focus_handle.clone();
+        let input_epoch = self.session.transport_epoch();
         let input_view = cx.entity().downgrade();
         let hovered_tab = self.hovered_tab;
 
@@ -2193,11 +2361,15 @@ impl Render for NinaWorkspaceView {
                 .join(". ");
             let live = crate::accessibility::announcements(speech);
             let view = cx.entity().downgrade();
+            let transport_epoch = self.session.transport_epoch();
             let activate =
                 move |target: SidebarTarget, request: gpui::accesskit::Action, cx: &mut App| {
                     let _ = view.update(cx, |view, cx| {
                         let frame = view.session.presented_frame();
-                        if !frame.editable {
+                        if !frame.editable
+                            || view.recovery_visible
+                            || view.session.transport_epoch() != transport_epoch
+                        {
                             return;
                         }
                         let action = match target {
@@ -2237,6 +2409,7 @@ impl Render for NinaWorkspaceView {
                             scene.as_ref()?.popupmenu.as_ref()?,
                             None,
                             cx.weak_entity(),
+                            transport_epoch,
                         )
                         .map(IntoElement::into_any_element)
                     } else {
@@ -2328,6 +2501,7 @@ impl Render for NinaWorkspaceView {
                             &input_focus,
                             NinaInputHandler {
                                 view: input_view.clone(),
+                                transport_epoch: input_epoch,
                                 external: None,
                             },
                             cx,
@@ -2402,6 +2576,10 @@ impl Render for NinaWorkspaceView {
                 .size_full(),
             )
             .children(focused_name)
+            .children(
+                self.recovery_visible
+                    .then(|| div().absolute().inset_0().bg(gpui::black().opacity(0.35))),
+            )
             .children(visible_disconnect)
     }
 }
@@ -2779,15 +2957,7 @@ fn paint_scene(
 const ALERT_RED: Rgb = Rgb(0x008b_2635);
 const STATUS_SLATE: Rgb = Rgb(0x0033_3b47);
 
-/// Session status above the workspace: disconnect recovery or a pending connection.
-fn session_panel(
-    recovery: &'static str,
-    detail: String,
-    background: Rgb,
-    height: Pixels,
-    font_family: SharedString,
-    font_size: Pixels,
-) -> gpui::Div {
+fn session_panel_base(background: Rgb, font_family: SharedString, font_size: Pixels) -> gpui::Div {
     div()
         .occlude()
         .absolute()
@@ -2801,24 +2971,40 @@ fn session_panel(
         .font_family(font_family)
         .text_size(font_size)
         .whitespace_normal()
+}
+
+fn session_detail(detail: String, height: Pixels) -> impl IntoElement {
+    div()
+        .id("session-details")
+        .role(gpui::Role::Label)
+        .aria_label(detail.clone())
+        .debug_selector(|| "session-details".to_string())
+        .max_h(height * 0.35)
+        .overflow_y_scroll()
+        .child(
+            div()
+                .debug_selector(|| "session-reason".to_string())
+                .child(detail),
+        )
+}
+
+/// Session status above the workspace while the initial attach is pending.
+fn session_panel(
+    heading: &'static str,
+    detail: String,
+    background: Rgb,
+    height: Pixels,
+    font_family: SharedString,
+    font_size: Pixels,
+) -> gpui::Div {
+    session_panel_base(background, font_family, font_size)
         .child(
             div()
                 .debug_selector(|| "session-status".to_string())
                 .font_weight(gpui::FontWeight::BOLD)
-                .child(recovery),
+                .child(heading),
         )
-        .child(
-            div()
-                .id("session-details")
-                .debug_selector(|| "session-details".to_string())
-                .max_h(height * 0.5)
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .debug_selector(|| "session-reason".to_string())
-                        .child(detail),
-                ),
-        )
+        .child(session_detail(detail, height))
 }
 
 fn paint_shadow(window: &mut Window, rect: Rect, ink: Rgb, opacity: f32) {
@@ -4005,13 +4191,17 @@ struct PointerGesture {
 /// core's IME actions. Nvim owns the document, so there is no text or selection to expose.
 struct NinaInputHandler {
     view: WeakEntity<NinaWorkspaceView>,
+    transport_epoch: u64,
     external: Option<(i64, Bounds<Pixels>)>,
 }
 
 impl NinaInputHandler {
     fn accepts(&self, view: &NinaWorkspaceView) -> bool {
         let frame = view.session.presented_frame();
-        view.session.core().environment().focused
+        self.transport_epoch == view.session.transport_epoch()
+            && frame.editable
+            && !view.recovery_visible
+            && view.session.core().environment().focused
             && frame.sidebar_focus.focused.is_none()
             && frame.active_external_window() == self.external.map(|(win, _)| win)
     }
@@ -6101,15 +6291,40 @@ mod tests {
         let inside = point(px(rect.x + 3.0), px(rect.y + 3.0));
         let mods = gpui::Modifiers::default();
         cx.simulate_mouse_down(inside, MouseButton::Left, mods);
-        view.update(cx, |view, _| {
+        view.update(cx, |view, cx| {
             assert!(view.pointer_gesture.is_some());
             view.session.kill_owned_child().unwrap();
             assert!(view.session.wait_until(timeout, |s| matches!(
                 s.lifecycle(),
                 SessionLifecycle::Disconnected { .. }
             )));
+            view.session.set_high_contrast(true);
+            view.font_size_px = 22.0;
+            cx.notify();
         });
-        cx.simulate_keystrokes("ctrl-shift-r");
+        cx.simulate_resize(size(px(360.0), px(560.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-status").is_some());
+        assert!(cx.debug_bounds("session-details").is_none());
+        // Retry, close, details. Enter opens details without sending editor input.
+        for index in 0..3 {
+            cx.simulate_keystrokes("tab");
+            assert!(
+                cx.update(|window, cx| view.read(cx).recovery_focus[index].is_focused(window)),
+                "Tab did not reach recovery action {index}"
+            );
+        }
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-details").is_some());
+        cx.simulate_keystrokes("shift-tab shift-tab");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
         view.update(cx, |view, _| {
             assert_eq!(
                 view.session.wait_for_eligibility(timeout),
@@ -6117,6 +6332,14 @@ mod tests {
             );
         });
         let _ = painted_window_rect(&view, cx);
+        cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("i").unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        });
+        cx.update(|window, cx| {
+            input_handler(&view).replace_text_in_range(None, "stale-ime", window, cx);
+        });
         cx.simulate_mouse_up(inside, MouseButton::Left, mods);
         cx.simulate_mouse_down(inside, MouseButton::Left, mods);
         cx.simulate_mouse_up(inside, MouseButton::Left, mods);
@@ -6132,6 +6355,11 @@ mod tests {
             })
             .collect();
         assert_eq!(actions, ["press", "press", "release"]);
+        assert!(
+            !run.all_effects
+                .iter()
+                .any(|effect| matches!(effect, CoreEffect::SendInput { .. }))
+        );
     }
 
     #[gpui::test]
@@ -6775,6 +7003,7 @@ mod tests {
         child.run_until_parked();
         let mut handler = NinaInputHandler {
             view: view.downgrade(),
+            transport_epoch: 0,
             external: Some((win, Bounds::default())),
         };
         child.update(|window, cx| {
@@ -6932,6 +7161,7 @@ mod tests {
         cx.run_until_parked();
         let mut handler = NinaInputHandler {
             view: view.downgrade(),
+            transport_epoch: 0,
             external: None,
         };
         cx.update(|window, cx| {
@@ -7868,6 +8098,7 @@ return {a, b, terminal, first, duplicate, shell, tab}",
     fn input_handler(view: &gpui::Entity<NinaWorkspaceView>) -> NinaInputHandler {
         NinaInputHandler {
             view: view.downgrade(),
+            transport_epoch: 0,
             external: None,
         }
     }

@@ -24,6 +24,7 @@ struct External {
     owner: WeakEntity<NinaWorkspaceView>,
     grid: u64,
     win: i64,
+    transport_epoch: u64,
     focus: FocusHandle,
     painted: Rc<RefCell<Option<Painted>>>,
     requested: Size<Pixels>,
@@ -54,13 +55,19 @@ impl NinaWorkspaceView {
         metrics: CellMetrics,
         cx: &mut Context<'_, Self>,
     ) {
-        self.external
-            .retain(|(grid, win)| frame.external_windows.get(grid) == Some(win));
+        let transport_epoch = self.session.transport_epoch();
+        if frame.disconnected.is_some() {
+            self.external.clear();
+            return;
+        }
+        self.external.retain(|(grid, win, epoch)| {
+            *epoch == transport_epoch && frame.external_windows.get(grid) == Some(win)
+        });
         for (&grid, &win) in frame.external_windows.iter() {
             let Some(cells) = frame.grids.get(&grid) else {
                 continue;
             };
-            if !self.external.insert((grid, win)) {
+            if !self.external.insert((grid, win, transport_epoch)) {
                 continue;
             }
             // The native window opens at the cells' own size, before the grid has a surface.
@@ -84,7 +91,7 @@ impl NinaWorkspaceView {
                     let owner = workspace.downgrade();
                     let close = owner.clone();
                     window.on_window_should_close(cx, move |_, cx| {
-                        External::close(&close, grid, win, cx)
+                        External::close(&close, grid, win, transport_epoch, cx)
                     });
                     cx.new(|cx: &mut Context<'_, External>| {
                         cx.observe_release_in(&workspace, window, |_, _, window, _| {
@@ -92,13 +99,11 @@ impl NinaWorkspaceView {
                         })
                         .detach();
                         cx.observe_in(&workspace, window, move |_, owner, window, cx| {
-                            if owner
-                                .read(cx)
-                                .session
-                                .presented_frame()
-                                .external_windows
-                                .get(&grid)
-                                == Some(&win)
+                            let session = &owner.read(cx).session;
+                            if session.transport_epoch() == transport_epoch
+                                && session.presented_frame().disconnected.is_none()
+                                && session.presented_frame().external_windows.get(&grid)
+                                    == Some(&win)
                             {
                                 cx.notify();
                             } else {
@@ -110,6 +115,9 @@ impl NinaWorkspaceView {
                         cx.observe_window_activation(window, move |this, window, cx| {
                             let focused = window.is_window_active();
                             let _ = this.owner.update(cx, |view, cx| {
+                                if view.session.transport_epoch() != transport_epoch {
+                                    return;
+                                }
                                 if focused {
                                     if view.session.presented_frame().external_windows.get(&grid)
                                         != Some(&win)
@@ -136,6 +144,7 @@ impl NinaWorkspaceView {
                             owner,
                             grid,
                             win,
+                            transport_epoch,
                             focus,
                             painted: Rc::default(),
                             announcements: nina_core::accessibility::Announcements::default(),
@@ -147,7 +156,9 @@ impl NinaWorkspaceView {
             cx.spawn(async move |owner, cx| {
                 if let Err(error) = opening.await {
                     tracing::error!(grid, win, %error, "cannot open external editor window");
-                    let _ = owner.update(cx, |view, _| view.external.remove(&(grid, win)));
+                    let _ = owner.update(cx, |view, _| {
+                        view.external.remove(&(grid, win, transport_epoch))
+                    });
                 }
             })
             .detach();
@@ -162,6 +173,9 @@ impl External {
         pos: Point<Pixels>,
         wheel: bool,
     ) -> Option<(SceneHit, usize)> {
+        if view.session.transport_epoch() != self.transport_epoch {
+            return None;
+        }
         let frame = view.session.core().grid_paint(self.grid)?;
         if frame.external_windows.get(&self.grid) != Some(&self.win)
             || view
@@ -217,19 +231,24 @@ impl External {
 
     fn up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
-            view.release_cell(e, self.cell_at(view, e.position), cx);
+            if view.session.transport_epoch() == self.transport_epoch {
+                view.release_cell(e, self.cell_at(view, e.position), cx);
+            }
         });
     }
 
     fn pointer_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
-            view.move_pointer(e, self.cell_at(view, e.position), cx);
+            if view.session.transport_epoch() == self.transport_epoch {
+                view.move_pointer(e, self.cell_at(view, e.position), cx);
+            }
         });
     }
 
     fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.owner.update(cx, |view, cx| {
-            if view.begin_scroll_event(e.touch_phase, cx)
+            if view.session.transport_epoch() == self.transport_epoch
+                && view.begin_scroll_event(e.touch_phase, cx)
                 && let Some((SceneHit::EditorCell(hit), _)) = self.target(view, e.position, true)
                 && let Some(painted) = self.painted.borrow().as_ref()
             {
@@ -238,10 +257,18 @@ impl External {
         });
     }
 
-    fn close(owner: &WeakEntity<NinaWorkspaceView>, grid: u64, win: i64, cx: &mut App) -> bool {
+    fn close(
+        owner: &WeakEntity<NinaWorkspaceView>,
+        grid: u64,
+        win: i64,
+        transport_epoch: u64,
+        cx: &mut App,
+    ) -> bool {
         owner
             .update(cx, |view, cx| {
-                if view.session.presented_frame().external_windows.get(&grid) != Some(&win) {
+                if view.session.transport_epoch() != transport_epoch
+                    || view.session.presented_frame().external_windows.get(&grid) != Some(&win)
+                {
                     return true;
                 }
                 view.session
@@ -256,7 +283,7 @@ impl External {
 
 impl Render for External {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let (grid, win) = (self.grid, self.win);
+        let (grid, win, transport_epoch) = (self.grid, self.win, self.transport_epoch);
         let Some(owner) = self.owner.upgrade() else {
             window.remove_window();
             return div().into_any_element();
@@ -269,7 +296,10 @@ impl Render for External {
         });
         let view = owner.read(cx);
         let frame = view.session.presented_frame_arc();
-        if frame.external_windows.get(&grid) != Some(&win) {
+        if view.session.transport_epoch() != transport_epoch
+            || frame.disconnected.is_some()
+            || frame.external_windows.get(&grid) != Some(&win)
+        {
             window.remove_window();
             return div().into_any_element();
         }
@@ -384,6 +414,7 @@ impl Render for External {
                 layout,
                 Some(grid),
                 self.owner.clone(),
+                transport_epoch,
             )
         });
         let menu_font = scene.type_scale.size_px(
@@ -421,7 +452,8 @@ impl Render for External {
             .on_key_down(move |event, window, cx| {
                 let _ = keys.update(cx, |owner, cx| {
                     let frame = owner.session.presented_frame();
-                    if frame.external_windows.get(&grid) == Some(&win)
+                    if owner.session.transport_epoch() == transport_epoch
+                        && frame.external_windows.get(&grid) == Some(&win)
                         && (frame.active_external_window() == Some(win)
                             || frame.mode.starts_with("cmdline"))
                     {
@@ -453,10 +485,10 @@ impl Render for External {
                             .px_3()
                             .child("×")
                             .on_click(move |_, _, cx| {
-                                Self::close(&button, grid, win, cx);
+                                Self::close(&button, grid, win, transport_epoch, cx);
                             })
                             .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
-                                Self::close(&close, grid, win, cx);
+                                Self::close(&close, grid, win, transport_epoch, cx);
                             }),
                     ),
             )
@@ -499,7 +531,9 @@ impl Render for External {
                         };
                         let pinned = paint_owner
                             .update(cx, |view, _| {
-                                if !std::ptr::eq(view.session.presented_frame(), frame.as_ref()) {
+                                if view.session.transport_epoch() != transport_epoch
+                                    || !std::ptr::eq(view.session.presented_frame(), frame.as_ref())
+                                {
                                     return false;
                                 }
                                 view.session.mark_external_painted(grid);
@@ -588,6 +622,7 @@ impl Render for External {
                                 &focus,
                                 NinaInputHandler {
                                     view: input,
+                                    transport_epoch,
                                     external: Some((win, rect_to_bounds(cur))),
                                 },
                                 cx,

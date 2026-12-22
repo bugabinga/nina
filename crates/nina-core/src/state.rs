@@ -70,6 +70,25 @@ pub enum RetryOffer {
     },
 }
 
+/// What the transport can establish about an interrupted send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchOutcome {
+    /// No bytes from the interrupted batch entered the stream.
+    NotSent,
+    /// The batch or its prefix may have had effects. Do not send it again.
+    PossiblyApplied,
+}
+
+/// Dispatch evidence, separate from the reason Nina lost the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptedDispatch {
+    /// Outcome of the failed batch, if a send itself failed.
+    pub outcome: Option<DispatchOutcome>,
+    /// Nina previously sent an editor action without proof that Nvim applied it.
+    pub earlier_action_unconfirmed: bool,
+}
+
 /// Disconnect metadata attached to a visibly disconnected, non-editable retained frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisconnectInfo {
@@ -77,6 +96,9 @@ pub struct DisconnectInfo {
     pub session_id: String,
     /// What was observed when the connection closed.
     pub cause: DisconnectCause,
+    /// Dispatch evidence if captured. Older captures did not record this information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<InterruptedDispatch>,
     /// Explicit recovery action offered to the user.
     pub retry: RetryOffer,
     /// Number of input events dropped after disconnection began.
@@ -1526,10 +1548,17 @@ pub enum AsyncCompletion {
         /// Error string when Nvim refused quit (e.g., `"Vim(qall):E37: No write since last change"`).
         error: Option<String>,
     },
-    /// Transport ended unexpectedly.
+    /// Transport ended unexpectedly without recorded dispatch evidence.
     TransportLost {
         /// Known child exit or unknown server state.
         cause: DisconnectCause,
+    },
+    /// A failed send or an unexpected loss following unconfirmed editor actions.
+    TransportInterrupted {
+        /// Known child exit or unknown server state.
+        cause: DisconnectCause,
+        /// Dispatch evidence, not an editor acknowledgment.
+        dispatch: InterruptedDispatch,
     },
 }
 
@@ -2133,7 +2162,8 @@ pub struct SessionCore {
     next_request_id: u64,
     nvim_version: Option<NvimVersion>,
     /// The disconnect being recovered from until the replacement becomes eligible.
-    retrying: Option<DisconnectInfo>,
+    retrying: Option<Arc<PresentedFrame>>,
+    retry_eligible: bool,
     /// Attached server's own size, used to attach until the session is eligible.
     attach_size: Option<(u16, u16)>,
 }
@@ -2254,6 +2284,7 @@ impl SessionCore {
             next_request_id: 1,
             nvim_version: None,
             retrying: None,
+            retry_eligible: false,
             attach_size: None,
         }
     }
@@ -2287,12 +2318,29 @@ impl SessionCore {
 
     /// Returns a reference to the latest published [`PresentedFrame`].
     pub fn presented_frame(&self) -> &PresentedFrame {
-        &self.presented
+        self.visible_frame()
     }
 
     /// Returns a zero-copy `Arc` handle to the latest published [`PresentedFrame`].
     pub fn presented_frame_arc(&self) -> Arc<PresentedFrame> {
-        Arc::clone(&self.presented)
+        Arc::clone(self.visible_frame())
+    }
+
+    fn visible_frame(&self) -> &Arc<PresentedFrame> {
+        if self.lifecycle == SessionLifecycle::StartupPrompting && self.has_fresh_cursor() {
+            // A new owned process may show a prompt before becoming eligible.
+            return &self.presented;
+        }
+        self.retrying.as_ref().unwrap_or(&self.presented)
+    }
+
+    fn has_fresh_cursor(&self) -> bool {
+        self.presented.cursor.is_some_and(|cursor| {
+            self.presented
+                .grids
+                .get(&cursor.grid)
+                .is_some_and(|grid| cursor.row < grid.height && cursor.col < grid.width)
+        })
     }
 
     /// Every sidebar item in visual order, keyed by handle, without consulting pixel layout.
@@ -2510,7 +2558,10 @@ impl SessionCore {
                 self.apply_user_action(action, &mut effects);
             }
             CoreInput::FramePainted | CoreInput::ScrolledFramePainted { .. } => {
-                let mut painted = self.presented_frame_arc();
+                if self.retrying.is_some() && self.presented_frame().disconnected.is_some() {
+                    return effects;
+                }
+                let mut painted = Arc::clone(&self.presented);
                 let origins = match input {
                     CoreInput::ScrolledFramePainted { origins } => origins,
                     _ => Vec::new(),
@@ -2523,10 +2574,12 @@ impl SessionCore {
                 self.painted = Some(painted);
             }
             CoreInput::ExternalFramePainted { grid } => {
-                if self.presented.external_windows.contains_key(&grid) {
+                if self.presented.external_windows.contains_key(&grid)
+                    && self.presented_frame().disconnected.is_none()
+                {
                     self.unpainted_scroll.remove(&grid);
                     self.external_paints
-                        .insert(grid, self.presented_frame_arc());
+                        .insert(grid, Arc::clone(&self.presented));
                 }
             }
             CoreInput::PopupmenuPainted { rows } => {
@@ -2781,7 +2834,7 @@ impl SessionCore {
                     let previous = self.presented.flush_index;
                     self.apply_redraw_event(event, &mut effects);
                     if self.presented.flush_index != previous {
-                        flushed.push((*self.presented).clone());
+                        flushed.push(self.presented_frame().clone());
                     }
                     on_redraw(self.presented.flush_index, effects.len());
                 }
@@ -3827,6 +3880,11 @@ impl SessionCore {
                     "published frame"
                 );
                 let old_frame = std::mem::replace(&mut self.presented, next_frame);
+                if self.retry_eligible && self.has_fresh_cursor() {
+                    self.activate_session(effects);
+                } else if let Some(retained) = &mut self.retrying {
+                    Arc::make_mut(retained).flush_index = next_flush;
+                }
                 if splits_changed
                     || (self.presented.feedback.inspection.is_some()
                         && self.presented.last_editor_cursor != old_frame.last_editor_cursor)
@@ -4144,6 +4202,12 @@ impl SessionCore {
     }
 
     fn apply_user_action(&mut self, action: UserAction, effects: &mut Vec<CoreEffect>) {
+        if self.retrying.is_some()
+            && self.presented_frame().disconnected.is_some()
+            && !matches!(action, UserAction::RequestClose)
+        {
+            return;
+        }
         // Never redirect a pending command or operator to another buffer. Check
         // both sides of a flush; the RPC also guards changes not yet received.
         if matches!(
@@ -4582,6 +4646,12 @@ impl SessionCore {
                 }
             }
             UserAction::RequestClose => {
+                if self.presented_frame().disconnected.is_some() && self.retrying.is_some() {
+                    self.lifecycle = SessionLifecycle::Detached;
+                    self.retrying = None;
+                    effects.push(CoreEffect::DetachUi);
+                    return;
+                }
                 if !self.lifecycle.accepts_input()
                     || self.lifecycle == SessionLifecycle::QuitPending
                 {
@@ -4609,12 +4679,13 @@ impl SessionCore {
                         dropped_inputs = info.dropped_inputs,
                         "retrying disconnected session cleanly"
                     );
+                    let mut retained = self.presented_frame_arc();
                     self.reset_editor();
-                    // Keep explaining the lost session until the replacement draws.
+                    // Keep the old frame for display only. All target resolution sees fresh state.
                     info.retry_status = RetryStatus::Pending;
-                    Arc::make_mut(&mut self.presented).disconnected = Some(info.clone());
                     let offer = info.retry.clone();
-                    self.retrying = Some(info);
+                    Arc::make_mut(&mut retained).disconnected = Some(info);
+                    self.retrying = Some(retained);
                     effects.push(CoreEffect::RetrySession { offer });
                 }
             }
@@ -4754,20 +4825,10 @@ impl SessionCore {
                 match ui2 {
                     Ui2ProbeStatus::Active => {
                         tracing::info!(version = %version, "session eligible with ui2 active");
-                        self.retrying = None;
-                        self.lifecycle = SessionLifecycle::Active;
-                        let own = (self.environment.columns, self.environment.lines);
-                        if self.attach_size.take().is_some_and(|size| size != own) {
-                            effects.push(CoreEffect::ResizeUi {
-                                width: own.0,
-                                height: own.1,
-                            });
-                        }
-                        Arc::make_mut(&mut self.presented).editable = true;
-                        effects.push(CoreEffect::ObserveUi2 { subscribe: true });
-                        self.query_split_buffers(effects);
-                        if self.editor_focused {
-                            effects.push(CoreEffect::SetUiFocus { focused: true });
+                        if self.retrying.is_some() && !self.has_fresh_cursor() {
+                            self.retry_eligible = true;
+                        } else {
+                            self.activate_session(effects);
                         }
                     }
                     Ui2ProbeStatus::Inactive {
@@ -5001,63 +5062,86 @@ impl SessionCore {
                     Arc::make_mut(&mut self.presented).editable = true;
                 }
             }
-            AsyncCompletion::TransportLost { cause } => {
-                // Clean exit or deliberate detach is NOT an unexpected disconnect.
-                if matches!(
-                    self.lifecycle,
-                    SessionLifecycle::Detached
-                        | SessionLifecycle::ExitedCleanly
-                        | SessionLifecycle::Refused { .. }
-                ) {
-                    return;
-                }
-                let session_id = self.session_id();
-                let retry = match &self.launch_mode {
-                    LaunchMode::Attach { endpoint } => RetryOffer::RetryServer {
-                        endpoint: endpoint.clone(),
-                    },
-                    LaunchMode::Owned { executable, args } => RetryOffer::NewOwnedLaunch {
-                        executable: executable.clone(),
-                        args: args.clone(),
-                    },
-                };
-                // A replacement lost before eligibility is a failed retry of the original loss.
-                let info = match self.retrying.take() {
-                    Some(mut info) => {
-                        info.retry_status = RetryStatus::Failed {
-                            detail: cause.to_string(),
-                        };
-                        info
-                    }
-                    None => DisconnectInfo {
-                        session_id,
-                        cause,
-                        retry,
-                        dropped_inputs: 0,
-                        retry_status: RetryStatus::Offered,
-                    },
-                };
-                // Cancel in-flight async work so late completions cannot leak across disconnects.
-                self.in_flight_metadata.clear();
-                self.in_flight_clipboard.clear();
-                tracing::warn!(
-                    session = %info.session_id,
-                    cause = ?info.cause,
-                    "session disconnected unexpectedly"
-                );
-                self.lifecycle = SessionLifecycle::Disconnected { info: info.clone() };
-                let presented = Arc::make_mut(&mut self.presented);
-                presented.disconnected = Some(info);
-                presented.editable = false;
-                // busy_start hid the cursor of a process that no longer exists. Leaving it
-                // set would also mute the disconnect announcement indefinitely.
-                presented.busy = false;
-                presented.feedback.settle_geometry();
-                // The picker's handles died with the process. Left in place, the ring kept
-                // swallowing every key except the retry chord for a session that cannot act.
-                self.set_sidebar_focus(None);
+            AsyncCompletion::TransportLost { cause } => self.disconnect(cause, None),
+            AsyncCompletion::TransportInterrupted { cause, dispatch } => {
+                self.disconnect(cause, Some(dispatch));
             }
         }
+    }
+
+    fn activate_session(&mut self, effects: &mut Vec<CoreEffect>) {
+        if self.retrying.take().is_some() {
+            self.painted = None;
+            self.external_paints.clear();
+        }
+        self.retry_eligible = false;
+        self.lifecycle = SessionLifecycle::Active;
+        let own = (self.environment.columns, self.environment.lines);
+        if self.attach_size.take().is_some_and(|size| size != own) {
+            effects.push(CoreEffect::ResizeUi {
+                width: own.0,
+                height: own.1,
+            });
+        }
+        Arc::make_mut(&mut self.presented).editable = true;
+        effects.push(CoreEffect::ObserveUi2 { subscribe: true });
+        self.query_split_buffers(effects);
+        if self.editor_focused {
+            effects.push(CoreEffect::SetUiFocus { focused: true });
+        }
+    }
+
+    fn disconnect(&mut self, cause: DisconnectCause, dispatch: Option<InterruptedDispatch>) {
+        // Clean exit or deliberate detach is NOT an unexpected disconnect.
+        if matches!(
+            self.lifecycle,
+            SessionLifecycle::Detached
+                | SessionLifecycle::ExitedCleanly
+                | SessionLifecycle::Refused { .. }
+        ) {
+            return;
+        }
+        let session_id = self.session_id();
+        let retry = match &self.launch_mode {
+            LaunchMode::Attach { endpoint } => RetryOffer::RetryServer {
+                endpoint: endpoint.clone(),
+            },
+            LaunchMode::Owned { executable, args } => RetryOffer::NewOwnedLaunch {
+                executable: executable.clone(),
+                args: args.clone(),
+            },
+        };
+        // A replacement lost before eligibility is a failed retry of the original loss.
+        let info = match self.fail_retry(cause.to_string()) {
+            Some(info) => info,
+            None => DisconnectInfo {
+                session_id,
+                cause,
+                dispatch,
+                retry,
+                dropped_inputs: 0,
+                retry_status: RetryStatus::Offered,
+            },
+        };
+        // Cancel in-flight async work so late completions cannot leak across disconnects.
+        self.in_flight_metadata.clear();
+        self.in_flight_clipboard.clear();
+        tracing::warn!(
+            session = %info.session_id,
+            cause = ?info.cause,
+            "session disconnected unexpectedly"
+        );
+        self.lifecycle = SessionLifecycle::Disconnected { info: info.clone() };
+        let presented = Arc::make_mut(&mut self.presented);
+        presented.disconnected = Some(info);
+        presented.editable = false;
+        // busy_start hid the cursor of a process that no longer exists. Leaving it
+        // set would also mute the disconnect announcement indefinitely.
+        presented.busy = false;
+        presented.feedback.settle_geometry();
+        // The picker's handles died with the process. Left in place, the ring kept
+        // swallowing every key except the retry chord for a session that cannot act.
+        self.set_sidebar_focus(None);
     }
 
     /// The selected executable (`nvim` for a `PATH` lookup) or server endpoint.
@@ -5070,20 +5154,28 @@ impl SessionCore {
         }
     }
 
+    fn fail_retry(&mut self, detail: String) -> Option<DisconnectInfo> {
+        let mut retained = self.retrying.take()?;
+        self.retry_eligible = false;
+        let frame = Arc::make_mut(&mut retained);
+        frame.flush_index = self.presented.flush_index;
+        let info = frame.disconnected.as_mut()?;
+        info.retry_status = RetryStatus::Failed { detail };
+        let info = info.clone();
+        self.presented = retained;
+        Some(info)
+    }
+
     /// Refuses the session, or reports a failed retry while still offering recovery.
     fn refuse(&mut self, reason: RefusalReason, effects: &mut Vec<CoreEffect>) {
-        let presented = Arc::make_mut(&mut self.presented);
-        presented.editable = false;
-        // Nina stops presenting this Nvim; its cursor-hide state must not mute the reason.
-        presented.busy = false;
-        if let Some(mut info) = self.retrying.take() {
+        if let Some(info) = self.fail_retry(reason.to_string()) {
             tracing::warn!(reason = %reason, session = %info.session_id, "retry failed");
-            info.retry_status = RetryStatus::Failed {
-                detail: reason.to_string(),
-            };
-            presented.disconnected = Some(info.clone());
             self.lifecycle = SessionLifecycle::Disconnected { info };
         } else {
+            let presented = Arc::make_mut(&mut self.presented);
+            presented.editable = false;
+            // Nina stops presenting this Nvim; its cursor-hide state must not mute the reason.
+            presented.busy = false;
             tracing::warn!(reason = %reason, "refusing session");
             self.lifecycle = SessionLifecycle::Refused {
                 reason: reason.clone(),

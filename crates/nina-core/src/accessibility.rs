@@ -521,28 +521,106 @@ pub fn external_window_with_cells(
     Some(node)
 }
 
+/// Shared wording for the visible recovery panel and its native accessible report.
+#[derive(Debug)]
+pub struct RecoveryReport {
+    /// Read-only status and failure or recovery progress.
+    pub heading: &'static str,
+    /// Concise summary of the effect on work, kept visible when details are collapsed.
+    pub consequence: &'static str,
+    /// Optional correction after a replacement session fails to start.
+    pub guidance: Option<&'static str>,
+    /// Available action; absent while a replacement is already connecting.
+    pub retry: Option<&'static str>,
+    /// Endpoint/process identity and original technical diagnostic, including stable code.
+    pub detail: String,
+}
+
+/// Describes what Nina knows without treating a notification as a request awaiting a reply.
+/// Launch arguments are not exposed.
+pub fn recovery_report(info: &crate::state::DisconnectInfo) -> RecoveryReport {
+    use crate::state::{DisconnectCause, DispatchOutcome, RetryOffer, RetryStatus};
+    let attached = matches!(info.retry, RetryOffer::RetryServer { .. });
+    let (heading, guidance, retry) = match &info.retry_status {
+        RetryStatus::Pending if attached => ("Read-only · Reconnecting…", None, None),
+        RetryStatus::Pending => ("Read-only · Starting new session…", None, None),
+        RetryStatus::Failed { .. } if attached => (
+            "Read-only · Could not reconnect",
+            Some("Check the address and whether Neovim is listening."),
+            Some("Retry connection"),
+        ),
+        RetryStatus::Failed { .. } => (
+            "Read-only · Could not start new session",
+            Some("Check the launch failure in Details."),
+            Some("Start new session"),
+        ),
+        RetryStatus::Offered => {
+            let heading = if matches!(info.cause, DisconnectCause::ChildExited { .. }) {
+                "Read-only · Owned process exited"
+            } else {
+                "Read-only · Connection lost"
+            };
+            (
+                heading,
+                None,
+                Some(if attached {
+                    "Reconnect"
+                } else {
+                    "Start new session"
+                }),
+            )
+        }
+    };
+    let outcome = info.dispatch.and_then(|dispatch| dispatch.outcome);
+    let earlier = info
+        .dispatch
+        .is_some_and(|dispatch| dispatch.earlier_action_unconfirmed);
+    let consequence = match (outcome, earlier) {
+        (Some(DispatchOutcome::NotSent), true) => {
+            "Latest batch wasn’t sent. Earlier input may have reached Neovim. \
+             Nina won’t resend it."
+        }
+        (Some(DispatchOutcome::NotSent), false) => {
+            "Latest batch wasn’t sent. Nina won’t resend it."
+        }
+        (_, true) => "Nina can’t confirm whether recent input took effect. It won’t resend it.",
+        (Some(DispatchOutcome::PossiblyApplied), false) => {
+            "Nina can’t confirm whether the last send took effect. It won’t resend it."
+        }
+        (None, false) => "Showing the last received frame. Nina won’t resend input.",
+    };
+    let code = if outcome.is_some() {
+        "nina::session::send_failed"
+    } else {
+        "nina::session::connection_lost"
+    };
+    let mut detail = format!("{}: {}. {code}", info.session_id, info.cause);
+    if let RetryStatus::Failed { detail: failure } = &info.retry_status {
+        detail.push_str("\nRetry failed: ");
+        detail.push_str(failure);
+    }
+    if !attached {
+        detail.push_str(
+            "\nA new session starts a different process; it does not recover the old one.",
+        );
+    }
+    RecoveryReport {
+        heading,
+        consequence,
+        guidance,
+        retry,
+        detail,
+    }
+}
+
 /// Derives the banner's short recovery line and full diagnostic, in reading order.
 /// Launch arguments are not exposed.
 pub fn disconnect_banner(info: &crate::state::DisconnectInfo) -> (&'static str, String) {
-    use crate::state::{RetryOffer, RetryStatus};
-    const NEW_SESSION: &str = "DISCONNECTED (read-only) · Ctrl+Shift+R: new session";
-    const RECONNECT: &str = "DISCONNECTED (read-only) · Ctrl+Shift+R: reconnect";
-    let recovery = match (&info.retry_status, &info.retry) {
-        (RetryStatus::Pending, RetryOffer::NewOwnedLaunch { .. }) => {
-            "DISCONNECTED (read-only) · starting a new session…"
-        }
-        (RetryStatus::Pending, RetryOffer::RetryServer { .. }) => {
-            "DISCONNECTED (read-only) · reconnecting…"
-        }
-        (_, RetryOffer::NewOwnedLaunch { .. }) => NEW_SESSION,
-        (_, RetryOffer::RetryServer { .. }) => RECONNECT,
-    };
-    let mut detail = format!("{}: {}", info.session_id, info.cause);
-    if let RetryStatus::Failed { detail: failure } = &info.retry_status {
-        detail.push_str("; retry failed: ");
-        detail.push_str(failure);
-    }
-    (recovery, detail)
+    let report = recovery_report(info);
+    (
+        report.heading,
+        format!("{} {}", report.consequence, report.detail),
+    )
 }
 
 /// Tracks changes across presented frames, never pending redraw events.
@@ -892,8 +970,11 @@ pub fn tree_with_cells(
         root.children.extend(accept);
     }
     let disconnected = frame.disconnected.as_ref().map(|info| {
-        let (recovery, detail) = disconnect_banner(info);
-        format!("{recovery}. {detail}")
+        let report = recovery_report(info);
+        match report.guidance {
+            Some(guidance) => format!("{}. {} {guidance}", report.heading, report.consequence),
+            None => format!("{}. {}", report.heading, report.consequence),
+        }
     });
     if let Some(msg) = banner.or(disconnected.as_deref()) {
         root.children.push(Node::new(Id::Banner, Role::Alert, msg));
