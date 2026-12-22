@@ -61,6 +61,70 @@ def run-record [temp: path, case: string, job: string, initial: string, enabled:
     }
 }
 
+# Use the actual squash and first-parent history. CI has the commits but not the notes ref.
+def test-rejected-release [temp: path, script: path, verifier: path] {
+    let rejected = '4b2bdc8b0ff7251666295e88f1377f965a71450e'
+    let baseline = 'c9291a8f24cd2b447f85915b4dff7e97bc2debf3'
+    let branch = 'refs/heads/automation/nina-release-preview'
+    let origin = ($temp | path join qa.git)
+    g init --bare -q $origin | ignore
+    let checkout = ($temp | path join qa)
+    g init -q -b main $checkout | ignore
+    cd $checkout
+    g config user.name Test | ignore
+    g config user.email test@example.org | ignore
+    g remote add origin $origin | ignore
+    g fetch -q --no-tags ($env.FILE_PWD | path join ../.. | path expand) 5b83cfb9813f281611f8cd55fd93d3da0439338b | ignore
+    g reset --hard FETCH_HEAD | ignore
+    g update-ref refs/tags/v0.2.1 $baseline | ignore
+    let reviewed = (g rev-parse $'($rejected)^')
+    let old_head = (g commit-tree (g rev-parse $'($rejected)^{tree}') -p $reviewed -m 'Original candidate')
+    note (g rev-parse HEAD~2) 134 'CI' internal
+    note (g rev-parse HEAD~1) 125 'Actions' internal
+    note (g rev-parse HEAD) 126 'Dependencies' internal
+    note (g rev-parse $'($reviewed)^') 127 'Keep trackpad clicks on the line you saw before Neovim scrolled' fix
+    note $reviewed 128 'Follow announced Neovim restarts after a Linux socket reset' fix
+    let breaking = (g rev-parse $'($reviewed)~2')
+    note $breaking 122 'Follow Neovim’s ui2 layout and keep edits visible across session changes' breaking 'Adjust Neovim’s ui2 message targets instead of relying on Nina’s old command box, message card or docked pager.
+Try `:set cmdheight=1` to reserve a row for short messages.
+If a window now fits fewer rows or columns, remove its font or line spacing override to inherit the editor’s metrics.'
+    let base = (commit 'Fix reattachment')
+    note $base 999 'Restore grids on reattachment' fix
+    g push -q origin main $'($old_head):($branch)' | ignore
+
+    let refused = (^nu --no-config-file $verifier --repo bugabinga/nina $reviewed $old_head --merged $rejected | complete)
+    check ($refused.exit_code != 0 and ($refused.stderr | str contains 'QA rejected')) 'Publisher accepted #124.'
+    # A tag created after checkout must also stop the bot before it changes the branch.
+    g --git-dir $origin update-ref refs/tags/v1.0.0 $rejected | ignore
+    let tagged = (^nu --no-config-file $script --repo bugabinga/nina --sync | complete)
+    check ($tagged.exit_code != 0 and (g ls-remote origin $branch | split row (char tab) | first) == $old_head) 'Replaced a tagged release.'
+    g --git-dir $origin update-ref -d refs/tags/v1.0.0 $rejected | ignore
+    let synced = (^nu --no-config-file $script --repo bugabinga/nina --sync | complete)
+    check ($synced.exit_code == 0) $synced.stderr
+    let head = (g ls-remote origin $branch | split row (char tab) | first)
+    let draft = (open $env.FAKE_STATE)
+    check ($draft.draft and $draft.title == 'Release v1.0.0' and ($draft.body | str contains $baseline) and ($draft.body | str contains $rejected)) 'Replacement draft lost its baseline or rejection audit.'
+    check ((g diff --name-only $base $head) == '.github/nina-release.md') 'Expected a notes-only replacement.'
+    let squash = (g commit-tree (g rev-parse $'($head)^{tree}') -p $base -m 'Replacement')
+    let args = [--repo bugabinga/nina $base $head --merged $squash]
+    let proof = (^nu --no-config-file $verifier ...$args | complete)
+    check ($proof.exit_code == 0) $proof.stderr
+    let release = ($proof.stdout | from json)
+    check ($release.version == '1.0.0' and ($release.public_notes | str contains 'Migration: Adjust Neovim')) 'Replacement lost its version or migration.'
+    check (($release.public_notes | parse --regex '/pull/(?P<pr>\d+)' | get pr) == ['122' '127' '128' '999']) 'Replacement lost a change or published an audit entry.'
+    g update-ref refs/tags/v1.0.0 $rejected | ignore
+    let conflict = (^nu --no-config-file $verifier ...$args | complete)
+    check ($conflict.exit_code != 0 and ($conflict.stderr | str contains 'already tagged')) 'Accepted a tag on #124 as a replacement retry.'
+    g update-ref -d refs/tags/v1.0.0 $rejected | ignore
+    g update-ref refs/tags/v1.0.0 $squash | ignore
+    let retry = (^nu --no-config-file $verifier ...$args | complete)
+    check ($retry.exit_code == 0 and $retry.stdout == $proof.stdout) 'Cannot resume publication on the exact replacement tag.'
+    g update-ref -d refs/tags/v1.0.0 $squash | ignore
+    note $reviewed 128 'Edited after review' fix
+    let changed = (^nu --no-config-file $script --repo bugabinga/nina | complete)
+    check ($changed.exit_code != 0 and ($changed.stderr | str contains 'snapshots')) 'Reused changed release snapshots.'
+}
+
 def main [] {
     let script = ($env.NINA_PREVIEW_SCRIPT? | default ($env.FILE_PWD | path join ../release/preview.nu) | path expand)
     let temp = (mktemp -d)
@@ -428,6 +492,10 @@ def --wrapped main [...args: string] {
             check ($rebuilt_pr.title == 'Release v2.0.1' and $rebuilt_pr.draft) 'Rebuilt candidate must reopen as a draft.'
             check ((enabled-preview $script $base --sync).exit_code == 0) 'A repeated sync after recovery must be a no-op.'
             check ((g ls-remote origin $branch | split row (char tab) | first) == $rebuilt) 'Repeated sync changed the rebuilt candidate.'
+
+            with-env {NINA_RELEASE_ENABLED: 'true', FAKE_STATE: ($temp | path join replacement.json)} {
+                test-rejected-release $temp $script $verifier
+            }
         }
         note $duplicate 10 'Conflict' fix
         check ((invoke $script $base --head $duplicate).exit_code != 0) 'Conflicting snapshot accepted.'

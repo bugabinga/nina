@@ -71,7 +71,7 @@ def save-pr [repo: string, pr: any, data: record] {
 
 # Only resume a push that can be reconstructed from trusted main and reviewed notes.
 # Parent 1 is the PR head whose metadata was valid before that push (or main on creation).
-def recover [repo: string, head: string, remote: string, pr: any, initial: list<string>, prior: string] {
+def recover [repo: string, head: string, remote: string, pr: any, initial: list<string>, anchor: string] {
     let message = (git show -s --format=%B $remote | lines | last)
     if not ($message | str starts-with $RECEIPT) { fail 'Reserved branch lacks a recoverable sync receipt.' }
     let receipt = ($message | str replace $RECEIPT '' | from json)
@@ -82,9 +82,9 @@ def recover [repo: string, head: string, remote: string, pr: any, initial: list<
     let previous = $parents.0
     if $parents != (candidate-parents $base $previous) { fail 'Unexpected parents for interrupted sync.' }
     let range = (release-range $base $repo $initial)
-    if $range.prior != $prior or ($range.records | is-empty) { fail 'Interrupted sync belongs to another release range.' }
+    if $range.anchor != $anchor or ($range.records | is-empty) { fail 'Interrupted sync belongs to another release range.' }
     if $pr == null {
-        if $receipt.pr != null or ($previous != $base and ($prior == '' or not (same-tree $previous $prior))) {
+        if $receipt.pr != null or ($previous != $base and ($anchor == '' or not (same-tree $previous $anchor))) {
             fail 'Reserved orphan branch does not match an interrupted PR creation.'
         }
     } else if $pr.draft? != true or $receipt.pr != $pr.number or (pr-metadata $pr) != (committed-metadata $previous) {
@@ -127,11 +127,11 @@ def sync [repo: string, head: string, range: record, candidate: record, initial:
         let superseded = if $remote == '' { false } else {
             $range.superseded | any {|sha| (git rev-parse $'($sha):($MANAGED)') == (git rev-parse $'($remote_sha):($MANAGED)') }
         }
-        if $remote == '' or $superseded or ($range.prior != '' and (same-tree $remote_sha $range.prior)) { null } else {
-            recover $repo $head $remote_sha null $initial $range.prior
+        if $remote == '' or $superseded or ($range.anchor != '' and (same-tree $remote_sha $range.anchor)) { null } else {
+            recover $repo $head $remote_sha null $initial $range.anchor
         }
     } else if (pr-metadata $open_pr) == (committed-metadata $remote_sha) { $open_pr } else {
-        recover $repo $head $remote_sha $open_pr $initial $range.prior
+        recover $repo $head $remote_sha $open_pr $initial $range.anchor
     }
     let files = (snapshot-files $head $candidate)
     let temp = (mktemp -d)

@@ -28,6 +28,12 @@ After the Pages build finishes, check the version on the https://bugabinga.githu
 Do not tag it by hand; its notes would omit the merges it skipped.
 *Release record* records nothing; the *Release preview* that follows opens a fresh candidate
 that lists those merges and audits the stale squash.
+* Release QA rejected https://github.com/bugabinga/nina/pull/124[#124] despite a successful build.
+Never publish `4b2bdc8b0ff7251666295e88f1377f965a71450e`.
+While `v1.0.0` is untagged, the bot rebuilds the notes from `v0.2.1` and audits the rejected squash.
+Wait for the reattachment fix to appear in the replacement draft.
+Review the migration and fixes, then repeat the checks, squash, build and package QA above.
+A missing tag alone never authorizes skipping a candidate.
 * Failed build: rerun only failed jobs in the original run.
 * Failed publication or manual refresh: repeat the command with the same account.
 If the release is already public, the publisher verifies it without replacing binaries and retries the manual refresh.
