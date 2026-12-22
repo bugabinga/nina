@@ -7,7 +7,7 @@ use nina_core::config::LaunchMode;
 use nina_core::font::GridFace;
 use nina_core::presentation::scene::{CellMetrics, LayoutParams};
 use nina_core::protocol::{NvimVersion, RedrawEvent, TabEntry, Ui2ProbeStatus};
-use nina_core::replay::{Capture, Recorder, replay_capture};
+use nina_core::replay::{Capture, Recorder, replay_capture, scenes_at_step};
 use nina_core::state::{
     AsyncCompletion, CoreEffect, CoreInput, SessionCore, SplitBuffer, Ui2Windows, WindowKind,
 };
@@ -722,9 +722,18 @@ fn replay_reproduces_grid_resizes_from_recorded_role_metrics() {
         })
         .expect("the terminal split is queried");
     drop(core);
+    // Host observation for a spacing-only rule: the same face and advance,
+    // with eight extra logical pixels per terminal row.
+    let spaced = CellMetrics {
+        line_height: 30.0,
+        ..EDITOR
+    };
+    let mut terminal = role_font("Nugu Code", 15.0, spaced);
+    terminal.explicit_size = false;
+    terminal.linespace_px = 8.0;
     for input in [
         CoreInput::Typography {
-            fonts: fonts(Some(TERMINAL), None, None),
+            fonts: Arc::new(RoleFonts::from([(Role::Terminal, terminal)])),
         },
         CoreInput::AsyncCompletion {
             completion: AsyncCompletion::SplitBuffers {
@@ -740,6 +749,9 @@ fn replay_reproduces_grid_resizes_from_recorded_role_metrics() {
                 )]),
             },
         },
+        CoreInput::Typography {
+            fonts: fonts(Some(TERMINAL), None, None),
+        },
     ] {
         recorder.record(input);
     }
@@ -752,10 +764,24 @@ fn replay_reproduces_grid_resizes_from_recorded_role_metrics() {
             .iter()
             .filter(|effect| matches!(effect, CoreEffect::ResizeGrid { .. }))
             .collect::<Vec<_>>(),
-        vec![&CoreEffect::ResizeGrid {
-            grid: 5,
-            width: 106,
-            height: 25
-        }]
+        vec![
+            // Spacing alone: 440 px split frame / 30 px per row, rounded down.
+            &CoreEffect::ResizeGrid {
+                grid: 5,
+                width: 80,
+                height: 14,
+            },
+            &CoreEffect::ResizeGrid {
+                grid: 5,
+                width: 106,
+                height: 25,
+            },
+        ]
     );
+    let (frame, scene, _) = scenes_at_step(&run, capture.inputs.len() - 1).unwrap();
+    let (_, before, _) = scenes_at_step(&run, capture.inputs.len() - 3).unwrap();
+    assert_eq!(frame.role_fonts[&Role::Terminal].linespace_px, 8.0);
+    assert_eq!(scene.grid_metrics(frame, 1), EDITOR);
+    assert_eq!(scene.grid_metrics(frame, 5), spaced);
+    assert_eq!(scene.windows[0].rect, before.windows[0].rect);
 }

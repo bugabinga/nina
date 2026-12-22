@@ -418,8 +418,8 @@ impl Typography {
                     }
                 }
                 (None, Some(role)) => {
-                    if role != Role::Editor && patch.linespace.is_some() {
-                        return Err("only editor controls shared grid linespace".into());
+                    if role == Role::Sidebar && patch.linespace.is_some() {
+                        return Err("sidebar does not support linespace".into());
                     }
                     roles.0.entry(role).or_default().overlay(&patch);
                 }
@@ -505,7 +505,8 @@ pub struct RoleFont {
     /// replaying host. `None` leaves the grid on the editor's metrics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_metrics: Option<CellMetrics>,
-    /// Shared grid row padding in logical pixels.
+    /// Extra row padding in logical pixels, inherited from the effective editor
+    /// unless overridden. Non-editor padding applies only to the role's own surface.
     pub linespace_px: f32,
     /// Base emphasis before highlight attributes.
     pub face: GridFace,
@@ -551,6 +552,32 @@ mod tests {
             assert_eq!(terminal.families, ["Nugu Mono"]);
             assert_eq!(terminal.size_px, editor_px * 0.9);
             assert_eq!(terminal.linespace_px, native.linespace_px);
+        }
+    }
+
+    #[test]
+    fn linespace_inherits_the_effective_editor_unless_overridden() {
+        let roles = r#"
+            {"name":"spaced","linespace":8},
+            {"role":"terminal","use":"spaced"},
+            {"role":"hover","use":"spaced"},
+            {"role":"hover","linespace":0},
+            {"role":"dialog","italic":true}
+        "#;
+        let native_rules = Typography::parse(&format!("[{roles}]")).unwrap();
+        let editor_override =
+            Typography::parse(&format!(r#"[{{"role":"editor","linespace":4}},{roles}]"#)).unwrap();
+        for (config, native_padding, inherited) in [
+            (&native_rules, 2, 2.0),
+            (&native_rules, 7, 7.0),
+            (&editor_override, 7, 4.0),
+        ] {
+            let native = resolve_effective_font(None, Some(native_padding), 1000);
+            let fonts = config.resolve(&native, &[]);
+            assert_eq!(fonts[&Role::Editor].linespace_px, inherited);
+            assert_eq!(fonts[&Role::Dialog].linespace_px, inherited);
+            assert_eq!(fonts[&Role::Terminal].linespace_px, 8.0);
+            assert_eq!(fonts[&Role::Hover].linespace_px, 0.0);
         }
     }
 
@@ -824,6 +851,8 @@ mod tests {
             r#"{"role":"hover","families":[" "]}"#,
             r#"{"role":"typo"}"#,
             r#"{"role":"editor","szie":15}"#,
+            r#"{"role":"sidebar","linespace":0}"#,
+            r#"{"name":"spaced","linespace":8},{"role":"sidebar","use":"spaced"}"#,
             r#"{"role":"editor","faces":{"bold":" "}}"#,
             r#"{"role":"editor","fallback-scales":{"Nugu Mono":0}}"#,
             r#"{"role":"editor","features":{"bad":true}}"#,

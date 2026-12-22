@@ -4662,6 +4662,73 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn spacing_only_rules_measure_terminal_and_completion_independently() {
+        use nina::session::SpawnEnv;
+        use nina_core::config::{CliConfigOverrides, resolve_launch_config_from_parts};
+
+        let mut cx = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            Arc::new(
+                gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+            ),
+        );
+        cx.update(|app| crate::cell_painter::install_fonts(app.text_system()));
+        let config = resolve_launch_config_from_parts(
+            &CliConfigOverrides {
+                nvim: Some("/".into()),
+                typography: Some(
+                    r#"[{"role":"terminal","linespace":8},
+                        {"role":"completion","linespace":10},
+                        {"role":"dialog","bold":false}]"#
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let session = LiveSession::start(config, SpawnEnv::default(), None);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| NinaWorkspaceView::new(session, None, window, cx));
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| {
+                let shared = measure_cell_metrics(window, view.grid_font(), view.linespace_px);
+                for (native_padding, editor_pitch) in [(0, 22.0), (5, 27.0), (0, 22.0)] {
+                    // Retain the last role fonts so later iterations exercise the native
+                    // spacing change, not the initial empty typography path.
+                    let mut frame = view.session.presented_frame().clone();
+                    Arc::make_mut(&mut frame.options)
+                        .insert("linespace".into(), OptionValue::Int(native_padding));
+                    view.apply_nvim_font(&frame, window);
+                    let editor = measure_cell_metrics(window, view.grid_font(), view.linespace_px);
+                    let fonts = &view.session.presented_frame().role_fonts;
+                    let terminal = &fonts[&Role::Terminal];
+                    assert_eq!(terminal.families, fonts[&Role::Editor].families);
+                    assert_eq!(terminal.face, fonts[&Role::Editor].face);
+                    assert_eq!(terminal.size_px, fonts[&Role::Editor].size_px);
+                    assert_eq!(editor.cell_width, shared.cell_width);
+                    assert_eq!(editor.line_height, editor_pitch);
+                    assert_eq!(
+                        terminal.grid_metrics,
+                        Some(CellMetrics {
+                            line_height: 30.0,
+                            ..editor
+                        })
+                    );
+                    assert_eq!(fonts[&Role::Dialog].grid_metrics, Some(editor));
+                    let completion = &fonts[&Role::Completion];
+                    // Default 15 px editor → 14.25 px completion → 21 px pitch + 10 px.
+                    assert_eq!(completion.completion_metrics.unwrap().line_height, 31.0);
+                    assert_eq!(completion.grid_metrics, None);
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn role_faces_measure_their_own_grids_and_only_shared_cells_clamp_larger_ink() {
         struct Painted {
             frame: Arc<PresentedFrame>,
