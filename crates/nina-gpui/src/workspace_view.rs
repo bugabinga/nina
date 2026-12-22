@@ -5748,15 +5748,28 @@ mod tests {
 
     #[gpui::test]
     fn trackpad_click_uses_painted_row_and_cancel_discards_partial_input(cx: &mut TestAppContext) {
-        trackpad_click(cx, false);
+        trackpad_click(cx, QueuedChange::None);
     }
 
     #[gpui::test]
     fn trackpad_click_after_an_unpainted_scroll(cx: &mut TestAppContext) {
-        trackpad_click(cx, true);
+        trackpad_click(cx, QueuedChange::Scroll);
     }
 
-    fn trackpad_click(cx: &mut TestAppContext, advance: bool) {
+    #[gpui::test]
+    fn trackpad_click_after_deletion_above_the_viewport(cx: &mut TestAppContext) {
+        trackpad_click(cx, QueuedChange::DeleteAbove);
+    }
+
+    #[derive(Clone, Copy)]
+    enum QueuedChange {
+        None,
+        Scroll,
+        DeleteAbove,
+    }
+
+    fn trackpad_click(cx: &mut TestAppContext, change: QueuedChange) {
+        use nina::msgpack::Value;
         use std::time::Duration;
         let (_dir, mut session) = ui2_session(None);
         let timeout = Duration::from_secs(10);
@@ -5767,6 +5780,15 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| test_view(session, window, cx));
         let _ = painted_window_rect(&view, cx);
         view.update(cx, |view, _| {
+            // First paint requests a resize. Centering before Nvim acknowledges
+            // it can move the viewport again between our setup and the click.
+            let (cols, rows) = view.last_grid_size;
+            assert!(view.session.wait_until(timeout, |s| {
+                s.presented_frame()
+                    .grids
+                    .get(&1)
+                    .is_some_and(|g| (g.width, g.height) == (u32::from(cols), u32::from(rows)))
+            }));
             view.session.send_user_action(UserAction::KeyInput {
                 keys: concat!(
                     ":set mouse=a scrolloff=3<CR>",
@@ -5811,23 +5833,34 @@ mod tests {
             assert_eq!(line, (top + 4).to_string());
             top
         });
-        if advance {
+        let (command, first_line, deleted) = match change {
+            QueuedChange::None => (None, top + 1, 0),
+            QueuedChange::Scroll => (
+                Some("vim.cmd.normal({args={vim.keycode('<C-e>')}, bang=true})"),
+                top + 2,
+                0,
+            ),
+            QueuedChange::DeleteAbove => (
+                Some("vim.api.nvim_buf_set_lines(0, 0, 1, false, {})"),
+                top,
+                1,
+            ),
+        };
+        let expected = top + 3 - deleted;
+        if let Some(command) = command {
             view.update(cx, |view, _| {
-                use nina::msgpack::Value;
                 // Force the redraw onto the RPC queue without pumping GPUI or painting it.
                 // line('w0') is one-based, win_viewport.topline is zero-based.
-                let scroll = "vim.cmd.normal({args={vim.keycode('<C-e>')}, bang=true})
-                              vim.cmd.redraw()
-                              return vim.fn.line('w0')";
+                let scroll = format!("{command}\nvim.cmd.redraw()\nreturn vim.fn.line('w0')");
                 let first = view
                     .session
                     .rpc_call_sync(
                         "nvim_exec_lua",
-                        vec![Value::Str(scroll.into()), Value::Array(vec![])],
+                        vec![Value::Str(scroll), Value::Array(vec![])],
                         timeout,
                     )
                     .unwrap();
-                assert_eq!(first.as_i64(), i64::try_from(top + 2).ok());
+                assert_eq!(first.as_i64(), i64::try_from(first_line).ok());
                 let paint = view.session.core().painted_frame().unwrap();
                 assert_eq!(paint.viewports[&grid].topline, top);
             });
@@ -5836,6 +5869,16 @@ mod tests {
         view.update(cx, |view, _| {
             let hit = &view.pointer_gesture.as_ref().unwrap().last;
             assert_eq!((hit.grid, hit.row, hit.cell_text.as_str()), (grid, 3, "2"));
+            // A release can correct a misdirected press. Observe the first move separately.
+            assert!(
+                view.session
+                    .wait_until(timeout, |s| s.presented_frame().viewports[&grid].curline
+                        < 249 - deleted)
+            );
+            assert_eq!(
+                view.session.presented_frame().viewports[&grid].curline,
+                expected
+            );
         });
         cx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::default());
         cx.simulate_event(ScrollEvent {
@@ -5849,14 +5892,25 @@ mod tests {
             assert!(
                 view.session
                     .wait_until(timeout, |s| s.presented_frame().viewports[&grid].curline
-                        == top + 3)
+                        == expected),
+                "expected {expected}, got {}",
+                view.session.presented_frame().viewports[&grid].curline
             );
-            view.session
-                .send_user_action(UserAction::KeyInput { keys: "G".into() });
+            // Queue behind mouse-up so an earlier cursor acknowledgement cannot
+            // mask a release that moved the cursor to a neighbouring line.
+            view.session.send_user_action(UserAction::KeyInput {
+                keys: ":let g:clicked = getline('.')<CR>G".into(),
+            });
             assert!(
                 view.session
                     .wait_until(timeout, |s| s.presented_frame().viewports[&grid].curline
-                        == 499)
+                        == 499 - deleted)
+            );
+            assert_eq!(
+                view.session
+                    .rpc_call_sync("nvim_get_var", vec![Value::Str("clicked".into())], timeout)
+                    .unwrap(),
+                Value::Str((top + 4).to_string())
             );
             view.session.frame_tick(500);
         });

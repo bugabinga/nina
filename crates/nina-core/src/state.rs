@@ -632,6 +632,29 @@ pub struct ViewportState {
     pub scroll_delta: Option<i64>,
 }
 
+impl ViewportState {
+    // Nvim measures scroll_delta from the previous numeric topline. An edit above
+    // the viewport can renumber every line without moving any displayed row.
+    fn pointer_delta(self, previous: Option<&Self>) -> Option<i64> {
+        let delta = self.scroll_delta.unwrap_or_default();
+        let Some(old) = previous else { return Some(0) };
+        let Some((before, after)) = old.line_count.zip(self.line_count) else {
+            return Some(delta);
+        };
+        if before == after || delta == 0 {
+            return Some(delta);
+        }
+        // Only a uniform renumbering supports keeping the same row. Mixed edits
+        // and scrolling have no reliable translation until the next paint.
+        let shift = i128::from(after) - i128::from(before);
+        let shifted = |a: u64, b: u64| i128::from(b) - i128::from(a) == shift;
+        (shifted(old.topline, self.topline)
+            && shifted(old.botline, self.botline)
+            && shifted(old.curline, self.curline))
+        .then_some(0)
+    }
+}
+
 /// Non-viewport cell margins reported by `win_viewport_margins` (e.g., winbar).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewportMargins {
@@ -1872,7 +1895,7 @@ struct PendingWorkspace {
     visual_bell_count: u64,
     scrolled_rows: BTreeSet<(u64, u32)>,
     /// Display rows moved per grid since the previous flush, including repeated updates.
-    viewport_updates: BTreeMap<u64, i64>,
+    viewport_updates: BTreeMap<u64, Option<i64>>,
     changed_cells: Vec<(u64, u32, u32)>,
     ime: ImeState,
     sidebar_focus: SidebarFocus,
@@ -2044,14 +2067,15 @@ pub struct SessionCore {
     grid_requests: BTreeMap<u64, Option<(u32, u32)>>,
     /// Whether the host has measured a layout yet; until then no grid size is derived.
     layout_reported: bool,
-    left_button_held: bool,
+    /// Painted cell and dispatched row of the last left press or drag.
+    left_button: Option<(CursorPosition, u32)>,
     resources: BTreeMap<String, Option<String>>,
     pending: PendingWorkspace,
     presented: Arc<PresentedFrame>,
     painted: Option<Arc<PresentedFrame>>,
     external_paints: BTreeMap<u64, Arc<PresentedFrame>>,
     /// Signed viewport movement published by Nvim since each grid was painted.
-    unpainted_scroll: BTreeMap<u64, i64>,
+    unpainted_scroll: BTreeMap<u64, Option<i64>>,
     grid_pool: Vec<Grid>,
     buffer_metadata: Arc<BTreeMap<i64, BufferMetadata>>,
     buffer_metadata_version: u64,
@@ -2166,7 +2190,7 @@ impl SessionCore {
             settle_next_geometry: false,
             grid_requests: BTreeMap::new(),
             layout_reported: false,
-            left_button_held: false,
+            left_button: None,
             resources: BTreeMap::new(),
             pending,
             presented,
@@ -3266,20 +3290,19 @@ impl SessionCore {
                     scroll_delta,
                     "viewport update"
                 );
-                let moved = self.pending.viewport_updates.entry(grid).or_default();
-                *moved = moved.saturating_add(scroll_delta.unwrap_or_default());
-                Arc::make_mut(&mut self.pending.viewports).insert(
-                    grid,
-                    ViewportState {
-                        win,
-                        topline,
-                        botline,
-                        curline,
-                        curcol,
-                        line_count,
-                        scroll_delta,
-                    },
-                );
+                let next = ViewportState {
+                    win,
+                    topline,
+                    botline,
+                    curline,
+                    curcol,
+                    line_count,
+                    scroll_delta,
+                };
+                let previous = Arc::make_mut(&mut self.pending.viewports).insert(grid, next);
+                let delta = next.pointer_delta(previous.as_ref());
+                let moved = self.pending.viewport_updates.entry(grid).or_insert(Some(0));
+                *moved = moved.zip(delta).and_then(|(a, b)| a.checked_add(b));
             }
             RedrawEvent::WinViewportMargins {
                 grid,
@@ -3585,13 +3608,13 @@ impl SessionCore {
                 }
                 let mut scroll = self.presented.scroll.clone();
                 for (&grid, &delta) in &self.pending.viewport_updates {
-                    if delta != 0
+                    if delta != Some(0)
                         && self
                             .grid_paint(grid)
                             .is_some_and(|paint| paint.viewports.contains_key(&grid))
                     {
-                        let moved = self.unpainted_scroll.entry(grid).or_default();
-                        *moved = moved.saturating_add(delta);
+                        let moved = self.unpainted_scroll.entry(grid).or_insert(Some(0));
+                        *moved = moved.zip(delta).and_then(|(a, b)| a.checked_add(b));
                     }
                     if self.environment.tuning.motion_mode
                         != crate::presentation::scene::MotionMode::None
@@ -3746,7 +3769,7 @@ impl SessionCore {
                     &mut self.seen_floats,
                     &self.interrupted_geometry,
                     settle_geometry,
-                    self.left_button_held,
+                    self.left_button.is_some(),
                 );
                 if !settle_geometry {
                     FeedbackClock::publish_completion(
@@ -3839,7 +3862,7 @@ impl SessionCore {
             return Some(row);
         }
         let current = rows(&self.presented)?;
-        let offset = i64::from(row - painted.start).checked_sub(delta)?;
+        let offset = i64::from(row - painted.start).checked_sub(delta?)?;
         let mapped = current.start.checked_add(u32::try_from(offset).ok()?)?;
         current.contains(&mapped).then_some(mapped)
     }
@@ -3853,8 +3876,12 @@ impl SessionCore {
         effects: &mut Vec<CoreEffect>,
     ) {
         self.last_hit_target = hit;
-        if button == "left" && action == "release" && self.left_button_held {
-            self.left_button_held = false;
+        let release = if button == "left" && action == "release" {
+            self.left_button.take()
+        } else {
+            None
+        };
+        if release.is_some() {
             // A release can be processed before the redraw acknowledging the last drag.
             self.settle_next_geometry = true;
         }
@@ -3901,6 +3928,7 @@ impl SessionCore {
             );
             return;
         }
+        let cell = CursorPosition { grid, row, col };
         let row = match action.as_str() {
             "press" | "drag" => {
                 let Some(mapped) = self.current_pointer_row(grid, row) else {
@@ -3909,12 +3937,19 @@ impl SessionCore {
                 };
                 mapped
             }
-            // Never strand an active gesture if its last row has scrolled away.
-            "release" => self.current_pointer_row(grid, row).unwrap_or(row),
+            // A stationary release must repeat the dispatched press/drag, not
+            // synthesize movement when scrolloff shifts the viewport underneath it.
+            "release" => release
+                .filter(|(last, sent)| {
+                    *last == cell && self.presented.grids[&grid].cell(*sent, col).is_some()
+                })
+                .map(|(_, sent)| sent)
+                .or_else(|| self.current_pointer_row(grid, row))
+                .unwrap_or(row),
             _ => row,
         };
         if button == "left" && matches!(action.as_str(), "press" | "drag") {
-            self.left_button_held = true;
+            self.left_button = Some((cell, row));
             Arc::make_mut(&mut self.presented).feedback.tiles = None;
         }
         tracing::debug!(flush, grid, row, col, "pointer click resolved");
@@ -4260,7 +4295,7 @@ impl SessionCore {
                 };
                 if self.lifecycle.accepts_input()
                     && self.environment.focused
-                    && !self.left_button_held
+                    && self.left_button.is_none()
                     && painted.tabline.current_tab == self.presented.tabline.current_tab
                     && eligible(painted)
                     && eligible(&self.presented)
@@ -4338,7 +4373,7 @@ impl SessionCore {
                 }
             }
             UserAction::EditorFocusChanged { focused } => {
-                if !focused && std::mem::take(&mut self.left_button_held) {
+                if !focused && self.left_button.take().is_some() {
                     self.settle_next_geometry = true;
                 }
                 if std::mem::replace(&mut self.editor_focused, focused) != focused

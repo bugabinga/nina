@@ -3655,16 +3655,17 @@ mod tests {
             "clean",
             "viewport",
         );
-        let viewport = |topline, delta| RedrawEvent::WinViewport {
+        let update = |topline, delta, added: u64| RedrawEvent::WinViewport {
             grid: 4,
             win: 41,
             topline,
-            botline: 40,
-            curline: 33,
+            botline: 40 + added,
+            curline: 33 + added,
             curcol: 0,
-            line_count: Some(100),
+            line_count: Some(100 + added),
             scroll_delta: Some(delta),
         };
+        let viewport = |topline, delta| update(topline, delta, 0);
         let press = |row| CoreInput::UserAction {
             action: UserAction::PointerCellClick {
                 grid: 4,
@@ -3718,6 +3719,19 @@ mod tests {
             redraw(vec![viewport(30, -1), RedrawEvent::Flush]),
             press(4),
             press(9),
+            // Inserting above the viewport preserves the prior one-row scroll.
+            redraw(vec![update(31, 1, 1), RedrawEvent::Flush]),
+            press(4),
+            // A mixed edit and scroll makes the stale row ambiguous until repaint.
+            redraw(vec![
+                update(33, 2, 2),
+                RedrawEvent::Flush,
+                update(34, 1, 2),
+                RedrawEvent::Flush,
+            ]),
+            press(4),
+            CoreInput::FramePainted,
+            press(4),
         ]) {
             recorder.record(input);
         }
@@ -3742,7 +3756,10 @@ mod tests {
                 (4, Some(2)),
                 (4, Some(4)),
                 (4, Some(5)),
-                (9, None)
+                (9, None),
+                (4, Some(5)),
+                (4, None),
+                (4, Some(4)),
             ]
         );
     }
