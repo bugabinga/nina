@@ -51,7 +51,7 @@ jobs:
   replay:
     name: Replay / offline CLI
     needs: [revision, scope]
-    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.metadata != 'true' }}
+    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.skip_build != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -78,7 +78,7 @@ jobs:
   native-checks:
     name: ${{ matrix.check }} / ${{ matrix.os }}
     needs: [revision, scope]
-    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.metadata != 'true' }}
+    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.skip_build != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     strategy:
@@ -164,7 +164,7 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  # Keep the protected contexts even for metadata-only PRs. A package alone
+  # Keep the protected contexts even for non-build PRs. A package alone
   # must never satisfy protection when session acceptance failed or was skipped.
   native:
     name: Native / ${{ matrix.os }}
@@ -177,8 +177,8 @@ jobs:
       matrix:
         os: [Linux, macOS, Windows]
     steps:
-      - name: Require the full native matrix unless only metadata changed
+      - name: Require the full native matrix unless the change is exempt from compilation
         run: |
           test '${{ needs.revision.result }}' = success
           test '${{ needs.scope.result }}' != failure
-          test '${{ needs.scope.outputs.metadata }}' = true || test '${{ needs.native-checks.result }}' = success
+          test '${{ needs.scope.outputs.skip_build }}' = true || test '${{ needs.native-checks.result }}' = success
