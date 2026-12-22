@@ -158,6 +158,7 @@ vim.g.term_buf = vim.api.nvim_get_current_buf()
         .arg(&socket)
         .arg("-u")
         .arg(init)
+        .args(["-c", "call writefile([], 'server.ready')"])
         .current_dir(&root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -168,7 +169,10 @@ vim.g.term_buf = vim.api.nvim_get_current_buf()
     }
     let _server = Server(command.spawn().unwrap(), root);
     let deadline = Instant::now() + WAIT;
-    while !socket.exists() && Instant::now() < deadline {
+    // bind creates the socket path before listen accepts connections.
+    let ready = socket.with_extension("ready");
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "Nvim did not finish setup");
         std::thread::sleep(Duration::from_millis(10));
     }
     let config = resolve_launch_config_from_parts(

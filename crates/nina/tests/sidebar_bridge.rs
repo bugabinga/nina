@@ -430,6 +430,7 @@ fn attached_sessions_focus_only_a_unique_nina_and_clean_up_on_detach() {
         .arg(&socket)
         .arg("-u")
         .arg(&init)
+        .args(["-c", "call writefile([], 'server.ready')"])
         .current_dir(&dir.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -438,7 +439,10 @@ fn attached_sessions_focus_only_a_unique_nina_and_clean_up_on_detach() {
         .envs(&env.vars);
     let _server = Server(command.spawn().unwrap());
     let deadline = Instant::now() + WAIT;
-    while !socket.exists() && Instant::now() < deadline {
+    // bind creates the socket path before listen accepts connections.
+    let ready = socket.with_extension("ready");
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "Nvim did not finish setup");
         std::thread::sleep(Duration::from_millis(10));
     }
     // A plain RPC client is not a UI and must never become a focus target.
