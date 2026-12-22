@@ -61,6 +61,18 @@ struct ServerGuard {
     child: Child,
 }
 
+#[cfg(target_os = "linux")]
+impl ServerGuard {
+    fn assert_clean_exit(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "original server did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
 impl Drop for ServerGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -512,7 +524,7 @@ fn first_attach_returns_before_the_server_answers_and_wakes_a_late_waker() {
 fn attached_restart_refused_before_quit_preserves_the_disconnected_frame() {
     let dir = fresh_temp_dir("attached-refused");
     let init = write_ui2_init(&dir, "");
-    let (_server, socket) = start_headless_server(&dir, Some(&init));
+    let (mut server, socket) = start_headless_server(&dir, Some(&init));
     let endpoint = socket.display().to_string();
     let config = resolve_launch_config_from_parts(
         &CliConfigOverrides {
@@ -549,13 +561,18 @@ fn attached_restart_refused_before_quit_preserves_the_disconnected_frame() {
     let SessionLifecycle::Disconnected { info } = session.lifecycle() else {
         unreachable!()
     };
-    assert_eq!(
-        info.cause,
-        DisconnectCause::ServerStateUnknown {
-            endpoint,
-            detail: "EOF".into(),
-        }
+    // A clean quit can reset the socket when Nvim exits with unread requests.
+    // Verify the process exit independently of how the socket closed.
+    let reset = std::io::Error::from_raw_os_error(104).to_string();
+    assert!(
+        matches!(&info.cause,
+            DisconnectCause::ServerStateUnknown { endpoint: lost, detail }
+                if lost == &endpoint && (detail == "EOF" || detail == &reset)
+        ),
+        "unexpected disconnect: {:?}",
+        info.cause
     );
+    server.assert_clean_exit(timeout);
     assert_eq!(session.restart_count(), 0);
     assert_eq!(std::fs::read(file).unwrap(), b"draft\n");
     assert!(!session.presented_frame().editable);
@@ -628,12 +645,7 @@ fn attached_restart_restores_channel_properties_and_remains_detachable() {
             Value::Bool(true)
         ])
     );
-    let deadline = Instant::now() + timeout;
-    while original.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "original server did not exit");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(original.child.wait().unwrap().success());
+    original.assert_clean_exit(timeout);
     assert_eq!(
         session.send_user_action(UserAction::RequestClose),
         [CoreEffect::DetachUi]
