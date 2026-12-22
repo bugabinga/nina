@@ -1,4 +1,12 @@
-Nugu Code icons
+Nugu Code additions
+
+IBM Plex Sans: Copyright 2018 IBM Corp. All rights reserved.
+IBM Plex Sans Variable: Copyright 2019 IBM Corp. All rights reserved.
+IBM Plex Math: Copyright 2020 IBM Corp. All rights reserved.
+Spacing glyphs adapted for Nugu Code under the SIL Open Font License 1.1.
+See OFL-1.1.txt and the source URLs in manifest.json.
+
+Icons
 
 Original personal.nugu outline: Copyright (c) Oliver Jan Krylow.
 Licensed under the SIL Open Font License 1.1 (OFL-1.1.txt).
@@ -17,3 +25,28 @@ Original SVG icons: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
 The folder, terminal, code and file glyphs were taken from the Nerd Fonts
 desktop font, scaled and centred in one Nugu Code cell.
 The OTF builds convert quadratic outlines to cubic curves.
+
+Symbols Nerd Font Mono distribution licence:
+https://github.com/ryanoasis/nerd-fonts/blob/v3.5.1/patched-fonts/NerdFontsSymbolsOnly/LICENSE
+
+The MIT License (MIT)
+
+Copyright (c) 2014 Ryan L McIntyre
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

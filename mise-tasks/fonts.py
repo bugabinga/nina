@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -13,40 +14,80 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTICES = ROOT / "crates/nina-gpui/fonts/nugu"
-ARCHIVE = ROOT / "target/nugu-font-0.2.0.zip"
-URL = f"https://pkg.bugabinga.net/releases/nugu-font/eb0c9b067bb78eda4f0dfd1a1102d0146c1f6db7/{ARCHIVE.name}"
-SHA256 = "e08290b3f7b6dbe430834ab092be6bb319a947574d7cf61adca85b6231478370"
+PIN = NOTICES / "pin.json"
+REGISTRY = "https://pkg.bugabinga.net/releases/nugu-font"
 
 
-def verify(path):
+def version(value):
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", value):
+        raise ValueError(f"Expected a stable Nugu version, got {value!r}")
+    return tuple(map(int, value.split(".")))
+
+
+def location(pin):
+    version(pin["version"])
+    if not re.fullmatch("[0-9a-f]{40}", pin["commit"]) or not re.fullmatch("[0-9a-f]{64}", pin["sha256"]):
+        raise ValueError("Invalid Nugu commit or SHA-256")
+    archive = ROOT / f"target/nugu-font-{pin['version']}.zip"
+    return archive, f"{REGISTRY}/{pin['commit']}/{archive.name}"
+
+
+def verify(path, expected):
     with path.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
-        if digest != SHA256:
-            raise ValueError(f"Nugu SHA-256 mismatch: {path} ({path.stat().st_size} bytes, got {digest}, expected {SHA256})")
+        if digest != expected:
+            raise ValueError(f"Nugu SHA-256 mismatch: {path} ({path.stat().st_size} bytes, got {digest}, expected {expected})")
 
 
-def bootstrap():
-    if ARCHIVE.exists():
-        verify(ARCHIVE)
-        return
+def bootstrap(pin):
+    archive, url = location(pin)
+    if archive.exists():
+        verify(archive, pin["sha256"])
+        return archive
     if os.environ.get("CARGO_NET_OFFLINE") == "true":
-        raise FileNotFoundError(f"Missing {ARCHIVE}; run `mise run fonts` online first")
-    ARCHIVE.parent.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=ARCHIVE.parent) as temp:
-        path = Path(temp) / ARCHIVE.name
-        with urllib.request.urlopen(URL, timeout=120) as source, path.open("wb") as dest:
+        raise FileNotFoundError(f"Missing {archive}; run `mise run fonts` online first")
+    archive.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=archive.parent) as temp:
+        path = Path(temp) / archive.name
+        with urllib.request.urlopen(url, timeout=120) as source, path.open("wb") as dest:
             shutil.copyfileobj(source, dest)
-        verify(path)
-        path.replace(ARCHIVE)
+        verify(path, pin["sha256"])
+        path.replace(archive)
+    return archive
 
 
-def embed(out):
-    with ZipFile(ARCHIVE) as release, (out / "nugu.bin").open("wb") as data:
-        for name in release.namelist():
-            if name.startswith("LICENSES/"):
-                notice = NOTICES / Path(name).name
-                if release.read(name).split() != notice.read_bytes().split():
-                    raise ValueError(f"Stale Nugu notice: {notice}")
+def inventory(release):
+    faces = [entry for entry in release.infolist() if entry.filename.endswith(".ttf")]
+    return {
+        "archive_bytes": Path(release.filename).stat().st_size,
+        "ttf_bytes": sum(entry.file_size for entry in faces),
+        "desktop_faces": len(faces),
+        "licenses": sorted(n.removeprefix("LICENSES/") for n in release.namelist() if n.startswith("LICENSES/")),
+    }
+
+
+def notices(release):
+    files = {f"LICENSES/{path.name}": path for path in NOTICES.glob("*.txt")}
+    if sorted(n for n in release.namelist() if n.startswith("LICENSES/")) != sorted(files):
+        changed = set(release.namelist()) ^ set(files)
+        names = sorted(n for n in changed if n.startswith("LICENSES/"))
+        raise ValueError(f"Nugu license inventory changed: {names}; review packaging and --font-licenses")
+    result = {}
+    for name, path in files.items():
+        content = release.read(name)
+        if not content.strip():
+            raise ValueError(f"Empty Nugu notice: {name}")
+        if content.split() != path.read_bytes().split():
+            result[path] = content
+    return result
+
+
+def embed(archive, out, pin):
+    with ZipFile(archive) as release, (out / "nugu.bin").open("wb") as data:
+        if inventory(release) != pin["inventory"]:
+            raise ValueError("Nugu archive does not match the pinned inventory")
+        if stale := notices(release):
+            raise ValueError(f"Stale Nugu notices: {list(stale)}")
         manifest = json.loads(release.read("manifest.json"))
         # GPUI uses the first face in a family for explicit fallback chains.
         names = sorted((n for n in manifest if n.endswith(".ttf")),
@@ -54,6 +95,8 @@ def embed(out):
         faces = []
         for name in names:
             face = manifest[name]
+            if type(face["weight"]) is not int or type(face["italic"]) is not bool or not isinstance(face["family"], str):
+                raise ValueError(f"Invalid Nugu face metadata: {name}")
             content = release.read(name)
             if hashlib.sha256(content).hexdigest() != face["sha256"]:
                 raise ValueError(f"Nugu manifest mismatch: {name}")
@@ -68,8 +111,9 @@ def embed(out):
 
 
 if __name__ == "__main__":
-    bootstrap()
+    pin = json.loads(PIN.read_text())
+    archive = bootstrap(pin)
     if sys.argv[1:] == ["--embed"]:
-        print(f"cargo::rerun-if-changed={ARCHIVE}")
-        embed(Path(os.environ["OUT_DIR"]))
-    print(f"Verified {ARCHIVE}")
+        print(f"cargo::rerun-if-changed={archive}")
+        embed(archive, Path(os.environ["OUT_DIR"]), pin)
+    print(f"Verified {archive}")
