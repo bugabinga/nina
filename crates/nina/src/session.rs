@@ -23,11 +23,12 @@ use nina_core::config::{ConfigSource, LaunchMode, ResolvedConfig};
 use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOptions};
 use nina_core::replay::{Capture, Recorder};
 use nina_core::state::{
-    AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, MetadataTarget,
-    PresentedFrame, RetryOffer, SessionCore, SessionLifecycle, SidebarFocusRefusal, SplitBuffer,
-    SystemBackground, UserAction, WindowKind,
+    AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, DispatchOutcome,
+    InterruptedDispatch, MetadataTarget, PresentedFrame, RetryOffer, SessionCore, SessionLifecycle,
+    SidebarFocusRefusal, SplitBuffer, SystemBackground, UserAction, WindowKind,
 };
 
+use crate::io_batch::WriteDisposition;
 use crate::msgpack::Value;
 use crate::rpc::{RpcClient, RpcError, RpcEvent, RpcWaker};
 
@@ -196,6 +197,8 @@ pub struct LiveSession {
     /// Process ID reported by the owned child's Nvim, to recognise its exit status.
     nvim_pid: Option<u32>,
     restart_count: u64,
+    transport_epoch: u64,
+    sent_unconfirmed_action: bool,
     pending_rpcs: HashMap<u64, PendingRpc>,
     pending_ui2_recheck: Option<(NvimVersion, Instant)>,
     recorder: Option<Recorder>,
@@ -223,6 +226,8 @@ impl LiveSession {
             nvim_leaving: None,
             nvim_pid: None,
             restart_count: 0,
+            transport_epoch: 0,
+            sent_unconfirmed_action: false,
             pending_rpcs: HashMap::new(),
             pending_ui2_recheck: None,
             recorder: recorder.map(Recorder::with_recorded_transport),
@@ -357,6 +362,7 @@ impl LiveSession {
     /// into [`SessionCore`] without blocking.
     pub fn poll(&mut self) -> usize {
         let mut processed = usize::from(self.poll_connect(Duration::ZERO));
+        processed += usize::from(self.check_failed_send());
         loop {
             let ev = self.transport.rpc().and_then(RpcClient::try_recv_event);
             match ev {
@@ -368,7 +374,7 @@ impl LiveSession {
             }
         }
         self.maybe_recheck_pending_ui2();
-        processed
+        processed + usize::from(self.check_failed_send())
     }
 
     /// Instant at which a deferred `ui2` eligibility probe must be re-sent, if any.
@@ -387,6 +393,9 @@ impl LiveSession {
             return self.poll_connect(timeout);
         }
         self.maybe_recheck_pending_ui2();
+        if self.check_failed_send() {
+            return true;
+        }
         let first = self
             .transport
             .rpc()
@@ -397,7 +406,7 @@ impl LiveSession {
             true
         } else {
             self.maybe_recheck_pending_ui2();
-            false
+            self.check_failed_send()
         }
     }
 
@@ -510,9 +519,15 @@ impl LiveSession {
         self.recorder.take().map(Recorder::finish)
     }
 
-    /// Counts Nvim restart and `:connect` handoffs so native hosts can discard old gestures.
+    /// Counts Nvim restart and `:connect` handoffs.
     pub fn restart_count(&self) -> u64 {
         self.restart_count
+    }
+
+    /// Generation of the input route, advanced on retirement and before explicit retry.
+    /// A target captured in an earlier generation must not be used, even if its ID was reused.
+    pub fn transport_epoch(&self) -> u64 {
+        self.transport_epoch
     }
 
     fn is_owned(&self) -> bool {
@@ -524,6 +539,7 @@ impl LiveSession {
         self.restart_args = None;
         self.nvim_leaving = None;
         self.nvim_pid = None;
+        self.sent_unconfirmed_action = false;
         self.pending_rpcs.clear();
         self.held_metadata_replies.clear();
         self.pending_ui2_recheck = None;
@@ -615,7 +631,7 @@ impl LiveSession {
         self.start_attach(endpoint, None);
     }
 
-    fn start_attach(&mut self, endpoint: String, restart: Option<(Value, DisconnectCause)>) {
+    fn start_attach(&mut self, endpoint: String, restart: Option<(Value, AsyncCompletion)>) {
         self.cleanup_transport();
         self.clear_transport_work();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -643,10 +659,8 @@ impl LiveSession {
                 });
             }
             Err(err) => {
-                if let Some(cause) = original_loss {
-                    self.feed_core_input(CoreInput::AsyncCompletion {
-                        completion: AsyncCompletion::TransportLost { cause },
-                    });
+                if let Some(completion) = original_loss {
+                    self.feed_core_input(CoreInput::AsyncCompletion { completion });
                 } else {
                     self.finish_attach(Err(RefusalReason::UnreachableEndpoint {
                         endpoint,
@@ -674,12 +688,10 @@ impl LiveSession {
                 })
             }
         };
-        if let Some(cause) = pending.original_loss {
+        if let Some(completion) = pending.original_loss {
             if !matches!(&result, Ok(probe) if probe.version.is_supported()) {
                 tracing::debug!("no verified restart successor after server disconnect");
-                self.feed_core_input(CoreInput::AsyncCompletion {
-                    completion: AsyncCompletion::TransportLost { cause },
-                });
+                self.feed_core_input(CoreInput::AsyncCompletion { completion });
                 return true;
             }
             self.begin_handoff(pending.endpoint);
@@ -825,18 +837,19 @@ impl LiveSession {
         // (via Linux `io_uring` or standard write fallback) instead of one syscall per effect.
         let mut staged: Vec<Value> = Vec::with_capacity(effects.len());
 
-        let flush_staged = |transport: &TransportHandle, staged: &mut Vec<Value>| {
-            if staged.is_empty() {
-                return;
-            }
-            if let Some(rpc) = transport.rpc() {
-                tracing::trace!(messages = staged.len(), "flushing outbound RPC batch");
-                let _ = rpc.write_batch(staged);
-            }
-            staged.clear();
-        };
-
+        let mut has_editor_action = false;
         for effect in effects {
+            has_editor_action |= matches!(
+                effect,
+                CoreEffect::SendInput { .. }
+                    | CoreEffect::Paste { .. }
+                    | CoreEffect::SendMouse { .. }
+                    | CoreEffect::SelectPopupmenuItem { .. }
+                    | CoreEffect::SetCurrentTabpage { .. }
+                    | CoreEffect::SetCurrentBuf { .. }
+                    | CoreEffect::SetCurrentWindow { .. }
+                    | CoreEffect::CloseWindow { .. }
+            );
             match effect {
                 CoreEffect::AttachUi {
                     width,
@@ -1207,7 +1220,11 @@ impl LiveSession {
                     ));
                 }
                 CoreEffect::DetachUi | CoreEffect::RefuseAndClose { .. } => {
-                    flush_staged(&self.transport, &mut staged);
+                    if !self.send_batch(&staged, has_editor_action) {
+                        return;
+                    }
+                    staged.clear();
+                    has_editor_action = false;
                     self.cleanup_transport();
                 }
                 CoreEffect::RequestQuit => {
@@ -1223,6 +1240,8 @@ impl LiveSession {
                 }
                 CoreEffect::RetrySession { offer } => {
                     staged.clear();
+                    has_editor_action = false;
+                    self.transport_epoch = self.transport_epoch.wrapping_add(1);
                     match offer {
                         RetryOffer::RetryServer { endpoint } => self.connect_server(endpoint),
                         RetryOffer::NewOwnedLaunch { .. } => {
@@ -1233,7 +1252,70 @@ impl LiveSession {
             }
         }
 
-        flush_staged(&self.transport, &mut staged);
+        self.send_batch(&staged, has_editor_action);
+    }
+
+    fn send_batch(&mut self, staged: &[Value], has_editor_action: bool) -> bool {
+        if staged.is_empty() {
+            return true;
+        }
+        let Some(rpc) = self.transport.rpc() else {
+            return false;
+        };
+        if rpc.write_batch(staged).is_ok() {
+            self.sent_unconfirmed_action |= has_editor_action;
+            true
+        } else {
+            if has_editor_action || !self.observe_close_after_optional_send() {
+                self.check_failed_send();
+            }
+            false
+        }
+    }
+
+    fn observe_close_after_optional_send(&mut self) -> bool {
+        let Some(rpc) = self.transport.rpc() else {
+            return false;
+        };
+        if rpc.failed_send() != Some(WriteDisposition::NotSent) {
+            return false;
+        }
+        // A final redraw can trigger an optional query just as Neovim quits or restarts.
+        // The writer is already sealed. Give the reader a bounded chance to supply ordered
+        // lifecycle evidence, never running another effect on this stream while waiting.
+        let deadline = Instant::now() + Duration::from_millis(25);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match rpc.recv_event_timeout(remaining) {
+                Some(RpcEvent::Restart { args }) => self.restart_args = Some(args),
+                Some(RpcEvent::NvimLeaving {
+                    success,
+                    restarting,
+                }) => {
+                    self.nvim_leaving = Some((success, restarting));
+                }
+                Some(RpcEvent::TransportClosed { kind, detail }) => {
+                    self.classify_transport_close(kind, detail);
+                    return true;
+                }
+                None => break,
+                Some(_) => {}
+            }
+        }
+        false
+    }
+
+    fn check_failed_send(&mut self) -> bool {
+        let Some(disposition) = self.transport.rpc().and_then(RpcClient::failed_send) else {
+            return false;
+        };
+        self.stop_transport(
+            "failed to send an RPC batch".into(),
+            Some(match disposition {
+                WriteDisposition::NotSent => DispatchOutcome::NotSent,
+                WriteDisposition::PossiblySent => DispatchOutcome::PossiblyApplied,
+            }),
+        );
+        true
     }
 
     fn handle_rpc_event(&mut self, event: RpcEvent) {
@@ -1448,6 +1530,9 @@ impl LiveSession {
                                 {
                                     self.pending_rpcs.insert(msgid, PendingRpc::InitSettings);
                                 }
+                                if self.check_failed_send() {
+                                    return;
+                                }
                                 self.feed_core_input(CoreInput::AsyncCompletion {
                                     completion: AsyncCompletion::EligibilityChecked {
                                         version,
@@ -1557,6 +1642,12 @@ impl LiveSession {
     }
 
     fn transport_closed(&mut self, kind: io::ErrorKind, detail: String) {
+        if !self.check_failed_send() {
+            self.classify_transport_close(kind, detail);
+        }
+    }
+
+    fn classify_transport_close(&mut self, kind: io::ErrorKind, detail: String) {
         let eof = kind == io::ErrorKind::UnexpectedEof;
         let leaving = self.nvim_leaving.take();
         let mut child_succeeded = false;
@@ -1601,7 +1692,8 @@ impl LiveSession {
             self.feed_core_input(CoreInput::AsyncCompletion {
                 completion: AsyncCompletion::CheckingRestart,
             });
-            self.start_attach(endpoint.to_owned(), Some((config.clone(), cause)));
+            let completion = self.loss_completion(cause, None);
+            self.start_attach(endpoint.to_owned(), Some((config.clone(), completion)));
             return;
         }
         if (eof || leaving.is_some()) && self.is_owned() {
@@ -1628,6 +1720,8 @@ impl LiveSession {
                 Some(_) => false,
             };
             if quit && self.lifecycle().accepts_input() {
+                self.cleanup_transport();
+                self.clear_transport_work();
                 self.feed_core_input(CoreInput::AsyncCompletion {
                     completion: AsyncCompletion::QuitResult {
                         ok: true,
@@ -1637,9 +1731,69 @@ impl LiveSession {
                 return;
             }
         }
-        self.feed_core_input(CoreInput::AsyncCompletion {
-            completion: AsyncCompletion::TransportLost { cause },
-        });
+        self.retire_transport(cause, None);
+    }
+
+    // Unsafe transport, without implying a normal quit or following a stale restart announcement.
+    fn stop_transport(&mut self, detail: String, outcome: Option<DispatchOutcome>) {
+        let cause = match &mut self.transport {
+            TransportHandle::Owned {
+                executable, child, ..
+            } => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    DisconnectCause::ChildExited {
+                        executable: executable.clone(),
+                        exit_code: status.code(),
+                        #[cfg(unix)]
+                        signal: status.signal(),
+                        #[cfg(not(unix))]
+                        signal: None,
+                    }
+                } else {
+                    DisconnectCause::ChildStatusUnknown {
+                        executable: executable.clone(),
+                        detail,
+                    }
+                }
+            }
+            TransportHandle::Socket { endpoint, .. } => DisconnectCause::ServerStateUnknown {
+                endpoint: endpoint.clone(),
+                detail,
+            },
+            TransportHandle::None => return,
+        };
+        self.retire_transport(cause, outcome);
+    }
+
+    fn loss_completion(
+        &self,
+        cause: DisconnectCause,
+        outcome: Option<DispatchOutcome>,
+    ) -> AsyncCompletion {
+        let earlier_action_unconfirmed = self.sent_unconfirmed_action
+            || (outcome.is_none()
+                && self
+                    .pending_rpcs
+                    .values()
+                    .any(|rpc| matches!(rpc, PendingRpc::Quit)));
+        if outcome.is_some() || earlier_action_unconfirmed {
+            AsyncCompletion::TransportInterrupted {
+                cause,
+                dispatch: InterruptedDispatch {
+                    outcome,
+                    earlier_action_unconfirmed,
+                },
+            }
+        } else {
+            AsyncCompletion::TransportLost { cause }
+        }
+    }
+
+    fn retire_transport(&mut self, cause: DisconnectCause, outcome: Option<DispatchOutcome>) {
+        let completion = self.loss_completion(cause, outcome);
+        self.cleanup_transport();
+        self.clear_transport_work();
+        self.feed_core_input(CoreInput::AsyncCompletion { completion });
     }
 
     #[cfg(target_os = "linux")]
@@ -1710,12 +1864,13 @@ impl LiveSession {
         if high_contrast != self.core.environment().high_contrast {
             self.set_high_contrast(high_contrast);
             // HighContrast takes effect at a flush; request one even if Nvim is idle.
-            if let Some(rpc) = self.transport.rpc() {
-                let _ = rpc.write_batch(&[encode_notification(
+            self.send_batch(
+                &[encode_notification(
                     "nvim_command",
                     vec![Value::Str("redraw!".into())],
-                )]);
-            }
+                )],
+                false,
+            );
         }
     }
 
@@ -1731,6 +1886,8 @@ impl LiveSession {
         {
             self.pending_rpcs
                 .insert(msgid, PendingRpc::Ui2Probe { version });
+        } else {
+            self.check_failed_send();
         }
     }
 
@@ -1744,6 +1901,9 @@ impl LiveSession {
     }
 
     fn cleanup_transport(&mut self) {
+        if !matches!(self.transport, TransportHandle::None) {
+            self.transport_epoch = self.transport_epoch.wrapping_add(1);
+        }
         match std::mem::replace(&mut self.transport, TransportHandle::None) {
             TransportHandle::Owned { mut child, rpc, .. } => {
                 drop(rpc);
@@ -1850,7 +2010,7 @@ impl Drop for ServerProbe {
 
 /// A server connection running on a worker thread; see [`LiveSession::connect_server`].
 struct PendingConnect {
-    original_loss: Option<DisconnectCause>,
+    original_loss: Option<AsyncCompletion>,
     endpoint: String,
     result: std::sync::mpsc::Receiver<Result<ServerProbe, RefusalReason>>,
     wake: Arc<std::sync::Mutex<Option<RpcWaker>>>,
@@ -2340,6 +2500,127 @@ fn parse_atomic_buffer_metadata(result: Result<Value, String>) -> Result<BufferM
 #[cfg(test)]
 mod tests {
     use super::is_named_pipe;
+
+    #[cfg(unix)]
+    #[test]
+    fn live_batch_failure_retires_route_before_one_more_action_or_eof() {
+        use super::{
+            AsyncCompletion, CoreEffect, CoreInput, DispatchOutcome, LaunchMode, LiveSession,
+            NvimVersion, RpcClient, RpcEvent, SessionCore, SessionLifecycle, SpawnEnv,
+            TransportHandle, Ui2ProbeStatus, UserAction, Value, encode_notification,
+        };
+        use nina_core::{
+            config::CliConfigOverrides, config::resolve_launch_config_from_parts,
+            protocol::RedrawEvent,
+        };
+        use std::{
+            io::{self, Read, Write},
+            net::Shutdown,
+            os::unix::net::UnixStream,
+        };
+
+        struct CutWriter {
+            socket: UnixStream,
+            limit: usize,
+        }
+        impl Write for CutWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.limit == 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                let size = self.limit.min(bytes.len());
+                let count = self.socket.write(&bytes[..size])?;
+                self.limit -= count;
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let mut first = Vec::new();
+        crate::msgpack::encode(
+            &encode_notification("nvim_input", vec![Value::Str("x".into())]),
+            &mut first,
+        );
+        for (limit, expected) in [
+            (0, DispatchOutcome::NotSent),
+            (first.len(), DispatchOutcome::PossiblyApplied),
+        ] {
+            let config = resolve_launch_config_from_parts(
+                &CliConfigOverrides {
+                    nvim: Some("/nonexistent/nina-failure-fixture/nvim".into()),
+                    ..Default::default()
+                },
+                &std::collections::BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+            let mut session = LiveSession::start(config, SpawnEnv::default(), None);
+            let endpoint = "synthetic socket".to_owned();
+            session.core = SessionCore::new(
+                LaunchMode::Attach {
+                    endpoint: endpoint.clone(),
+                },
+                40,
+                10,
+            );
+            for completion in [
+                AsyncCompletion::UiAttached,
+                AsyncCompletion::EligibilityChecked {
+                    version: NvimVersion::new(0, 13, 0, false),
+                    ui2: Ui2ProbeStatus::Active,
+                },
+            ] {
+                session.core.step(CoreInput::AsyncCompletion { completion });
+            }
+            session.core.step(CoreInput::RedrawBatch {
+                events: vec![
+                    RedrawEvent::GridResize {
+                        grid: 1,
+                        width: 40,
+                        height: 10,
+                    },
+                    RedrawEvent::Flush,
+                ],
+            });
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let reader = socket.try_clone().unwrap();
+            let shutdown = socket.try_clone().unwrap();
+            let rpc = RpcClient::start(reader, CutWriter { socket, limit });
+            session.transport = TransportHandle::Socket {
+                endpoint,
+                rpc,
+                shutdown: Box::new(move || {
+                    let _ = shutdown.shutdown(Shutdown::Both);
+                }),
+            };
+
+            session.execute_effects(vec![
+                CoreEffect::SendInput { keys: "x".into() },
+                CoreEffect::SendInput { keys: "y".into() },
+            ]);
+            assert_eq!(session.writer_backend_name(), "none");
+            assert_eq!(
+                session.send_user_action(UserAction::KeyInput { keys: "z".into() }),
+                Vec::new()
+            );
+            session.handle_rpc_event(RpcEvent::TransportClosed {
+                kind: io::ErrorKind::UnexpectedEof,
+                detail: "EOF".into(),
+            });
+            let SessionLifecycle::Disconnected { info } = session.lifecycle() else {
+                panic!("lost the send failure");
+            };
+            assert_eq!(info.dispatch.unwrap().outcome, Some(expected));
+            assert!(!session.presented_frame().editable);
+            assert_eq!(session.presented_frame().grids[&1].width, 40);
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).unwrap();
+            assert_eq!(received, &first[..limit]);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

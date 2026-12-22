@@ -4517,12 +4517,23 @@ mod tests {
         assert!(!run.steps[8].flushed);
         assert_eq!(run.published_frames.len(), 1);
         assert_eq!(run.steps[9].lifecycle, SessionLifecycleKind::Starting);
-        assert!(run.final_frame.grids.is_empty());
+        assert_eq!(run.final_frame.grids[&1].width, 40);
+        assert!(!run.final_frame.editable);
+        assert!(
+            run.final_frame
+                .disconnected
+                .as_ref()
+                .unwrap()
+                .dispatch
+                .is_none()
+        );
     }
 
     #[test]
     fn a_failed_retry_keeps_the_lost_session_explained_and_retry_offered() {
-        use crate::state::{DisconnectInfo, RetryStatus, SessionLifecycle};
+        use crate::state::{
+            DisconnectInfo, DispatchOutcome, InterruptedDispatch, RetryStatus, SessionLifecycle,
+        };
 
         let endpoint = "/tmp/lost.sock".to_string();
         let mut core = SessionCore::new(
@@ -4555,13 +4566,19 @@ mod tests {
             endpoint: endpoint.clone(),
             detail: "EOF".into(),
         };
+        let dispatch = InterruptedDispatch {
+            outcome: Some(DispatchOutcome::PossiblyApplied),
+            earlier_action_unconfirmed: false,
+        };
         complete(
             &mut core,
-            AsyncCompletion::TransportLost {
+            AsyncCompletion::TransportInterrupted {
                 cause: cause.clone(),
+                dispatch,
             },
         );
         let lost = disconnected(&core);
+        assert_eq!(lost.dispatch, Some(dispatch));
         assert_eq!(lost.retry_status, RetryStatus::Offered);
 
         // While pending, the window still names the lost session.
@@ -4591,6 +4608,7 @@ mod tests {
         );
         let failed = disconnected(&core);
         assert_eq!(failed.cause, cause);
+        assert_eq!(failed.dispatch, Some(dispatch));
         assert!(matches!(&failed.retry_status,
             RetryStatus::Failed { detail } if detail.contains("connection refused")));
 
@@ -4603,7 +4621,14 @@ mod tests {
         );
         complete(&mut core, AsyncCompletion::TransportReady);
         complete(&mut core, AsyncCompletion::UiAttached);
-        assert_eq!(core.presented_frame().disconnected, None);
+        assert_eq!(
+            core.presented_frame()
+                .disconnected
+                .as_ref()
+                .unwrap()
+                .dispatch,
+            Some(dispatch)
+        );
         let effects = complete(
             &mut core,
             AsyncCompletion::EligibilityChecked {
@@ -4643,13 +4668,39 @@ mod tests {
         assert!(matches!(&dropped.retry_status,
             RetryStatus::Failed { detail } if detail.contains("reset")));
 
-        // Success ends the recovery; a later loss is a new disconnect.
+        // Eligibility without a fresh target cannot release the old frame or input.
         retry(&mut core);
         for input in active_owned_prefix() {
             core.step(input);
         }
+        let key = |keys: &str| CoreInput::UserAction {
+            action: UserAction::KeyInput { keys: keys.into() },
+        };
+        assert_eq!(core.lifecycle(), &SessionLifecycle::Starting);
+        assert_eq!(core.step(key("stale")), Vec::new());
+        core.step(CoreInput::RedrawBatch {
+            events: vec![
+                RedrawEvent::GridResize {
+                    grid: 1,
+                    width: 40,
+                    height: 10,
+                },
+                RedrawEvent::GridCursorGoto {
+                    grid: 1,
+                    row: 0,
+                    col: 0,
+                },
+                RedrawEvent::Flush,
+            ],
+        });
         assert_eq!(core.lifecycle(), &SessionLifecycle::Active);
         assert_eq!(core.presented_frame().disconnected, None);
+        assert_eq!(
+            core.step(key("fresh")),
+            vec![CoreEffect::SendInput {
+                keys: "fresh".into()
+            }]
+        );
         complete(
             &mut core,
             AsyncCompletion::TransportLost {

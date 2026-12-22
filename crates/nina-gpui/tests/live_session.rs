@@ -1108,26 +1108,46 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
     );
     assert!(!s2.presented_frame().high_contrast);
 
-    // Killing server while attached -> Disconnected with ServerStateUnknown (distinct from ChildExited).
+    #[cfg(unix)]
+    let previous_win = s2
+        .rpc_call_sync("nvim_get_current_win", vec![], timeout)
+        .unwrap();
+    s2.send_user_action(UserAction::KeyInput {
+        keys: "A!<Esc>".into(),
+    });
+    assert!(s2.wait_until(timeout, |s| {
+        s.rpc_call_sync("nvim_get_current_line", vec![], timeout)
+            .is_ok_and(|line| line == Value::Str("unsaved server text!".into()))
+    }));
+    // Even successful notification writes are not correlated acknowledgments.
     let _ = server_guard.child.kill();
     assert!(s2.wait_until(Duration::from_secs(5), |s| {
         matches!(s.lifecycle(), SessionLifecycle::Disconnected { .. })
     }));
-    match s2.lifecycle() {
-        SessionLifecycle::Disconnected { info } => match &info.cause {
-            DisconnectCause::ServerStateUnknown { endpoint, .. } => {
-                assert_eq!(endpoint, &sock.display().to_string());
-            }
-            DisconnectCause::ChildExited { .. } | DisconnectCause::ChildStatusUnknown { .. } => {
-                panic!("expected ServerStateUnknown, got {:?}", info.cause)
-            }
-        },
-        other => panic!("expected Disconnected, got {other:?}"),
-    }
+    let SessionLifecycle::Disconnected { info } = s2.lifecycle() else {
+        panic!("expected Disconnected, got {:?}", s2.lifecycle());
+    };
+    assert!(
+        matches!(&info.cause, DisconnectCause::ServerStateUnknown { endpoint, .. }
+        if endpoint == &sock.display().to_string())
+    );
+    let evidence = info.dispatch.unwrap();
+    assert_eq!(evidence.outcome, None);
+    assert!(evidence.earlier_action_unconfirmed);
     #[cfg(unix)]
     {
         server_guard.child.wait().unwrap();
         let _ = std::fs::remove_file(&sock);
+        s2.send_user_action(UserAction::RequestRetry);
+        let SessionLifecycle::Disconnected { info } = s2.wait_for_eligibility(timeout) else {
+            panic!("missing server was not refused");
+        };
+        assert_eq!(info.dispatch, Some(evidence));
+        assert!(matches!(info.retry_status, RetryStatus::Failed { .. }));
+        let init = write_ui2_init(
+            &ui2_dir,
+            "vim.cmd.vnew(); vim.api.nvim_set_current_line('neighbor'); vim.cmd.wincmd('p')",
+        );
         let (mut replacement, _) = start_headless_server(&ui2_dir, Some(&init));
         s2.send_user_action(UserAction::RequestRetry);
         assert_eq!(s2.lifecycle(), &SessionLifecycle::Starting);
@@ -1143,6 +1163,25 @@ fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edi
                 .unwrap(),
             Value::Str(String::new())
         );
+        assert_eq!(
+            s2.rpc_call_sync("nvim_get_current_win", vec![], timeout)
+                .unwrap(),
+            previous_win
+        );
+        s2.send_user_action(UserAction::KeyInput {
+            keys: "iZ<Esc>".into(),
+        });
+        let read_split_lines = "local other = vim.fn.winbufnr(vim.fn.winnr('#')); \
+            return { vim.api.nvim_get_current_line(), vim.fn.getbufline(other, 1)[1] }";
+        let expected = Value::Array(vec![Value::Str("Z".into()), Value::Str("neighbor".into())]);
+        assert!(s2.wait_until(timeout, |s| {
+            s.rpc_call_sync(
+                "nvim_exec_lua",
+                vec![Value::Str(read_split_lines.into()), Value::Array(vec![])],
+                timeout,
+            )
+            .is_ok_and(|lines| lines == expected)
+        }));
         replacement.child.kill().unwrap();
         replacement.child.wait().unwrap();
         assert!(s2.wait_until(timeout, |s| matches!(
@@ -3047,12 +3086,17 @@ fn held_metadata_reply_never_blocks_live_modal_prompt_and_disconnect_retry_drops
         keys: "iSTALE_AFTER_CRASH<Esc>".into(),
     });
 
-    let old_flush = session.presented_frame().flush_index;
+    let frozen = session.presented_frame_arc();
     session.send_user_action(UserAction::RequestRetry);
-    assert!(session.presented_frame().grids.is_empty());
-    assert!(session.presented_frame().buffer_metadata.is_empty());
+    let pending = session.presented_frame();
+    assert!(!pending.editable);
+    assert_eq!(
+        pending.grids.keys().collect::<Vec<_>>(),
+        frozen.grids.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(pending.buffer_metadata, frozen.buffer_metadata);
     assert!(session.core().nvim_version().is_none());
-    assert_eq!(session.presented_frame().flush_index, old_flush);
+    assert_eq!(pending.flush_index, frozen.flush_index);
     assert_eq!(
         session.wait_for_eligibility(Duration::from_secs(5)),
         SessionLifecycle::Active

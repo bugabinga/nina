@@ -18,19 +18,21 @@ use nina_core::protocol::{
 };
 use thiserror::Error;
 
-use crate::io_batch::BatchedWriter;
+use crate::io_batch::{BatchedWriter, WriteDisposition};
 use crate::msgpack::{Value, decode, encode};
 
 /// Typed error returned by [`RpcClient`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RpcError {
-    /// Failed to serialize or write an RPC frame to the transport.
+    /// Failed to write an RPC frame. It must not be retried on this stream.
     #[error("failed to send `{method}`: {detail}")]
     SendFailed {
         /// RPC method name.
         method: String,
         /// Underlying I/O error message.
         detail: String,
+        /// Whether any bytes may have entered the stream. This does not confirm execution.
+        disposition: WriteDisposition,
     },
     /// Timed out waiting for the response to a synchronous RPC call.
     #[error("timed out waiting for `{method}` after {timeout:?}")]
@@ -249,10 +251,7 @@ impl RpcClient {
             Value::Str(method.to_string()),
             Value::Array(params),
         ]);
-        self.write_value(&msg).map_err(|err| RpcError::SendFailed {
-            method: method.to_string(),
-            detail: err.to_string(),
-        })?;
+        self.write_frames(method, &[msg])?;
         Ok(msgid)
     }
 
@@ -266,10 +265,7 @@ impl RpcClient {
             Value::Str(method.to_string()),
             Value::Array(params),
         ]);
-        self.write_value(&msg).map_err(|err| RpcError::SendFailed {
-            method: method.to_string(),
-            detail: err.to_string(),
-        })
+        self.write_frames(method, &[msg])
     }
 
     /// Sends an RPC request and waits up to `timeout` for its reply while inbound redraws
@@ -300,14 +296,11 @@ impl RpcClient {
             Value::Str(method.to_string()),
             Value::Array(params),
         ]);
-        if let Err(err) = self.write_value(&msg) {
+        if let Err(err) = self.write_frames(method, &[msg]) {
             if let Ok(mut map) = self.sync_waiters.lock() {
                 map.remove(&msgid);
             }
-            return Err(RpcError::SendFailed {
-                method: method.to_string(),
-                detail: err.to_string(),
-            });
+            return Err(err);
         }
 
         match rx.recv_timeout(timeout) {
@@ -347,22 +340,10 @@ impl RpcClient {
     /// using the reusable staging buffer (zero per-message heap `Vec` allocations).
     ///
     /// # Errors
-    /// Returns [`RpcError::SendFailed`] if the batched flush fails.
+    /// Returns [`RpcError::SendFailed`] if the batched flush fails or the stream was
+    /// already retired. Some frames may have reached Nvim on a failed flush.
     pub fn write_batch(&self, messages: &[Value]) -> Result<(), RpcError> {
-        if messages.is_empty() {
-            return Ok(());
-        }
-        let mut guard = self
-            .writer
-            .lock()
-            .map_err(|_| RpcError::LockPoisoned("writer"))?;
-        for msg in messages {
-            guard.stage(|buf| encode(msg, buf));
-        }
-        guard.flush().map_err(|err| RpcError::SendFailed {
-            method: "batch".to_string(),
-            detail: err.to_string(),
-        })
+        self.write_frames("batch", messages)
     }
 
     /// Allocates a unique RPC message ID for use in batched async requests.
@@ -370,13 +351,36 @@ impl RpcClient {
         self.next_msgid.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn write_value(&self, value: &Value) -> io::Result<()> {
-        let mut guard = self
-            .writer
+    pub(crate) fn failed_send(&self) -> Option<WriteDisposition> {
+        self.writer
             .lock()
-            .map_err(|_| io::Error::other("rpc writer lock poisoned"))?;
-        guard.stage(|buf| encode(value, buf));
-        guard.flush()
+            .map_or(Some(WriteDisposition::PossiblySent), |writer| {
+                writer.failure()
+            })
+    }
+
+    fn write_frames(&self, method: &str, messages: &[Value]) -> Result<(), RpcError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let result = {
+            let mut writer = self
+                .writer
+                .lock()
+                .map_err(|_| RpcError::LockPoisoned("writer"))?;
+            for msg in messages {
+                writer.stage(|buf| encode(msg, buf));
+            }
+            writer.flush_classified()
+        };
+        result.map_err(|failure| {
+            notify_waker(&self.waker);
+            RpcError::SendFailed {
+                method: method.to_string(),
+                detail: failure.error.to_string(),
+                disposition: failure.disposition,
+            }
+        })
     }
 }
 
@@ -647,7 +651,7 @@ fn dispatch_frame(
                     && let Ok(mut guard) = writer.lock()
                 {
                     guard.stage(|buf| encode(&reply, buf));
-                    let _ = guard.flush();
+                    return guard.failure().is_none() && guard.flush().is_err();
                 }
             }
             false
