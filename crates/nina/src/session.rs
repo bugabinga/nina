@@ -534,6 +534,15 @@ impl LiveSession {
         matches!(self.core.launch_mode(), LaunchMode::Owned { .. })
     }
 
+    fn startup_target(&self) -> String {
+        match self.core.launch_mode() {
+            LaunchMode::Attach { endpoint } => endpoint.clone(),
+            LaunchMode::Owned { executable, .. } => {
+                executable.clone().unwrap_or_else(|| "nvim".into())
+            }
+        }
+    }
+
     fn clear_transport_work(&mut self) {
         self.channel = None;
         self.restart_args = None;
@@ -1407,34 +1416,18 @@ impl LiveSession {
                             .and_then(|pid| u32::try_from(pid).ok());
                     }
                     PendingRpc::InitSettings => self.apply_init_settings(result.as_ref().ok()),
-                    PendingRpc::UiAttach => match result {
-                        Ok(_) => {
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::UiAttached,
-                            });
-                        }
-                        Err(err) => {
-                            let reason = match self.core.launch_mode() {
-                                LaunchMode::Attach { endpoint } => {
-                                    RefusalReason::UnreachableEndpoint {
-                                        endpoint: endpoint.clone(),
-                                        reason: format!("nvim_ui_attach failed: {err}"),
-                                    }
-                                }
-                                LaunchMode::Owned { executable, .. } => {
-                                    RefusalReason::MissingExecutable {
-                                        executable: executable
-                                            .clone()
-                                            .unwrap_or_else(|| "nvim".into()),
-                                        reason: format!("nvim_ui_attach failed: {err}"),
-                                    }
-                                }
-                            };
-                            self.feed_core_input(CoreInput::AsyncCompletion {
-                                completion: AsyncCompletion::StartupFailed { reason },
-                            });
-                        }
-                    },
+                    PendingRpc::UiAttach => {
+                        let completion = if result.is_ok() {
+                            AsyncCompletion::UiAttached
+                        } else {
+                            AsyncCompletion::StartupFailed {
+                                reason: RefusalReason::UiAttachFailed {
+                                    session: self.startup_target(),
+                                },
+                            }
+                        };
+                        self.feed_core_input(CoreInput::AsyncCompletion { completion });
+                    }
                     PendingRpc::ApiInfo => {
                         self.channel = result
                             .as_ref()
@@ -1442,45 +1435,37 @@ impl LiveSession {
                             .and_then(Value::as_array)
                             .and_then(|values| values.first())
                             .and_then(Value::as_u64);
-                        let parsed = result
-                            .map_err(|e| e.to_string())
-                            .and_then(|v| parse_api_info_version(&v));
-                        match parsed {
-                            Ok(version) => {
-                                tracing::debug!(
-                                    nvim_version = %version,
-                                    supported = version.is_supported(),
-                                    "received Neovim API version"
-                                );
-                                if let Some(rec) = &mut self.recorder {
-                                    rec.set_nvim_version(version.clone());
-                                }
-                                if version.is_supported() {
-                                    self.send_ui2_probe(version);
-                                } else {
-                                    self.feed_core_input(CoreInput::AsyncCompletion {
-                                        completion: AsyncCompletion::EligibilityChecked {
-                                            version,
-                                            ui2: Ui2ProbeStatus::Unverifiable {
-                                                reason: "skipped ui2 probe for unsupported version"
-                                                    .into(),
-                                            },
-                                        },
-                                    });
-                                }
+                        if let Some(version) =
+                            result.ok().and_then(|v| parse_api_info_version(&v).ok())
+                        {
+                            tracing::debug!(
+                                nvim_version = %version,
+                                supported = version.is_supported(),
+                                "received Neovim API version"
+                            );
+                            if let Some(rec) = &mut self.recorder {
+                                rec.set_nvim_version(version.clone());
                             }
-                            Err(err) => {
+                            if version.is_supported() {
+                                self.send_ui2_probe(version);
+                            } else {
                                 self.feed_core_input(CoreInput::AsyncCompletion {
                                     completion: AsyncCompletion::EligibilityChecked {
-                                        version: NvimVersion::new(0, 13, 0, false),
+                                        version,
                                         ui2: Ui2ProbeStatus::Unverifiable {
-                                            reason: format!(
-                                                "failed to query nvim_get_api_info: {err}"
-                                            ),
+                                            reason: "skipped ui2 probe for unsupported version"
+                                                .into(),
                                         },
                                     },
                                 });
                             }
+                        } else {
+                            let reason = RefusalReason::HandshakeFailed {
+                                session: self.startup_target(),
+                            };
+                            self.feed_core_input(CoreInput::AsyncCompletion {
+                                completion: AsyncCompletion::StartupFailed { reason },
+                            });
                         }
                     }
                     PendingRpc::Ui2Probe { version } => {
@@ -1499,7 +1484,7 @@ impl LiveSession {
                             .and_then(|value| value.map_get("inherited_guifont"))
                             .and_then(Value::as_string_lossy);
                         match parse_ui2_probe_result(
-                            result.map_err(|e| e.to_string()),
+                            result.map_err(|_| "Nvim did not complete the ui2 probe".into()),
                             self.core.observed_ext_messages(),
                         ) {
                             ParsedUi2Probe::Pending => {
@@ -1519,7 +1504,10 @@ impl LiveSession {
                                         completion: AsyncCompletion::InheritedGuifont { value },
                                     });
                                 }
-                                tracing::debug!(ui2 = ?ui2, "ui2 eligibility probe finished");
+                                tracing::debug!(
+                                    active = matches!(ui2, Ui2ProbeStatus::Active),
+                                    "ui2 eligibility probe finished"
+                                );
                                 if matches!(ui2, Ui2ProbeStatus::Active)
                                     && self.is_owned()
                                     && let Some(rpc) = self.transport.rpc()
@@ -2077,24 +2065,20 @@ fn probe_server(endpoint: String, restart: Option<Value>) -> Result<ServerProbe,
             }
             Ok(version)
         });
-    match result {
-        Ok(version) => {
-            let size = read_server_size(&rpc, deadline);
-            Ok(ServerProbe {
-                transport: TransportHandle::Socket {
-                    endpoint,
-                    rpc,
-                    shutdown,
-                },
-                version,
-                size,
-            })
-        }
-        Err(reason) => {
-            shutdown();
-            Err(unavailable(reason))
-        }
-    }
+    let Ok(version) = result else {
+        shutdown();
+        return Err(RefusalReason::HandshakeFailed { session: endpoint });
+    };
+    let size = read_server_size(&rpc, deadline);
+    Ok(ServerProbe {
+        transport: TransportHandle::Socket {
+            endpoint,
+            rpc,
+            shutdown,
+        },
+        version,
+        size,
+    })
 }
 
 /// Reads `[&columns, &lines]` with one extra API call, before any UI attach.

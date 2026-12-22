@@ -50,7 +50,10 @@ pub enum LoggingError {
     },
     /// Failed to create parent directories or open the opt-in log file.
     #[error("failed to open `log-file` `{}` (source: {origin}): {source}", path.display())]
-    #[diagnostic(code(nina::log::open_file))]
+    #[diagnostic(
+        code(nina::log::open_file),
+        help("Use a writable path, or remove the log-file setting to log to stderr.")
+    )]
     OpenLogFile {
         /// Target log file path.
         path: PathBuf,
@@ -66,7 +69,9 @@ pub enum LoggingError {
 ///
 /// # Errors
 /// Returns [`LoggingError`] if `config.log` is not a valid `EnvFilter` directive or if an
-/// explicitly configured `log-file` cannot be opened.
+/// explicitly configured `log-file` cannot be opened. Parent directories created before a
+/// failed open are retained. Output after initialization is best effort; a failed write to
+/// stderr is not a second diagnostic and does not change the command's status.
 pub fn init_logging(config: &ResolvedConfig) -> Result<LogGuard, LoggingError> {
     let filter =
         EnvFilter::try_new(&config.log.value).map_err(|source| LoggingError::InvalidFilter {

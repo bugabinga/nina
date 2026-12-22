@@ -4776,6 +4776,56 @@ mod tests {
     }
 
     #[test]
+    fn recorded_startup_refusal_does_not_dispatch_input_or_choose_another_target() {
+        let endpoint = "/tmp/unavailable.sock".to_string();
+        for wording in ["connection refused", "replacement diagnostic wording"] {
+            let reason = crate::protocol::RefusalReason::UnreachableEndpoint {
+                endpoint: endpoint.clone(),
+                reason: wording.into(),
+            };
+            let capture = Capture {
+                schema_version: CAPTURE_SCHEMA_VERSION,
+                nina_version: crate::VERSION.into(),
+                nvim_version: None,
+                config_identity: "startup-refusal".into(),
+                fixture_provenance: "unit:startup-refusal".into(),
+                launch_mode: LaunchMode::Attach {
+                    endpoint: endpoint.clone(),
+                },
+                initial_columns: 80,
+                initial_lines: 24,
+                emit_initial_attach: false,
+                inputs: vec![
+                    CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::StartupFailed {
+                            reason: reason.clone(),
+                        },
+                    },
+                    CoreInput::RedrawBatch {
+                        events: vec![RedrawEvent::Flush, RedrawEvent::Flush],
+                    },
+                    CoreInput::UserAction {
+                        action: UserAction::KeyInput { keys: "x".into() },
+                    },
+                ],
+            };
+            let record = serde_json::to_string(&capture).unwrap();
+            let run =
+                verify_determinism_and_rebatch_invariance(&serde_json::from_str(&record).unwrap())
+                    .unwrap();
+            assert_eq!(run.final_lifecycle, SessionLifecycleKind::Refused);
+            assert!(!run.final_frame.editable);
+            assert_eq!(
+                run.all_effects,
+                [CoreEffect::RefuseAndClose {
+                    reason,
+                    detach_only: true
+                }]
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_version_refuses_and_marks_attach_detach_only() {
         let capture = Capture {
             schema_version: CAPTURE_SCHEMA_VERSION,

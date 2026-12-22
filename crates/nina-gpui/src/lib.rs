@@ -7,6 +7,7 @@
 
 mod accessibility;
 pub mod cell_painter;
+pub mod failure;
 mod feedback;
 pub mod inspector;
 pub mod nugu;

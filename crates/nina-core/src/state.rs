@@ -4807,10 +4807,7 @@ impl SessionCore {
                     effects.push(CoreEffect::CheckEligibility);
                 }
             }
-            AsyncCompletion::StartupFailed { reason } => {
-                tracing::error!(reason = %reason, "session startup failed");
-                self.refuse(reason, effects);
-            }
+            AsyncCompletion::StartupFailed { reason } => self.refuse(reason, effects),
             AsyncCompletion::EligibilityChecked { version, ui2 } => {
                 self.nvim_version = Some(version.clone());
                 if !version.is_supported() {
@@ -5176,7 +5173,6 @@ impl SessionCore {
             presented.editable = false;
             // Nina stops presenting this Nvim; its cursor-hide state must not mute the reason.
             presented.busy = false;
-            tracing::warn!(reason = %reason, "refusing session");
             self.lifecycle = SessionLifecycle::Refused {
                 reason: reason.clone(),
             };
