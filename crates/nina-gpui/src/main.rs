@@ -1,6 +1,8 @@
 //! Single entry point for the desktop editor and offline tools.
 
 mod desktop;
+#[cfg(test)]
+mod fatal_privacy;
 
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
@@ -18,7 +20,7 @@ use std::time::Duration;
 
 use miette::Diagnostic;
 use nina::cli::{Command, parse_args, usage_text};
-use nina::logging::{LoggingError, init_logging};
+use nina::logging::{LoggingError, init_logging, install_fatal_panic_hook};
 use nina::session::{LiveSession, SpawnEnv};
 use nina_core::config::{
     CliConfigOverrides, ConfigError, ConfigSource, LaunchMode, ResolvedConfig,
@@ -208,6 +210,11 @@ impl AppError {
 }
 
 fn main() -> ExitCode {
+    entrypoint(run)
+}
+
+fn entrypoint(run: impl FnOnce() -> Result<ExitCode, AppError>) -> ExitCode {
+    install_fatal_panic_hook();
     #[cfg(feature = "dhat-heap")]
     let _dhat = dhat::Profiler::new_heap();
 

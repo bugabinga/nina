@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nina_core::config::{ConfigSource, LaunchMode, ResolvedConfig};
-use nina_core::protocol::{NvimVersion, RefusalReason, Ui2ProbeStatus, UiAttachOptions};
+use nina_core::protocol::{
+    NvimVersion, RefusalReason, SessionWorker, Ui2ProbeStatus, UiAttachOptions, WorkerFailure,
+};
 use nina_core::replay::{Capture, CaptureSaveError, Recorder};
 use nina_core::state::{
     AsyncCompletion, BufferMetadata, CoreEffect, CoreInput, DisconnectCause, DispatchOutcome,
@@ -31,6 +33,7 @@ use nina_core::state::{
 use crate::io_batch::WriteDisposition;
 use crate::msgpack::Value;
 use crate::rpc::{RpcClient, RpcError, RpcEvent, RpcWaker};
+use crate::worker::{self, WakeSlot};
 
 /// Read-only Lua probe that inspects `vim._core.ui2` without ever calling `require` or `enable`.
 const READ_ONLY_UI2_PROBE_LUA: &str = "
@@ -170,7 +173,7 @@ enum TransportHandle {
     Socket {
         endpoint: String,
         rpc: RpcClient,
-        shutdown: Box<dyn FnOnce() + Send>,
+        shutdown: SocketShutdown,
     },
     None,
 }
@@ -211,8 +214,15 @@ impl LiveSession {
     /// Launches an owned Nvim session or attaches to an existing server according to `config`.
     ///
     /// Recording is disabled by default; pass `recorder = Some(...)` only for opt-in
-    /// development captures.
+    /// development captures. Failed launch or worker creation is reflected in the session
+    /// lifecycle, without falling back to another executable or endpoint.
     pub fn start(config: ResolvedConfig, spawn_env: SpawnEnv, recorder: Option<Recorder>) -> Self {
+        let mut session = Self::new(config, spawn_env, recorder);
+        session.connect_current_mode();
+        session
+    }
+
+    fn new(config: ResolvedConfig, spawn_env: SpawnEnv, recorder: Option<Recorder>) -> Self {
         let mode = config.launch_mode();
         let core = SessionCore::new(mode, config.columns.value, config.lines.value);
         let mut session = Self {
@@ -243,7 +253,6 @@ impl LiveSession {
         if session.config.high_contrast.value {
             session.set_high_contrast(true);
         }
-        session.connect_current_mode();
         session
     }
 
@@ -300,16 +309,14 @@ impl LiveSession {
         self.core.layout()
     }
 
-    /// Registers an event-driven waker invoked by the RPC reader thread whenever Neovim
-    /// sends redraws, async replies, or disconnects (eliminating polling timers).
+    /// Registers a nonblocking, nonpanicking wake callback for RPC and attach worker events.
+    /// A pending wake may invoke it on the calling thread before this returns.
     pub fn set_waker(&mut self, waker: RpcWaker) {
         if let Some(rpc) = self.transport.rpc() {
             rpc.set_waker(Arc::clone(&waker));
         }
-        if let Some(slot) = self.connecting.as_ref().map(|c| &c.wake)
-            && let Ok(mut slot) = slot.lock()
-        {
-            *slot = Some(Arc::clone(&waker));
+        if let Some(pending) = &self.connecting {
+            pending.wake.set(Arc::clone(&waker));
         }
         self.waker = Some(waker);
     }
@@ -354,6 +361,15 @@ impl LiveSession {
     /// Sends a user action (`KeyInput`, `PointerClick`, `RequestClose`, `RequestRetry`, etc.)
     /// through [`SessionCore`] and executes any resulting [`CoreEffect`]s.
     pub fn send_user_action(&mut self, action: UserAction) -> Vec<CoreEffect> {
+        if self
+            .transport
+            .rpc()
+            .and_then(RpcClient::reader_failure)
+            .is_some()
+        {
+            // Process ordered reader events before letting a user action target the view.
+            self.poll();
+        }
         let input = CoreInput::UserAction { action };
         self.feed_core_input(input)
     }
@@ -615,6 +631,20 @@ impl LiveSession {
                         let rpc = RpcClient::start_fd(stdout, OwnedFd::from(stdin));
                         #[cfg(not(target_os = "linux"))]
                         let rpc = RpcClient::start(stdout, stdin);
+                        if let Some(failure) = rpc.reader_failure() {
+                            self.transport = TransportHandle::Owned {
+                                executable: selected.clone(),
+                                child,
+                                rpc,
+                            };
+                            self.cleanup_transport();
+                            self.finish_attach(Err(RefusalReason::WorkerFailed {
+                                session: selected,
+                                worker: SessionWorker::RpcReader,
+                                failure,
+                            }));
+                            return;
+                        }
                         if let Some(waker) = &self.waker {
                             rpc.set_waker(Arc::clone(waker));
                         }
@@ -657,25 +687,41 @@ impl LiveSession {
     }
 
     fn start_attach(&mut self, endpoint: String, restart: Option<(Value, AsyncCompletion)>) {
+        self.start_attach_with(endpoint, restart, probe_server);
+    }
+
+    fn start_attach_with<P>(
+        &mut self,
+        endpoint: String,
+        restart: Option<(Value, AsyncCompletion)>,
+        probe: P,
+    ) where
+        P: FnOnce(String, Option<Value>) -> Result<ServerProbe, RefusalReason> + Send + 'static,
+    {
         self.cleanup_transport();
         self.clear_transport_work();
         let (tx, rx) = std::sync::mpsc::channel();
         // The host may register its waker after the worker has started.
-        let wake = Arc::new(std::sync::Mutex::new(self.waker.clone()));
+        let wake = Arc::new(WakeSlot::default());
+        if let Some(waker) = &self.waker {
+            wake.set(Arc::clone(waker));
+        }
         let worker_wake = Arc::clone(&wake);
         let address = endpoint.clone();
         let (config, original_loss) = restart.unzip();
-        match std::thread::Builder::new()
-            .name("nina-connect".into())
-            .spawn(move || {
-                if tx.send(probe_server(address, config)).is_ok()
-                    && let Ok(slot) = worker_wake.lock()
-                    && let Some(wake) = slot.as_ref()
-                {
-                    wake();
-                }
-            }) {
-            Ok(_) => {
+        match worker::spawn("nina-connect", move || {
+            let result = worker::contain(|| probe(address.clone(), config)).unwrap_or_else(|| {
+                Err(RefusalReason::WorkerFailed {
+                    session: address,
+                    worker: SessionWorker::Attach,
+                    failure: WorkerFailure::Stopped,
+                })
+            });
+            if tx.send(result).is_ok() {
+                let _ = worker::contain(|| worker_wake.notify());
+            }
+        }) {
+            Ok(()) => {
                 self.connecting = Some(PendingConnect {
                     original_loss,
                     endpoint,
@@ -683,13 +729,14 @@ impl LiveSession {
                     wake,
                 });
             }
-            Err(err) => {
+            Err(_) => {
                 if let Some(completion) = original_loss {
                     self.feed_core_input(CoreInput::AsyncCompletion { completion });
                 } else {
-                    self.finish_attach(Err(RefusalReason::UnreachableEndpoint {
-                        endpoint,
-                        reason: err.to_string(),
+                    self.finish_attach(Err(RefusalReason::WorkerFailed {
+                        session: endpoint,
+                        worker: SessionWorker::Attach,
+                        failure: WorkerFailure::Unavailable,
                     }));
                 }
             }
@@ -707,9 +754,10 @@ impl LiveSession {
                 return false;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(RefusalReason::UnreachableEndpoint {
-                    endpoint: pending.endpoint.clone(),
-                    reason: "connection worker stopped".into(),
+                Err(RefusalReason::WorkerFailed {
+                    session: pending.endpoint.clone(),
+                    worker: SessionWorker::Attach,
+                    failure: WorkerFailure::Stopped,
                 })
             }
         };
@@ -1348,6 +1396,10 @@ impl LiveSession {
                     self.classify_transport_close(kind, detail);
                     return true;
                 }
+                Some(RpcEvent::ReaderFailed(failure)) => {
+                    self.reader_failed(failure);
+                    return true;
+                }
                 None => break,
                 Some(_) => {}
             }
@@ -1661,6 +1713,13 @@ impl LiveSession {
                 }
             }
             RpcEvent::TransportClosed { kind, detail } => self.transport_closed(kind, detail),
+            RpcEvent::ReaderFailed(failure) => self.reader_failed(failure),
+        }
+    }
+
+    fn reader_failed(&mut self, failure: WorkerFailure) {
+        if !self.check_failed_send() {
+            self.stop_transport(format!("Nina's RPC reader {failure}"), None);
         }
     }
 
@@ -1954,7 +2013,7 @@ impl LiveSession {
             }
             // The reader thread still holds socket handles. Shut down the channel explicitly
             // so Nvim detaches this UI and the reader unblocks even if the server is idle.
-            TransportHandle::Socket { shutdown, .. } => shutdown(),
+            TransportHandle::Socket { shutdown, .. } => drop(shutdown),
             TransportHandle::None => {}
         }
     }
@@ -2017,10 +2076,19 @@ fn encode_notification(method: &str, params: Vec<Value>) -> Value {
     ])
 }
 
-type AttachedConnection = (RpcClient, Box<dyn FnOnce() + Send>);
+type AttachedConnection = (RpcClient, SocketShutdown);
 
-// If the window closes before the worker hands off the socket, wake the
-// blocking reader as well as dropping the writer. No UI has been attached yet.
+// Dropping the writer alone does not close a stream whose reader still owns a handle.
+// This also covers cancellation or unwind before the probe hands off the transport.
+struct SocketShutdown(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for SocketShutdown {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.0.take() {
+            shutdown();
+        }
+    }
+}
 struct ServerProbe {
     transport: TransportHandle,
     version: NvimVersion,
@@ -2028,22 +2096,12 @@ struct ServerProbe {
     size: Option<(u16, u16)>,
 }
 
-impl Drop for ServerProbe {
-    fn drop(&mut self) {
-        if let TransportHandle::Socket { shutdown, .. } =
-            std::mem::replace(&mut self.transport, TransportHandle::None)
-        {
-            shutdown();
-        }
-    }
-}
-
 /// A server connection running on a worker thread; see [`LiveSession::connect_server`].
 struct PendingConnect {
     original_loss: Option<AsyncCompletion>,
     endpoint: String,
     result: std::sync::mpsc::Receiver<Result<ServerProbe, RefusalReason>>,
-    wake: Arc<std::sync::Mutex<Option<RpcWaker>>>,
+    wake: Arc<WakeSlot>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2107,11 +2165,20 @@ fn probe_server(endpoint: String, restart: Option<Value>) -> Result<ServerProbe,
             }
             Ok(version)
         });
-    let Ok(version) = result else {
-        shutdown();
-        return Err(RefusalReason::HandshakeFailed { session: endpoint });
-    };
-    let size = read_server_size(&rpc, deadline);
+    let size = result
+        .as_ref()
+        .ok()
+        .and_then(|_| read_server_size(&rpc, deadline));
+    if let Some(failure) = rpc.reader_failure() {
+        return Err(RefusalReason::WorkerFailed {
+            session: endpoint,
+            worker: SessionWorker::RpcReader,
+            failure,
+        });
+    }
+    let version = result.map_err(|_| RefusalReason::HandshakeFailed {
+        session: endpoint.clone(),
+    })?;
     Ok(ServerProbe {
         transport: TransportHandle::Socket {
             endpoint,
@@ -2182,7 +2249,7 @@ fn connect_restarted_nvim(
     };
     let (rpc, shutdown) = connect_endpoint(endpoint, Instant::now() + Duration::from_millis(500))
         .map_err(|err| err.to_string())?;
-    let handshake = || {
+    let handshake = || -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_millis(500);
         let call = |method, params| {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2209,13 +2276,8 @@ fn connect_restarted_nvim(
         call("nvim_chan_set", vec![Value::Uint(0), config.clone()])?;
         Ok(())
     };
-    match handshake() {
-        Ok(()) => Ok((rpc, shutdown)),
-        Err(err) => {
-            shutdown();
-            Err(err)
-        }
-    }
+    handshake()?;
+    Ok((rpc, shutdown))
 }
 
 /// Connects to a server endpoint; a TCP connect or busy named pipe gives up at `deadline`.
@@ -2224,6 +2286,7 @@ fn connect_endpoint(endpoint: &str, deadline: Instant) -> io::Result<AttachedCon
         #[cfg(windows)]
         {
             let (reader, writer, shutdown) = crate::named_pipe::connect(endpoint, deadline)?;
+            let shutdown = SocketShutdown(Some(shutdown));
             return Ok((RpcClient::start(reader, writer), shutdown));
         }
         #[cfg(not(windows))]
@@ -2244,9 +2307,9 @@ fn connect_endpoint(endpoint: &str, deadline: Instant) -> io::Result<AttachedCon
             let rpc = RpcClient::start(reader, writer);
             return Ok((
                 rpc,
-                Box::new(move || {
+                SocketShutdown(Some(Box::new(move || {
                     let _ = stream.shutdown(Shutdown::Both);
-                }),
+                }))),
             ));
         }
     }
@@ -2259,9 +2322,9 @@ fn connect_endpoint(endpoint: &str, deadline: Instant) -> io::Result<AttachedCon
     let rpc = RpcClient::start(reader, writer);
     Ok((
         rpc,
-        Box::new(move || {
+        SocketShutdown(Some(Box::new(move || {
             let _ = stream.shutdown(Shutdown::Both);
-        }),
+        }))),
     ))
 }
 
@@ -2523,6 +2586,9 @@ fn parse_atomic_buffer_metadata(result: Result<Value, String>) -> Result<BufferM
     })
 }
 
+#[cfg(all(test, unix))]
+mod worker_tests;
+
 #[cfg(test)]
 mod tests {
     use super::is_named_pipe;
@@ -2576,9 +2642,9 @@ mod tests {
         session.transport = TransportHandle::Socket {
             endpoint: "old".into(),
             rpc,
-            shutdown: Box::new(move || {
+            shutdown: super::SocketShutdown(Some(Box::new(move || {
                 let _ = shutdown.shutdown(Shutdown::Both);
-            }),
+            }))),
         };
         assert!(!session.send_batch(&[encode_notification("nvim_get_mode", vec![])], false));
         assert_eq!(session.restart_count(), 1);
@@ -2595,8 +2661,8 @@ mod tests {
     fn live_batch_failure_retires_route_before_one_more_action_or_eof() {
         use super::{
             AsyncCompletion, CoreEffect, CoreInput, DispatchOutcome, LaunchMode, LiveSession,
-            NvimVersion, RpcClient, RpcEvent, SessionCore, SessionLifecycle, SpawnEnv,
-            TransportHandle, Ui2ProbeStatus, UserAction, Value, encode_notification,
+            NvimVersion, RpcClient, RpcEvent, SessionCore, SessionLifecycle, SocketShutdown,
+            SpawnEnv, TransportHandle, Ui2ProbeStatus, UserAction, Value, encode_notification,
         };
         use nina_core::{
             config::CliConfigOverrides, config::resolve_launch_config_from_parts,
@@ -2681,9 +2747,9 @@ mod tests {
             session.transport = TransportHandle::Socket {
                 endpoint,
                 rpc,
-                shutdown: Box::new(move || {
+                shutdown: SocketShutdown(Some(Box::new(move || {
                     let _ = shutdown.shutdown(Shutdown::Both);
-                }),
+                }))),
             };
 
             session.execute_effects(vec![

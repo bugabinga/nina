@@ -11,7 +11,9 @@
 //! - Bridges `log::*` records (including GPUI's internal diagnostics) via `tracing-log`.
 
 use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use miette::Diagnostic;
 use nina_core::config::{ConfigSource, LogFormat, ResolvedConfig};
@@ -20,6 +22,33 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
+
+/// Installs Nina's process-wide panic hook. Call at binary startup, before configuring logging.
+///
+/// Contained RPC worker failures are reported through the session instead. Other panics
+/// attempt one fixed stderr diagnostic and exit with status 1, without inspecting the payload,
+/// invoking the logging subscriber, or promising cleanup or delivery.
+///
+/// # Panics
+/// Panics if called from a panicking thread.
+pub fn install_fatal_panic_hook() {
+    static REPORTING: AtomicBool = AtomicBool::new(false);
+    std::panic::set_hook(Box::new(|_| {
+        if cfg!(panic = "unwind")
+            && matches!(
+                crate::worker::CONTAINED.try_with(std::cell::Cell::get),
+                Ok(true)
+            )
+        {
+            return;
+        }
+        if !REPORTING.swap(true, Ordering::Relaxed) {
+            let _ = std::io::stderr()
+                .write_all(b"nina::fatal::panic: Nina stopped after an internal error.\n");
+        }
+        std::process::exit(1);
+    }));
+}
 
 /// Guard keeping any non-blocking file logging worker alive until process shutdown.
 ///
