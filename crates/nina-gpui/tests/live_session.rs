@@ -507,6 +507,81 @@ fn first_attach_returns_before_the_server_answers_and_wakes_a_late_waker() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn attached_restart_restores_channel_properties_and_remains_detachable() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("attached-restart");
+    let init = write_ui2_init(
+        &dir,
+        "
+        vim.defer_fn(function() vim.cmd('qa!') end, 10000)
+        if vim.v.startreason == 'restart!' then
+            vim.api.nvim_create_autocmd('UILeave', { once = true, callback = function()
+                vim.schedule(function() vim.cmd('qa!') end)
+            end })
+        end",
+    );
+    let (mut original, socket) = start_headless_server(&dir, Some(&init));
+    let config = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(socket.display().to_string()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir, Some("")), None);
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: ":restart!<CR>".into(),
+    });
+    assert!(
+        session.wait_until(timeout, |s| s.restart_count() == 1),
+        "{:?}",
+        session.lifecycle()
+    );
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    let lua = "local api = vim.api
+               local c = api.nvim_get_chan_info(api.nvim_list_uis()[1].chan)
+               return {vim.v.startreason,c.addr,c.detach}";
+    let info = session
+        .rpc_call_sync(
+            "nvim_exec_lua",
+            vec![Value::Str(lua.into()), Value::Array(vec![])],
+            timeout,
+        )
+        .unwrap();
+    assert_eq!(
+        info,
+        Value::Array(vec![
+            Value::Str("restart!".into()),
+            Value::Str(socket.display().to_string()),
+            Value::Bool(true)
+        ])
+    );
+    assert!(original.child.wait().unwrap().success());
+    assert_eq!(
+        session.send_user_action(UserAction::RequestClose),
+        [CoreEffect::DetachUi]
+    );
+    drop(session);
+    let deadline = Instant::now() + timeout;
+    while socket.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!socket.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn connect_from_owned_does_not_transfer_ownership_or_retry_the_original_child() {

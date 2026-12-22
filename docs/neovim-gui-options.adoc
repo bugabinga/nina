@@ -167,9 +167,10 @@ Nvim positions its message grid only while `ext_messages` is off; ui2 keeps it o
 Before attaching, Nina sets the channel's `addr` with `nvim_chan_set(0, {addr = address})`.
 The destination is an attached server even if Nina launched the original editor: closing detaches, and retry after a disconnect targets the new address.
 Nina has no SSH transport and does not launch a replacement editor on connection failure.
-* `restart`: owned sessions follow the new server on Linux (see the manual).
-An attached session ignores the announcement and learns of the exit from its closed transport, offering a retry at the configured endpoint; after `:restart` an `nvim --listen` server listens on the same socket again.
-Nina does not read the event's `listen_addr`, so a server that restarts elsewhere needs a new attach.
+* `restart`: on Linux Nina follows an owned editor or a detachable server to a local absolute socket after the old transport closes.
+For an attached server, Nina waits for EOF, checks `v:startreason` on the announced `listen_addr`, restores the reported channel properties with `nvim_chan_set`, then checks eligibility again.
+A failed successor probe offers a retry rather than launching a new editor.
+Nina does not automatically follow network restart redirects or acquire ownership of a server.
 * `suspend`: ignored, as the event permits for clients that are not terminals.
 An owned Nvim kept answering requests after `:suspend`.
 * `update_menu`: ignored; it announces GUI menu mappings and Nina has no menu bar.

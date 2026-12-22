@@ -598,6 +598,10 @@ impl LiveSession {
     /// attach, which runs before the window exists. Only the session thread issues
     /// `nvim_ui_attach`, after consuming the result in [`Self::poll_connect`].
     fn connect_server(&mut self, endpoint: String) {
+        self.start_attach(endpoint, None);
+    }
+
+    fn start_attach(&mut self, endpoint: String, restart: Option<Value>) {
         self.cleanup_transport();
         self.clear_transport_work();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -605,10 +609,11 @@ impl LiveSession {
         let wake = Arc::new(std::sync::Mutex::new(self.waker.clone()));
         let worker_wake = Arc::clone(&wake);
         let address = endpoint.clone();
+        let restarting = restart.is_some();
         match std::thread::Builder::new()
             .name("nina-connect".into())
             .spawn(move || {
-                if tx.send(probe_server(address)).is_ok()
+                if tx.send(probe_server(address, restart)).is_ok()
                     && let Ok(slot) = worker_wake.lock()
                     && let Some(wake) = slot.as_ref()
                 {
@@ -617,6 +622,7 @@ impl LiveSession {
             }) {
             Ok(_) => {
                 self.connecting = Some(PendingConnect {
+                    restarting,
                     endpoint,
                     result: rx,
                     wake,
@@ -643,8 +649,21 @@ impl LiveSession {
                 })
             }
         };
-        self.connecting = None;
-        self.finish_attach(result);
+        if pending.restarting
+            && let Err(reason) = result
+        {
+            let cause = DisconnectCause::ServerStateUnknown {
+                endpoint: pending.endpoint.clone(),
+                detail: format!("Neovim restart handoff failed: {reason}"),
+            };
+            self.connecting = None;
+            self.feed_core_input(CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::TransportLost { cause },
+            });
+        } else {
+            self.connecting = None;
+            self.finish_attach(result);
+        }
         true
     }
 
@@ -1245,22 +1264,9 @@ impl LiveSession {
                     completion: AsyncCompletion::Terminal { buffer, update },
                 });
             }
-            RpcEvent::Connect { endpoint } => {
-                self.feed_core_input(CoreInput::AsyncCompletion {
-                    completion: AsyncCompletion::ConnectRequested {
-                        endpoint: endpoint.clone(),
-                    },
-                });
-                self.restart_count = self.restart_count.wrapping_add(1);
-                self.connect_server(endpoint);
-            }
-            RpcEvent::Restart { args } => {
-                if self.is_owned() {
-                    // The announcement precedes QuitPre and may still be canceled.
-                    // Only Linux follows it; elsewhere it still marks an exit as a restart.
-                    self.restart_args = Some(args);
-                }
-            }
+            RpcEvent::Connect { endpoint } => self.handoff_to_server(endpoint, None),
+            // The announcement precedes QuitPre and may still be canceled.
+            RpcEvent::Restart { args } => self.restart_args = Some(args),
             RpcEvent::SidebarFocusRequest => {
                 tracing::debug!("Neovim requested sidebar focus");
                 self.send_user_action(UserAction::SidebarFocusRequest);
@@ -1510,6 +1516,16 @@ impl LiveSession {
         }
     }
 
+    fn handoff_to_server(&mut self, endpoint: String, restart: Option<Value>) {
+        self.feed_core_input(CoreInput::AsyncCompletion {
+            completion: AsyncCompletion::ConnectRequested {
+                endpoint: endpoint.clone(),
+            },
+        });
+        self.restart_count = self.restart_count.wrapping_add(1);
+        self.start_attach(endpoint, restart);
+    }
+
     fn transport_closed(&mut self, eof: bool, detail: String) {
         let leaving = self.nvim_leaving.take();
         let mut child_succeeded = false;
@@ -1547,6 +1563,19 @@ impl LiveSession {
         // Neovim can exit with Nina's last requests still unread, which resets the
         // connection rather than ending it. After its own exit announcement either is
         // the exit.
+        // A server socket can close before VimLeave reaches the client. Require
+        // EOF and verify the successor's startreason before restoring the channel.
+        #[cfg(target_os = "linux")]
+        if !self.is_owned()
+            && eof
+            && let Some(args) = self.restart_args.take()
+            && let [Value::Str(endpoint), config @ Value::Map(_)] = args.as_slice()
+            && Path::new(endpoint).is_absolute()
+            && config.map_get("detach") != Some(&Value::Bool(false))
+        {
+            self.handoff_to_server(endpoint.clone(), Some(config.clone()));
+            return;
+        }
         if (eof || leaving.is_some()) && self.is_owned() {
             let is_child = matches!(self.transport, TransportHandle::Owned { .. });
             // VimLeave distinguishes a canceled restart followed by a normal quit.
@@ -1793,12 +1822,13 @@ impl Drop for ServerProbe {
 
 /// A server connection running on a worker thread; see [`LiveSession::connect_server`].
 struct PendingConnect {
+    restarting: bool,
     endpoint: String,
     result: std::sync::mpsc::Receiver<Result<ServerProbe, RefusalReason>>,
     wake: Arc<std::sync::Mutex<Option<RpcWaker>>>,
 }
 
-fn probe_server(endpoint: String) -> Result<ServerProbe, RefusalReason> {
+fn probe_server(endpoint: String, restart: Option<Value>) -> Result<ServerProbe, RefusalReason> {
     let unavailable = |reason| RefusalReason::UnreachableEndpoint {
         endpoint: endpoint.clone(),
         reason,
@@ -1817,16 +1847,28 @@ fn probe_server(endpoint: String) -> Result<ServerProbe, RefusalReason> {
         .and_then(|value| parse_api_info_version(&value))
         .and_then(|version| {
             if version.is_supported() {
-                // Preserve the address as reached by this UI, not the server's local alias.
+                let config = if let Some(config) = restart {
+                    let reason = rpc
+                        .call_sync(
+                            "nvim_get_vvar",
+                            vec![Value::Str("startreason".into())],
+                            deadline.saturating_duration_since(Instant::now()),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if !matches!(reason.as_str(), Some("restart" | "restart!")) {
+                        return Err("endpoint is not a Neovim restart successor".into());
+                    }
+                    config
+                } else {
+                    // Preserve the address as reached by this UI, not the server's local alias.
+                    Value::Map(vec![(
+                        Value::Str("addr".into()),
+                        Value::Str(endpoint.clone()),
+                    )])
+                };
                 rpc.call_sync(
                     "nvim_chan_set",
-                    vec![
-                        Value::Uint(0),
-                        Value::Map(vec![(
-                            Value::Str("addr".into()),
-                            Value::Str(endpoint.clone()),
-                        )]),
-                    ],
+                    vec![Value::Uint(0), config],
                     deadline.saturating_duration_since(Instant::now()),
                 )
                 .map_err(|e| e.to_string())?;
