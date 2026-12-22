@@ -1376,6 +1376,11 @@ pub enum AsyncCompletion {
     /// Nvim's own restart succeeded and its successor transport is ready for UI attachment.
     /// Old editor state and pending work no longer refer to this transport.
     RestartTransportReady,
+    /// Nvim detached this UI via `:connect`. Discard editor state before the new handshake.
+    ConnectRequested {
+        /// New server address, also used for subsequent retry and disconnect reporting.
+        endpoint: String,
+    },
     /// Initial `nvim_ui_attach` succeeded.
     UiAttached,
     /// Session startup/connect failed before attach completed.
@@ -4370,6 +4375,10 @@ impl SessionCore {
                 if self.lifecycle == SessionLifecycle::Starting {
                     effects.extend(self.begin_launch());
                 }
+            }
+            AsyncCompletion::ConnectRequested { endpoint } => {
+                self.launch_mode = LaunchMode::Attach { endpoint };
+                self.reset_editor();
             }
             AsyncCompletion::RestartTransportReady => {
                 if matches!(self.launch_mode, LaunchMode::Owned { .. }) {

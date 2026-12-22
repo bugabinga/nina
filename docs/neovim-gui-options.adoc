@@ -150,10 +150,10 @@ The live suites see `chdir`, `msg_set_pos`, `set_icon` and `update_menu` in elig
 Nina takes buffer and window names from `tabline_update` and `nvim_buf_get_name`, never from the current directory.
 * `msg_set_pos`: ignored.
 Nvim positions its message grid only while `ext_messages` is off; ui2 keeps it on in every eligible session, so the event arrives at most once at attach, before ui2 enables, and never positions a message Nina should show.
-* `connect`: ignored.
-After `:connect {address}` Nvim detaches Nina's UI and expects a UI to attach to `{address}`; Nina stays on the old server instead.
-An owned Nvim then exits for lack of a UI, which Nina reports as a clean exit.
-An attached server without another UI closes the channel, and Nina offers a retry at the old endpoint, not at `{address}`.
+* `connect`: after Nvim detaches Nina's UI, Nina drops the old editor state and attaches to the reported socket or TCP address.
+Before attaching, Nina sets the channel's `addr` with `nvim_chan_set(0, {addr = address})`.
+The destination is an attached server even if Nina launched the original editor: closing detaches, and retry after a disconnect targets the new address.
+Nina has no SSH transport and does not launch a replacement editor on connection failure.
 * `restart`: owned sessions follow the new server on Linux (see the manual).
 An attached session ignores the announcement and learns of the exit from its closed transport, offering a retry at the configured endpoint; after `:restart` an `nvim --listen` server listens on the same socket again.
 Nina does not read the event's `listen_addr`, so a server that restarts elsewhere needs a new attach.

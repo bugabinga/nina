@@ -496,7 +496,7 @@ impl LiveSession {
         self.recorder.take().map(Recorder::finish)
     }
 
-    /// Counts accepted Nvim restart handoffs so native hosts can discard old surface gestures.
+    /// Counts Nvim restart and `:connect` handoffs so native hosts can discard old gestures.
     pub fn restart_count(&self) -> u64 {
         self.restart_count
     }
@@ -1245,6 +1245,15 @@ impl LiveSession {
                     completion: AsyncCompletion::Terminal { buffer, update },
                 });
             }
+            RpcEvent::Connect { endpoint } => {
+                self.feed_core_input(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::ConnectRequested {
+                        endpoint: endpoint.clone(),
+                    },
+                });
+                self.restart_count = self.restart_count.wrapping_add(1);
+                self.connect_server(endpoint);
+            }
             RpcEvent::Restart { args } => {
                 if self.is_owned() {
                     // The announcement precedes QuitPre and may still be canceled.
@@ -1805,7 +1814,25 @@ fn probe_server(endpoint: String) -> Result<ServerProbe, RefusalReason> {
             deadline.saturating_duration_since(Instant::now()),
         )
         .map_err(|e| e.to_string())
-        .and_then(|value| parse_api_info_version(&value));
+        .and_then(|value| parse_api_info_version(&value))
+        .and_then(|version| {
+            if version.is_supported() {
+                // Preserve the address as reached by this UI, not the server's local alias.
+                rpc.call_sync(
+                    "nvim_chan_set",
+                    vec![
+                        Value::Uint(0),
+                        Value::Map(vec![(
+                            Value::Str("addr".into()),
+                            Value::Str(endpoint.clone()),
+                        )]),
+                    ],
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(version)
+        });
     match result {
         Ok(version) => {
             let size = read_server_size(&rpc, deadline);

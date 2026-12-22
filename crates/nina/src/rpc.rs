@@ -86,6 +86,11 @@ pub enum RpcEvent {
         /// Observed metadata change.
         update: nina_core::terminal::TerminalUpdate,
     },
+    /// Nvim detached this UI and requested attachment to another server.
+    Connect {
+        /// Address reported by `:connect`.
+        endpoint: String,
+    },
     /// Nvim announced a restart in the UI stream, before attempting to quit.
     Restart {
         /// Wire arguments `[listen_addr, chan_config]`, validated by the owned session host.
@@ -655,7 +660,21 @@ fn dispatch_redraw(params: &[Value], events_tx: &mpsc::Sender<RpcEvent>) -> bool
     let mut events = Vec::new();
     let mut wake = false;
     for (name, calls) in redraw_groups(params) {
-        if name == "restart" {
+        if name == "connect" {
+            wake |= send_redraw(std::mem::take(&mut events));
+            for call in calls {
+                if let Some(endpoint) = call
+                    .as_array()
+                    .and_then(|args| args.first())
+                    .and_then(Value::as_str)
+                {
+                    let _ = events_tx.send(RpcEvent::Connect {
+                        endpoint: endpoint.into(),
+                    });
+                    wake = true;
+                }
+            }
+        } else if name == "restart" {
             wake |= send_redraw(std::mem::take(&mut events));
             for call in calls {
                 let args = call.as_array().unwrap_or_default().to_vec();

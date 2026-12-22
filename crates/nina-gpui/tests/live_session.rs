@@ -507,6 +507,157 @@ fn first_attach_returns_before_the_server_answers_and_wakes_a_late_waker() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn connect_from_owned_does_not_transfer_ownership_or_retry_the_original_child() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("owned-connect");
+    let init = write_ui2_init(&dir, "");
+    let (mut second, target) = start_headless_server(&dir.join("target"), Some(&init));
+    let config = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut session = LiveSession::start(config, isolated_spawn_env(&dir, None), None);
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: format!(":connect {}<CR>", target.display()),
+    });
+    assert!(
+        session.wait_until(timeout, |s| s.restart_count() == 1),
+        "{:?}",
+        session.lifecycle()
+    );
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    second.child.kill().unwrap();
+    assert!(session.wait_until(timeout, |s| matches!(
+        s.lifecycle(),
+        SessionLifecycle::Disconnected { .. }
+    )));
+    let SessionLifecycle::Disconnected { info } = session.lifecycle() else {
+        unreachable!()
+    };
+    assert_eq!(
+        info.retry,
+        nina_core::state::RetryOffer::RetryServer {
+            endpoint: target.display().to_string()
+        }
+    );
+    drop((session, second));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_changes_the_attached_server_and_leaves_both_dirty_buffers_alive() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("connect");
+    let init = write_ui2_init(
+        &dir,
+        "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'dirty'})",
+    );
+    let (mut first, source) = start_headless_server(&dir.join("source"), Some(&init));
+    let (mut second, target) = start_headless_server(&dir.join("target"), Some(&init));
+    let config = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(source.display().to_string()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let recorder = Recorder::new(
+        config.launch_mode(),
+        config.columns.value,
+        config.lines.value,
+        "connect",
+        "handoff",
+    );
+    let mut session = LiveSession::start(
+        config.clone(),
+        isolated_spawn_env(&dir, Some("")),
+        Some(recorder),
+    );
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: format!(":connect {}<CR>", target.display()),
+    });
+    assert!(
+        session.wait_until(timeout, |s| s.restart_count() == 1),
+        "{:?}",
+        session.lifecycle()
+    );
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    let inspect = |session: &LiveSession| {
+        let lua = "local api = vim.api
+                   local chan = api.nvim_list_uis()[1].chan
+                   return {vim.fn.getpid(), vim.bo.modified, api.nvim_get_chan_info(chan).addr}";
+        session
+            .rpc_call_sync(
+                "nvim_exec_lua",
+                vec![Value::Str(lua.into()), Value::Array(vec![])],
+                timeout,
+            )
+            .unwrap()
+    };
+    let info = inspect(&session);
+    assert_eq!(
+        info,
+        Value::Array(vec![
+            Value::Uint(u64::from(second.child.id())),
+            Value::Bool(true),
+            Value::Str(target.display().to_string())
+        ])
+    );
+    assert_eq!(
+        session.send_user_action(UserAction::RequestClose),
+        [CoreEffect::DetachUi]
+    );
+    verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
+    assert!(first.child.try_wait().unwrap().is_none());
+    assert!(second.child.try_wait().unwrap().is_none());
+    let mut original = LiveSession::start(config, isolated_spawn_env(&dir, Some("")), None);
+    assert_eq!(
+        original.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    assert_eq!(
+        inspect(&original),
+        Value::Array(vec![
+            Value::Uint(u64::from(first.child.id())),
+            Value::Bool(true),
+            Value::Str(source.display().to_string())
+        ])
+    );
+    drop(original);
+    drop((first, second));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn attach_works_without_local_nvim_reports_unreachable_and_preserves_unsaved_edits_across_detach() {
     let _ = nina::test_logging::init_test_logging();

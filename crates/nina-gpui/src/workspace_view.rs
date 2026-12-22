@@ -619,7 +619,7 @@ impl NinaWorkspaceView {
         }
     }
 
-    // Both retry and :restart can reuse every editor handle. Drop captured
+    // Retry, :connect and :restart can reuse every editor handle. Drop captured
     // gestures without sending their release to the replacement editor.
     fn reset_editor_view(&mut self) {
         self.last_key = None;
@@ -653,10 +653,7 @@ impl NinaWorkspaceView {
     ///
     /// Connecting runs off the GUI thread and may take seconds; say what is pending.
     fn connecting_banner(&self, frame: &PresentedFrame) -> Option<(&'static str, String)> {
-        match (
-            self.session.lifecycle(),
-            self.session.config().launch_mode(),
-        ) {
+        match (self.session.lifecycle(), self.session.core().launch_mode()) {
             (SessionLifecycle::Starting, nina_core::config::LaunchMode::Attach { endpoint })
                 if frame.grids.is_empty() && frame.disconnected.is_none() =>
             {
