@@ -509,6 +509,62 @@ fn first_attach_returns_before_the_server_answers_and_wakes_a_late_waker() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn attached_restart_refused_before_quit_preserves_the_disconnected_frame() {
+    let dir = fresh_temp_dir("attached-refused");
+    let init = write_ui2_init(&dir, "");
+    let (_server, socket) = start_headless_server(&dir, Some(&init));
+    let endpoint = socket.display().to_string();
+    let config = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(endpoint.clone()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let recorder = Recorder::new(config.launch_mode(), 80, 24, "clean+ui2", "restart refused");
+    let mut session =
+        LiveSession::start(config, isolated_spawn_env(&dir, Some("")), Some(recorder));
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        session.wait_for_eligibility(timeout),
+        SessionLifecycle::Active
+    );
+    session.send_user_action(UserAction::KeyInput {
+        keys: "idraft<Esc>:restart<CR>".into(),
+    });
+    assert!(session.wait_until(timeout, |s| {
+        matches!(s.rpc_call_sync("nvim_eval", vec![Value::Str("v:errmsg".into())], timeout),
+            Ok(Value::Str(err)) if err.contains("E37"))
+    }));
+    let file = dir.join("draft.txt");
+    session.send_user_action(UserAction::KeyInput {
+        keys: format!(":write {}<CR>:qall<CR>", file.display()),
+    });
+    assert!(session.wait_until(timeout, |s| matches!(
+        s.lifecycle(),
+        SessionLifecycle::Disconnected { .. }
+    )));
+    let SessionLifecycle::Disconnected { info } = session.lifecycle() else {
+        unreachable!()
+    };
+    assert!(
+        matches!(&info.cause, DisconnectCause::ServerStateUnknown { endpoint: addr, detail } if addr == &endpoint && detail == "EOF")
+    );
+    assert_eq!(session.restart_count(), 0);
+    assert_eq!(std::fs::read(file).unwrap(), b"draft\n");
+    assert!(!session.presented_frame().editable);
+    assert!(!session.presented_frame().tabline.buffers.is_empty());
+    let run =
+        verify_determinism_and_rebatch_invariance(&session.finish_capture().unwrap()).unwrap();
+    assert!(!run.final_frame.tabline.buffers.is_empty());
+    assert!(!run.final_frame.editable);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn attached_restart_restores_channel_properties_and_remains_detachable() {
     let _ = nina::test_logging::init_test_logging();
     let dir = fresh_temp_dir("attached-restart");
@@ -568,6 +624,11 @@ fn attached_restart_restores_channel_properties_and_remains_detachable() {
             Value::Bool(true)
         ])
     );
+    let deadline = Instant::now() + timeout;
+    while original.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "original server did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(original.child.wait().unwrap().success());
     assert_eq!(
         session.send_user_action(UserAction::RequestClose),

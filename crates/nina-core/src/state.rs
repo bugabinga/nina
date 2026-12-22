@@ -1380,7 +1380,10 @@ pub enum AsyncCompletion {
     /// Nvim's own restart succeeded and its successor transport is ready for UI attachment.
     /// Old editor state and pending work no longer refer to this transport.
     RestartTransportReady,
-    /// Nvim detached this UI via `:connect`. Discard editor state before the new handshake.
+    /// An attached socket closed after a restart announcement. Freeze the last frame
+    /// until a successor is verified: the announcement may predate a refused quit.
+    CheckingRestart,
+    /// Nvim redirected this UI via `:connect` or a verified attached restart.
     ConnectRequested {
         /// New server address, also used for subsequent retry and disconnect reporting.
         endpoint: String,
@@ -4513,6 +4516,10 @@ impl SessionCore {
                 if self.lifecycle == SessionLifecycle::Starting {
                     effects.extend(self.begin_launch());
                 }
+            }
+            AsyncCompletion::CheckingRestart => {
+                self.lifecycle = SessionLifecycle::Starting;
+                Arc::make_mut(&mut self.presented).editable = false;
             }
             AsyncCompletion::ConnectRequested { endpoint } => {
                 self.launch_mode = LaunchMode::Attach { endpoint };

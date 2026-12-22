@@ -601,7 +601,7 @@ impl LiveSession {
         self.start_attach(endpoint, None);
     }
 
-    fn start_attach(&mut self, endpoint: String, restart: Option<Value>) {
+    fn start_attach(&mut self, endpoint: String, restart: Option<(Value, DisconnectCause)>) {
         self.cleanup_transport();
         self.clear_transport_work();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -609,11 +609,11 @@ impl LiveSession {
         let wake = Arc::new(std::sync::Mutex::new(self.waker.clone()));
         let worker_wake = Arc::clone(&wake);
         let address = endpoint.clone();
-        let restarting = restart.is_some();
+        let (config, original_loss) = restart.unzip();
         match std::thread::Builder::new()
             .name("nina-connect".into())
             .spawn(move || {
-                if tx.send(probe_server(address, restart)).is_ok()
+                if tx.send(probe_server(address, config)).is_ok()
                     && let Ok(slot) = worker_wake.lock()
                     && let Some(wake) = slot.as_ref()
                 {
@@ -622,26 +622,37 @@ impl LiveSession {
             }) {
             Ok(_) => {
                 self.connecting = Some(PendingConnect {
-                    restarting,
+                    original_loss,
                     endpoint,
                     result: rx,
                     wake,
                 });
             }
-            Err(err) => self.finish_attach(Err(RefusalReason::UnreachableEndpoint {
-                endpoint,
-                reason: err.to_string(),
-            })),
+            Err(err) => {
+                if let Some(cause) = original_loss {
+                    self.feed_core_input(CoreInput::AsyncCompletion {
+                        completion: AsyncCompletion::TransportLost { cause },
+                    });
+                } else {
+                    self.finish_attach(Err(RefusalReason::UnreachableEndpoint {
+                        endpoint,
+                        reason: err.to_string(),
+                    }));
+                }
+            }
         }
     }
 
     fn poll_connect(&mut self, timeout: Duration) -> bool {
-        let Some(pending) = &self.connecting else {
+        let Some(pending) = self.connecting.take() else {
             return false;
         };
         let result = match pending.result.recv_timeout(timeout) {
             Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.connecting = Some(pending);
+                return false;
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err(RefusalReason::UnreachableEndpoint {
                     endpoint: pending.endpoint.clone(),
@@ -649,21 +660,17 @@ impl LiveSession {
                 })
             }
         };
-        if pending.restarting
-            && let Err(reason) = result
-        {
-            let cause = DisconnectCause::ServerStateUnknown {
-                endpoint: pending.endpoint.clone(),
-                detail: format!("Neovim restart handoff failed: {reason}"),
-            };
-            self.connecting = None;
-            self.feed_core_input(CoreInput::AsyncCompletion {
-                completion: AsyncCompletion::TransportLost { cause },
-            });
-        } else {
-            self.connecting = None;
-            self.finish_attach(result);
+        if let Some(cause) = pending.original_loss {
+            if !matches!(&result, Ok(probe) if probe.version.is_supported()) {
+                tracing::debug!("no verified restart successor after server disconnect");
+                self.feed_core_input(CoreInput::AsyncCompletion {
+                    completion: AsyncCompletion::TransportLost { cause },
+                });
+                return true;
+            }
+            self.begin_handoff(pending.endpoint);
         }
+        self.finish_attach(result);
         true
     }
 
@@ -1264,7 +1271,10 @@ impl LiveSession {
                     completion: AsyncCompletion::Terminal { buffer, update },
                 });
             }
-            RpcEvent::Connect { endpoint } => self.handoff_to_server(endpoint, None),
+            RpcEvent::Connect { endpoint } => {
+                self.begin_handoff(endpoint.clone());
+                self.connect_server(endpoint);
+            }
             // The announcement precedes QuitPre and may still be canceled.
             RpcEvent::Restart { args } => self.restart_args = Some(args),
             RpcEvent::SidebarFocusRequest => {
@@ -1516,14 +1526,11 @@ impl LiveSession {
         }
     }
 
-    fn handoff_to_server(&mut self, endpoint: String, restart: Option<Value>) {
+    fn begin_handoff(&mut self, endpoint: String) {
         self.feed_core_input(CoreInput::AsyncCompletion {
-            completion: AsyncCompletion::ConnectRequested {
-                endpoint: endpoint.clone(),
-            },
+            completion: AsyncCompletion::ConnectRequested { endpoint },
         });
         self.restart_count = self.restart_count.wrapping_add(1);
-        self.start_attach(endpoint, restart);
     }
 
     fn transport_closed(&mut self, eof: bool, detail: String) {
@@ -1573,7 +1580,10 @@ impl LiveSession {
             && Path::new(endpoint).is_absolute()
             && config.map_get("detach") != Some(&Value::Bool(false))
         {
-            self.handoff_to_server(endpoint.clone(), Some(config.clone()));
+            self.feed_core_input(CoreInput::AsyncCompletion {
+                completion: AsyncCompletion::CheckingRestart,
+            });
+            self.start_attach(endpoint.clone(), Some((config.clone(), cause)));
             return;
         }
         if (eof || leaving.is_some()) && self.is_owned() {
@@ -1822,7 +1832,7 @@ impl Drop for ServerProbe {
 
 /// A server connection running on a worker thread; see [`LiveSession::connect_server`].
 struct PendingConnect {
-    restarting: bool,
+    original_loss: Option<DisconnectCause>,
     endpoint: String,
     result: std::sync::mpsc::Receiver<Result<ServerProbe, RefusalReason>>,
     wake: Arc<std::sync::Mutex<Option<RpcWaker>>>,
