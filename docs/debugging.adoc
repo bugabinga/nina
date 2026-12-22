@@ -41,19 +41,15 @@ Steps start at zero; flushes start at one.
 
 == Diagnose a failed action
 
-Record the Nina version, diagnostic code, operation and whether Nina started Neovim or attached to it.
-Distinguish a refusal before dispatch from a connection lost during a write.
-A successful transport write does not prove that Neovim ran the command or saved the file.
-Check the target and the result before repeating anything with side effects.
+Record the Nina version, diagnostic code, failed operation and whether Nina started Neovim or attached to it.
+A successful write to the connection does not prove that Neovim ran a command or saved a file.
 
-A failed development capture is a separate outcome from the editor closing.
-Do not treat an existing file at the requested path as evidence that the latest recording succeeded.
-Reproduce with a fresh writable destination and check the recording with `nina replay`.
+If recording fails, an older capture may still exist at the destination.
+Use a fresh writable path and verify the new capture with `nina replay`.
 
-Fatal diagnostics are best effort.
-Do not assume there is a crash file to retrieve on the next launch.
-Review diagnostic output for private paths or server addresses before sharing it.
-Never attach a live editing capture as a substitute for a log.
+Nina attempts to report fatal errors on stderr without saving a crash history.
+Remove private paths and server addresses before sharing logs.
+Keep editing captures private.
 
 == Capture debug logs through mise
 
@@ -104,13 +100,12 @@ Replay emits the same logical `SyncBackground` request without querying the desk
 Keep structured field names stable across crates so log lines match replay traces:
 `flush`, `grid`, `win`, `row`, `col`, `tab`, `current_tab`, `buffer`, `current_buffer`, `epoch`, `request_id`, `writer`.
 `tab`/`buffer` are the clicked or selected handle; `current_tab`/`current_buffer` are Neovim's reported state after the redraw that confirms the effect.
-Every drop path logs at `warn` with the handle and lifecycle, so "nothing happened" always leaves a trace.
 RPC notifications carry no `msgid`; the batch flush logs `messages` at `trace`.
 
 == Rules for adding new logs
 
 * Use structured `tracing` fields, never `format!()` inside log arguments.
-* Never log buffer contents, keystroke literals, or clipboard text (log counts, lengths, or handles only).
+* Log counts, lengths or handles instead of editor text, keystrokes, clipboard contents, raw RPC, panic payloads or configuration dumps.
 * Never emit `tracing` events inside per-cell loops (`grid_line`, `paint_grid_row`, `PresentationScene::build_into`); `crates/nina-core/tests/alloc_budget.rs` enforces 0 steady-state scene allocations.
 * Initialize subscribers only in binary `main()` entry points via `nina::logging::init_logging` (composable `Registry` layers); libraries only emit events.
 * Delete disposable `/tmp/*.jsonl` log files after diagnosis.
