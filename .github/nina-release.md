@@ -1,16 +1,17 @@
-<!-- nina-release-candidate:v1 0.2.1 -->
-# Release v0.2.1
+<!-- nina-release-candidate:v1 1.0.0 -->
+# Release v1.0.0
 
 **Merge only after the current candidate checks pass.**
 
-Proposed version: **0.2.1**
-Baseline: `f9485dad767eabe812295a9fc0a6688f646df8be` (v0.2.0)
+Proposed version: **1.0.0**
+Baseline: `c9291a8f24cd2b447f85915b4dff7e97bc2debf3` (v0.2.1)
 History through the baseline is excluded prehistory.
-Main: `8d178ead5851c866987790a43419edf9d68ecf8c`
+Main: `7ed13cb53bdca3ba35f9f8d3874cf19d42a94c35`
 
 ## Breaking
 
-None.
+- Follow Neovim’s ui2 layout and keep edits visible across session changes ([#122](https://github.com/bugabinga/nina/pull/122))
+  - Migration: Adjust Neovim’s ui2 message targets instead of relying on Nina’s old command box, message card or docked pager\. Try \`:set cmdheight=1\` to reserve a row for short messages\. If a window now fits fewer rows or columns, remove its font or line spacing override to inherit the editor’s metrics\.
 
 ## Feature
 
@@ -18,19 +19,11 @@ None.
 
 ## Fix
 
-- Keep Nina open when Neovim restarts on Linux ([#96](https://github.com/bugabinga/nina/pull/96))
-- Keep repeated manual lookups and command output readable ([#97](https://github.com/bugabinga/nina/pull/97))
-- Join split separators and fit icons to their visible ink ([#98](https://github.com/bugabinga/nina/pull/98))
-- Keep long lists of choices readable at large font sizes ([#115](https://github.com/bugabinga/nina/pull/115))
-- Show unsaved buffers and distinguish similar paths in the sidebar ([#116](https://github.com/bugabinga/nina/pull/116))
-- Document sidebar shortcuts and warn about terminal commands rerunning on restart ([#118](https://github.com/bugabinga/nina/pull/118))
+None.
 
 ## Audit (not release notes)
 
-- [#112](https://github.com/bugabinga/nina/pull/112)
-- [#113](https://github.com/bugabinga/nina/pull/113)
-- [#114](https://github.com/bugabinga/nina/pull/114)
-- [#117](https://github.com/bugabinga/nina/pull/117)
+None.
 
 ## Unclassified first-parent commits
 
