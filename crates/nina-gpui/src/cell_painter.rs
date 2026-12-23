@@ -193,6 +193,13 @@ impl GlyphCache {
             .line
     }
 
+    // A family can be installed but usable only as a fallback (e.g. symbol-only on Linux).
+    pub(crate) fn can_use_primary_font(&self, family: &str) -> bool {
+        self.rasterizer
+            .as_ref()
+            .is_none_or(|platform| platform.font_id(&gpui::font(family.to_owned())).is_ok())
+    }
+
     fn shape_cell(
         &mut self,
         system: &gpui::WindowTextSystem,
@@ -2000,6 +2007,48 @@ mod tests {
         assert!(glyphs.iter().all(|(_, id)| *id != 0));
         assert_eq!(glyphs[0].0, glyphs[2].0);
         assert_ne!(glyphs[0].0, glyphs[1].0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn search_icon_respects_the_order_of_symbol_only_and_text_fallbacks() {
+        let platform = Arc::new(
+            gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
+        );
+        let system = Arc::new(gpui::TextSystem::new(platform.clone()));
+        install_fonts(&system);
+        system
+            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                "../tests/fixtures/icon-collision.ttf"
+            ))])
+            .unwrap();
+        let text = gpui::WindowTextSystem::new(system);
+        let mut cache = GlyphCache {
+            rasterizer: Some(platform.clone()),
+            ..GlyphCache::new()
+        };
+        let collision = "Nina Test Collision";
+        assert!(!cache.can_use_primary_font(ICON_FAMILY));
+        assert!(cache.can_use_primary_font(collision));
+        // cmap glyph IDs from the shipped Symbols font (fa-search) and the collision fixture.
+        for (families, expected) in [
+            ([ICON_FAMILY, collision], 2523),
+            ([collision, ICON_FAMILY], 1),
+        ] {
+            let fallbacks = FontFallbacks::from_fonts(families.map(str::to_owned).to_vec());
+            let font = GridFont {
+                family: DEFAULT_FONT_FAMILY,
+                ink: None,
+                size_px: 15.0,
+                face: GridFace::default(),
+                fallbacks: Some(&fallbacks),
+                wide: None,
+            };
+            let glyph = cache.shape_cell(&text, font, None, false, &"\u{f002}".into());
+            assert!(!glyph.missing);
+            let run = &glyph.line.runs[0];
+            assert_eq!(run.glyphs[0].id.0, expected);
+        }
     }
 
     #[cfg(target_os = "linux")]

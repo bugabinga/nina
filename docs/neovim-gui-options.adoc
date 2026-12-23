@@ -50,7 +50,9 @@ Replay records the resulting focus observations, not the native timer.
 
 * `'guifont'`, `'guifontwide'`, `'linespace'`: font candidates, dedicated wide-cell faces and row spacing are UI duties delivered via `option_set`.
 Missing glyph fallback must not move Nvim's cell origins.
-Nina selects the first installed family, falls back to its own default for a missing primary family, and applies the wide face only to existing two-cell spans.
+Nina uses the first installed family the backend accepts as primary to measure the grid, or its own default if none qualifies.
+Installed symbol-only families still supply glyphs when the primary lacks them.
+The wide face applies only to existing two-cell spans.
 `option_set` reports Nvim's stock `'guifont'` as a string just like a font chosen in the config, so the eligibility probe additionally reads `nvim_get_option_info2('guifont')` (recorded for replay as `AsyncCompletion::InheritedGuifont`).
 While `'guifont'` was never set and `option_set` still reports that default, Nina presents the font as unset and uses its own default family; the next `option_set` for `'guifont'` applies Neovim's choice.
 * `nvim_ui_try_resize_grid`: a window whose typography role has its own cell metrics is sized to the cells that fit Nvim's frame, so Nvim keeps wrapping text and placing cursors in the cells Nina paints.

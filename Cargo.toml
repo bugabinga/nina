@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["crates/nina-core", "crates/nina", "crates/nina-gpui"]
+exclude = ["vendor/gpui_renderer_wgpu"]
+
+[patch.crates-io]
+# GPUI #471: retain symbol-only faces in the fallback chain until a fixed release.
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 
 [workspace.package]
 version = "1.0.1"

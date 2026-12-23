@@ -2063,9 +2063,8 @@ impl NinaWorkspaceView {
             .get("linespace")
             .and_then(OptionValue::as_int)
             .filter(|v| *v >= 0);
-        // `'guifont'` is a fallback list. GPUI's own fallback for a missing family is arbitrary
-        // (a proportional face is possible), so the first installed candidate wins; the list is
-        // only re-resolved when Neovim reports a different one.
+        // A listed face can cover icons without being usable for measuring the grid.
+        // Resolve the primary separately so GPUI does not discard the entire cascade.
         let candidates_changed = guifont != self.font_option.as_ref();
         if candidates_changed {
             self.font_option = SharedString::from(guifont.to_owned());
@@ -2077,28 +2076,23 @@ impl NinaWorkspaceView {
             let installed = window.text_system().all_font_names();
             let installed_family =
                 |name: &str| installed.iter().find(|n| n.eq_ignore_ascii_case(name));
+            let cache = self.glyph_cache.borrow();
             let selected = pick_available_candidate(&effective.candidates, |name| {
-                installed_family(name).is_some()
+                installed_family(name).is_some_and(|family| cache.can_use_primary_font(family))
             });
-            self.font_fallbacks = None;
             self.resolved_font = if let Some(candidate) = selected {
                 let mut font = effective.with_candidate(candidate);
                 if let Some(canonical) = installed_family(&font.family) {
                     font.family.clone_from(canonical);
                 }
-                let mut fallbacks = Vec::new();
-                for family in effective
-                    .candidates
-                    .iter()
-                    .filter_map(|c| installed_family(&c.family))
-                {
-                    if *family != font.family && !fallbacks.contains(family) {
-                        fallbacks.push(family.clone());
-                    }
-                }
-                if !fallbacks.is_empty() {
-                    self.font_fallbacks = Some(gpui::FontFallbacks::from_fonts(fallbacks));
-                }
+                font
+            } else if let Some(candidate) =
+                pick_available_candidate(&effective.candidates, |name| {
+                    installed_family(name).is_some()
+                })
+            {
+                let mut font = effective.with_candidate(candidate);
+                font.family = DEFAULT_FONT_FAMILY.into();
                 font
             } else {
                 if !effective.candidates.is_empty() {
@@ -2115,6 +2109,18 @@ impl NinaWorkspaceView {
                 }
                 EffectiveFont::default_with_scale(1.0)
             };
+            let mut fallbacks = Vec::new();
+            for family in effective
+                .candidates
+                .iter()
+                .filter_map(|c| installed_family(&c.family))
+            {
+                if *family != self.resolved_font.family && !fallbacks.contains(family) {
+                    fallbacks.push(family.clone());
+                }
+            }
+            self.font_fallbacks =
+                (!fallbacks.is_empty()).then(|| gpui::FontFallbacks::from_fonts(fallbacks));
         }
         // `'linespace'` applies on every frame: it changes on its own, and the installed-family
         // cache above must never pin a stale value or reset it on the fallback path.
