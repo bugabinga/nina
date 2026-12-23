@@ -30,7 +30,7 @@ LICENSES = (
 )
 
 
-def bundle(archive, binary, manual, windows):
+def bundle(archive, binary, manual, system):
     help_dir = manual / HELP
     if not (help_dir / "index.html").is_file():
         raise ValueError(f"missing manual index: {help_dir / 'index.html'}")
@@ -38,8 +38,11 @@ def bundle(archive, binary, manual, windows):
     if not any(path.suffix.lower() not in (".html", ".htm") for path in help_files):
         raise ValueError(f"missing manual assets: {help_dir}")
     files = [(path, path.relative_to(manual).as_posix()) for path in help_files]
-    if not windows:
+    if system != "Windows":
         files.append((manual / MAN, MAN.as_posix()))
+    if system == "Linux":
+        files.append((ROOT / "assets/linux/nina.desktop", "share/applications/nina.desktop"))
+        files.append((ROOT / "assets/brand/docs/seal.svg", "share/icons/hicolor/scalable/apps/nina.svg"))
     files.extend((path, f"licenses/{path.name}") for path in LICENSES)
     files.append((binary, f"bin/{binary.name}"))
     with ZipFile(archive, "w", ZIP_DEFLATED) as output:
@@ -150,7 +153,7 @@ def main():
         bin_dir = Path(metadata["target_directory"]) / target / "release"
         binary = bin_dir / ("nina.exe" if windows else "nina")
         archive = scratch / f"nina-{label}.zip"
-        bundle(archive, binary, manual, windows)
+        bundle(archive, binary, manual, system)
         verify(archive, scratch, version, windows)
         # Create the output only after the actual archive passes native verification.
         args.output.mkdir(parents=True, exist_ok=True)

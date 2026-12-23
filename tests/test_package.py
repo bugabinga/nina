@@ -37,13 +37,18 @@ class BundleTest(unittest.TestCase):
         return path
 
     def test_extractable_layout(self):
-        for windows in (False, True):
-            with self.subTest(windows=windows):
+        for system in ("Linux", "Darwin", "Windows"):
+            with self.subTest(system=system):
+                windows = system == "Windows"
                 binary = self.binary(windows)
-                bundle(self.archive, binary, self.manual, windows)
+                bundle(self.archive, binary, self.manual, system)
                 expected = self.manual_files.copy()
                 if windows:
                     del expected["share/man/man1/nina.1"]
+                if system == "Linux":
+                    assets = PACKAGE.parents[1] / "assets"
+                    expected["share/applications/nina.desktop"] = (assets / "linux/nina.desktop").read_bytes()
+                    expected["share/icons/hicolor/scalable/apps/nina.svg"] = (assets / "brand/docs/seal.svg").read_bytes()
                 with ZipFile(self.archive) as source:
                     self.assertCountEqual(source.namelist(), [
                         *expected,
@@ -61,7 +66,7 @@ class BundleTest(unittest.TestCase):
     def test_incomplete_manual_cannot_be_packaged(self):
         (self.manual / "share/nina/help/assets/boxes.svg").unlink()
         with self.assertRaisesRegex(ValueError, "missing manual assets"):
-            bundle(self.archive, self.binary(False), self.manual, False)
+            bundle(self.archive, self.binary(False), self.manual, "Linux")
         self.assertFalse(self.archive.exists())
 
 

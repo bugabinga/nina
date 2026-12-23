@@ -27,6 +27,35 @@ unzip nina-linux-x86_64.zip -d "$prefix"
 '''
 
 [[section]]
+title = "Linux · app launcher and file associations"
+text = [
+  "Unpacking Nina leaves your desktop settings alone.",
+  "To add Nina to the launcher and Open With menu, put nina and nvim on your desktop session’s PATH, not just your shell’s.",
+  "From the same shell as above, copy the launcher and icon into your user account.",
+]
+example = '''
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+app=applications/nina.desktop
+install -Dm644 "$prefix/share/$app" "$data/$app"
+icon=icons/hicolor/scalable/apps/nina.svg
+install -Dm644 "$prefix/share/$icon" "$data/$icon"
+update-desktop-database "$data/applications"
+'''
+
+[[section]]
+title = "Choose which files open in Nina"
+text = [
+  "On Linux, choose Nina in your file manager’s Open With menu or use xdg-mime for a specific file type.",
+  "Note the previous default first so you can switch back.",
+  "This example changes plain text only.",
+]
+example = '''
+xdg-mime query default text/plain
+xdg-mime default nina.desktop text/plain
+xdg-mime query default text/plain
+'''
+
+[[section]]
 title = "macOS · Apple silicon"
 text = [
   "Use nina-macos-aarch64.zip on Apple silicon, not Intel (the build target uses macOS 15).",
