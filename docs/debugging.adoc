@@ -189,7 +189,10 @@ CI checks the whole diff, including both sides of moves.
 Prose and project metadata alone skip builds.
 Manual changes check TOML, generated help, the man page and package layout on Linux.
 Changes to the tooling listed in `.github/workflows/scope.yml` also run the script suites.
-Unknown paths, missing history and managed release candidates get full checks.
+Unknown paths and missing history trigger compilation.
+Ordinary PRs and draft release candidates skip macOS.
+For an early macOS check, run *Targets* manually on the branch in GitHub Actions.
+This checks the selected revision on all platforms but does not qualify it for release.
 `docs/workshop.kdl` is a Rust test input, not just documentation.
 
 `mise.toml` pins Rust and mr-boxington (mbx).

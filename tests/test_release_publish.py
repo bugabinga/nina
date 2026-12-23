@@ -23,7 +23,8 @@ SPEC.loader.exec_module(release)
 REPO = "example/nina"
 HEAD_REPO = {"id": 7, "full_name": REPO}
 BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
-CHECKS = ["Resolve target revision", "Native / Linux", "Native / macOS", "Native / Windows", "Replay / offline CLI"]
+CHECKS = ["Resolve target revision", "Native / Linux", "Native / macOS", "Native / Windows", "Replay / offline CLI",
+          "Session + Package / macOS"]
 
 
 class CandidateGitHub(release.GitHub):
@@ -120,6 +121,20 @@ class AuthorizationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "did not succeed"):
                 gh.authorize()
 
+    def test_green_gates_cannot_replace_the_candidate_macos_job(self):
+        for state in ("missing", "skipped", "failure", "stale"):
+            with self.subTest(state=state):
+                gh = CandidateGitHub()
+                mac = next(job for job in gh.jobs if job["name"] == "Session + Package / macOS")
+                if state == "missing":
+                    gh.jobs.remove(mac)
+                elif state == "stale":
+                    mac["head_sha"] = "a" * 40
+                else:
+                    mac["conclusion"] = state
+                with self.assertRaisesRegex(ValueError, "Session .* macOS"):
+                    gh.authorize()
+
     def test_ordinary_pr_cannot_publish_with_label(self):
         for field in ("author", "fork", "branch"):
             with self.subTest(field=field):
@@ -134,7 +149,7 @@ class AuthorizationTests(unittest.TestCase):
                     self.assertIsNone(gh.authorize())
 
     def test_rejects_bad_live_pr_or_target_evidence(self):
-        for case in ("unapproved", "draft", "wrong squash", "wrong workflow", "stale job", "failed target",
+        for case in ("unapproved", "draft", "wrong squash", "wrong workflow", "manual run", "stale job", "failed target",
                      "skipped target", "missing target", "duplicate target", "late check", "newer failed run"):
             with self.subTest(case=case):
                 gh = CandidateGitHub()
@@ -143,6 +158,7 @@ class AuthorizationTests(unittest.TestCase):
                     case "draft": gh.pr["draft"] = True
                     case "wrong squash": gh.pr["merge_commit_sha"] = "d" * 40
                     case "wrong workflow": gh.runs[0]["path"] = ".github/workflows/other.yml"
+                    case "manual run": gh.runs[0]["event"] = "workflow_dispatch"
                     case "stale job": gh.jobs[2]["head_sha"] = "a" * 40
                     case "failed target": gh.jobs[2]["conclusion"] = "failure"
                     case "skipped target": gh.jobs[2]["conclusion"] = "skipped"
