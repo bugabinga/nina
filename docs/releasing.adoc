@@ -3,6 +3,8 @@
 . Review the bot's version, notes and migrations.
 Never merge a preview.
 . Mark the candidate ready and squash it once all required checks pass on its exact head and GitHub no longer calls it out-of-date.
+Marking the candidate ready starts macOS session and package checks.
+A draft run or manual run cannot substitute for them.
 After every merge to `main` the bot refreshes the candidate; wait for that refresh instead of updating the branch yourself.
 . Wait for *Release build* on that squash to succeed.
 . Run link:../.agents/skills/nina-qa/SKILL.md[release QA] on the verified package from that build, not a local build.

@@ -120,7 +120,9 @@ def verify_checks(gh, head, repo_id, merged_at):
     # A failed-jobs rerun does not repeat the successful matrix legs.
     jobs = gh.list(f"actions/runs/{run_id}/jobs?filter=all", "jobs")
     attempts = {}
-    for name in TARGET_CHECKS:
+    # Ordinary PRs and draft candidates can skip macOS. Require the actual
+    # runner job as well as the protected aggregate on the reviewed head.
+    for name in (*TARGET_CHECKS, "Session + Package / macOS"):
         matches = [it for it in jobs if it["name"] == name]
         require(matches, f"Missing target check: {name}")
         latest = max(identifier(it["run_attempt"]) for it in matches)
