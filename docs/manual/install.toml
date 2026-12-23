@@ -3,13 +3,29 @@ title = "Install and update"
 [[section]]
 title = "Get the ZIP"
 text = [
+  "Nina is experimental.",
+  "Choose the prerelease with the highest 0.0.0-rc number.",
+  "GitHub marks an older stable version as Latest.",
   "Download the ZIP for your system and extract it to a new directory you own.",
   "Keep bin/ beside share/ so nina --manual can find share/nina/help/.",
   "Linux and macOS also include share/man/man1/nina.1.",
 ]
 link = [
-  { label = "Latest release (online)", href = "https://github.com/bugabinga/nina/releases/latest" },
+  { label = "Prereleases (online)", href = "https://github.com/bugabinga/nina/releases" },
 ]
+
+[[section]]
+title = "Follow prereleases with mise"
+text = [
+  "Replace Nina’s entry in your mise config with this table.",
+  "Choose by publication date because the old 1.x versions sort above 0.0.0-rc1.",
+]
+example = '''
+[tools."github:bugabinga/nina"]
+version = "latest"
+prerelease = true
+version_order = "published_at"
+'''
 
 [[section]]
 title = "Linux · x86-64"

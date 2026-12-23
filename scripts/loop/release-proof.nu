@@ -24,9 +24,13 @@ def asset [row: record] {
 }
 
 export def hosted-proof [r: record native: record] {
-    let release = (^gh api repos/bugabinga/nina/releases/latest | from json)
+    let releases = (^gh api --paginate --slurp 'repos/bugabinga/nina/releases?per_page=100' | from json | flatten
+        | where {|it| $it.prerelease and not $it.draft and $it.tag_name =~ '^v0\.0\.0-rc[1-9][0-9]*$' }
+        | sort-by --natural tag_name)
+    if ($releases | is-empty) { return false }
+    let release = ($releases | last)
     let tag = $release.tag_name
-    if $tag !~ '^v[0-9]+\.[0-9]+\.[0-9]+$' or $tag != $r.tag or $release.draft or $release.prerelease { return false }
+    if $tag != $r.tag { return false }
     let commit = (^gh api $"repos/bugabinga/nina/commits/($tag)" --jq '.sha' | str trim)
     if $commit != $r.revision { return false }
     let assets = ($release.assets | get name)

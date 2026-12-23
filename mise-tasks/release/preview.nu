@@ -22,7 +22,7 @@ def published [repo: string, range: record] {
     verify-prior-tag $range
     let tag = $'v($range.base_version)'
     let release = (api $repo $'releases/tags/($tag)')
-    if $release.tag_name? != $tag or $release.draft? != false or $release.prerelease? != false or $release.published_at? == null {
+    if $release.tag_name? != $tag or $release.draft? != false or $release.prerelease? != ($tag | str contains '-rc') or $release.published_at? == null {
         fail 'Last managed release has not been published.'
     }
 }
@@ -44,7 +44,7 @@ def metadata [snapshot: record] {
 def committed-metadata [sha: string] {
     let file = if (^git cat-file -e $'($sha):($FILE)' | complete).exit_code == 0 { $FILE } else { $MANAGED }
     let body = (git-text $sha $file)
-    let pattern = if $file == $FILE { '^Proposed version: \*\*(?P<version>[0-9]+\.[0-9]+\.[0-9]+)\*\*$' } else { '^<!-- nina-release-candidate:v1 (?P<version>[0-9]+\.[0-9]+\.[0-9]+) -->$' }
+    let pattern = if $file == $FILE { '^Proposed version: \*\*(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-rc[1-9][0-9]*)?)\*\*$' } else { '^<!-- nina-release-candidate:v1 (?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-rc[1-9][0-9]*)?) -->$' }
     let version = ($body | lines | first 6 | parse --regex $pattern | get -o 0.version)
     if $version == null or ($file == $FILE and ($body | lines | first) != $MARKER) { fail 'Reserved branch has no managed notes.' }
     let title = if $file == $FILE { $"Release v($version) \(preview only\)" } else { $'Release v($version)' }
@@ -82,7 +82,7 @@ def recover [repo: string, head: string, remote: string, pr: any, initial: list<
     let previous = $parents.0
     if $parents != (candidate-parents $base $previous) { fail 'Unexpected parents for interrupted sync.' }
     let range = (release-range $base $repo $initial)
-    if $range.anchor != $anchor or ($range.records | is-empty) { fail 'Interrupted sync belongs to another release range.' }
+    if $range.prior != $anchor or ($range.records | is-empty) { fail 'Interrupted sync belongs to another release range.' }
     if $pr == null {
         if $receipt.pr != null or ($previous != $base and ($anchor == '' or not (same-tree $previous $anchor))) {
             fail 'Reserved orphan branch does not match an interrupted PR creation.'
@@ -127,11 +127,11 @@ def sync [repo: string, head: string, range: record, candidate: record, initial:
         let superseded = if $remote == '' { false } else {
             $range.superseded | any {|sha| (git rev-parse $'($sha):($MANAGED)') == (git rev-parse $'($remote_sha):($MANAGED)') }
         }
-        if $remote == '' or $superseded or ($range.anchor != '' and (same-tree $remote_sha $range.anchor)) { null } else {
-            recover $repo $head $remote_sha null $initial $range.anchor
+        if $remote == '' or $superseded or ($range.prior != '' and (same-tree $remote_sha $range.prior)) { null } else {
+            recover $repo $head $remote_sha null $initial $range.prior
         }
     } else if (pr-metadata $open_pr) == (committed-metadata $remote_sha) { $open_pr } else {
-        recover $repo $head $remote_sha $open_pr $initial $range.anchor
+        recover $repo $head $remote_sha $open_pr $initial $range.prior
     }
     let files = (snapshot-files $head $candidate)
     let temp = (mktemp -d)
