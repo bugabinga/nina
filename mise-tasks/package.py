@@ -26,7 +26,6 @@ LICENSES = (
     ROOT / "crates/nina-gpui/fonts/nugu/OFL-1.1.txt",
     ROOT / "crates/nina-gpui/fonts/nugu/Code-icons.txt",
     ROOT / "crates/nina-gpui/fonts/nugu/NotoMath.txt",
-    ROOT / "crates/nina-gpui/fonts/SymbolsNerdFontMono-LICENSE",
 )
 
 

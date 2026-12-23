@@ -16,22 +16,87 @@ Copyright (c) 2014, 2016 Ryan McIntyre
 https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/patched-fonts/NerdFontsSymbolsOnly
 https://github.com/ryanoasis/nerd-fonts/blob/v3.5.1/LICENSE
 
-Font Awesome Free 6.5.1, Copyright Fonticons, Inc.
-https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/src/glyphs/font-awesome
+Nugu Code adapts 10,372 of 10,624 mappings in Symbols Nerd Font Mono.
+Nerd Fonts combined, renamed, remapped and modified the source sets below.
+Nugu Code decomposes, scales and centres their outlines in one cell.
+Powerline dividers meet the edges. OTF builds convert quadratic curves to cubic.
+The resulting font is distributed under the SIL OFL 1.1.
+These credits and source terms accompany the font, not a grant of trademark rights.
+No affiliation or endorsement is implied.
+
+Source inventory and modifications:
+https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/src/glyphs
+https://github.com/ryanoasis/nerd-fonts/blob/v3.5.1/font-patcher
+
+OFL 1.1 (see OFL-1.1.txt)
+
+Pomicons, U+E000..U+E00A
+Copyright (c) 2014 by Davide Bignotti. All rights reserved.
+Copyright (c) 2021, Gabriele Lana gabriele.lana@gmail.com
+with Reserved Font Name Pomicons.
+https://github.com/gabrielelana/pomicons/tree/d04478259e7be6ca44234661a2752975f977a4fe
+Upstream fonts/Pomicons.otf and LICENSE match Nerd Fonts src/glyphs/pomicons/ byte for byte.
+OTF SHA-256: b215bcfb88927419b81c8e86ae8948ad83a9ca34870d71566962032e5afd75a9
+OFL SHA-256: cb4797a9745683f287c28833db596e9d68ec43082d59359b3a49c504f0f610ce
+The OTF retains the designer's older notice. The repository changed to OFL in fedf571f2.
+The README counts eight; 58a74022f added short pause and the two interruptions.
+Upstream sh/Pomicons.sh lists all eleven, in order:
+clean code, done, estimated, ticking, squashed, short pause, long pause,
+away, pair programming, internal interruption, external interruption.
+
+Weather Icons 2.0.10 by Erik Flowers, original icon designs by Lukas Bischoff
+https://github.com/erikflowers/weather-icons
+https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/src/glyphs/weather-icons
+
+Creative Commons Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/
+https://creativecommons.org/licenses/by/4.0/legalcode
+These icons are provided as-is, without warranties. Retain the credits and changes above.
+
+Font Awesome Free (SVG artwork: CC BY 4.0)
+Copyright (c) 2022 Fonticons, Inc. (https://fontawesome.com)
+with Reserved Font Name: "Font Awesome".
 https://fontawesome.com/license/free
-Font glyphs: SIL Open Font License 1.1 (OFL-1.1.txt).
-Original SVG icons: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/src/glyphs/font-awesome
+Font Awesome distributes fonts under OFL 1.1 and SVGs under CC BY 4.0.
+Nerd Fonts generated its own font from 6.5.1 SVGs plus the 7.3.1 volume icon.
 
-The folder, terminal, code and file glyphs were taken from the Nerd Fonts
-desktop font, scaled and centred in one Nugu Code cell.
-The OTF builds convert quadratic outlines to cubic curves.
+Codicons 0.0.45 (artwork: CC BY 4.0), Copyright (c) Microsoft Corporation and contributors.
+https://github.com/microsoft/vscode-codicons
+https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/src/glyphs/codicons
+Nerd Fonts corrected U+EA91 and U+EBF0.
 
-Symbols Nerd Font Mono distribution licence:
+MIT (permission notice below)
+
+Nerd Fonts, including original icons and modifications
+Copyright (c) 2014 Ryan L McIntyre
+Copyright (c) 2016, Ryan McIntyre
 https://github.com/ryanoasis/nerd-fonts/blob/v3.5.1/patched-fonts/NerdFontsSymbolsOnly/LICENSE
 
-The MIT License (MIT)
+Devicon 2.17.0, Copyright (c) 2015 konpa
+https://github.com/devicons/devicon/tree/v2.17.0
+Additional Devicons by Vorillaz
+https://github.com/vorillaz/devicons
 
-Copyright (c) 2014 Ryan L McIntyre
+Seti UI, Copyright (c) 2014 Jesse Weed
+https://github.com/jesseweed/seti-ui
+
+Font Awesome Extension, Copyright (c) 2017 André Luiz Gava
+https://github.com/AndreLZGava/font-awesome-extension
+
+Octicons 18.3.0, Copyright (c) 2023 GitHub Inc.
+https://github.com/primer/octicons
+
+Powerline Symbols, Copyright 2013 Kim Silkebækken and other contributors
+https://github.com/powerline/powerline
+
+Powerline Extra, Copyright (c) 2016 Ryan L McIntyre
+https://github.com/ryanoasis/powerline-extra-symbols
+
+IEC power symbols, Copyright (c) 2013 Joe Loughry
+https://github.com/jloughry/Unicode
+
+The MIT License (MIT)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -50,3 +115,576 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Heavy angle brackets and progress indicators via Nerd Fonts extraglyphs.sfd
+https://github.com/source-foundry/Hack/blob/master/LICENSE.md
+
+The work in the Hack project is Copyright 2018 Source Foundry Authors and licensed under the MIT License
+
+The work in the DejaVu project was committed to the public domain.
+
+Bitstream Vera Sans Mono Copyright 2003 Bitstream Inc. and licensed under the Bitstream Vera License with Reserved Font Names "Bitstream" and "Vera"
+
+### MIT License
+
+Copyright (c) 2018 Source Foundry Authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+### BITSTREAM VERA LICENSE
+
+Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved. Bitstream Vera is a trademark of Bitstream, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of the fonts accompanying this license ("Fonts") and associated documentation files (the "Font Software"), to reproduce and distribute the Font Software, including without limitation the rights to use, copy, merge, publish, distribute, and/or sell copies of the Font Software, and to permit persons to whom the Font Software is furnished to do so, subject to the following conditions:
+
+The above copyright and trademark notices and this permission notice shall be included in all copies of one or more of the Font Software typefaces.
+
+The Font Software may be modified, altered, or added to, and in particular the designs of glyphs or characters in the Fonts may be modified and additional glyphs or characters may be added to the Fonts, only if the fonts are renamed to names not containing either the words "Bitstream" or the word "Vera".
+
+This License becomes null and void to the extent applicable to Fonts or Font Software that has been modified and is distributed under the "Bitstream Vera" names.
+
+The Font Software may be sold as part of a larger software package but no copy of one or more of the Font Software typefaces may be sold by itself.
+
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL BITSTREAM OR THE GNOME FOUNDATION BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER DEALINGS IN THE FONT SOFTWARE.
+
+Except as contained in this notice, the names of Gnome, the Gnome Foundation, and Bitstream Inc., shall not be used in advertising or otherwise to promote the sale, use or other dealings in this Font Software without prior written authorization from the Gnome Foundation or Bitstream Inc., respectively. For further information, contact: fonts at gnome dot org.
+
+Font Logos 1.3.0 (The Unlicense)
+https://github.com/lukas-w/font-logos/tree/v1.3.0
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <http://unlicense.org>
+
+Material Design Icons by Pictogrammers and contributors
+https://github.com/Templarian/MaterialDesign-Font/tree/d72e30826e6797c1b3a2976e71d0d2f790c1a2eb
+Nerd Fonts corrected U+F1522. Nugu Code modifies the desktop font outlines as described above.
+
+Excluded Material Design Icons (not part of the release font)
+
+https://pictogrammers.com/docs/general/license/ excludes the Brand / Logo category.
+The original desktop font and licence match MaterialDesign-Font d72e3082.
+The following source inventories were joined by icon ID, not by recycled code point:
+https://github.com/Templarian/MaterialDesign/blob/d64580e88de49558976c61ea4609a5e25b4a79f0/meta.json
+https://github.com/Templarian/MaterialDesign/blob/2424e748e0cc63ab7b9c095a099b9fe239b737c0/meta.json
+The first covers exactly the 6,896 pinned md mappings, including 190 Brand / Logo entries.
+The second identifies another 53. Nine more marks are withheld as a precaution:
+android-messages, google-downasaur, google-home, google-my-business, google-nearby,
+google-podcast, google-spreadsheet, google-street-view and raspberry-pi.
+The list below uses Nerd Fonts names at their pinned code points.
+
+U+F0032 md-android
+U+F0034 md-android_studio
+U+F0035 md-apple
+U+F0036 md-apple_finder
+U+F0037 md-apple_ios
+U+F0038 md-apple_icloud
+U+F0039 md-apple_safari
+U+F003A md-font_awesome
+U+F00A4 md-microsoft_bing
+U+F00A8 md-bitbucket
+U+F00A9 md-black_mesa
+U+F00AB md-blender_software
+U+F00D4 md-box
+U+F0175 md-codepen
+U+F01C7 md-deviantart
+U+F01D2 md-disqus
+U+F01E3 md-dropbox
+U+F01E4 md-drupal
+U+F01E9 md-microsoft_edge
+U+F0204 md-evernote
+U+F020C md-facebook
+U+F020E md-facebook_messenger
+U+F0239 md-firefox
+U+F024E md-folder_google_drive
+U+F02A2 md-git
+U+F02A4 md-github
+U+F02AB md-gmail
+U+F02AC md-gnome
+U+F02AD md-google
+U+F02AE md-google_cardboard
+U+F02AF md-google_chrome
+U+F02B0 md-google_circles
+U+F02B1 md-google_circles_communities
+U+F02B2 md-google_circles_extended
+U+F02B3 md-google_circles_group
+U+F02B6 md-google_drive
+U+F02B7 md-google_earth
+U+F02B8 md-google_glass
+U+F02B9 md-google_nearby
+U+F02BB md-microsoft_teams
+U+F02BC md-google_play
+U+F02BD md-google_plus
+U+F02BF md-google_translate
+U+F02C0 md-google_classroom
+U+F02C9 md-google_hangouts
+U+F02FE md-instagram
+U+F0300 md-microsoft_internet_explorer
+U+F0303 md-jira
+U+F0304 md-jsfiddle
+U+F0314 md-kodi
+U+F031B md-language_csharp
+U+F031C md-language_css3
+U+F031D md-language_html5
+U+F031E md-language_javascript
+U+F031F md-language_php
+U+F0320 md-language_python
+U+F033B md-linkedin
+U+F033D md-linux
+U+F0346 md-lumx
+U+F0354 md-language_markdown
+U+F0357 md-material_ui
+U+F0359 md-stackpath
+U+F0372 md-microsoft
+U+F0373 md-minecraft
+U+F0396 md-nfc
+U+F0399 md-nodejs
+U+F03C5 md-odnoklassniki
+U+F03C6 md-microsoft_office
+U+F03CA md-microsoft_onedrive
+U+F03CD md-openid
+U+F03CE md-opera
+U+F03DB md-pandora
+U+F0407 md-pinterest
+U+F0414 md-sony_playstation
+U+F0421 md-polymer
+U+F043F md-raspberry_pi
+U+F0446 md-lastpass
+U+F0448 md-youtube_tv
+U+F044D md-reddit
+U+F04AF md-skype
+U+F04B0 md-skype_business
+U+F04B1 md-slack
+U+F04B6 md-snapchat
+U+F04C0 md-soundcloud
+U+F04C7 md-spotify
+U+F04CC md-stack_overflow
+U+F04D3 md-steam
+U+F0500 md-teamviewer
+U+F0532 md-trello
+U+F0543 md-twitch
+U+F0544 md-twitter
+U+F0548 md-ubuntu
+U+F0549 md-umbraco
+U+F0577 md-vimeo
+U+F057C md-vlc
+U+F05A3 md-whatsapp
+U+F05AB md-nintendo_wii
+U+F05AC md-wikipedia
+U+F05B3 md-microsoft_windows
+U+F05B4 md-wordpress
+U+F05B9 md-microsoft_xbox
+U+F05C3 md-youtube
+U+F05F5 md-google_maps
+U+F0605 md-qqchat
+U+F060B md-stack_exchange
+U+F0610 md-microsoft_visual_studio
+U+F0611 md-wechat
+U+F0629 md-meteor
+U+F066F md-discord
+U+F0671 md-language_c
+U+F0672 md-language_cpp
+U+F0673 md-language_xaml
+U+F06AF md-unity
+U+F06B2 md-angular
+U+F06B3 md-dolby
+U+F06B4 md-emby
+U+F06BA md-plex
+U+F06BF md-angularjs
+U+F06C6 md-bootstrap
+U+F06DC md-google_keep
+U+F06E5 md-language_swift
+U+F06E6 md-language_typescript
+U+F06F7 md-npm
+U+F0708 md-react
+U+F0721 md-svg
+U+F072B md-webpack
+U+F072D md-nintendo_wiiu
+U+F0744 md-humble_bundle
+U+F0745 md-kickstarter
+U+F0746 md-netflix
+U+F0747 md-microsoft_onenote
+U+F07CC md-google_analytics
+U+F07CD md-google_assistant
+U+F07D0 md-home_assistant
+U+F07D3 md-language_go
+U+F07D4 md-language_r
+U+F07DD md-facebook_gaming
+U+F07E1 md-nintendo_switch
+U+F07EC md-sass
+U+F07FF md-xmpp
+U+F0804 md-atlassian
+U+F0805 md-microsoft_azure
+U+F0813 md-bitcoin
+U+F0824 md-google_home
+U+F0829 md-hulu
+U+F0844 md-vuejs
+U+F0845 md-xamarin
+U+F0847 md-youtube_studio
+U+F0848 md-youtube_gaming
+U+F0868 md-docker
+U+F086A md-ethereum
+U+F0877 md-graphql
+U+F087D md-jquery
+U+F0880 md-nativescript
+U+F0881 md-onepassword
+U+F0882 md-patreon
+U+F088E md-salesforce
+U+F08B1 md-language_lua
+U+F08C7 md-arch
+U+F08DA md-debian
+U+F08DB md-fedora
+U+F08E0 md-freebsd
+U+F08E8 md-gentoo
+U+F08ED md-linux_mint
+U+F08F1 md-midi
+U+F0958 md-cordova
+U+F0959 md-cryengine
+U+F0967 md-firebase
+U+F096C md-google_fit
+U+F0986 md-material_design
+U+F0988 md-microsoft_dynamics_365
+U+F0999 md-qi
+U+F09B1 md-unreal
+U+F09F6 md-google_lens
+U+F09F7 md-google_spreadsheet
+U+F0A09 md-pokemon_go
+U+F0A1E md-microsoft_visual_studio_code
+U+F0A21 md-microsoft_windows_classic
+U+F0A25 md-babel
+U+F0A41 md-dlna
+U+F0A61 md-litecoin
+U+F0AAE md-dot_net
+U+F0ACF md-language_ruby_on_rails
+U+F0AD0 md-laravel
+U+F0AD1 md-mastodon
+U+F0ADF md-sina_weibo
+U+F0AE6 md-symfony
+U+F0AEA md-z_wave
+U+F0AEB md-zend
+U+F0B30 md-ember
+U+F0B31 md-facebook_workplace
+U+F0B37 md-language_java
+U+F0B43 md-origin
+U+F0B4F md-yahoo
+U+F0B5B md-artstation
+U+F0BA0 md-gitlab
+U+F0BA1 md-gog
+U+F0BAA md-mapbox
+U+F0BAE md-open_source_initiative
+U+F0BC0 md-rollupjs
+U+F0BDA md-ubisoft
+U+F0BDE md-waze
+U+F0C7A md-eslint
+U+F0C87 md-google_ads
+U+F0C88 md-google_street_view
+U+F0C92 md-language_haskell
+U+F0D22 md-microsoft_outlook
+U+F0D2D md-language_ruby
+U+F0D40 md-youtube_subscription
+U+F0D41 md-zigbee
+U+F0D45 md-android_messages
+U+F0D6B md-creative_commons
+U+F0D6E md-dev_to
+U+F0D7B md-goodreads
+U+F0DD5 md-jabber
+U+F0DF1 md-pi_hole
+U+F0E0F md-aws
+U+F0E43 md-gatsby
+U+F0E6D md-vuetify
+U+F0EB9 md-google_podcast
+U+F0ED0 md-unicode
+U+F0F5B md-language_markdown_outline
+U+F0FD5 md-microsoft_azure_devops
+U+F100F md-apache_kafka
+U+F1024 md-electron_framework
+U+F1048 md-google_my_business
+U+F1062 md-terraform
+U+F109A md-ansible
+U+F10FE md-kubernetes
+U+F1105 md-nix
+U+F1106 md-nuxt
+U+F111A md-centos
+U+F111B md-redhat
+U+F11F6 md-google_cloud
+U+F1219 md-language_kotlin
+U+F121A md-language_fortran
+U+F1237 md-digital_ocean
+U+F1248 md-webrtc
+U+F12E7 md-bulma
+U+F12E8 md-iobroker
+U+F12E9 md-oci
+U+F1316 md-semantic_web
+U+F131D md-simple_icons
+U+F1362 md-google_downasaur
+U+F138E md-microsoft_access
+U+F138F md-microsoft_excel
+U+F1390 md-microsoft_powerpoint
+U+F1391 md-microsoft_sharepoint
+U+F1392 md-microsoft_word
+U+F13FF md-tailwind
+U+F160A md-manjaro
+U+F1617 md-language_rust
+
+Pictogrammers Free License
+--------------------------
+
+This icon collection is released as free, open source, and GPL friendly by
+the [Pictogrammers](http://pictogrammers.com/) icon group. You may use it
+for commercial projects, open source projects, or anything really.
+
+# Icons: Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+Some of the icons are redistributed under the Apache 2.0 license. All other
+icons are either redistributed under their respective licenses or are
+distributed under the Apache 2.0 license.
+
+# Fonts: Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+All web and desktop fonts are distributed under the Apache 2.0 license. Web
+and desktop fonts contain some icons that are redistributed under the Apache
+2.0 license. All other icons are either redistributed under their respective
+licenses or are distributed under the Apache 2.0 license.
+
+# Code: MIT (https://opensource.org/licenses/MIT)
+The MIT license applies to all non-font and non-icon files.
+
+https://www.apache.org/licenses/LICENSE-2.0
+
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.

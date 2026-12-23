@@ -302,12 +302,11 @@ fn run() -> Result<ExitCode, AppError> {
         Command::Version => stdout(format_args!("nina {}\n", nina_core::VERSION))?,
         Command::Manual => nina::cli::open_manual().map_err(AppError::Manual)?,
         Command::FontLicenses => stdout(format_args!(
-            "{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n",
             include_str!("../fonts/nugu/NotoMath.txt"),
             include_str!("../fonts/nugu/IBM-Plex.txt"),
             include_str!("../fonts/nugu/OFL-1.1.txt"),
-            include_str!("../fonts/nugu/Code-icons.txt"),
-            include_str!("../fonts/SymbolsNerdFontMono-LICENSE")
+            include_str!("../fonts/nugu/Code-icons.txt")
         ))?,
         Command::Inspect(path) => {
             if !dev_mode() {
