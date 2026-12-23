@@ -30,6 +30,7 @@ PACKAGES = {
     "nina-windows-x86_64.zip": "x86_64-pc-windows-msvc",
 }
 ASSETS = (*PACKAGES, "SHA256SUMS", "provenance.json")
+RC_VERSION = re.compile(r"0\.0\.0-rc([1-9][0-9]*)")
 
 
 def require(condition, message):
@@ -248,7 +249,7 @@ def verify_uploaded(gh, release_id, expected):
 
 def publish(gh, directory, proof, run_id, publisher_id):
     version = proof["version"]
-    require(re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version), "Invalid release version")
+    require(RC_VERSION.fullmatch(version), "Only 0.0.0-rcN prereleases may be published")
     tag = f"v{version}"
     revision = sha(proof["commit"])
     expected = read_json(directory / "verified-assets.json")
@@ -256,7 +257,7 @@ def publish(gh, directory, proof, run_id, publisher_id):
     require(expected == {name: file_identity(assets / name) for name in ASSETS}, "Verified local assets changed")
     marker = f"<!-- nina-release:v1 commit={revision} pr={identifier(proof['pull_request'])} run={run_id} -->"
     metadata = {"tag_name": tag, "name": f"Release {tag}",
-                "body": f"{marker}\n\n{proof['public_notes']}", "prerelease": False}
+                "body": f"{marker}\n\n{proof['public_notes']}", "prerelease": True}
     releases = [item for item in gh.list("releases") if item["tag_name"] == tag]
     require(len(releases) <= 1, f"Multiple releases already use {tag}")
     tagged = verify_tag(gh, tag, revision)
@@ -290,7 +291,7 @@ def publish(gh, directory, proof, run_id, publisher_id):
     latest = gh.api(f"releases/{release_id}")
     check_metadata(latest)
     require(latest["id"] == release_id and latest["draft"] is True, "Release draft changed before publication")
-    result = gh.write("PATCH", f"releases/{release_id}", {"draft": False, "make_latest": "true"})
+    result = gh.write("PATCH", f"releases/{release_id}", {"draft": False, "prerelease": True, "make_latest": "false"})
     check_metadata(result)
     require(result["id"] == release_id and result["draft"] is False, "Publication could not be confirmed")
     print(f"Published {tag} at {revision}")
@@ -435,9 +436,18 @@ def detached_checkout(path, revision):
         command("git", "worktree", "remove", "--force", str(path))
 
 
+def latest_rc(gh):
+    # GitHub's Latest endpoint deliberately excludes prereleases.
+    numbers = [int(match[1]) for item in gh.list("releases")
+               if item["prerelease"] and not item["draft"] and item["tag_name"].startswith("v")
+               and (match := RC_VERSION.fullmatch(item["tag_name"][1:]))]
+    require(numbers, "No published Nina prerelease")
+    return f"v0.0.0-rc{max(numbers)}"
+
+
 def publish_manual(gh, directory, proof):
     tag = f"v{proof['version']}"
-    require(gh.api("releases/latest")["tag_name"] == tag, "Refusing to replace help for a newer release")
+    require(latest_rc(gh) == tag, "Refusing to replace help for a newer release")
     pages = gh.api("pages")
     require(pages["build_type"] == "legacy" and pages["source"]["branch"] == "gh-pages"
             and pages["source"]["path"] == "/", "Expected Pages to serve gh-pages at /")
@@ -453,7 +463,7 @@ def publish_manual(gh, directory, proof):
             print(f"Hosted manual source already matches {tag}")
             return
         command("git", "commit", "-m", f"Publish Nina manual for {tag}", cwd=site)
-        require(gh.api("releases/latest")["tag_name"] == tag, "Latest release changed during staging")
+        require(latest_rc(gh) == tag, "Latest release changed during staging")
         command("git", *auth, "push", remote, "HEAD:refs/heads/gh-pages", cwd=site)
         print(f"Pushed {tag} help to gh-pages; GitHub Pages builds it asynchronously")
 

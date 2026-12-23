@@ -36,13 +36,13 @@ class CandidateGitHub(release.GitHub):
             "merge_commit_sha": merged, "merged_at": "2026-01-03T00:00:00Z", "merged_by": {"id": 42, "type": "User"},
             "head": {"sha": head, "ref": "automation/nina-release-preview", "repo": HEAD_REPO.copy()},
             "base": {"ref": "main", "repo": HEAD_REPO.copy()}, "labels": [{"name": "automation:release"}],
-            "title": "Release v0.1.1",
-            "body": f"""<!-- nina-release-candidate:v1 0.1.1 -->
-# Release v0.1.1
+            "title": "Release v0.0.0-rc1",
+            "body": f"""<!-- nina-release-candidate:v1 0.0.0-rc1 -->
+# Release v0.0.0-rc1
 
 **Merge only after the current candidate checks pass.**
 
-Proposed version: **0.1.1**
+Proposed version: **0.0.0-rc1**
 Baseline: `BASELINE` (v0.1.0)
 History through the baseline is excluded prehistory.
 Main: `{base}`
@@ -200,8 +200,8 @@ class AuthorizationTests(unittest.TestCase):
             body = CandidateGitHub(base).pr["body"].replace("BASELINE", baseline)
             (repo / ".github").mkdir()
             (repo / ".github/nina-release.md").write_text(body)
-            (repo / "Cargo.toml").write_text(manifest.format("0.1.1"))
-            (repo / "Cargo.lock").write_text(lock.format("0.1.1"))
+            (repo / "Cargo.toml").write_text(manifest.format("0.0.0-rc1"))
+            (repo / "Cargo.lock").write_text(lock.format("0.0.0-rc1"))
             git("add", ".")
             git("commit", "-m", "Candidate")
             head = git("rev-parse", "HEAD")
@@ -225,7 +225,7 @@ class AuthorizationTests(unittest.TestCase):
                 with patch.dict(os.environ, NINA_RELEASE_ENABLED="true", VAR_BASELINE=baseline,
                                 VAR_VERSION="0.1.0", MISE_TRUSTED_CONFIG_PATHS=str(repo)):
                     proof = gh.authorize()
-                    self.assertEqual(proof["version"], "0.1.1")
+                    self.assertEqual(proof["version"], "0.0.0-rc1")
                     self.assertEqual(proof["commit"], merged)
                     self.assertIn("Fix display ([#12]", proof["public_notes"])
                     gh.pr["body"] += "Edited after merge."
@@ -237,7 +237,7 @@ class AuthorizationTests(unittest.TestCase):
 
 REVISION = "c" * 40
 RUN = 209
-TAG = "v0.1.1"
+TAG = "v0.0.0-rc1"
 CHECK_CONTEXTS = ("nina/release-classification", "rust", "nushell", "Replay / offline CLI",
                   "Native / Linux", "Native / macOS", "Native / Windows")
 MAIN_RULESET = {"id": 1, "name": "Protect main", "enforcement": "active", "target": "branch", "bypass_actors": [],
@@ -315,7 +315,7 @@ class PublicationGitHub(release.GitHub):
                 return [{"artifacts": self.artifacts}]
             case "releases?per_page=100", True:
                 return [[copy.deepcopy(self.release)] if self.release else []]
-            case "git/matching-refs/tags/v0.1.1", False:
+            case "git/matching-refs/tags/v0.0.0-rc1", False:
                 return ([{"ref": f"refs/tags/{TAG}", "object": {"type": "commit", "sha": self.tag}}]
                         if self.tag else [])
             case "releases/77", False:
@@ -337,9 +337,11 @@ class PublicationGitHub(release.GitHub):
                 return payload
             case "POST", "releases" if self.release is None:
                 assert payload["draft"] is True and self.tag == REVISION
+                assert payload["prerelease"] is True
                 self.release = {**payload, "id": 77, "author": {"id": 42, "type": "User"}}
             case "PATCH", "releases/77" if self.release["draft"] is True:
                 assert payload["draft"] is False and set(self.uploaded) == PUBLIC_FILES
+                assert payload["prerelease"] is True and payload["make_latest"] == "false"
                 self.release["draft"] = False
                 self.public = self.uploaded.copy()
             case _:
@@ -367,7 +369,7 @@ class PublicationTests(unittest.TestCase):
         self.assets = self.directory / "assets"
         self.assets.mkdir()
         self.gh = PublicationGitHub()
-        self.proof = {"commit": REVISION, "version": "0.1.1", "candidate_head": "b" * 40,
+        self.proof = {"commit": REVISION, "version": "0.0.0-rc1", "candidate_head": "b" * 40,
                       "pull_request": 19, "public_notes": "## Fix\n\n- Fix display\n",
                       "candidate_checks": {"run_id": 91, "attempt": 1}}
         for index, name in enumerate(TRIPLES, 1):
@@ -457,7 +459,7 @@ class PublicationTests(unittest.TestCase):
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, repo / name)
         shutil.copytree(ROOT / "docs/manual", repo / "docs/manual")
-        (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.1"\n')
+        (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.0.0-rc1"\n')
         local("git", "add", ".")
         local("git", "commit", "-m", "Release")
         proof = dict(self.proof, commit=local("git", "rev-parse", "HEAD").strip())
@@ -468,14 +470,17 @@ class PublicationTests(unittest.TestCase):
         local("git", "commit", "-m", "Existing site")
         local("git", "switch", "main")
 
-        def api(path):
+        def api(path, *, paginate=False):
+            if path == "releases?per_page=100" and paginate:
+                return [[{"tag_name": "v1.0.1", "draft": False, "prerelease": False},
+                         {"tag_name": "v0.0.0-rc2", "draft": True, "prerelease": True}],
+                        [{"tag_name": TAG, "draft": False, "prerelease": True}]]
             return {"pages": {"build_type": "legacy", "source": {"branch": "gh-pages", "path": "/"}},
-                    "releases/latest": {"tag_name": TAG},
                     "git/ref/heads/gh-pages": {"object": {"sha": local("git", "rev-parse", "gh-pages").strip()}}}[path]
 
         with patch.object(release, "command", local), patch.object(self.gh, "api", api):
             release.publish_manual(self.gh, self.directory, proof)
-            self.assertIn("Version 0.1.1", local("git", "show", "gh-pages:help/index.html"))
+            self.assertIn("Version 0.0.0-rc1", local("git", "show", "gh-pages:help/index.html"))
             self.assertEqual(local("git", "show", "gh-pages:index.html"), "landing")
             published = local("git", "rev-parse", "gh-pages")
             release.publish_manual(self.gh, self.directory, proof)
@@ -506,7 +511,7 @@ class PublicationTests(unittest.TestCase):
             ("without bypass", lambda: self.gh.rulesets[2].pop("bypass_actors")),
             ("without bypass", lambda: self.gh.rulesets[2].update(bypass_actors=CREATION_RULESET["bypass_actors"])),
             ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(include=["refs/tags/v0.0.0"])),
-            ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(exclude=["refs/tags/v0.1.1"])),
+            ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(exclude=["refs/tags/v0.0.0-rc1"])),
             ("squash-only", lambda: self.gh.rulesets[1]["rules"][0]["parameters"]["allowed_merge_methods"].append("merge")),
             ("resolved review", lambda: self.gh.rulesets[1]["rules"][0]["parameters"].pop("required_review_thread_resolution")),
             ("GitHub Actions", lambda: self.gh.rulesets[1]["rules"][1]["parameters"]["required_status_checks"].pop()),
@@ -528,6 +533,13 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "covering main"):
             release.verify_repository_settings(self.gh, "publisher", default_branch="other")
         release.verify_repository_settings(self.gh, "publisher", default_branch="main")
+
+    def test_only_numbered_prereleases_can_create_tags(self):
+        for version in ("1.0.2", "0.0.0", "0.0.0-rc0", "0.0.0-rc01", "0.0.0-rc.1"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "prereleases"):
+                self.proof["version"] = version
+                self.publish()
+            self.assertIsNone(self.gh.tag)
 
     def test_refuses_another_publishers_draft(self):
         self.prepare()
