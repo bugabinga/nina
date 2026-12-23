@@ -120,8 +120,8 @@ pub(super) fn launch(
     capture_path: Option<PathBuf>,
     dev: bool,
 ) -> Result<ExitCode, AppError> {
-    let failed_session = Rc::new(Cell::new(false));
-    let final_session_failed = failed_session.clone();
+    let status = Rc::new(Cell::new(ExitCode::SUCCESS));
+    let final_status = status.clone();
     let interrupted = Rc::new(Cell::new(false));
     let final_interrupted = interrupted.clone();
     let opened = run_window(move |cx, platform| {
@@ -159,7 +159,7 @@ pub(super) fn launch(
                     "starting nina"
                 );
                 let session = LiveSession::start(resolved, SpawnEnv::default(), recorder);
-                let failed_capture = failed_session.clone();
+                let quit_status = status.clone();
                 let workspace = cx.new(move |cx| {
                     let mut view = NinaWorkspaceView::new(session, capture_path, window, cx);
                     view.follow_desktop_appearance(window, cx);
@@ -167,9 +167,7 @@ pub(super) fn launch(
                         if view.session_active() {
                             interrupted.set(true);
                         }
-                        if view.capture_failed() {
-                            failed_capture.set(true);
-                        }
+                        quit_status.set(workspace_status(view));
                         std::future::ready(())
                     })
                     .detach();
@@ -179,10 +177,7 @@ pub(super) fn launch(
                     view
                 });
                 let update_status = move |view: &NinaWorkspaceView| {
-                    failed_session.set(matches!(
-                        view.lifecycle_kind(),
-                        SessionLifecycleKind::Refused | SessionLifecycleKind::Disconnected
-                    ));
+                    status.set(workspace_status(view));
                 };
                 update_status(workspace.read(cx));
                 cx.observe(&workspace, move |workspace, cx| {
@@ -198,10 +193,20 @@ pub(super) fn launch(
         Err(WindowFailure::Workspace.into())
     } else if final_interrupted.get() {
         Err(AppError::DesktopStopped)
-    } else if final_session_failed.get() {
-        // The live window already presented the reason. Don't repeat it on stderr.
-        Ok(ExitCode::FAILURE)
     } else {
-        Ok(ExitCode::SUCCESS)
+        Ok(final_status.get())
+    }
+}
+
+fn workspace_status(view: &NinaWorkspaceView) -> ExitCode {
+    if view.capture_failed()
+        || matches!(
+            view.lifecycle_kind(),
+            SessionLifecycleKind::Refused | SessionLifecycleKind::Disconnected
+        )
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::from(view.exit_status())
     }
 }

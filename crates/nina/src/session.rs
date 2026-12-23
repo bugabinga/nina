@@ -196,7 +196,9 @@ pub struct LiveSession {
     connecting: Option<PendingConnect>,
     channel: Option<u64>,
     restart_args: Option<Vec<Value>>,
-    nvim_leaving: Option<(bool, bool)>,
+    nvim_leaving: Option<(i64, bool)>,
+    pending_cquit: Option<i64>,
+    exit_status: u8,
     /// Process ID reported by the owned child's Nvim, to recognise its exit status.
     nvim_pid: Option<u32>,
     restart_count: u64,
@@ -234,6 +236,8 @@ impl LiveSession {
             channel: None,
             restart_args: None,
             nvim_leaving: None,
+            pending_cquit: None,
+            exit_status: 0,
             nvim_pid: None,
             restart_count: 0,
             transport_epoch: 0,
@@ -551,6 +555,11 @@ impl LiveSession {
             .write_json(path)
     }
 
+    /// Caller status for a completed owned quit. Zero unless Nvim confirmed cancellation.
+    pub fn exit_status(&self) -> u8 {
+        self.exit_status
+    }
+
     /// Counts Nvim restart and `:connect` handoffs.
     pub fn restart_count(&self) -> u64 {
         self.restart_count
@@ -579,6 +588,7 @@ impl LiveSession {
         self.channel = None;
         self.restart_args = None;
         self.nvim_leaving = None;
+        self.pending_cquit = None;
         self.nvim_pid = None;
         self.sent_unconfirmed_action = false;
         self.pending_rpcs.clear();
@@ -1393,12 +1403,6 @@ impl LiveSession {
                     return true;
                 }
                 Some(RpcEvent::Restart { args }) => self.restart_args = Some(args),
-                Some(RpcEvent::NvimLeaving {
-                    success,
-                    restarting,
-                }) => {
-                    self.nvim_leaving = Some((success, restarting));
-                }
                 Some(RpcEvent::TransportClosed { kind, detail }) => {
                     self.classify_transport_close(kind, detail);
                     return true;
@@ -1515,12 +1519,14 @@ impl LiveSession {
                 tracing::debug!("Neovim requested sidebar focus");
                 self.send_user_action(UserAction::SidebarFocusRequest);
             }
-            RpcEvent::NvimLeaving {
-                success,
-                restarting,
-            } => {
+            RpcEvent::Cquit(status) => {
                 if self.is_owned() {
-                    self.nvim_leaving = Some((success, restarting));
+                    self.pending_cquit = Some(status);
+                }
+            }
+            RpcEvent::NvimLeaving { status, restarting } => {
+                if self.is_owned() {
+                    self.nvim_leaving = Some((status, restarting));
                 }
             }
             RpcEvent::AsyncResponse { msgid, result } => {
@@ -1774,14 +1780,14 @@ impl LiveSession {
     fn classify_transport_close(&mut self, kind: io::ErrorKind, detail: String) {
         let eof = kind == io::ErrorKind::UnexpectedEof;
         let leaving = self.nvim_leaving.take();
-        let mut child_succeeded = false;
+        let mut child_status = None;
         let mut child_is_nvim = false;
         let cause = match &mut self.transport {
             TransportHandle::Owned {
                 executable, child, ..
             } => match wait_child_bounded(child, Duration::from_millis(500)) {
                 Some(status) => {
-                    child_succeeded = status.success();
+                    child_status = status.code().map(i64::from);
                     // Read while the unreaped child was alive, so the PID was not reused.
                     // Assumes one PID namespace: a launcher that unshares it (bwrap
                     // --unshare-pid) could report a small PID equal to the child's.
@@ -1822,11 +1828,12 @@ impl LiveSession {
         }
         if (eof || leaving.is_some()) && self.is_owned() {
             let is_child = matches!(self.transport, TransportHandle::Owned { .. });
+            let child_succeeded = child_status == Some(0);
             // VimLeave distinguishes a canceled restart followed by a normal quit.
             // The original child additionally has an independently observable exit status.
             // An announcement alone may be left over from an earlier E37.
             #[cfg(target_os = "linux")]
-            if leaving == Some((true, true)) && (!is_child || child_succeeded) {
+            if leaving == Some((0, true)) && (!is_child || child_succeeded) {
                 let args = self.restart_args.take().unwrap_or_default();
                 self.reconnect_after_restart(&args);
                 return;
@@ -1839,13 +1846,28 @@ impl LiveSession {
             // a restart is recognised by its announcement, even a refused one left over.
             // Deadly signals and a lost stdio channel go through preserve_exit: status 1.
             let quit = match leaving {
-                Some((true, false)) => !is_child || child_succeeded,
+                Some((0, false)) => !is_child || child_succeeded,
                 None => child_is_nvim && child_succeeded && self.restart_args.is_none(),
                 Some(_) => false,
             };
-            if quit && self.lifecycle().accepts_input() {
+            // A nonzero child status alone could be a crash. Corroborate error_exit
+            // with Nvim's own exit observation or the actual child's wait status.
+            let cancelled = self.pending_cquit.filter(|&code| {
+                let announced = leaving == Some((code, false));
+                if !is_child {
+                    return announced;
+                }
+                // Unix wait status retains only the low byte.
+                #[cfg(unix)]
+                let code = code & 0xff;
+                (announced || (leaving.is_none() && child_is_nvim)) && child_status == Some(code)
+            });
+            let normal_quit = quit && self.pending_cquit.is_none();
+            if (normal_quit || cancelled.is_some()) && self.lifecycle().accepts_input() {
                 self.cleanup_transport();
                 self.clear_transport_work();
+                // Nonportable counts must never turn cancellation into success.
+                self.exit_status = u8::try_from(cancelled.unwrap_or(0)).unwrap_or(1);
                 self.feed_core_input(CoreInput::AsyncCompletion {
                     completion: AsyncCompletion::QuitResult {
                         ok: true,

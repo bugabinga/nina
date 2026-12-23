@@ -218,6 +218,11 @@ impl NinaWorkspaceView {
         self.session.lifecycle().accepts_input()
     }
 
+    /// Exit status requested by the owned editor after an intentional quit.
+    pub fn exit_status(&self) -> u8 {
+        self.session.exit_status()
+    }
+
     /// Whether this window could not save its requested end-of-session recording.
     /// Remains true through acknowledgement so the desktop can return a failed status.
     pub fn capture_failed(&self) -> bool {
