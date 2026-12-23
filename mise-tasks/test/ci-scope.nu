@@ -1,13 +1,15 @@
 #!/usr/bin/env -S nu --no-config-file
-#MISE description="Exercise the CI metadata filter against actual Git changes"
+#MISE description="Exercise the CI path filter against actual Git changes"
 
-def check [script: string, base: string, expected: bool, scenario: string] {
+use std/assert
+
+def check [script: string, base: string, expected: string, scenario: string, branch: string = 'test'] {
     let output = ($env.PWD | path join 'result')
     '' | save --force $output
-    with-env {BASE: $base, GITHUB_OUTPUT: $output} { ^bash -e -c $script }
-    if (((open --raw $output | str trim) == 'metadata=true') != $expected) {
-        error make {msg: $"Wrong CI scope for ($scenario)"}
-    }
+    with-env {BASE: $base, HEAD_BRANCH: $branch, GITHUB_OUTPUT: $output} { ^bash -e -c $script }
+    let lines = (open --raw $output | lines)
+    let want = if $expected == full { ['kind=full'] } else { [$'kind=($expected)' 'skip_build=true'] }
+    assert equal $lines $want $scenario
 }
 
 def main [] {
@@ -21,7 +23,7 @@ def main [] {
         ^git config user.name fixture
         ^git config user.email fixture@example.invalid
         ^git config commit.gpgsign false
-        mkdir .system tests/fixtures
+        mkdir .system tests/fixtures docs/manual/assets mise-tasks/test .github/workflows
         '[]' | save tests/fixtures/split-wide-grid.json
         ^git add tests
         ^git commit -qm base
@@ -30,15 +32,34 @@ def main [] {
         'Notes' | save README.adoc
         ^git add .system README.adoc
         ^git commit -qm metadata
-        check $script $base true 'metadata and prose'
-        check $script '' false 'missing base'
+        check $script $base metadata 'metadata and prose'
+        check $script '' full 'missing base'
+        check $script ('0' | fill -w 40 -c '0') full 'missing history'
+        check $script $base full 'managed release' 'automation/nina-release-preview'
+
+        let prose = (git rev-parse HEAD | str trim)
+        'title = "Guide"' | save docs/manual/sessions.toml
+        ^git add docs
+        ^git commit -qm guide
+        check $script $prose manual 'manual alone'
+        check $script $base manual 'manual with metadata'
+        'body {}' | save docs/manual/assets/manual.css
+        'test' | save mise-tasks/test/workshop.nu
+        ^git add docs mise-tasks
+        ^git commit -qm tools
+        check $script $base tools 'manual, metadata and tooling'
+
+        for path in [unknown.input docs/workshop.kdl Cargo.lock mise-tasks/fonts.py .github/workflows/ci.yml .github/nina-release.md] {
+            'changed' | save $path
+            ^git add -- $path
+            ^git commit -qm $path
+            check $script (git rev-parse HEAD^ | str trim) full $path
+        }
+        let before_move = (git rev-parse HEAD | str trim)
         ^git mv tests/fixtures/split-wide-grid.json .system/archive.json
         ^git commit -qm move
-        check $script $base false 'mixed changes including a move out of tests'
-        'new' | save unknown.input
-        ^git add unknown.input
-        ^git commit -qm unknown
-        check $script (git rev-parse HEAD^ | str trim) false 'unrecognized input'
+        check $script $before_move full 'move out of tests'
+        check $script $base full 'mixed change'
         null
     } catch {|err| $err.msg })
     cd $root

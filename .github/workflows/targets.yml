@@ -51,7 +51,7 @@ jobs:
   replay:
     name: Replay / offline CLI
     needs: [revision, scope]
-    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.metadata != 'true' }}
+    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.skip_build != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -78,7 +78,7 @@ jobs:
   native-checks:
     name: ${{ matrix.check }} / ${{ matrix.os }}
     needs: [revision, scope]
-    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.metadata != 'true' }}
+    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.skip_build != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     strategy:
@@ -89,20 +89,20 @@ jobs:
             runner: ubuntu-24.04
             check: Package
             artifact: nina-linux-x86_64.zip
+          # Share one scarce ARM runner and one verified font download.
           - os: macOS
             runner: macos-15
-            check: Package
+            check: Session + Package
+            session: true
             artifact: nina-macos-aarch64.zip
           - os: Windows
             runner: windows-2025
             check: Package
             artifact: nina-windows-x86_64.zip
-          - os: macOS
-            runner: macos-15
-            check: Session
           - os: Windows
             runner: windows-2025
             check: Session
+            session: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,7 +124,7 @@ jobs:
         if: matrix.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libssl-dev
       - name: Install pinned Neovim for native session acceptance
-        if: matrix.check == 'Session'
+        if: matrix.session
         shell: python
         run: |
           import hashlib, os, pathlib, shutil, urllib.request
@@ -143,28 +143,28 @@ jobs:
           with open(os.environ['GITHUB_PATH'], 'a', encoding='utf-8') as output:
               print(bin_dir, file=output)
       - name: Exercise native startup, editing and clean quit
-        if: matrix.check == 'Session'
+        if: matrix.session
         run: mise run --skip-tools test:rust -p nina --test-file profiles clean_profile_verifies_config_dependent_features_under_effective_settings
       - name: Attach through Nvim's default server address and confirm quits without exit hooks
-        if: matrix.check == 'Session'
+        if: matrix.session
         run: mise run --skip-tools test:rust -p nina-gpui --test-file live_session attach_detach_and_reattach_through_nvims_default_server_address owned_quit_with_exit_autocmds_ignored_is_clean_only_when_nvim_reports_it
       - name: Check offline resources and manual examples
-        if: matrix.check == 'Package'
+        if: matrix.artifact != ''
         run: mise run --skip-tools test:manual
       - name: Check packaging with a fixture manual
-        if: matrix.check == 'Package'
+        if: matrix.artifact != ''
         run: mise run --skip-tools ./tests/test_package.py
       - name: Build, extract and verify the native package
-        if: matrix.check == 'Package'
+        if: matrix.artifact != ''
         run: mise run --skip-tools package "${{ runner.temp }}/nina-artifacts"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.check == 'Package'
+        if: matrix.artifact != ''
         with:
           path: ${{ runner.temp }}/nina-artifacts/${{ matrix.artifact }}
           archive: false
           if-no-files-found: error
 
-  # Keep the protected contexts even for metadata-only PRs. A package alone
+  # Keep the protected contexts even for non-build PRs. A package alone
   # must never satisfy protection when session acceptance failed or was skipped.
   native:
     name: Native / ${{ matrix.os }}
@@ -177,8 +177,8 @@ jobs:
       matrix:
         os: [Linux, macOS, Windows]
     steps:
-      - name: Require the full native matrix unless only metadata changed
+      - name: Require the full native matrix unless the change is exempt from compilation
         run: |
           test '${{ needs.revision.result }}' = success
           test '${{ needs.scope.result }}' != failure
-          test '${{ needs.scope.outputs.metadata }}' = true || test '${{ needs.native-checks.result }}' = success
+          test '${{ needs.scope.outputs.skip_build }}' = true || test '${{ needs.native-checks.result }}' = success
