@@ -10,7 +10,7 @@
 <a class="skip" href="#topic">Skip to topic</a>
 <header>
 <img src="assets/seal.svg" width="48" height="48" alt="">
-<div><strong>Nina User Manual</strong><small>Version 1.0.0</small></div>
+<div><strong>Nina User Manual</strong><small>Version 1.0.1</small></div>
 </header>
 <div class="layout">
 <nav aria-label="Manual topics"><ul>
@@ -86,15 +86,17 @@ nina --server 127.0.0.1:6666</code></pre>
 <p>Use :connect {address} to switch Nina to another trusted Neovim server.</p>
 <p>Nina attaches to the new server even if it started the original editor.</p>
 <p>On Linux, Nina can follow :restart on a detachable server over an absolute local socket, not a network address.</p>
-<p>If the connection drops, the last frame is read-only. Press Ctrl+Shift+R to retry the connection.</p>
-<p>The frame is not a backup. Reconnecting cannot recover edits lost when a server exits.</p>
+<p>If the connection drops, the last frame is read-only, not a backup.</p>
+<p>Choose Reconnect, then check the active buffer and your last change.</p>
+<p>The same address can lead to a different editor.</p>
+<p>Nina never resends interrupted input, but Neovim may have applied it before the screen updated.</p>
 </section>
 <section><h2>If Nina refuses the session</h2>
 <p>Check the executable or endpoint in the error first.</p>
 <p>If the reported version is too old or ui2 is inactive, fix the Neovim installation or profile for that session and try again.</p>
 <p>If you did not expect to attach to a server, inspect the winning server setting with nina --print-config.</p>
 <p>Nina can check ui2 only with its view attached, because Neovim activates ui2 only while a UI is attached.</p>
-<p>A refused attach to a server leaves its screen size as it was, but the server&#x27;s UIEnter and UILeave autocommands still run once.</p>
+<p>If Nina attaches to check ui2 and then detaches, the server runs UIEnter and UILeave autocommands.</p>
 <p><a href="reference.html">Look up launch flags</a></p>
 </section>
 </main>
