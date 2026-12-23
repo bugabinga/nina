@@ -22,7 +22,7 @@ jobs:
   rust-checks:
     name: Rust / ${{ matrix.check }}
     needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.metadata != 'true' }}
+    if: ${{ !cancelled() && needs.scope.outputs.skip_build != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -90,15 +90,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require both Rust checks unless only metadata changed
+      - name: Require both Rust checks unless the change is exempt from compilation
         run: |
           test '${{ needs.scope.result }}' = success
-          test '${{ needs.scope.outputs.metadata }}' = true || test '${{ needs.rust-checks.result }}' = success
+          test '${{ needs.scope.outputs.skip_build }}' = true || test '${{ needs.rust-checks.result }}' = success
 
   nushell:
     name: nushell
     needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.metadata != 'true' }}
+    if: ${{ !cancelled() && needs.scope.outputs.kind != 'metadata' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -108,16 +108,26 @@ jobs:
           fetch-depth: 0
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
         with:
-          install_args: nushell
-          cache_key_prefix: mise-nushell-v1
+          install_args: nushell taplo
+          cache_key_prefix: mise-nushell-v2
+      - name: Check manual sources, generated help, man page and package layout
+        if: needs.scope.outputs.skip_build == 'true'
+        run: |
+          mise run --skip-tools lint:toml docs/manual/*.toml assets/brand/palette.toml
+          mise run --skip-tools test:manual
+          mise run --skip-tools ./tests/test_package.py
       - name: Install librsvg for brand kit
+        if: needs.scope.outputs.kind != 'manual'
         run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
-      - run: mise run test:ci-scope
-      - run: mise run test:workshop
-      - run: mise run test:replay
-      - run: mise run test:record
-      - run: mise run test:preview
-      - run: mise run --skip-tools ./tests/test_fonts.py
-      - run: mise run --skip-tools ./tests/test_release_publish.py
-      - run: mise run test:brand
-      - run: mise run replay
+      - name: Check automation and fixtures
+        if: needs.scope.outputs.kind != 'manual'
+        run: |
+          mise run test:ci-scope
+          mise run test:workshop
+          mise run test:replay
+          mise run test:record
+          mise run test:preview
+          mise run --skip-tools ./tests/test_fonts.py
+          mise run --skip-tools ./tests/test_release_publish.py
+          mise run test:brand
+          mise run replay
