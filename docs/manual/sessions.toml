@@ -45,6 +45,9 @@ text = [
   "Run nina from the directory you want Neovim to start in.",
   "If it cannot find nvim, check that Neovim is on your PATH or pass its full executable path with --nvim.",
   "Use :w in Neovim to save your edit.",
+  "When a program such as Git starts Nina with its own Neovim, :cq cancels the operation even after you save.",
+  "This quits that Neovim and discards unsaved changes in all its buffers. It does not undo writes to disk.",
+  "Nina returns 1 for :cq, 7 for :cq 7 and 0 for :cq 0. Use a status from 1 to 255 to signal failure.",
 ]
 example = '''
 nina notes.md
@@ -81,6 +84,7 @@ text = [
   "Do not expose the RPC port to a network.",
   "For a server on another machine, forward a port through an authenticated tunnel bound to loopback, and give Nina the local forwarded address.",
   "Closing Nina detaches the view; it does not stop the attached server or save its buffers.",
+  "Running :cq inside a shared Neovim quits the server for every client. Close the view instead to detach.",
 ]
 example = '''
 nvim --listen 127.0.0.1:6666
