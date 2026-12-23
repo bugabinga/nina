@@ -104,10 +104,13 @@ pub enum RpcEvent {
     /// A user mapping or `:NinaSidebar` asked this UI, as the unique attached Nina, to focus
     /// its sidebar.
     SidebarFocusRequest,
+    /// A positive `error_exit` announces an intentional `:cquit`, not a crash.
+    /// Status zero is ambiguous with UI detachment.
+    Cquit(i64),
     /// Owned Nvim reached `VimLeave`; EOF is still needed to complete the handoff or quit.
     NvimLeaving {
-        /// Nvim reported an exit status of zero.
-        success: bool,
+        /// Nvim's reported `v:exiting` status.
+        status: i64,
         /// Nvim reported `restart` or `restart!` as its exit reason.
         restarting: bool,
     },
@@ -660,8 +663,11 @@ fn dispatch_frame(
                 events_tx.send(RpcEvent::SidebarFocusRequest).is_ok()
             }
             (Some("nina_nvim_leaving"), Some([status, reason])) => {
+                let Some(status) = status.as_i64() else {
+                    return false;
+                };
                 let _ = events_tx.send(RpcEvent::NvimLeaving {
-                    success: status.as_i64() == Some(0),
+                    status,
                     restarting: matches!(reason.as_str(), Some("restart" | "restart!")),
                 });
                 true
@@ -713,6 +719,19 @@ fn dispatch_redraw(params: &[Value], events_tx: &mpsc::Sender<RpcEvent>) -> bool
                     let _ = events_tx.send(RpcEvent::Connect {
                         endpoint: endpoint.into(),
                     });
+                    wake = true;
+                }
+            }
+        } else if name == "error_exit" {
+            wake |= send_redraw(std::mem::take(&mut events));
+            for call in calls {
+                if let Some(status) = call
+                    .as_array()
+                    .and_then(|args| args.first())
+                    .and_then(Value::as_i64)
+                    .filter(|&n| n > 0)
+                {
+                    let _ = events_tx.send(RpcEvent::Cquit(status));
                     wake = true;
                 }
             }
