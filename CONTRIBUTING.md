@@ -6,6 +6,8 @@ Use GitHub issue forms for bugs, regressions and feature requests.
 Send security reports [privately](SECURITY.md).
 
 Give each PR a title suitable for release notes and describe how you checked it.
+Nina ships prereleases only: `0.0.0-rc1`, `0.0.0-rc2`, and so on.
+Labels group the release notes without changing the version.
 Before merge, choose exactly one `release:` label: `breaking`, `feature`, `fix` or `internal`.
 For breaking changes, describe the upgrade under `## Migration` in the PR body.
 Review the rendered entry in the **Classify release change** job summary before merging.

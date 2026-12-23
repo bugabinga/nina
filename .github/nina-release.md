@@ -1,12 +1,12 @@
-<!-- nina-release-candidate:v1 1.0.2 -->
-# Release v1.0.2
+<!-- nina-release-candidate:v1 0.0.0-rc1 -->
+# Release v0.0.0-rc1
 
 **Merge only after the current candidate checks pass.**
 
-Proposed version: **1.0.2**
+Proposed version: **0.0.0-rc1**
 Baseline: `8655421b7979abf286f641caa7d1541ba4654de8` (v1.0.1)
 History through the baseline is excluded prehistory.
-Main: `df8a8d57ad7eb4ae213137de43e3bfcc2d6b0e29`
+Main: `4565cf8a92e9a5394aaf59b3fcd97501e7177fe0`
 
 ## Breaking
 
@@ -14,7 +14,7 @@ None.
 
 ## Feature
 
-None.
+- Follow Nina’s experimental builds as numbered prereleases ([#160](https://github.com/bugabinga/nina/pull/160))
 
 ## Fix
 

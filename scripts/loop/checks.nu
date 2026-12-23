@@ -23,6 +23,7 @@ const publication = [
     test_real_candidate_verifier_binds_reviewed_pr_to_squash
     test_local_command_requires_owner_and_successful_protected_build_before_writing
     test_manual_refresh_updates_only_help_and_never_rolls_back_a_newer_release
+    test_only_numbered_prereleases_can_create_tags
     test_refuses_another_publishers_draft
     test_artifacts_cannot_come_from_another_run_commit_or_repository
     test_rejects_missing_duplicate_or_tampered_packages_before_any_mutation
