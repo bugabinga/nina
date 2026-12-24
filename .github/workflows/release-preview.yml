@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       base_version:
-        description: Baseline semver (defaults to RELEASE_BASE_VERSION variable)
+        description: Baseline version (legacy stable or 0.0.0-rcN), defaults to RELEASE_BASE_VERSION variable
         required: false
         type: string
 

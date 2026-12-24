@@ -10,10 +10,16 @@ Only the sandboxed profile below may read the installed Nvim configuration and p
 
 - From the Nina root, build once with `mise run build nina` before parallel sessions.
   For release QA supply the verified, extracted Linux executable instead.
+- Run `mise run qa:explore --preflight --binary /absolute/path/to/nina` once before discovery.
+  A separate clean session types a throwaway line, clears it with Ctrl+U and uses Shift and `:write` to save exactly `YES:!` followed by a newline.
+  A failed probe blocks discovery; it does not identify a Nina bug.
+- For a missing X11 backend or lost modifiers, try trusted private tools with `--nested-weston /absolute/path/to/weston` and `--xwayland /absolute/path/to/Xwayland`.
+  Use a wrapper for any matching Weston modules and libraries, not a global PATH change.
+  Repeat the probe and keep the same flags for discovery.
 - Start `mise run --raw qa:explore` in a dedicated detached terminal with a unique socket.
   Pass `--binary /absolute/path/to/nina` for a specific build.
   Do not pipe a fixed script for discovery.
-- Linux needs Weston with GL and fake seat, Xwayland, weston-screenshooter, AT-SPI2, gdbus, uv and /usr/bin/nvim.
+- Linux needs Weston with GL and fake seat, Xwayland, weston-screenshooter, AT-SPI2, gdbus, uv and `nvim` on the task’s PATH.
   Missing prerequisites → blocked, never fall back to a real desktop.
 - Wait for PID, disposable project directory, frame path and first roles report.
   Stage synthetic files inside that project, including Unicode as needed.

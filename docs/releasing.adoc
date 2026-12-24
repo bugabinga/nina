@@ -1,12 +1,25 @@
-= Release Nina
+= Publish a Nina prerelease
+
+Nina is experimental.
+Publish only `v0.0.0-rc1`, `v0.0.0-rc2` and so on until I explicitly decide otherwise.
+The last stable tag, `v1.0.1`, stays where it is.
+Labels group the notes, not the version numbers.
+Refreshing the draft or retrying publication keeps the same number.
+
+== Publish
 
 . Review the bot's version, notes and migrations.
 Never merge a preview.
 . Mark the candidate ready and squash it once all required checks pass on its exact head and GitHub no longer calls it out-of-date.
-Marking the candidate ready starts macOS session and package checks.
-A draft run or manual run cannot substitute for them.
+PRs run Linux checks, including replay, without allocating native packaging runners.
+The three protected native contexts are explicitly skipped, not evidence that a package works.
 After every merge to `main` the bot refreshes the candidate; wait for that refresh instead of updating the branch yourself.
-. Wait for *Release build* on that squash to succeed.
+. Wait for *Release build* on that squash to finish.
+Linux is required.
+Windows and macOS each run their own session tests before building, extracting and checking the ZIP.
+An unavailable runner or failed optional target means no ZIP for that platform.
+Check the job steps, not just the workflow badge.
+A manual *Targets* run exercises all platforms but never authorizes publication.
 . Run link:../.agents/skills/nina-qa/SKILL.md[release QA] on the verified package from that build, not a local build.
 Report blockers and missing coverage before publishing.
 Only an explicit waiver from the maintainer skips this step.
@@ -17,10 +30,12 @@ Only an explicit waiver from the maintainer skips this step.
 mise run release:publish
 ----
 
-This finds the unique build for the latest release squash, creates the tag and publishes without another prompt.
+This finds the unique build for the latest release squash, creates the tag and publishes a GitHub prerelease without another prompt.
 Once the release is public, the same command regenerates `help/` from the verified squash and pushes it to `gh-pages` using your existing `gh` login.
 The landing page and other assets stay untouched.
-Check https://github.com/bugabinga/nina/releases/latest[the release] for three ZIPs, `SHA256SUMS`, `provenance.json` and the reviewed notes.
+Check https://github.com/bugabinga/nina/releases[the new prerelease] for the Linux ZIP, any verified Windows and macOS ZIPs, `SHA256SUMS`, `provenance.json` and the reviewed notes.
+Missing platforms are named in the release notes.
+Do not add them later to an immutable release.
 After the Pages build finishes, check the version on the https://bugabinga.github.io/nina/help/[hosted manual].
 
 == If interrupted
@@ -32,11 +47,13 @@ Do not tag it by hand; its notes would omit the merges it skipped.
 that lists those merges and audits the stale squash.
 * Release QA rejected https://github.com/bugabinga/nina/pull/124[#124] despite a successful build.
 Never publish `4b2bdc8b0ff7251666295e88f1377f965a71450e`.
-While `v1.0.0` is untagged, the bot rebuilds the notes from `v0.2.1` and audits the rejected squash.
-Wait for the reattachment fix to appear in the replacement draft.
-Review the migration and fixes, then repeat the checks, squash, build and package QA above.
+The replacement has already shipped.
 A missing tag alone never authorizes skipping a candidate.
-* Failed build: rerun only failed jobs in the original run.
+* Failed required build: rerun only failed jobs in the original run.
+Stop on unexpected, inconsistent or altered artifacts.
+* RC1 only: https://github.com/bugabinga/nina/actions/runs/51482123026[the original build] used a shared gate that failed when macOS could not acquire a runner.
+Verify its separate Linux package, Windows session and Windows package jobs on the authorized squash.
+No other failed run qualifies.
 * Failed publication or manual refresh: repeat the command with the same account.
 If the release is already public, the publisher verifies it without replacing binaries and retries the manual refresh.
 If only the Pages deployment failed after the push, rerun that deployment in Actions.
@@ -47,7 +64,8 @@ After a https://docs.github.com/en/rest/releases/assets[502], remove only a conf
 == Repository settings
 
 * Protect `main` with a ruleset: squash-only PRs, resolved reviews and required classification, Rust, Nushell,
-replay and three native checks.
+replay and the three native check names.
+Keep the native names even though PRs skip these jobs.
 Enable *Require branches to be up to date before merging* there.
 Classification and target checks run on the candidate head, so without it GitHub lets a stale candidate merge (see above).
 * Add a ruleset for `refs/tags/v*` that forbids updating and deleting tags, and a second one that restricts tag creation to administrators.

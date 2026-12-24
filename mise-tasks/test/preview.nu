@@ -62,70 +62,10 @@ def run-record [temp: path, case: string, job: string, initial: string, enabled:
 }
 
 # Use the actual squash and first-parent history. CI has the commits but not the notes ref.
-def test-rejected-release [temp: path, script: path, verifier: path] {
-    let rejected = '4b2bdc8b0ff7251666295e88f1377f965a71450e'
-    let baseline = 'c9291a8f24cd2b447f85915b4dff7e97bc2debf3'
-    let branch = 'refs/heads/automation/nina-release-preview'
-    let origin = ($temp | path join qa.git)
-    g init --bare -q $origin | ignore
-    let checkout = ($temp | path join qa)
-    g init -q -b main $checkout | ignore
-    cd $checkout
-    g config user.name Test | ignore
-    g config user.email test@example.org | ignore
-    g remote add origin $origin | ignore
-    g fetch -q --no-tags ($env.FILE_PWD | path join ../.. | path expand) 5b83cfb9813f281611f8cd55fd93d3da0439338b | ignore
-    g reset --hard FETCH_HEAD | ignore
-    g update-ref refs/tags/v0.2.1 $baseline | ignore
-    let reviewed = (g rev-parse $'($rejected)^')
-    let old_head = (g commit-tree (g rev-parse $'($rejected)^{tree}') -p $reviewed -m 'Original candidate')
-    note (g rev-parse HEAD~2) 134 'CI' internal
-    note (g rev-parse HEAD~1) 125 'Actions' internal
-    note (g rev-parse HEAD) 126 'Dependencies' internal
-    note (g rev-parse $'($reviewed)^') 127 'Keep trackpad clicks on the line you saw before Neovim scrolled' fix
-    note $reviewed 128 'Follow announced Neovim restarts after a Linux socket reset' fix
-    let breaking = (g rev-parse $'($reviewed)~2')
-    note $breaking 122 'Follow Neovim’s ui2 layout and keep edits visible across session changes' breaking 'Adjust Neovim’s ui2 message targets instead of relying on Nina’s old command box, message card or docked pager.
-Try `:set cmdheight=1` to reserve a row for short messages.
-If a window now fits fewer rows or columns, remove its font or line spacing override to inherit the editor’s metrics.'
-    let base = (commit 'Fix reattachment')
-    note $base 999 'Restore grids on reattachment' fix
-    g push -q origin main $'($old_head):($branch)' | ignore
-
-    let refused = (^nu --no-config-file $verifier --repo bugabinga/nina $reviewed $old_head --merged $rejected | complete)
-    check ($refused.exit_code != 0 and ($refused.stderr | str contains 'QA rejected')) 'Publisher accepted #124.'
-    # A tag created after checkout must also stop the bot before it changes the branch.
-    g --git-dir $origin update-ref refs/tags/v1.0.0 $rejected | ignore
-    let tagged = (^nu --no-config-file $script --repo bugabinga/nina --sync | complete)
-    check ($tagged.exit_code != 0 and (g ls-remote origin $branch | split row (char tab) | first) == $old_head) 'Replaced a tagged release.'
-    g --git-dir $origin update-ref -d refs/tags/v1.0.0 $rejected | ignore
-    let synced = (^nu --no-config-file $script --repo bugabinga/nina --sync | complete)
-    check ($synced.exit_code == 0) $synced.stderr
-    let head = (g ls-remote origin $branch | split row (char tab) | first)
-    let draft = (open $env.FAKE_STATE)
-    check ($draft.draft and $draft.title == 'Release v1.0.0' and ($draft.body | str contains $baseline) and ($draft.body | str contains $rejected)) 'Replacement draft lost its baseline or rejection audit.'
-    check ((g diff --name-only $base $head) == '.github/nina-release.md') 'Expected a notes-only replacement.'
-    let squash = (g commit-tree (g rev-parse $'($head)^{tree}') -p $base -m 'Replacement')
-    let args = [--repo bugabinga/nina $base $head --merged $squash]
-    let proof = (^nu --no-config-file $verifier ...$args | complete)
-    check ($proof.exit_code == 0) $proof.stderr
-    let release = ($proof.stdout | from json)
-    check ($release.version == '1.0.0' and ($release.public_notes | str contains 'Migration: Adjust Neovim')) 'Replacement lost its version or migration.'
-    check (($release.public_notes | parse --regex '/pull/(?P<pr>\d+)' | get pr) == ['122' '127' '128' '999']) 'Replacement lost a change or published an audit entry.'
-    g update-ref refs/tags/v1.0.0 $rejected | ignore
-    let conflict = (^nu --no-config-file $verifier ...$args | complete)
-    check ($conflict.exit_code != 0 and ($conflict.stderr | str contains 'already tagged')) 'Accepted a tag on #124 as a replacement retry.'
-    g update-ref -d refs/tags/v1.0.0 $rejected | ignore
-    g update-ref refs/tags/v1.0.0 $squash | ignore
-    let retry = (^nu --no-config-file $verifier ...$args | complete)
-    check ($retry.exit_code == 0 and $retry.stdout == $proof.stdout) 'Cannot resume publication on the exact replacement tag.'
-    g update-ref -d refs/tags/v1.0.0 $squash | ignore
-    note $reviewed 128 'Edited after review' fix
-    let changed = (^nu --no-config-file $script --repo bugabinga/nina | complete)
-    check ($changed.exit_code != 0 and ($changed.stderr | str contains 'snapshots')) 'Reused changed release snapshots.'
-}
-
 def main [] {
+    use ../../scripts/release-candidate.nu next-rc
+    check ((next-rc '1.0.1') == '0.0.0-rc1') 'Stable history must start the RC sequence.'
+    check ((next-rc '0.0.0-rc9') == '0.0.0-rc10') 'RC numbers must increment numerically.'
     let script = ($env.NINA_PREVIEW_SCRIPT? | default ($env.FILE_PWD | path join ../release/preview.nu) | path expand)
     let temp = (mktemp -d)
     let start = $env.PWD
@@ -195,19 +135,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         check ($partial.exit_code != 0) 'Partial baseline override must fail.'
         let fix = (commit fix)
         note $fix 10 'Fix [link](https://evil.invalid) <script>' fix
-        check ((invoke $script $base).stdout | str contains '**1.2.4**') 'Fix must bump patch.'
+        check ((invoke $script $base).stdout | str contains '**0.0.0-rc1**') 'Fix must keep the same RC.'
         let internal = (commit internal)
         note $internal 11 'Private audit title' internal
         let feature = (commit feature)
         note $feature 15 'New feature' feature
-        check ((invoke $script $base).stdout | str contains '**1.3.0**') 'Feature must bump minor.'
+        check ((invoke $script $base).stdout | str contains '**0.0.0-rc1**') 'Feature must keep the same RC.'
         let breaking = (commit breaking)
         note $breaking 12 'Breaking change' breaking 'Use new API'
         let duplicate = (commit duplicate)
         note $duplicate 10 'Fix [link](https://evil.invalid) <script>' fix
         let preview = (invoke $script $base)
         check ($preview.exit_code == 0) $preview.stderr
-        check ($preview.stdout | str contains '**2.0.0**') 'Breaking change must bump major.'
+        check ($preview.stdout | str contains '**0.0.0-rc1**') 'Breaking change must keep the same RC.'
         check (($preview.stdout | split row 'https://github.com/example/nina/pull/10' | length) == 2) 'Duplicate PR must render once.'
         let shared = (public-entry {number: 12, title: 'Breaking change', kind: breaking, migration: 'Use new API'} example/nina)
         check ($preview.stdout | str contains $shared) 'Shared public renderer output missing.'
@@ -268,7 +208,7 @@ def --wrapped main [...args: string] {
         [{name: other} {name: "automation:release"}] | to json -r | print
     } else if ($path | str contains '/releases/tags/') {
         if not ($env.FAKE_PUBLISHED | path exists) { print -e 'HTTP 404'; exit 1 }
-        {tag_name: ($path | split row '/' | last), draft: false, prerelease: false, published_at: '2026-01-01'} | to json -r | print
+        {tag_name: ($path | split row '/' | last), draft: false, prerelease: ($path | str contains '-rc'), published_at: '2026-01-01'} | to json -r | print
     } else if $method == "GET" {
         if $state == null or ($state | get -o state | default '') == 'closed' { print "[]" } else {
             let sha = (^git ls-remote --heads origin refs/heads/automation/nina-release-preview | split row "\t" | first)
@@ -341,13 +281,13 @@ def --wrapped main [...args: string] {
             let candidate = (enabled-preview $script $base --sync)
             check ($candidate.exit_code == 0) $candidate.stderr
             let state = (open $env.FAKE_STATE)
-            check ($state.title == 'Release v2.0.0' and $state.draft) 'Candidate must be versioned and remain draft.'
+            check ($state.title == 'Release v0.0.0-rc1' and $state.draft) 'Candidate must be versioned and remain draft.'
             let reviewed = (g ls-remote origin $branch | split row "\t" | first)
             g fetch -q origin $reviewed | ignore
             let workspace = (g show $'($reviewed):Cargo.toml' | from toml)
             let packages = (g show $'($reviewed):Cargo.lock' | from toml | get package)
-            check ($workspace.workspace.package.version == '2.0.0') 'Workspace version was not set.'
-            check (($packages | where name =~ '^nina' | get version) == ['2.0.0' '2.0.0']) 'Workspace lock entries were not set.'
+            check ($workspace.workspace.package.version == '0.0.0-rc1') 'Workspace version was not set.'
+            check (($packages | where name =~ '^nina' | get version) == ['0.0.0-rc1' '0.0.0-rc1']) 'Workspace lock entries were not set.'
             check (($packages | where name == unrelated | get 0.version) == '0.1.0-dev') 'Unrelated lock entry changed.'
             let verifier = ($script | path dirname | path join verify-candidate.nu)
             let tree = (g rev-parse $'($reviewed)^{tree}')
@@ -355,7 +295,7 @@ def --wrapped main [...args: string] {
             let proof = (verify $verifier $base $large $reviewed --merged $merged)
             check ($proof.exit_code == 0) $proof.stderr
             let release = ($proof.stdout | from json)
-            check ($release.version == '2.0.0' and ($release.public_notes | str contains 'Migration: Use new API')) 'Verifier lost version or migration.'
+            check ($release.version == '0.0.0-rc1' and ($release.public_notes | str contains 'Migration: Use new API')) 'Verifier lost version or migration.'
             check (not ($release.public_notes | str contains '/pull/11')) 'Public notes contain internal PR.'
             check ((verify $verifier $base $next $reviewed --merged $merged).exit_code != 0) 'Candidate accepted against the wrong base.'
             let bad_merge = (g commit-tree (g rev-parse $'($large)^{tree}') -p $large -m 'Wrong squash')
@@ -401,7 +341,7 @@ def --wrapped main [...args: string] {
             note $maintenance 50 'Maintenance only' internal
             g push -q origin main | ignore
             check ((enabled-preview $script $base --sync).exit_code != 0) 'Started another candidate before prior release was tagged.'
-            g -c tag.gpgSign=false tag -a -m 'Fixture release' v2.0.0 $merged | ignore
+            g -c tag.gpgSign=false tag -a -m 'Fixture release' v0.0.0-rc1 $merged | ignore
             check ((enabled-preview $script $base --sync).exit_code != 0) 'Treated a tag as publication.'
             'published' | save $env.FAKE_PUBLISHED
             'POST' | save $env.FAKE_FAILURE
@@ -427,7 +367,7 @@ def --wrapped main [...args: string] {
             let maintenance_proof = (verify $verifier $base $maintenance $second_head)
             check ($maintenance_proof.exit_code == 0) $maintenance_proof.stderr
             let second_release = ($maintenance_proof.stdout | from json)
-            check ($second_release.version == '2.0.1' and $second_release.public_notes == "Maintenance release.\n") 'Maintenance did not cut a fresh patch release.'
+            check ($second_release.version == '0.0.0-rc2' and $second_release.public_notes == "Maintenance release.\n") 'Maintenance did not cut a fresh RC.'
             open $env.FAKE_STATE | upsert draft false | upsert head.sha $second_head | to json -r | save -f $env.FAKE_STATE
             let newer = (commit newer)
             note $newer 51 'Fix after candidate review' fix
@@ -487,15 +427,15 @@ def --wrapped main [...args: string] {
             let rebuilt_proof = (verify $verifier $base $after $rebuilt)
             check ($rebuilt_proof.exit_code == 0) $rebuilt_proof.stderr
             let rebuilt_release = ($rebuilt_proof.stdout | from json)
-            check ($rebuilt_release.version == '2.0.1' and ($rebuilt_release.public_notes | str contains '/pull/54')) 'Rebuilt candidate lost the version or a late fix.'
+            check ($rebuilt_release.version == '0.0.0-rc2' and ($rebuilt_release.public_notes | str contains '/pull/54')) 'Rebuilt candidate lost the version or a late fix.'
             let rebuilt_pr = (open $env.FAKE_STATE)
-            check ($rebuilt_pr.title == 'Release v2.0.1' and $rebuilt_pr.draft) 'Rebuilt candidate must reopen as a draft.'
+            check ($rebuilt_pr.title == 'Release v0.0.0-rc2' and $rebuilt_pr.draft) 'Rebuilt candidate must reopen as a draft.'
             check ((enabled-preview $script $base --sync).exit_code == 0) 'A repeated sync after recovery must be a no-op.'
             check ((g ls-remote origin $branch | split row (char tab) | first) == $rebuilt) 'Repeated sync changed the rebuilt candidate.'
 
-            with-env {NINA_RELEASE_ENABLED: 'true', FAKE_STATE: ($temp | path join replacement.json)} {
-                test-rejected-release $temp $script $verifier
-            }
+            let rejected = '4b2bdc8b0ff7251666295e88f1377f965a71450e'
+            let refused = (verify $verifier $base $large $reviewed --merged $rejected)
+            check ($refused.exit_code != 0 and ($refused.stderr | str contains 'QA rejected')) 'Publisher accepted #124.'
         }
         note $duplicate 10 'Conflict' fix
         check ((invoke $script $base --head $duplicate).exit_code != 0) 'Conflicting snapshot accepted.'

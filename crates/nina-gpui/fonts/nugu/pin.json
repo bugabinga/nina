@@ -1,10 +1,10 @@
 {
-  "version": "0.3.0",
-  "commit": "c151ef7fd1c8b241cec052146276babf0cf0176f",
-  "sha256": "8ffff91e17408cfbff16f85ba836bb5814ec8e37ea3115a95a38f9951e7e6188",
+  "version": "0.4.0",
+  "commit": "32c48ac03463b95985f2f02872885c28eb958534",
+  "sha256": "0524199a84d4c0c82dacd2dee4087f30c9097130dfa226353b0ef9eccd31fdca",
   "inventory": {
-    "archive_bytes": 333548087,
-    "ttf_bytes": 215731304,
+    "archive_bytes": 400948773,
+    "ttf_bytes": 258758956,
     "desktop_faces": 161,
     "licenses": [
       "Code-icons.txt",

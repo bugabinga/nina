@@ -107,23 +107,60 @@ text = [
 ]
 
 [[section]]
-title = "Editor fonts"
+title = "Change the editor font"
 text = [
-  "Nina bundles all 15 Nugu families, including Nugu Code, Mono, Sans, Sans Condensed, Serif, Math and the script-specific Sans families. An installed family takes precedence over its bundled copy. Nina uses Nugu Code when guifont is unset, empty, or names no available family.",
-  "Set Neovim's guifont to choose the editor family and size; the first available family sets the grid metrics and the base size for native chrome. Later available guifont families are offered to the graphics backend for missing grid glyphs, at the selected grid size, before bundled and platform fallback. Exact glyph coverage and fallback of symbols-only families depend on the platform backend.",
-  "If Arabic looks smaller than the surrounding text, the fallback font may be too tall for the row. Give that family a fallback scale to fit its actual ink instead of relying on the font’s line height. On Linux, try :set guifont=DejaVu\\ Sans\\ Mono:h22 if that family is installed. This changes the whole editor font, not just Arabic.",
+  "Set guifont in Neovim to an installed family and size. For example, on Linux:",
+]
+example = '''
+:set guifont=DejaVu\ Sans\ Mono:h16
+'''
+
+[[section]]
+title = "Add a language fallback"
+text = [
+  "Install a font for the language you need on the machine running Nina.",
+  "After setting guifont, append the family without replacing your primary font. For Japanese with Nugu Sans JP installed:",
+]
+example = '''
+:set guifont+=Nugu\ Sans\ JP
+'''
+link = [
+  { label = "Browse Nugu fonts and downloads (online)", href = "https://site.bugabinga.net/nugu-font/" },
+]
+
+[[section]]
+title = "Choose a sidebar font"
+text = [
+  "To use Nugu Code in the sidebar instead of Nugu Sans Condensed, put this rule in Nina’s config.kdl.",
+  "If you already have a typography list, add the rule to that list and restart Nina.",
+]
+example = '''
+typography #"[{"role":"sidebar","families":["Nugu Code"]}]"#
+'''
+
+[[section]]
+title = "Font selection"
+text = [
+  "Nina includes Nugu Code in regular, bold, italic and bold italic for editing, and Nugu Sans Condensed in regular and bold for the sidebar and completion menu.",
+  "Install other families, weights and language fallbacks on the machine running Nina. An installed family takes precedence over its bundled copy.",
+  "If icons are missing, check for an older installed Nugu Code first. Nugu Code 0.4.0 includes most Nerd Font icons, but omits some brand marks.",
+  "Nina uses Nugu Code when guifont is unset, empty, or names no available family. Set Neovim's guifont to choose the editor family and size; the first available family sets the grid metrics and the base size for native chrome.",
+  "Later available guifont families are offered to the graphics backend for missing grid glyphs, at the selected grid size, before bundled and platform fallback. Exact glyph coverage and fallback of symbols-only families depend on the platform backend.",
+  "If Arabic looks smaller than the surrounding text, the fallback font may be too tall for the row. Give that family a fallback scale to fit its actual ink instead of relying on the font’s line height.",
   "Guifontwide applies only to Neovim's two-cell spans and never sets grid metrics; choose a wide face with matching height and twice the advance. If the protocol supplies a highlight font, Nina uses the family when installed, but still fits its glyphs to the grid span rather than moving later cells.",
-  "A window whose typography role has its own family or size is drawn with that face’s cells: Nvim wraps its text and places its cursor in the cells Nina paints. A terminal at 80% therefore shows more columns and rows in its split; the split frame, status lines and the default grid keep the editor’s cells. Floats, including the command line, messages, dialogs and the pager, take their role’s cells too; one that would not fit the workspace is resized to fit. Removing a role’s rule hands its grids back to Nvim’s own size.",
+  "A window whose typography role has its own family or size is drawn with that face’s cells: Nvim wraps its text and places its cursor in the cells Nina paints. A terminal at 80% therefore shows more columns and rows in its split; the split frame, status lines and the default grid keep the editor’s cells.",
+  "Floats, including the command line, messages, dialogs and the pager, take their role’s cells too; one that would not fit the workspace is resized to fit. Removing a role’s rule hands its grids back to Nvim’s own size.",
   "Only wght has an effect among variable axes: Nina passes it to the host’s weight matcher, which selects the nearest installed face. Other axis requests survive capture, appear as unsupported in the Frame lab and never change the rendering.",
 ]
 
 [[section]]
 title = "Workshop typography"
 text = [
+  "The examples below use additional installed Nugu families, including Sans, Mono, Serif and Sans Arabic.",
   "Enlarge the editor, keep the sidebar fixed and let the terminal follow at 80%. Try docs/workshop.kdl from the source tree, or pass the same JSON array to --typography or NINA_TYPOGRAPHY. The winning list replaces the whole list below it; [] restores native settings.",
   "Declare a named style before referring to it with use. Later rules for the same role replace only the properties they specify.",
   "Choose families in fallback order, bold and italic as booleans, and either size in logical pixels or scale as a percentage. Use whole numbers for sizes and percentages.",
-  "The editor inherits guifont and linespace from Nvim. Other roles inherit the effective editor settings, including live changes to settings they do not override.",
+  "The editor inherits guifont and linespace from Nvim. Grid roles inherit the effective editor settings. The sidebar and completion menu follow the editor size but use their own default family unless you set one.",
   "Set linespace to a whole number of extra logical pixels per row; 0 adds no padding. Only the editor rule sets shared grid spacing; other rules set spacing on their own grids or completion menu rows. The sidebar does not accept linespace; an explicit sidebar size or scale overrides compact-sidebar.",
   "An independent grid can use its role’s size, family or linespace without changing the split frame or the shared grid. Grids return to Nvim’s size when the role inherits the editor again, for example after replacing a terminal with source.",
   "Available roles: editor, terminal, sidebar, completion, hover, signature, diagnostic, command, message, dialog and pager.",

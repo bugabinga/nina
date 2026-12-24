@@ -3,13 +3,30 @@ title = "Install and update"
 [[section]]
 title = "Get the ZIP"
 text = [
+  "Nina is experimental.",
+  "Choose the prerelease with the highest 0.0.0-rc number.",
+  "GitHub marks an older stable version as Latest.",
+  "Every prerelease includes Linux. If Windows or macOS is missing, use the most recent prerelease with a ZIP for your system.",
   "Download the ZIP for your system and extract it to a new directory you own.",
   "Keep bin/ beside share/ so nina --manual can find share/nina/help/.",
   "Linux and macOS also include share/man/man1/nina.1.",
 ]
 link = [
-  { label = "Latest release (online)", href = "https://github.com/bugabinga/nina/releases/latest" },
+  { label = "Prereleases (online)", href = "https://github.com/bugabinga/nina/releases" },
 ]
+
+[[section]]
+title = "Follow prereleases with mise"
+text = [
+  "Replace Nina’s entry in your mise config with this table.",
+  "Choose by publication date because the old 1.x versions sort above 0.0.0-rc1.",
+]
+example = '''
+[tools."github:bugabinga/nina"]
+version = "latest"
+prerelease = true
+version_order = "published_at"
+'''
 
 [[section]]
 title = "Linux · x86-64"
@@ -24,6 +41,35 @@ mkdir -p "$prefix"
 unzip nina-linux-x86_64.zip -d "$prefix"
 "$prefix/bin/nina" --version
 "$prefix/bin/nina" --manual
+'''
+
+[[section]]
+title = "Linux · app launcher and file associations"
+text = [
+  "Unpacking Nina leaves your desktop settings alone.",
+  "To add Nina to the launcher and Open With menu, put nina and nvim on your desktop session’s PATH, not just your shell’s.",
+  "From the same shell as above, copy the launcher and icon into your user account.",
+]
+example = '''
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+app=applications/nina.desktop
+install -Dm644 "$prefix/share/$app" "$data/$app"
+icon=icons/hicolor/scalable/apps/nina.svg
+install -Dm644 "$prefix/share/$icon" "$data/$icon"
+update-desktop-database "$data/applications"
+'''
+
+[[section]]
+title = "Choose which files open in Nina"
+text = [
+  "On Linux, choose Nina in your file manager’s Open With menu or use xdg-mime for a specific file type.",
+  "Note the previous default first so you can switch back.",
+  "This example changes plain text only.",
+]
+example = '''
+xdg-mime query default text/plain
+xdg-mime default nina.desktop text/plain
+xdg-mime query default text/plain
 '''
 
 [[section]]

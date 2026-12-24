@@ -129,8 +129,14 @@ def embed(archive, out, pin):
             raise ValueError(f"Stale Nugu notices: {list(stale)}")
         manifest = json.loads(release.read("manifest.json"))
         # GPUI uses the first face in a family for explicit fallback chains.
-        names = sorted((n for n in manifest if n.endswith(".ttf")),
-                       key=lambda n: (not n.endswith("-Regular.ttf"), n))
+        names = [
+            "static/ttf/NuguCode-Regular.ttf",
+            "static/ttf/NuguCode-Bold.ttf",
+            "static/ttf/NuguCode-Italic.ttf",
+            "static/ttf/NuguCode-BoldItalic.ttf",
+            "static/ttf/NuguSansCondensed-Regular.ttf",
+            "static/ttf/NuguSansCondensed-Bold.ttf",
+        ]
         faces = []
         for name in names:
             face = manifest[name]
@@ -147,6 +153,21 @@ def embed(archive, out, pin):
                 f'range: {start:_}..{data.tell():_} }},\n'
             )
         (out / "nugu.rs").write_text("&[\n" + "".join(faces) + "]\n", encoding="utf-8")
+
+        # Only Linux renderer tests include these stand-ins for user-installed fonts.
+        if os.environ.get("CARGO_CFG_TARGET_OS") == "linux":
+            fixtures = [
+                "NuguCode-Thin", "NuguMono-Regular", "NuguMono-Italic", "NuguMono-ThinItalic",
+                "NuguMono-BoldItalic", "NuguSerif-Regular", "NuguSerif-Bold", "NuguSans-Regular",
+                "NuguSans-BoldItalic", "NuguSansArabic-Regular", "NuguSansHebrew-Regular",
+            ]
+            for fixture in fixtures:
+                (out / f"{fixture}.ttf").write_bytes(release.read(f"static/ttf/{fixture}.ttf"))
+            (out / "test-fonts.rs").write_text(
+                "&[\n" + "".join(f'include_bytes!("{f}.ttf") as &[u8],\n' for f in fixtures) + "]\n",
+                encoding="utf-8",
+            )
+            (out / "NuguCodeVar-Roman.ttf").write_bytes(release.read("variable/NuguCodeVar-Roman.ttf"))
 
 
 if __name__ == "__main__":

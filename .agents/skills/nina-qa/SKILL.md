@@ -20,6 +20,8 @@ A green suite is not a campaign.
 1. Pin source revision, build identity, OS, Nvim version and configuration.
    Run the project gates and identify the binary before sharing it with testers.
    If a candidate cannot be verified, report that gap rather than substituting a build.
+   Before assigning Linux sessions, run the [private input preflight](references/desktop.md#start) on that binary.
+   Stop on failure and pass the verified compositor options to every tester.
 2. Search [issue memory](references/issues.md) privately and choose distinct [assignments](references/journeys.md).
    Reserve time for follow-up and independent challenges.
    Keep prior reports, expected failures and other testers’ conclusions out of discovery briefs.
@@ -66,6 +68,7 @@ Give outside perspectives their own space, including disagreements and friction 
 For each actionable finding link its issue or explain what prevented tracking.
 The spec remains authoritative; preferences alone never become bugs, release blockers or requirements.
 For release QA verify installed startup, a real edit/save/reopen, offline help and normal shutdown in addition to the journeys.
+For Linux offline help, use the [isolated manual probe](references/offline-manual.md) on the verified extracted installation; a private compositor alone does not isolate a browser.
 Name missing platform evidence explicitly.
 Stop publication for missing required evidence, data loss, wrong input targets, hangs or unresolved release blockers and return the decision to the user.
 A clean run covers only the paths observed.
