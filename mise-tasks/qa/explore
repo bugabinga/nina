@@ -2,6 +2,9 @@
 # MISE description="Explore one disposable Nina session on Linux with native keys, AT-SPI and screenshots"
 # USAGE flag "--binary <path>" help="Absolute path to a verified Nina executable instead of target/debug/nina"
 # USAGE flag "--profile <name>" help="Owned editor profile: clean (default) or bugabinga (requires Bubblewrap)"
+# USAGE flag "--preflight" help="Check private desktop input with a clean editor and exit"
+# USAGE flag "--nested-weston <path>" help="Absolute path to the nested Weston executable or wrapper"
+# USAGE flag "--xwayland <path>" help="Absolute path to the private Xwayland executable"
 # USAGE flag "--attached" help="Attach to a disposable private Nvim server and allow reconnecting"
 # /// script
 # requires-python = ">=3.11"
@@ -41,37 +44,54 @@ def input_device(work, env, start, cleanup):
     def field(data):
         return len(data).to_bytes(2, 'big') + data
 
+    def tool(option, default):
+        path = os.environ.get('usage_' + option) or default
+        if path != default and not Path(path).is_absolute():
+            raise SystemExit(f'Expected an absolute path for {default}')
+        return path
+
+    def failure(layer, log, reason):
+        detail = log.read_text(errors='replace')[-2000:].strip()
+        return RuntimeError(f'{layer}: {reason}\n{detail or "No child diagnostic"}')
+
+    xlog = work / 'xwayland.log'
+    wlog = work / 'nested-weston.log'
     auth = work / 'Xauthority'
     secret = field(b'MIT-MAGIC-COOKIE-1') + field(os.urandom(16))
     auth.write_bytes(b'\xff\xff' + field(b'') + field(b'') + secret)
     read, write = os.pipe()
     with os.fdopen(read, 'rb') as pipe:
-        with os.fdopen(write, 'wb'):
-            server = start('Xwayland', '-displayfd', str(write), '-auth', auth,
+        with os.fdopen(write, 'wb'), xlog.open('wb') as stderr:
+            server = start(tool('xwayland', 'Xwayland'), '-displayfd', str(write), '-auth', auth,
                            '-nolisten', 'tcp', '-geometry', '1200x760', '-noreset',
-                           pass_fds=(write,), stderr=sp.DEVNULL)
+                           pass_fds=(write,), stderr=stderr)
         if not select.select([pipe], [], [], 10)[0]:
-            raise RuntimeError('private Xwayland did not start')
+            raise failure('Private Xwayland', xlog, 'startup timed out')
         number = pipe.readline().strip()
     if not number.isdigit() or server.poll() is not None:
-        raise RuntimeError('missing private display')
+        raise failure('Private Xwayland', xlog, 'missing private display')
     auth.write_bytes(b'\x01\x00' + field(socket.gethostname().encode()) + field(number) + secret)
     os.environ['XAUTHORITY'] = env['XAUTHORITY'] = str(auth)
     env['DISPLAY'] = ':' + number.decode()
     conn = display.Display(env['DISPLAY'])
     cleanup.callback(conn.close)
     del env['WAYLAND_DISPLAY']
-    inner = start('weston', '-B', 'x11', '--debug', '--renderer=gl', '--shell=kiosk',
-                  '--width=1140', '--height=704', '--idle-time=0', '-S', 'inner',
-                  '--no-config', stderr=sp.DEVNULL)
+    with wlog.open('wb') as stderr:
+        inner = start(tool('nested_weston', 'weston'), '-B', 'x11', '--debug', '--renderer=gl',
+                      '--shell=kiosk', '--width=1140', '--height=704', '--idle-time=0',
+                      '-S', 'inner', '--no-config', stderr=stderr)
     for _ in range(150):
+        if server.poll() is not None:
+            raise failure('Private Xwayland', xlog, 'exited during nested startup')
+        if inner.poll() is not None:
+            raise failure('Nested Weston', wlog, f'exited with status {inner.returncode}')
         hosts = [w for w in conn.screen().root.query_tree().children
                  if w.get_attributes().map_state == X.IsViewable]
         if len(hosts) == 1 and (work / 'inner').is_socket():
             break
         time.sleep(.05)
     else:
-        raise RuntimeError('no unique nested Weston host')
+        raise failure('Nested Weston', wlog, 'expected one mapped host and the inner socket')
     host = hosts[0]
     host.set_input_focus(X.RevertToParent, X.CurrentTime)
     conn.sync()
@@ -137,6 +157,22 @@ def chords(conn, groups):
             raise ValueError
 
 
+def check_input(conn, send, project, app):
+    # Exercise actual editing and Ex input, not just receipt of X key events.
+    target = project / 'probe'
+    for chord in list(chords(conn, ['idiscard', ['Control_L', 'u'], 'YES:!', ['Escape'], ':write probe\n'])):
+        send(chord)
+    for _ in range(100):
+        if target.is_file() and target.read_bytes() == b'YES:!\n':
+            print('Private input passed: Ctrl+U, Shift and :write saved YES:!', flush=True)
+            return
+        if app.poll() is not None:
+            raise RuntimeError(f'Input probe: Nina exited with status {app.returncode}')
+        time.sleep(.05)
+    raise RuntimeError('Private input failed: expected YES:! and a newline; check Ctrl+U, Shift '
+                       'and :write through Xwayland and nested Weston before testing Nina')
+
+
 def personal_nvim(work, project):
     # Recreate the path, not the contents of HOME: installed queries use absolute symlinks.
     home = Path.home()
@@ -198,6 +234,9 @@ def main():
     attached = os.environ.get('usage_attached') == 'true'
     if profile not in ('clean', 'bugabinga') or (attached and profile != 'clean'):
         raise SystemExit('Use clean or bugabinga; --attached supports only clean')
+    preflight = os.environ.get('usage_preflight') == 'true'
+    if preflight and (attached or profile != 'clean'):
+        raise SystemExit('--preflight requires a clean owned session')
     binary = Path(os.environ.get('usage_binary') or ROOT / 'target/debug/nina')
     if not binary.is_absolute() or not binary.is_file():
         raise SystemExit('Build Nina first or supply --binary with an absolute path')
@@ -267,6 +306,10 @@ end})
             return app, ui
 
         app, ui = launch()
+        if preflight:
+            ui.step('clean editor focus').wait(role='label', state='focused')
+            check_input(conn, send, project, app)
+            return
         while app.poll() is None:
             time.sleep(.25)
             if app.poll() is not None:
