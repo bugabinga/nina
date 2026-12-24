@@ -6,7 +6,7 @@
 Proposed version: **0.0.0-rc2**
 Baseline: `548d46e2fd4097373c3f08b42b2abb8ab7ed7c73` (v0.0.0-rc1)
 History through the baseline is excluded prehistory.
-Main: `aad1891ca2570fd76b40474ac328a16eacd6bf86`
+Main: `8b350263e804cc4506ee3dbbf60b261688582685`
 
 ## Breaking
 
@@ -21,7 +21,7 @@ Main: `aad1891ca2570fd76b40474ac328a16eacd6bf86`
 
 ## Fix
 
-None.
+- Document how to preserve terminal output across split resizes ([#143](https://github.com/bugabinga/nina/pull/143))
 
 ## Audit (not release notes)
 
