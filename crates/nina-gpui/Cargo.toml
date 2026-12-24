@@ -38,6 +38,10 @@ unicode-segmentation.workspace = true
 smol_str.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = [

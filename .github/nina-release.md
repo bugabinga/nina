@@ -1,12 +1,12 @@
-<!-- nina-release-candidate:v1 1.0.1 -->
-# Release v1.0.1
+<!-- nina-release-candidate:v1 0.0.0-rc1 -->
+# Release v0.0.0-rc1
 
 **Merge only after the current candidate checks pass.**
 
-Proposed version: **1.0.1**
-Baseline: `2cff0f4f7366a34bb5d228869f66e4ad03a5f75f` (v1.0.0)
+Proposed version: **0.0.0-rc1**
+Baseline: `8655421b7979abf286f641caa7d1541ba4654de8` (v1.0.1)
 History through the baseline is excluded prehistory.
-Main: `85f3a44ab9deac19aa8b4c5ca5cac87b7f089de3`
+Main: `4565cf8a92e9a5394aaf59b3fcd97501e7177fe0`
 
 ## Breaking
 
@@ -14,17 +14,15 @@ None.
 
 ## Feature
 
-None.
+- Follow Nina’s experimental builds as numbered prereleases ([#160](https://github.com/bugabinga/nina/pull/160))
 
 ## Fix
 
-- Protect edits when the connection to Neovim fails ([#139](https://github.com/bugabinga/nina/pull/139))
-- Update bundled Nugu fonts to 0\.3\.0 and check for new releases weekly ([#141](https://github.com/bugabinga/nina/pull/141))
-- Resume interrupted Nugu downloads during builds ([#142](https://github.com/bugabinga/nina/pull/142))
+- Let :cquit abort a Git commit even after saving the message ([#151](https://github.com/bugabinga/nina/pull/151))
 
 ## Audit (not release notes)
 
-- [#144](https://github.com/bugabinga/nina/pull/144)
+- [#149](https://github.com/bugabinga/nina/pull/149)
 
 ## Unclassified first-parent commits
 

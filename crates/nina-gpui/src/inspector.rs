@@ -2248,7 +2248,8 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
     use std::sync::Arc;
 
     use crate::cell_painter::{
-        DEFAULT_FONT_FAMILY, GlyphCache, GridPaint, install_fonts, make_font, paint_grid,
+        DEFAULT_FONT_FAMILY, GlyphCache, GridPaint, UI_FONT_FAMILY, install_fonts, make_font,
+        paint_grid,
     };
     use nina_core::config::LaunchMode;
     use nina_core::presentation::scene::{CellMetrics, PresentationMemory, SceneParams};
@@ -2271,7 +2272,7 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
                     let font = GridFont {
                         ink: None,
                         fallbacks: None,
-                        family: DEFAULT_FONT_FAMILY,
+                        family: UI_FONT_FAMILY,
                         size_px: 15.0,
                         face: nina_core::font::GridFace::default(),
                         wide: None,
@@ -2325,7 +2326,7 @@ fn style_runs_use_painted_faces_even_with_one_highlight() {
                         px(15.0),
                         &[gpui::TextRun {
                             len: text.len(),
-                            font: make_font(DEFAULT_FONT_FAMILY, false, false),
+                            font: make_font(UI_FONT_FAMILY, false, false),
                             color: gpui::white(),
                             background_color: None,
                             underline: None,

@@ -18,6 +18,8 @@ Disagreement, missing evidence and unresolved defects block acceptance.
 The `build` field is a SHA-256 digest, without a prefix.
 For mechanical, QA, comparison and per-spec judge records it identifies the same tested executable for that spec.
 For `linux`, `macos` and `windows`, use the digest of that platform's actual native ZIP from the specified CI run.
+For the manual and release specs, supply a native receipt for every shipped ZIP.
+Linux is required; leave an unavailable platform missing rather than recording a pass.
 For `hosted`, use the digest of the published `provenance.json`.
 The verifier compares the tested packages with the published assets, provenance and checksums, and checks the live manual against the bundled files.
 

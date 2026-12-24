@@ -23,9 +23,9 @@ Agree the first release range and account explicitly for pre-existing history; n
 <p>Enable each broad routine group when its ecosystem is present: Cargo workspace or GitHub Actions. Apply ordinary PR classification and checks to the resolved batch; urgent security updates need not wait.
 <strong>Touches:</strong> Dependabot configuration, dependency manifests, lockfile where applicable and ordinary PR checks.
 <strong>Proof:</strong> compatible updates in one ecosystem share a PR; a failure can be narrowed without permanently fragmenting subsequent batches.</p>
-<h2>E · Once all three targets produce artifacts: authorize publication</h2>
-<p>Make current target checks mandatory on the candidate. Only an authorized merge of the managed release PR may tag the release commit and publish its verified artifacts. Ordinary PRs get no publication credentials.
+<h2>E · Authorize publication of verified packages</h2>
+<p>Require current Linux checks on the candidate and build native packages only after its squash or on demand. Only an authorized merge of the managed release PR may tag the release commit and publish its verified artifacts. Ordinary PRs get no publication credentials.
 <strong>Touches:</strong> release PR checks, protected release authority, target artifacts, checksums, provenance, GitHub Releases and the landing page’s published-release link.
-<strong>Proof:</strong> an ordinary PR with the bot label cannot publish; one failed target blocks release. Interrupt verification after merge and retry: nothing partial is published, then exactly one release exposes artifacts for the tagged commit without replacing published binaries.</p>
+<strong>Proof:</strong> an ordinary PR with the bot label cannot publish; failed Linux verification blocks release; unavailable secondary platforms are named and omitted. Interrupt verification after merge and retry: nothing partial is published, then exactly one release exposes artifacts for the tagged commit without replacing published binaries.</p>
 <p>Choose automation packages, runner details and packaging formats when the relevant chunk has real inputs. Maintenance reuses the same path; it needs no second publishing workflow.</p>
 </article>

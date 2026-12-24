@@ -7,7 +7,7 @@ export const MANAGED = '.github/nina-release.md'
 export const MARKER = '<!-- nina-release-preview: managed draft; not publication authority -->'
 export const DEFAULT_BASE = 'ab535d8b7a988e4438c7aecb4d87da3c5a0c6251'
 
-# Release QA rejected #124. Never publish this squash; rebuild v1.0.0 with the reattachment fix.
+# Release QA rejected #124. Never publish or build on this squash.
 const QA_REJECTED = '4b2bdc8b0ff7251666295e88f1377f965a71450e'
 
 # Capture external failures rather than accepting partial Git or API output.
@@ -18,9 +18,17 @@ export def checked [result: record] {
 
 export def --wrapped git [...args: string] { checked (^git ...$args | complete) }
 
+# Stable versions are read-only history. Refreshing a draft never consumes a number.
+export def next-rc [version: string] {
+    if $version =~ '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' { return '0.0.0-rc1' }
+    if $version !~ '^0\.0\.0-rc[1-9][0-9]*$' { error make {msg: 'Invalid release baseline.'} }
+    let number = ($version | str replace '0.0.0-rc' '' | into int)
+    $'0.0.0-rc($number + 1)'
+}
+
 def assemble [base: string, base_version: string, head: string, repo: string, skipped: list<string>] {
     if not ($base =~ '^[0-9a-f]{40}$') { error make {msg: 'Baseline must be a full lowercase commit SHA.'} }
-    if not ($base_version =~ '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { error make {msg: 'Base version must be plain semver.'} }
+    let version = (next-rc $base_version)
     if not ($repo =~ '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { error make {msg: 'Invalid GitHub repository.'} }
     if (git rev-parse --verify $'($base)^{commit}') != $base { error make {msg: 'Baseline is not an exact commit.'} }
     let chain = (first-parents $head)
@@ -59,17 +67,11 @@ def assemble [base: string, base_version: string, head: string, repo: string, sk
             if ($previous | first) != $record { error make {msg: $'Conflicting snapshots for PR #($number).'} }
         } else { $records = ($records | append $record) }
     }
-    let parts = ($base_version | split row '.' | each {|v| $v | into int })
-    let kinds = ($records | get -o kind | default [])
-    let version = if 'breaking' in $kinds { $'(($parts | get 0) + 1).0.0' } else if 'feature' in $kinds { $'($parts | get 0).(($parts | get 1) + 1).0' } else if 'fix' in $kinds { $'($parts | get 0).($parts | get 1).(($parts | get 2) + 1)' } else { $base_version }
     {version: $version, records: $records, setup: $setup, gaps: $gaps, baseline: $base, base_version: $base_version}
 }
 
 export def render [range: record, head: string, repo: string, candidate: bool] {
-    let version = if $candidate and $range.version == $range.base_version {
-        let parts = ($range.version | split row '.')
-        $'($parts.0).($parts.1).(($parts.2 | into int) + 1)'
-    } else { $range.version }
+    let version = $range.version
     let title = if $candidate { $'Release v($version)' } else { $"Release v($version) \(preview only\)" }
     let marker = if $candidate { $'<!-- nina-release-candidate:v1 ($version) -->' } else { $MARKER }
     let heading = if $candidate { $'# ($title)' } else { '# Release preview' }
@@ -79,9 +81,6 @@ export def render [range: record, head: string, repo: string, candidate: bool] {
     let audit = ($range.records | where kind == internal | each {|r| $"- [#($r.number)]\(https://github.com/($repo)/pull/($r.number)\)" })
     let setup = ($range.setup | each {|r| $"- [#($r.number)]\(https://github.com/($repo)/pull/($r.number)\) · internal setup before capture: `($r.sha)`" })
     let audit = ($audit | append $setup | append ($range.superseded? | default [] | each {|sha| $"- Stale candidate squash, superseded and never published: `($sha)`" }))
-    let audit = if $range.anchor? == $QA_REJECTED {
-        $audit | append $"- Release QA rejected #124; never publish this squash: `($QA_REJECTED)`"
-    } else { $audit }
     let gaps = ($range.gaps | each {|sha| $'- `($sha)`' })
     let audit_md = if ($audit | is-empty) { 'None.' } else { $audit | str join "\n" }
     let gaps_md = if ($gaps | is-empty) { 'None.' } else {
@@ -132,42 +131,28 @@ export def initial-pair [] {
 }
 
 # A stale squash names a different main than its parent. Keep the last on-base squash as
-# the bot branch's tree anchor, even when QA disqualified it as a release baseline.
-export def release-range [head: string, repo: string, initial: list<string>, merged?: string] {
+# the bot branch's tree anchor.
+export def release-range [head: string, repo: string, initial: list<string>] {
     mut prior = (git log --first-parent -1 --format=%H $head -- $MANAGED)
     mut superseded = []
     while $prior != '' and (git rev-parse $'($prior)^1') != (reviewed-main $prior) {
         $superseded = ($superseded | append $prior)
         $prior = (git log --first-parent -1 --format=%H $'($prior)^1' -- $MANAGED)
     }
-    let anchor = $prior
-    if $anchor == $QA_REJECTED {
-        # Only a publication retry may find a tag, directly on the replacement being verified.
-        let tag = (git tag --list '--format=%(objectname)' v1.0.0)
-        if $tag != '' and $tag != $merged { fail 'Cannot replace #124: v1.0.0 is already tagged.' }
-        $prior = (git log --first-parent -1 --format=%H $'($anchor)^1' -- $MANAGED)
-    }
+    if $prior == $QA_REJECTED { fail 'Release QA rejected #124. Never use it as a baseline.' }
     let pair = if $prior == '' { $initial } else {
-        let metadata = (git-text $prior $MANAGED | lines | first | parse --regex '^<!-- nina-release-candidate:v1 (?P<version>\d+\.\d+\.\d+) -->$')
+        let metadata = (git-text $prior $MANAGED | lines | first | parse --regex '^<!-- nina-release-candidate:v1 (?P<version>\d+\.\d+\.\d+(?:-rc[1-9][0-9]*)?) -->$')
         if ($metadata | length) != 1 { fail 'Invalid prior release notes on main.' }
         [$prior $metadata.0.version]
     }
     if $pair.0 == '' or $pair.1 == '' { fail 'Baseline and base version overrides must be provided together.' }
-    let skipped = if $anchor == $QA_REJECTED {
-        let reviewed = (reviewed-main $anchor)
-        let original = (assemble $pair.0 $pair.1 $reviewed $repo [])
-        if (render $original $reviewed $repo true).body != (git-text $anchor $MANAGED) {
-            fail 'Release snapshots no longer reproduce the reviewed notes for #124.'
-        }
-        $superseded | append $anchor
-    } else { $superseded }
-    assemble $pair.0 $pair.1 $head $repo $skipped | insert prior $prior | insert anchor $anchor | insert superseded $superseded
+    assemble $pair.0 $pair.1 $head $repo $superseded | insert prior $prior | insert superseded $superseded
 }
 
 # The main commit a candidate's notes record as reviewed on.
 export def reviewed-main [sha: string] {
     let body = (git-text $sha $MANAGED | lines | first 10)
-    if ($body | first) !~ '^<!-- nina-release-candidate:v1 \d+\.\d+\.\d+ -->$' { fail 'Invalid prior release notes on main.' }
+    if ($body | first) !~ '^<!-- nina-release-candidate:v1 \d+\.\d+\.\d+(?:-rc[1-9][0-9]*)? -->$' { fail 'Invalid prior release notes on main.' }
     let main = ($body | parse --regex '^Main: `(?P<sha>[0-9a-f]{40})`$' | get -o 0.sha)
     if $main == null { fail 'Candidate notes do not name the reviewed main commit.' }
     $main
@@ -205,7 +190,7 @@ export def candidate-files [base: string, candidate: record] {
             fail $'Unexpected Cargo.lock entry for ($name).'
         }
     }
-    # A superseded squash already set this version on main; the candidate only replaces its notes.
+    # The workspace may already be on this RC, including after a superseded squash.
     if $old == $candidate.version { return {$MANAGED: $candidate.body} }
     let pattern = '(?m)^\[workspace\.package\]\n((?:[^\n]*\n)*?)version = "[^"\n]+"$'
     let workspace = ($raw | str replace --regex $pattern $'[workspace.package](char nl)${1}version = "($candidate.version)"')
@@ -262,7 +247,7 @@ export def verify-candidate [base: string, head: string, repo: string, merged?: 
         fail $'Candidate was reviewed on `($reviewed)` but main advanced to `($base)` before the squash; this squash is not a release and the next preview supersedes it.'
     }
     if (^git merge-base --is-ancestor $base $head | complete).exit_code != 0 { fail 'Candidate does not contain the supplied main base.' }
-    let range = (release-range $base $repo (initial-pair) $merged)
+    let range = (release-range $base $repo (initial-pair))
     if not (eligible $range) { fail 'Candidate requires complete history and at least one reviewed change.' }
     verify-prior-tag $range
     let candidate = (render $range $base $repo true)

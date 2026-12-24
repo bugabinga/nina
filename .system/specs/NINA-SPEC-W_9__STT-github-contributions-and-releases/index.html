@@ -6,7 +6,7 @@ Merging authorizes a build, not publication.</p>
 <figure><pre>Ordinary PR merged → one open release PR accumulates reviewed changes
                       ├─ incomplete evidence → not ready to merge
                       └─ maintainer merges ready release PR
-                          └─ read-only CI builds the squash on all three platforms
+                          └─ read-only CI builds Linux and attempts Windows and macOS
                               ├─ missing or failed checks → unpublished
                               └─ maintainer verifies and publishes locally</pre><figcaption>CI supplies the artifacts.
 The maintainer supplies publication authority.</figcaption></figure>
@@ -18,22 +18,28 @@ A failed replay check identifies the first divergence and a local reproduction c
 <h2>Changelog from ordinary PRs</h2>
 <p>Use a reader-facing PR title and exactly one release label: <code>release:breaking</code>, <code>release:feature</code>, <code>release:fix</code> or <code>release:internal</code>.
 Before merge, preview the exact entry or indicate that it is internal; missing or conflicting labels block merge. Breaking changes require a migration note.
-Area, OS and triage labels never affect versioning.</p>
+Labels never affect versioning.
+Publish only numbered GitHub prereleases, starting at <code>v0.0.0-rc1</code>.
+Advance the number once per publication, not on draft updates or retries.</p>
 <p>The release PR shows the proposed version, changes grouped by release class, migration notes and contributing PR links since the previous release.
 Use the title, classification and note as reviewed at merge; later edits to merged PRs cannot silently rewrite the release history.
 Account for every change in the release range; identify unclassified changes rather than silently omitting them. Internal changes remain traceable but are omitted from user-facing notes.</p>
 <h2>Release authority and artifacts</h2>
-<p>Recognize the bot-managed release PR by <code>automation:release</code> and a title such as <code>Release v0.4.0</code>; it is not itself a changelog entry.
+<p>Recognize the bot-managed release PR by <code>automation:release</code> and a title such as <code>Release v0.0.0-rc3</code>; it is not itself a changelog entry.
 Its label, title and green checks do not confer publication authority. Ordinary PRs, including dependency PRs, have no publication credentials.</p>
-<p>Require current release-candidate checks for Linux, macOS and Windows before merge.
+<p>Require current Linux checks before merge, including on ready release candidates.
 After an authorized squash, CI builds that exact revision with read-only access.
+Require a verified Linux package.
+Only ship Windows and macOS packages that passed their own native session and packaging checks.
+Name unavailable platforms in the published notes.
+Manual platform checks carry no publication authority.
 An allowlisted administrator runs <code>mise run release:publish</code> locally with their existing <code>gh</code> login.
 The publisher verifies the candidate, account, build and downloaded bytes before tagging the squash and publishing.
 Only administrators may create <code>v*</code> tags.
 Forbid tag changes and deletion.
 Do not require a dedicated GitHub App or store a publication key in CI.</p>
 <p>
-The GitHub Release contains platform downloads, checksums, build provenance and the reviewed notes. The landing page points to the published release, never a partial candidate.
+The GitHub prerelease contains platform downloads, checksums, build provenance and the reviewed notes. The landing page points to the published release, never a partial candidate.
 Retrying an interrupted release must neither duplicate it nor replace already published binaries.</p>
 <h2>Dependency updates</h2>
 <p>Default to two broad weekly Dependabot groups: Cargo workspace dependencies together, GitHub Actions together. Test each resolved group as a unit under the same review and checks as ordinary changes.
@@ -42,7 +48,8 @@ Use <code>release:internal</code> for routine maintenance, not for updates that 
 <h2>Acceptance</h2>
 <ul><li>Merge a fix, an internal update and a breaking change with a migration note: the same open release PR updates, lists the two public changes once and links their PRs. Relabeling the merged fix does not alter its reviewed entry.</li>
 <li>Give an ordinary PR the release-bot label or push a normal commit: neither publishes. A change lacking release classification is identified before release.</li>
-<li>Fail one required platform check: the candidate cannot be released.
+<li>Fail Linux verification: the candidate cannot be released.
+Lose a macOS runner: Linux and verified Windows packages remain eligible.
 A successful build alone creates no tag or release.
 Interrupt local verification: nothing partial becomes public.
 Retry with the same account and run: one release for the same tag and commit.</li>

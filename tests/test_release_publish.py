@@ -23,8 +23,7 @@ SPEC.loader.exec_module(release)
 REPO = "example/nina"
 HEAD_REPO = {"id": 7, "full_name": REPO}
 BOT = {"login": "github-actions[bot]", "type": "Bot", "id": 41898282}
-CHECKS = ["Resolve target revision", "Native / Linux", "Native / macOS", "Native / Windows", "Replay / offline CLI",
-          "Session + Package / macOS"]
+CHECKS = ["Resolve target revision", "Replay / offline CLI"]
 
 
 class CandidateGitHub(release.GitHub):
@@ -36,13 +35,13 @@ class CandidateGitHub(release.GitHub):
             "merge_commit_sha": merged, "merged_at": "2026-01-03T00:00:00Z", "merged_by": {"id": 42, "type": "User"},
             "head": {"sha": head, "ref": "automation/nina-release-preview", "repo": HEAD_REPO.copy()},
             "base": {"ref": "main", "repo": HEAD_REPO.copy()}, "labels": [{"name": "automation:release"}],
-            "title": "Release v0.1.1",
-            "body": f"""<!-- nina-release-candidate:v1 0.1.1 -->
-# Release v0.1.1
+            "title": "Release v0.0.0-rc1",
+            "body": f"""<!-- nina-release-candidate:v1 0.0.0-rc1 -->
+# Release v0.0.0-rc1
 
 **Merge only after the current candidate checks pass.**
 
-Proposed version: **0.1.1**
+Proposed version: **0.0.0-rc1**
 Baseline: `BASELINE` (v0.1.0)
 History through the baseline is excluded prehistory.
 Main: `{base}`
@@ -105,35 +104,20 @@ class AuthorizationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     release.main()
 
-    def test_partial_rerun_uses_latest_result_per_platform(self):
+    def test_candidate_requires_latest_replay_result(self):
         gh = CandidateGitHub()
         gh.runs[0]["run_attempt"] = 2
-        original = gh.jobs[3]
+        original = gh.jobs[1]
         retry = dict(original, run_attempt=2)
         original["conclusion"] = "failure"
         gh.jobs.insert(0, retry)
         with patch.object(release, "verify_history", return_value={}):
             attempts = gh.authorize()["candidate_checks"]["jobs"]
-            self.assertEqual(attempts["Native / Windows"], 2)
-            self.assertEqual(attempts["Native / macOS"], 1)
+            self.assertEqual(attempts["Replay / offline CLI"], 2)
             retry["conclusion"] = "failure"
             original["conclusion"] = "success"
             with self.assertRaisesRegex(ValueError, "did not succeed"):
                 gh.authorize()
-
-    def test_green_gates_cannot_replace_the_candidate_macos_job(self):
-        for state in ("missing", "skipped", "failure", "stale"):
-            with self.subTest(state=state):
-                gh = CandidateGitHub()
-                mac = next(job for job in gh.jobs if job["name"] == "Session + Package / macOS")
-                if state == "missing":
-                    gh.jobs.remove(mac)
-                elif state == "stale":
-                    mac["head_sha"] = "a" * 40
-                else:
-                    mac["conclusion"] = state
-                with self.assertRaisesRegex(ValueError, "Session .* macOS"):
-                    gh.authorize()
 
     def test_ordinary_pr_cannot_publish_with_label(self):
         for field in ("author", "fork", "branch"):
@@ -159,12 +143,12 @@ class AuthorizationTests(unittest.TestCase):
                     case "wrong squash": gh.pr["merge_commit_sha"] = "d" * 40
                     case "wrong workflow": gh.runs[0]["path"] = ".github/workflows/other.yml"
                     case "manual run": gh.runs[0]["event"] = "workflow_dispatch"
-                    case "stale job": gh.jobs[2]["head_sha"] = "a" * 40
-                    case "failed target": gh.jobs[2]["conclusion"] = "failure"
-                    case "skipped target": gh.jobs[2]["conclusion"] = "skipped"
-                    case "missing target": del gh.jobs[2]
-                    case "duplicate target": gh.jobs.append(gh.jobs[2])
-                    case "late check": gh.jobs[2]["completed_at"] = "2026-01-04T00:00:00Z"
+                    case "stale job": gh.jobs[1]["head_sha"] = "a" * 40
+                    case "failed target": gh.jobs[1]["conclusion"] = "failure"
+                    case "skipped target": gh.jobs[1]["conclusion"] = "skipped"
+                    case "missing target": del gh.jobs[1]
+                    case "duplicate target": gh.jobs.append(gh.jobs[1])
+                    case "late check": gh.jobs[1]["completed_at"] = "2026-01-04T00:00:00Z"
                     case "newer failed run": gh.runs.append(dict(gh.runs[0], run_number=15, conclusion="failure"))
                 with patch.object(release, "verify_history", side_effect=AssertionError("Git should not run")):
                     with self.assertRaises(ValueError):
@@ -200,8 +184,8 @@ class AuthorizationTests(unittest.TestCase):
             body = CandidateGitHub(base).pr["body"].replace("BASELINE", baseline)
             (repo / ".github").mkdir()
             (repo / ".github/nina-release.md").write_text(body)
-            (repo / "Cargo.toml").write_text(manifest.format("0.1.1"))
-            (repo / "Cargo.lock").write_text(lock.format("0.1.1"))
+            (repo / "Cargo.toml").write_text(manifest.format("0.0.0-rc1"))
+            (repo / "Cargo.lock").write_text(lock.format("0.0.0-rc1"))
             git("add", ".")
             git("commit", "-m", "Candidate")
             head = git("rev-parse", "HEAD")
@@ -225,7 +209,7 @@ class AuthorizationTests(unittest.TestCase):
                 with patch.dict(os.environ, NINA_RELEASE_ENABLED="true", VAR_BASELINE=baseline,
                                 VAR_VERSION="0.1.0", MISE_TRUSTED_CONFIG_PATHS=str(repo)):
                     proof = gh.authorize()
-                    self.assertEqual(proof["version"], "0.1.1")
+                    self.assertEqual(proof["version"], "0.0.0-rc1")
                     self.assertEqual(proof["commit"], merged)
                     self.assertIn("Fix display ([#12]", proof["public_notes"])
                     gh.pr["body"] += "Edited after merge."
@@ -237,7 +221,7 @@ class AuthorizationTests(unittest.TestCase):
 
 REVISION = "c" * 40
 RUN = 209
-TAG = "v0.1.1"
+TAG = "v0.0.0-rc1"
 CHECK_CONTEXTS = ("nina/release-classification", "rust", "nushell", "Replay / offline CLI",
                   "Native / Linux", "Native / macOS", "Native / Windows")
 MAIN_RULESET = {"id": 1, "name": "Protect main", "enforcement": "active", "target": "branch", "bypass_actors": [],
@@ -285,7 +269,18 @@ class PublicationGitHub(release.GitHub):
                       "repository": HEAD_REPO, "head_repository": HEAD_REPO, "head_branch": "main",
                       "head_sha": REVISION, "status": "completed", "conclusion": "success"}
         self.runs = [self.build]
-        self.gate = {"name": "authorize", "run_attempt": 1, "conclusion": "success"}
+        def job(name, *steps):
+            return {"name": name, "run_id": RUN, "head_sha": REVISION, "status": "completed", "conclusion": "success",
+                    "steps": [{"name": step, "conclusion": "success"} for step in steps]}
+
+        self.gate = job("authorize")
+        self.jobs = [self.gate, job("build / Resolve target revision"), job("build / Replay / offline CLI")]
+        for os_name in ("Linux", "Windows", "macOS"):
+            session = [] if os_name == "Linux" else ["Exercise native startup, editing and clean quit",
+                       "Attach through Nvim's default server address and confirm quits without exit hooks"]
+            self.jobs.append(job(f"build / Native / {os_name}", *session, "Build, extract and verify the native package",
+                                 "Upload verified ZIP"))
+        self.expected_files = PUBLIC_FILES.copy()
         self.rulesets = protected_repository()
         self.permission = "admin"
 
@@ -309,13 +304,13 @@ class PublicationGitHub(release.GitHub):
                 f"actions/workflows/release-publish.yml/runs?event=push&branch=main&head_sha={REVISION}&per_page=100"
             ):
                 return [{"workflow_runs": self.runs}]
-            case "actions/runs/209/jobs?filter=all&per_page=100", True:
-                return [{"jobs": [self.gate]}]
+            case "actions/runs/209/jobs?per_page=100", True:
+                return [{"jobs": self.jobs}]
             case "actions/runs/209/artifacts?per_page=100", True:
                 return [{"artifacts": self.artifacts}]
             case "releases?per_page=100", True:
                 return [[copy.deepcopy(self.release)] if self.release else []]
-            case "git/matching-refs/tags/v0.1.1", False:
+            case "git/matching-refs/tags/v0.0.0-rc1", False:
                 return ([{"ref": f"refs/tags/{TAG}", "object": {"type": "commit", "sha": self.tag}}]
                         if self.tag else [])
             case "releases/77", False:
@@ -337,9 +332,11 @@ class PublicationGitHub(release.GitHub):
                 return payload
             case "POST", "releases" if self.release is None:
                 assert payload["draft"] is True and self.tag == REVISION
+                assert payload["prerelease"] is True
                 self.release = {**payload, "id": 77, "author": {"id": 42, "type": "User"}}
             case "PATCH", "releases/77" if self.release["draft"] is True:
-                assert payload["draft"] is False and set(self.uploaded) == PUBLIC_FILES
+                assert payload["draft"] is False and set(self.uploaded) == self.expected_files
+                assert payload["prerelease"] is True and payload["make_latest"] == "false"
                 self.release["draft"] = False
                 self.public = self.uploaded.copy()
             case _:
@@ -367,7 +364,7 @@ class PublicationTests(unittest.TestCase):
         self.assets = self.directory / "assets"
         self.assets.mkdir()
         self.gh = PublicationGitHub()
-        self.proof = {"commit": REVISION, "version": "0.1.1", "candidate_head": "b" * 40,
+        self.proof = {"commit": REVISION, "version": "0.0.0-rc1", "candidate_head": "b" * 40,
                       "pull_request": 19, "public_notes": "## Fix\n\n- Fix display\n",
                       "candidate_checks": {"run_id": 91, "attempt": 1}}
         for index, name in enumerate(TRIPLES, 1):
@@ -457,7 +454,7 @@ class PublicationTests(unittest.TestCase):
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, repo / name)
         shutil.copytree(ROOT / "docs/manual", repo / "docs/manual")
-        (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.1"\n')
+        (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.0.0-rc1"\n')
         local("git", "add", ".")
         local("git", "commit", "-m", "Release")
         proof = dict(self.proof, commit=local("git", "rev-parse", "HEAD").strip())
@@ -468,14 +465,17 @@ class PublicationTests(unittest.TestCase):
         local("git", "commit", "-m", "Existing site")
         local("git", "switch", "main")
 
-        def api(path):
+        def api(path, *, paginate=False):
+            if path == "releases?per_page=100" and paginate:
+                return [[{"tag_name": "v1.0.1", "draft": False, "prerelease": False},
+                         {"tag_name": "v0.0.0-rc2", "draft": True, "prerelease": True}],
+                        [{"tag_name": TAG, "draft": False, "prerelease": True}]]
             return {"pages": {"build_type": "legacy", "source": {"branch": "gh-pages", "path": "/"}},
-                    "releases/latest": {"tag_name": TAG},
                     "git/ref/heads/gh-pages": {"object": {"sha": local("git", "rev-parse", "gh-pages").strip()}}}[path]
 
         with patch.object(release, "command", local), patch.object(self.gh, "api", api):
             release.publish_manual(self.gh, self.directory, proof)
-            self.assertIn("Version 0.1.1", local("git", "show", "gh-pages:help/index.html"))
+            self.assertIn("Version 0.0.0-rc1", local("git", "show", "gh-pages:help/index.html"))
             self.assertEqual(local("git", "show", "gh-pages:index.html"), "landing")
             published = local("git", "rev-parse", "gh-pages")
             release.publish_manual(self.gh, self.directory, proof)
@@ -506,7 +506,7 @@ class PublicationTests(unittest.TestCase):
             ("without bypass", lambda: self.gh.rulesets[2].pop("bypass_actors")),
             ("without bypass", lambda: self.gh.rulesets[2].update(bypass_actors=CREATION_RULESET["bypass_actors"])),
             ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(include=["refs/tags/v0.0.0"])),
-            ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(exclude=["refs/tags/v0.1.1"])),
+            ("without bypass", lambda: self.gh.rulesets[2]["conditions"]["ref_name"].update(exclude=["refs/tags/v0.0.0-rc1"])),
             ("squash-only", lambda: self.gh.rulesets[1]["rules"][0]["parameters"]["allowed_merge_methods"].append("merge")),
             ("resolved review", lambda: self.gh.rulesets[1]["rules"][0]["parameters"].pop("required_review_thread_resolution")),
             ("GitHub Actions", lambda: self.gh.rulesets[1]["rules"][1]["parameters"]["required_status_checks"].pop()),
@@ -529,6 +529,13 @@ class PublicationTests(unittest.TestCase):
             release.verify_repository_settings(self.gh, "publisher", default_branch="other")
         release.verify_repository_settings(self.gh, "publisher", default_branch="main")
 
+    def test_only_numbered_prereleases_can_create_tags(self):
+        for version in ("1.0.2", "0.0.0", "0.0.0-rc0", "0.0.0-rc01", "0.0.0-rc.1"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "prereleases"):
+                self.proof["version"] = version
+                self.publish()
+            self.assertIsNone(self.gh.tag)
+
     def test_refuses_another_publishers_draft(self):
         self.prepare()
         self.gh.interrupt_upload = "accepted"
@@ -538,6 +545,54 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "metadata differs"):
             self.publish()
         self.assertFalse(self.gh.public)
+
+    def test_linux_only_release_names_missing_platforms_and_binds_checksums(self):
+        for job in self.gh.jobs[-2:]:
+            job.update(conclusion="cancelled", steps=[])
+        for artifact in self.gh.artifacts[1:]:
+            (self.assets / artifact["name"]).unlink()
+            self.gh.expected_files.remove(artifact["name"])
+        self.gh.artifacts = self.gh.artifacts[:1]
+        self.prepare()
+        self.publish()
+        self.publish()
+        self.assertIn("Unavailable for this prerelease: macOS, Windows.", self.gh.release["body"])
+        self.assertEqual(set(self.gh.public), {"nina-linux-x86_64.zip", "SHA256SUMS", "provenance.json"})
+        self.assertEqual(len(self.gh.public["SHA256SUMS"].splitlines()), 1)
+        self.assertEqual(list(release.read_json(self.assets / "provenance.json")["packages"]), ["nina-linux-x86_64.zip"])
+
+    def test_rc1_requires_the_original_split_windows_jobs_and_unallocated_mac(self):
+        def job(name, steps, result="success"):
+            return dict(self.gh.gate, name=f"build / {name}", steps=steps, conclusion=result)
+
+        windows = self.gh.jobs[4]["steps"]
+        mac = job("Session + Package / macOS", [], "cancelled")
+        session = job("Session / Windows", windows[:2])
+        self.gh.jobs[3:] = [mac, session, job("Package / Windows", windows[2:]),
+                            job("Package / Linux", windows[2:])]
+        self.gh.artifacts.pop(1)
+        self.gh.build["conclusion"] = "failure"
+        with self.assertRaises(ValueError):
+            release.verified_build(self.gh, REVISION, 7)
+        with patch.object(release, "RC1", (RUN, REVISION)):
+            self.assertEqual(release.verified_build(self.gh, REVISION, 7), RUN)
+            self.assertEqual(set(self.select()), {"nina-linux-x86_64.zip", "nina-windows-x86_64.zip"})
+            for item, change in [(session, {"conclusion": "skipped"}), (mac, {"steps": windows}),
+                                 (mac, {"conclusion": "failure"})]:
+                with patch.dict(item, change), self.assertRaisesRegex(ValueError, "RC1"):
+                    self.select()
+
+    def test_no_package_without_native_evidence(self):
+        for job in self.gh.jobs:
+            for field, value in (("conclusion", "failure"), ("head_sha", "a" * 40), ("run_id", RUN + 1)):
+                with self.subTest(job=job["name"], field=field), patch.dict(job, {field: value}), self.assertRaises(ValueError):
+                    self.select()
+            for step in job["steps"]:
+                with self.subTest(step=step["name"]), patch.dict(step, conclusion="skipped"), self.assertRaises(ValueError):
+                    self.select()
+        with patch.object(self.gh, "artifacts", self.gh.artifacts[1:]), \
+                patch.dict(self.gh.jobs[3], conclusion="failure"), self.assertRaisesRegex(ValueError, "Linux"):
+            self.select()
 
     def test_artifacts_cannot_come_from_another_run_commit_or_repository(self):
         for field, value in (("id", RUN + 1), ("head_sha", "b" * 40), ("head_repository_id", 8)):
