@@ -6,7 +6,7 @@
 Proposed version: **0.0.0-rc2**
 Baseline: `548d46e2fd4097373c3f08b42b2abb8ab7ed7c73` (v0.0.0-rc1)
 History through the baseline is excluded prehistory.
-Main: `f091178c9ceb7a923fefc58f3ebfcc4cf0aefff5`
+Main: `09f638a2b906b392b4fab58b9beb224595e71548`
 
 ## Breaking
 
@@ -24,7 +24,7 @@ None.
 
 ## Audit (not release notes)
 
-None.
+- [#156](https://github.com/bugabinga/nina/pull/156)
 
 ## Unclassified first-parent commits
 
