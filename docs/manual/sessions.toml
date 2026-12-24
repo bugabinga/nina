@@ -50,6 +50,13 @@ nina notes.md
 '''
 
 [[section]]
+title = "Keep a copy of terminal output"
+text = [
+  "If you need the full output of a job, redirect it to a file or use `tee` to save a copy while you watch.",
+  "In Neovim 0.13.0, narrowing a terminal split can truncate or fragment earlier lines in scrollback. Restoring the width can leave the latest output looking intact while earlier lines are still missing text.",
+]
+
+[[section]]
 title = "Restart a local editor"
 text = [
   "On Linux, :restart replaces Neovim and restores its session while Nina reconnects to the editor it started.",
