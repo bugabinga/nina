@@ -41,4 +41,6 @@ A retry can recover a pushed draft only if its recorded inputs reproduce the sam
 Never merge a preview-only draft.
 See [release setup and recovery](docs/releasing.adoc) before enabling managed candidates.
 The offline replay check runs the Nina CLI on a recorded split with a wide glyph.
-Native checks build and unpack each platform ZIP and run both version commands separately.
+PR checks run on Linux only.
+Run **Targets** manually to check platform-specific changes.
+Release builds require Linux and include Windows and macOS only when their native checks pass.
