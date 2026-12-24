@@ -9,7 +9,7 @@ When I have three buffers called `init.lua`, I want the part of the path that te
 == Get started
 
 https://github.com/bugabinga/nina/releases[Download the newest prerelease] and extract the whole ZIP.
-Look for `0.0.0-rc` followed by the highest number.
+Look for `0.0.0-rc` followed by the highest number with a ZIP for your system.
 GitHub’s _Latest_ badge points to the older stable line.
 You need Neovim 0.13 or later with https://bugabinga.github.io/nina/help/sessions.html[ui2 enabled].
 Run `nina notes.md` to edit a file or `nina --manual` to open the offline manual.

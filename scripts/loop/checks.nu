@@ -17,7 +17,9 @@ const replay_cases = [
 const packages = [test_extractable_layout test_incomplete_manual_cannot_be_packaged]
 const publication = [
     test_disabled_or_untrusted_event_cannot_reach_github
-    test_partial_rerun_uses_latest_result_per_platform
+    test_candidate_requires_latest_replay_result
+    test_linux_only_release_names_missing_platforms_and_binds_checksums
+    test_no_package_without_native_evidence
     test_ordinary_pr_cannot_publish_with_label
     test_rejects_bad_live_pr_or_target_evidence
     test_real_candidate_verifier_binds_reviewed_pr_to_squash

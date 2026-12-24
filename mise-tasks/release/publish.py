@@ -19,9 +19,10 @@ from zipfile import is_zipfile
 REPOSITORY = "bugabinga/nina"
 MANAGED_BRANCH = "automation/nina-release-preview"
 BOT_ID = 41898282
-TARGET_CHECKS = ("Replay / offline CLI", "Native / Linux", "Native / macOS", "Native / Windows")
+TARGET_CHECKS = ("Replay / offline CLI",)
 TARGET_WORKFLOW = ".github/workflows/targets.yml"
-REQUIRED_MAIN_CHECKS = ("nina/release-classification", "rust", "nushell", *TARGET_CHECKS)
+REQUIRED_MAIN_CHECKS = ("nina/release-classification", "rust", "nushell", *TARGET_CHECKS,
+                        "Native / Linux", "Native / macOS", "Native / Windows")
 GITHUB_ACTIONS_APP_ID = 15368  # Ruleset integration ID, not the bot user's ID.
 REPOSITORY_ADMIN_ROLE_ID = 5
 PACKAGES = {
@@ -29,7 +30,13 @@ PACKAGES = {
     "nina-macos-aarch64.zip": "aarch64-apple-darwin",
     "nina-windows-x86_64.zip": "x86_64-pc-windows-msvc",
 }
-ASSETS = (*PACKAGES, "SHA256SUMS", "provenance.json")
+PLATFORMS = {"nina-linux-x86_64.zip": "Linux", "nina-macos-aarch64.zip": "macOS", "nina-windows-x86_64.zip": "Windows"}
+LINUX = "nina-linux-x86_64.zip"
+# RC1 predates independent jobs. Its aggregate checks failed on macOS runner capacity.
+RC1 = (51482123026, "548d46e2fd4097373c3f08b42b2abb8ab7ed7c73")
+SESSION_STEPS = ("Exercise native startup, editing and clean quit",
+                 "Attach through Nvim's default server address and confirm quits without exit hooks")
+PACKAGE_STEP = "Build, extract and verify the native package"
 RC_VERSION = re.compile(r"0\.0\.0-rc([1-9][0-9]*)")
 
 
@@ -121,9 +128,7 @@ def verify_checks(gh, head, repo_id, merged_at):
     # A failed-jobs rerun does not repeat the successful matrix legs.
     jobs = gh.list(f"actions/runs/{run_id}/jobs?filter=all", "jobs")
     attempts = {}
-    # Ordinary PRs and draft candidates can skip macOS. Require the actual
-    # runner job as well as the protected aggregate on the reviewed head.
-    for name in (*TARGET_CHECKS, "Session + Package / macOS"):
+    for name in TARGET_CHECKS:
         matches = [it for it in jobs if it["name"] == name]
         require(matches, f"Missing target check: {name}")
         latest = max(identifier(it["run_attempt"]) for it in matches)
@@ -177,10 +182,46 @@ def authorize(gh, merged, repo_id, allowed):
             "candidate_checks": candidate_checks}
 
 
+def package_jobs(gh, revision, run_id):
+    # The latest job listing includes successful legs retained across failed-job reruns.
+    jobs = gh.list(f"actions/runs/{run_id}/jobs", "jobs")
+    indexed = {job["name"]: job for job in jobs}
+    require(len(indexed) == len(jobs), "Ambiguous release jobs")
+    for job in jobs:
+        require(job["run_id"] == run_id and job["head_sha"] == revision and job["status"] == "completed",
+                "Stale or incomplete release job")
+
+    def passed(name, *steps):
+        job = indexed.get(name)
+        require(job is not None, f"Missing release job: {name}")
+        completed = {step["name"] for step in job.get("steps", []) if step["conclusion"] == "success"}
+        return job["conclusion"] == "success" and completed.issuperset(steps)
+
+    require(passed("authorize"), "Release build was not authorized")
+    require(passed("build / Resolve target revision") and passed("build / Replay / offline CLI"),
+            "Missing release revision or replay acceptance")
+    if (run_id, revision) == RC1:
+        mac = indexed.get("build / Session + Package / macOS", {})
+        require(mac.get("conclusion") == "cancelled" and mac.get("steps") == []
+                and passed("build / Package / Linux", PACKAGE_STEP)
+                and passed("build / Package / Windows", PACKAGE_STEP)
+                and passed("build / Session / Windows", *SESSION_STEPS), "Unexpected RC1 build evidence")
+        return {LINUX, "nina-windows-x86_64.zip"}
+
+    verified = set()
+    for name, platform in PLATFORMS.items():
+        session = () if name == LINUX else SESSION_STEPS
+        if passed(f"build / Native / {platform}", *session, PACKAGE_STEP, "Upload verified ZIP"):
+            verified.add(name)
+    require(LINUX in verified, "Linux package verification is required")
+    return verified
+
+
 def select_artifacts(gh, revision, repo_id, run_id):
+    verified = package_jobs(gh, revision, run_id)
     artifacts = gh.list(f"actions/runs/{run_id}/artifacts", "artifacts")
-    require(sorted(a["name"] for a in artifacts) == sorted(PACKAGES),
-            "Expected exactly one artifact per release target in this run")
+    require(sorted(a["name"] for a in artifacts) == sorted(verified),
+            "Expected one artifact per verified release target")
     packages = {}
     for artifact in artifacts:
         name = artifact["name"]
@@ -193,7 +234,7 @@ def select_artifacts(gh, revision, repo_id, run_id):
                 f"Artifact is expired or has no SHA-256 digest: {name}")
         packages[name] = {"artifact_id": identifier(artifact["id"]), "digest": digest,
                           "size": identifier(artifact["size_in_bytes"]), "target": PACKAGES[name]}
-    require(len({p["artifact_id"] for p in packages.values()}) == len(PACKAGES), "Duplicate artifact IDs")
+    require(len({p["artifact_id"] for p in packages.values()}) == len(packages), "Duplicate artifact IDs")
     return packages
 
 
@@ -206,9 +247,10 @@ def file_identity(file):
 
 def prepare_assets(directory, packages, proof, repo, run_id):
     assets = directory / "assets"
-    require({path.name for path in assets.iterdir()} == set(PACKAGES), "Unexpected downloaded files")
+    require(LINUX in packages and packages.keys() <= PACKAGES.keys()
+            and {path.name for path in assets.iterdir()} == packages.keys(), "Unexpected downloaded files")
     checksums = []
-    for name in PACKAGES:
+    for name in sorted(packages):
         identity = file_identity(assets / name)
         require(all(packages[name][key] == value for key, value in identity.items())
                 and is_zipfile(assets / name), f"Downloaded package failed digest, size or ZIP validation: {name}")
@@ -222,7 +264,7 @@ def prepare_assets(directory, packages, proof, repo, run_id):
                   "run_url": f"https://github.com/{repo}/actions/runs/{run_id}", "revision": proof["commit"]},
         "packages": packages,
     })
-    write_json(directory / "verified-assets.json", {name: file_identity(assets / name) for name in ASSETS})
+    write_json(directory / "verified-assets.json", {name: file_identity(assets / name) for name in (*packages, "SHA256SUMS", "provenance.json")})
 
 
 def verify_tag(gh, tag, revision):
@@ -254,10 +296,14 @@ def publish(gh, directory, proof, run_id, publisher_id):
     revision = sha(proof["commit"])
     expected = read_json(directory / "verified-assets.json")
     assets = directory / "assets"
-    require(expected == {name: file_identity(assets / name) for name in ASSETS}, "Verified local assets changed")
+    names = [name for name in PACKAGES if name in expected]
+    require(LINUX in names and expected == {name: file_identity(assets / name)
+            for name in (*names, "SHA256SUMS", "provenance.json")}, "Verified local assets changed")
+    missing = [platform for name, platform in PLATFORMS.items() if name not in names]
+    notice = f"\n\nUnavailable for this prerelease: {', '.join(missing)}." if missing else ""
     marker = f"<!-- nina-release:v1 commit={revision} pr={identifier(proof['pull_request'])} run={run_id} -->"
     metadata = {"tag_name": tag, "name": f"Release {tag}",
-                "body": f"{marker}\n\n{proof['public_notes']}", "prerelease": True}
+                "body": f"{marker}\n\n{proof['public_notes']}{notice}", "prerelease": True}
     releases = [item for item in gh.list("releases") if item["tag_name"] == tag]
     require(len(releases) <= 1, f"Multiple releases already use {tag}")
     tagged = verify_tag(gh, tag, revision)
@@ -279,14 +325,14 @@ def publish(gh, directory, proof, run_id, publisher_id):
     release_id = identifier(current["id"])
     uploaded = verify_uploaded(gh, release_id, expected)
     if current["draft"] is False:
-        require(uploaded == set(ASSETS), "Published release is incomplete; refusing to change it")
+        require(uploaded == set(expected), "Published release is incomplete; refusing to change it")
         print(f"{tag} is already published and matches this run")
         return
     require(current["draft"] is True, "Release draft state is ambiguous")
-    for name in ASSETS:
+    for name in expected:
         if name not in uploaded:
             gh.upload(release_id, assets / name)
-    require(verify_uploaded(gh, release_id, expected) == set(ASSETS), "Draft assets are incomplete")
+    require(verify_uploaded(gh, release_id, expected) == set(expected), "Draft assets are incomplete")
     require(verify_tag(gh, tag, revision), "Release tag disappeared before publication")
     latest = gh.api(f"releases/{release_id}")
     check_metadata(latest)
@@ -330,13 +376,9 @@ def verified_build(gh, merged, repo_id):
     require(run["path"] == ".github/workflows/release-publish.yml"
             and run["event"] == "push" and run["head_branch"] == "main" and run["head_sha"] == merged
             and run["repository"]["id"] == run["head_repository"]["id"] == repo_id
-            and run["status"] == "completed" and run["conclusion"] == "success",
+            and run["status"] == "completed"
+            and (run["conclusion"] == "success" or ((run_id, merged) == RC1 and run["conclusion"] == "failure")),
             "Expected a successful Release build for this exact main commit")
-    # Skipped jobs do not fail a workflow. Require the protected-push gate to have run.
-    gates = [job for job in gh.list(f"actions/runs/{run_id}/jobs?filter=all", "jobs")
-             if job["name"] == "authorize"]
-    require(gates and max(gates, key=lambda job: job["run_attempt"])["conclusion"] == "success",
-            "Release build was not authorized")
     return run_id
 
 

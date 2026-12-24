@@ -56,6 +56,8 @@ Never close or reopen a GitHub issue just to match the board.
 - Give ordinary PRs reader-facing titles and write their descriptions to stand alone as squash commits: start with the problem and why it mattered, explain the decision and its trade-off, then show the outcome.
 - Use GFM and choose evidence that fits: a table for alternatives, a diagram for a flow, before-and-after screenshots for appearance, or a short clip for motion and interaction.
 - Say what was verified and what remains uncertain; write with personality and use dry humor where it fits.
+- Run PR checks on Linux only. Build native packages after an authorized release squash or by manual request.
+- Require verified Linux packages. Include Windows and macOS only after native verification and name unavailable platforms in release notes.
 - Publish Nina only as GitHub prereleases (`v0.0.0-rc1`, `v0.0.0-rc2`, …) until Oliver explicitly changes this policy.
 - Increment the RC number once per published release, never per PR, draft refresh or retry.
 - Before merge, review the changelog preview and choose exactly one label: `release:breaking`, `release:feature`, `release:fix` or `release:internal`.

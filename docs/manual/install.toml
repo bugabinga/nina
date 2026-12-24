@@ -6,6 +6,7 @@ text = [
   "Nina is experimental.",
   "Choose the prerelease with the highest 0.0.0-rc number.",
   "GitHub marks an older stable version as Latest.",
+  "Every prerelease includes Linux. If Windows or macOS is missing, use the most recent prerelease with a ZIP for your system.",
   "Download the ZIP for your system and extract it to a new directory you own.",
   "Keep bin/ beside share/ so nina --manual can find share/nina/help/.",
   "Linux and macOS also include share/man/man1/nina.1.",

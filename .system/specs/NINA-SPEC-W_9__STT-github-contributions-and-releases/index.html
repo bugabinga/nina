@@ -6,7 +6,7 @@ Merging authorizes a build, not publication.</p>
 <figure><pre>Ordinary PR merged → one open release PR accumulates reviewed changes
                       ├─ incomplete evidence → not ready to merge
                       └─ maintainer merges ready release PR
-                          └─ read-only CI builds the squash on all three platforms
+                          └─ read-only CI builds Linux and attempts Windows and macOS
                               ├─ missing or failed checks → unpublished
                               └─ maintainer verifies and publishes locally</pre><figcaption>CI supplies the artifacts.
 The maintainer supplies publication authority.</figcaption></figure>
@@ -27,8 +27,12 @@ Account for every change in the release range; identify unclassified changes rat
 <h2>Release authority and artifacts</h2>
 <p>Recognize the bot-managed release PR by <code>automation:release</code> and a title such as <code>Release v0.0.0-rc3</code>; it is not itself a changelog entry.
 Its label, title and green checks do not confer publication authority. Ordinary PRs, including dependency PRs, have no publication credentials.</p>
-<p>Require current release-candidate checks for Linux, macOS and Windows before merge.
+<p>Require current Linux checks before merge, including on ready release candidates.
 After an authorized squash, CI builds that exact revision with read-only access.
+Require a verified Linux package.
+Only ship Windows and macOS packages that passed their own native session and packaging checks.
+Name unavailable platforms in the published notes.
+Manual platform checks carry no publication authority.
 An allowlisted administrator runs <code>mise run release:publish</code> locally with their existing <code>gh</code> login.
 The publisher verifies the candidate, account, build and downloaded bytes before tagging the squash and publishing.
 Only administrators may create <code>v*</code> tags.
@@ -44,7 +48,8 @@ Use <code>release:internal</code> for routine maintenance, not for updates that 
 <h2>Acceptance</h2>
 <ul><li>Merge a fix, an internal update and a breaking change with a migration note: the same open release PR updates, lists the two public changes once and links their PRs. Relabeling the merged fix does not alter its reviewed entry.</li>
 <li>Give an ordinary PR the release-bot label or push a normal commit: neither publishes. A change lacking release classification is identified before release.</li>
-<li>Fail one required platform check: the candidate cannot be released.
+<li>Fail Linux verification: the candidate cannot be released.
+Lose a macOS runner: Linux and verified Windows packages remain eligible.
 A successful build alone creates no tag or release.
 Interrupt local verification: nothing partial becomes public.
 Retry with the same account and run: one release for the same tag and commit.</li>
