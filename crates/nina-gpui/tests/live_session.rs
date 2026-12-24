@@ -61,15 +61,15 @@ struct ServerGuard {
     child: Child,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl ServerGuard {
-    fn assert_clean_exit(&mut self, timeout: Duration) {
+    fn assert_exit(&mut self, timeout: Duration, code: i32) {
         let deadline = Instant::now() + timeout;
         while self.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "original server did not exit");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(self.child.wait().unwrap().success());
+        assert_eq!(self.child.wait().unwrap().code(), Some(code));
     }
 }
 
@@ -657,7 +657,7 @@ fn attached_restart_refused_before_quit_preserves_the_disconnected_frame() {
         "unexpected disconnect: {:?}",
         info.cause
     );
-    server.assert_clean_exit(timeout);
+    server.assert_exit(timeout, 0);
     assert_eq!(session.restart_count(), 0);
     assert_eq!(std::fs::read(file).unwrap(), b"draft\n");
     assert!(!session.presented_frame().editable);
@@ -730,7 +730,7 @@ fn attached_restart_restores_channel_properties_and_remains_detachable() {
             Value::Bool(true)
         ])
     );
-    original.assert_clean_exit(timeout);
+    original.assert_exit(timeout, 0);
     assert_eq!(
         session.send_user_action(UserAction::RequestClose),
         [CoreEffect::DetachUi]
@@ -2554,6 +2554,82 @@ fn owned_quit_respects_unsaved_edits_and_allows_continuing_to_edit() {
     }));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An intentional nonzero exit is a completed quit, not a reconnect prompt.
+#[test]
+fn owned_cquit_returns_the_requested_status_even_without_exit_hooks() {
+    let _ = nina::test_logging::init_test_logging();
+    let dir = fresh_temp_dir("owned-cquit");
+    let init = write_ui2_init(&dir, "");
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            nvim_args: Some(vec![
+                "--clean".into(),
+                "-u".into(),
+                init.display().to_string(),
+            ]),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    for (command, code) in [
+        ("cq", 1),
+        ("cq 0", 0),
+        ("cquit 7", 7),
+        ("noautocmd cq 9", 9),
+        ("cq 256", 1),
+    ] {
+        let mut session = LiveSession::start(cfg.clone(), isolated_spawn_env(&dir, None), None);
+        assert_eq!(
+            session.wait_for_eligibility(timeout),
+            SessionLifecycle::Active
+        );
+        session.send_user_action(UserAction::KeyInput {
+            keys: format!("idraft<Esc>:{command}<CR>"),
+        });
+        assert!(session.wait_until(timeout, |s| !s.lifecycle().accepts_input()));
+        assert_eq!(
+            session.lifecycle(),
+            &SessionLifecycle::ExitedCleanly,
+            "{command}"
+        );
+        assert_eq!(session.exit_status(), code, "{command}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The same command terminates a shared server, not the attached Nina invocation.
+#[test]
+#[cfg(unix)]
+fn attached_cquit_leaves_the_view_disconnected() {
+    let dir = fresh_temp_dir("attached-cquit");
+    let init = write_ui2_init(&dir, "");
+    let (mut server, sock) = start_headless_server(&dir, Some(&init));
+    let cfg = resolve_launch_config_from_parts(
+        &CliConfigOverrides {
+            server: Some(sock.display().to_string()),
+            ..Default::default()
+        },
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    let mut view = LiveSession::start(cfg, isolated_spawn_env(&dir, None), None);
+    assert_eq!(view.wait_for_eligibility(timeout), SessionLifecycle::Active);
+    view.send_user_action(UserAction::KeyInput {
+        keys: ":cq 7<CR>".into(),
+    });
+    assert!(view.wait_until(timeout, |s| matches!(
+        s.lifecycle(),
+        SessionLifecycle::Disconnected { .. }
+    )));
+    server.assert_exit(timeout, 7);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Exit autocmds can be suppressed. Nvim's own zero exit status still confirms a quit;

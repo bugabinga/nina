@@ -18,7 +18,9 @@ man /absolute/path/to/preview/share/man/man1/nina.1
 ----
 
 Edit the topic TOML files in `docs/manual/`, then rerun the same task and refresh the browser.
-Put command examples in `example` blocks so they stay verbatim.
+Each entry in `text` is a paragraph.
+Use backticks for inline commands and `example` blocks for verbatim examples.
+Section headings become link targets, so update incoming links when renaming one.
 `reference.toml` supplies both the HTML command reference and `nina(1)`; edit it once to change both.
 Use `mise run --skip-tools test:manual` to check the generated artifacts and the Pages refresh against a fixture site.
 

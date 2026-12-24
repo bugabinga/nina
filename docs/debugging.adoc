@@ -185,6 +185,16 @@ Tracy is not in the mise registry; it comes from the system `tracy` package (`tr
 
 == Build cache (mbx) and CI
 
+CI checks the whole diff, including both sides of moves.
+Prose and project metadata alone skip builds.
+Manual changes check TOML, generated help, the man page and package layout on Linux.
+Changes to the tooling listed in `.github/workflows/scope.yml` also run the script suites.
+Unknown paths and missing history trigger compilation.
+All PRs run on Linux only, including ready release candidates.
+For an early Windows or macOS check, run *Targets* manually on the branch in GitHub Actions.
+This checks the selected revision on all platforms but does not qualify it for release.
+`docs/workshop.kdl` is a Rust test input, not just documentation.
+
 `mise.toml` pins Rust and mr-boxington (mbx).
 Run Cargo through mise to use the cache without `mbx setup`.
 `mbx analyze` explains a cold build (changed `--out-dir`, `--cfg`, profile, or features keep separate cache entries).

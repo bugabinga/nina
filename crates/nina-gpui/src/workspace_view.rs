@@ -35,8 +35,8 @@ use nina_core::typography::Role;
 
 use crate::cell_painter::{
     ChromeSample, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_PX, GlyphCache, GridFont, GridPaint,
-    measure_cell_metrics, measure_text_width, paint_grid, paint_label_line, paint_scrolling_grid,
-    paint_text_line, rect_to_bounds, rgb_to_hsla,
+    UI_FONT_FAMILY, measure_cell_metrics, measure_text_width, paint_grid, paint_label_line,
+    paint_scrolling_grid, paint_text_line, rect_to_bounds, rgb_to_hsla,
 };
 
 mod appearance;
@@ -216,6 +216,11 @@ impl NinaWorkspaceView {
     /// Whether a platform shutdown would interrupt a live editor session.
     pub fn session_active(&self) -> bool {
         self.session.lifecycle().accepts_input()
+    }
+
+    /// Exit status requested by the owned editor after an intentional quit.
+    pub fn exit_status(&self) -> u8 {
+        self.session.exit_status()
     }
 
     /// Whether this window could not save its requested end-of-session recording.
@@ -1365,7 +1370,7 @@ impl NinaWorkspaceView {
         } else {
             ALERT_RED
         };
-        session_panel_base(background, self.font_family.clone(), px(self.font_size_px))
+        session_panel_base(background, UI_FONT_FAMILY.into(), px(self.font_size_px))
             .border_b_1()
             .border_color(gpui::white())
             .child(
@@ -2309,7 +2314,7 @@ impl Render for NinaWorkspaceView {
                         }
                     });
                 })
-                .font_family(self.font_family.clone())
+                .font_family(UI_FONT_FAMILY)
                 .text_size(px(self.font_size_px))
                 .into_any_element();
         }
@@ -2467,7 +2472,7 @@ impl Render for NinaWorkspaceView {
                     detail,
                     STATUS_SLATE,
                     bounds.height,
-                    self.font_family.clone(),
+                    UI_FONT_FAMILY.into(),
                     px(self.font_size_px),
                 )
             })
@@ -5088,13 +5093,13 @@ mod tests {
 
                 Arc::make_mut(&mut frame.options).insert(
                     "guifont".into(),
-                    OptionValue::String("Missing:h40,Nugu_Mono:h18:i".into()),
+                    OptionValue::String("Missing:h40,Nugu_Sans_Condensed:h18:i".into()),
                 );
                 for padding in [0, 7, 0] {
                     Arc::make_mut(&mut frame.options)
                         .insert("linespace".into(), OptionValue::Int(padding));
                     view.apply_nvim_font(&frame, window);
-                    assert_eq!(view.font_family.as_ref(), "Nugu Mono");
+                    assert_eq!(view.font_family.as_ref(), UI_FONT_FAMILY);
                     assert_eq!(view.font_size_px, 24.0);
                     assert!(view.grid_face.italic);
                     assert_eq!(view.linespace_px, if padding == 0 { 0.0 } else { 7.0 });
@@ -5240,7 +5245,7 @@ mod tests {
                 gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
             ),
         );
-        cx.update(|app| crate::cell_painter::install_fonts(app.text_system()));
+        cx.update(|app| crate::nugu::install_test_fonts(app.text_system()));
         let config = resolve_launch_config_from_parts(
             &CliConfigOverrides {
                 nvim: Some("/".into()),

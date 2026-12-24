@@ -3,9 +3,12 @@ name: CI scope
 on:
   workflow_call:
     outputs:
-      metadata:
-        description: Only non-build inputs changed
-        value: ${{ jobs.scope.outputs.metadata }}
+      kind:
+        description: Smallest safe check suite for the entire diff (metadata, manual, tools or full)
+        value: ${{ jobs.scope.outputs.kind }}
+      skip_build:
+        description: Explicit exemption from compilation for known non-runtime inputs
+        value: ${{ jobs.scope.outputs.skip_build }}
 
 permissions:
   contents: read
@@ -15,26 +18,55 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      metadata: ${{ steps.diff.outputs.metadata }}
+      kind: ${{ steps.diff.outputs.kind }}
+      skip_build: ${{ steps.diff.outputs.skip_build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
       - id: diff
-        name: Check the entire change against the metadata allowlist
+        name: Select checks for the entire change
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_BRANCH: ${{ github.head_ref }}
         run: |
-          # PR checkout is the test merge; on main compare against the pre-push tip.
-          # Treat moves as deletion + addition. Missing history or errors mean full CI.
-          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
-             git diff --quiet --no-renames --ignore-submodules=none "$BASE" HEAD -- . \
-               ':!.system/' ':!.github/ISSUE_TEMPLATE/' ':!.github/pull_request_template.md' \
-               ':!AGENTS.md' ':!CONTRIBUTING.md' ':!README.adoc' ':!SECURITY.md' \
-               ':(exclude,glob)docs/*.adoc' ':(exclude,glob).agents/**/*.md'; then
-            echo 'metadata=true' >> "$GITHUB_OUTPUT"
-            echo 'Only project metadata or prose changed.'
-          else
-            echo 'Running full checks.'
+          # Compare the PR test merge or main push against its base. Do not use
+          # event path filters: required check names must survive every skip.
+          kind=full
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$HEAD_BRANCH" != automation/nina-release-preview ]] &&
+             git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            # A move out of a build input must still count as a deletion.
+            only() {
+              git diff --quiet --no-renames --ignore-submodules=none "$BASE" HEAD -- . "$@" || {
+                # Only exit 1 means a real difference. Never try a broader
+                # exemption after a Git error.
+                if [[ $? != 1 ]]; then echo 'kind=full' >> "$GITHUB_OUTPUT"; exit 0; fi
+                return 1
+              }
+            }
+            metadata=(
+              ':!.system/' ':!.github/ISSUE_TEMPLATE/' ':!.github/pull_request_template.md'
+              ':!AGENTS.md' ':!CONTRIBUTING.md' ':!README.adoc' ':!SECURITY.md'
+              ':(exclude,glob)docs/*.adoc' ':(exclude,glob).agents/**/*.md'
+            )
+            manual=("${metadata[@]}" ':(exclude,glob)docs/manual/*.toml' ':!docs/manual/assets/'
+                    ':!mise-tasks/manual.py' ':!mise-tasks/manual-pages.py' ':!mise-tasks/test/manual.py')
+            tools=("${manual[@]}" ':!assets/brand/' ':!mise-tasks/brand/' ':!scripts/workshop.nu'
+                   ':!mise-tasks/replay.nu' ':!mise-tasks/fonts/update.py' ':!tests/test_fonts.py'
+                   ':!tests/test_package.py' ':!tests/test_release_publish.py'
+                   ':!mise-tasks/test/brand.nu' ':!mise-tasks/test/ci-scope.nu' ':!mise-tasks/test/workshop.nu'
+                   ':!mise-tasks/test/replay.nu' ':!mise-tasks/test/preview.nu' ':!mise-tasks/test/record.nu')
+            if only "${metadata[@]}"; then
+              kind=metadata
+            elif only "${manual[@]}"; then
+              kind=manual
+            elif only "${tools[@]}"; then
+              kind=tools
+            fi
           fi
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          if [[ "$kind" != full ]]; then
+            echo 'skip_build=true' >> "$GITHUB_OUTPUT"
+          fi
+          echo "CI scope: $kind"

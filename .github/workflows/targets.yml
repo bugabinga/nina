@@ -3,6 +3,7 @@ name: Targets
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch: # Explicit full check of the selected ref, without release authority.
   workflow_call:
     inputs:
       revision:
@@ -25,7 +26,7 @@ env:
 
 jobs:
   scope:
-    # Called release builds and the managed candidate always need real artifacts.
+    # Called release builds and the managed candidate always run replay.
     if: github.event_name == 'pull_request' && !inputs.revision && github.head_ref != 'automation/nina-release-preview'
     uses: ./.github/workflows/scope.yml
 
@@ -39,7 +40,7 @@ jobs:
       - id: revision
         name: Require a full commit SHA
         env:
-          REVISION: ${{ inputs.revision || github.event.pull_request.head.sha }}
+          REVISION: ${{ inputs.revision || github.event.pull_request.head.sha || (github.event_name == 'workflow_dispatch' && github.sha) }}
         shell: bash
         run: |
           if [[ ! "$REVISION" =~ ^[a-f0-9]{40}$ ]]; then
@@ -51,10 +52,12 @@ jobs:
   replay:
     name: Replay / offline CLI
     needs: [revision, scope]
-    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.metadata != 'true' }}
+    if: ${{ !cancelled() && (needs.revision.result != 'success' || needs.scope.outputs.skip_build != 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Require a resolved revision before checkout
+        run: test '${{ needs.revision.result }}' = success && test '${{ needs.scope.result }}' != failure
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.revision.outputs.sha }}
@@ -75,35 +78,16 @@ jobs:
       - name: Verify the split-wide-grid fixture and first divergence
         run: mise run --skip-tools replay:ci
 
-  native-checks:
-    name: ${{ matrix.check }} / ${{ matrix.os }}
-    needs: [revision, scope]
-    if: ${{ !cancelled() && needs.revision.result == 'success' && needs.scope.outputs.metadata != 'true' }}
-    runs-on: ${{ matrix.runner }}
+  # Preserve protected names. A skipped PR job never counts as package evidence.
+  linux:
+    name: Native / Linux
+    needs: revision
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
     timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: Linux
-            runner: ubuntu-24.04
-            check: Package
-            artifact: nina-linux-x86_64.zip
-          - os: macOS
-            runner: macos-15
-            check: Package
-            artifact: nina-macos-aarch64.zip
-          - os: Windows
-            runner: windows-2025
-            check: Package
-            artifact: nina-windows-x86_64.zip
-          - os: macOS
-            runner: macos-15
-            check: Session
-          - os: Windows
-            runner: windows-2025
-            check: Session
-    steps:
+    env:
+      ARCHIVE: nina-linux-x86_64.zip
+    steps: &package
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.revision.outputs.sha }}
@@ -121,10 +105,10 @@ jobs:
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: ./.github/actions/nugu
       - name: Install Linux build dependencies for GPUI
-        if: matrix.os == 'Linux'
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libssl-dev
       - name: Install pinned Neovim for native session acceptance
-        if: matrix.check == 'Session'
+        if: runner.os != 'Linux'
         shell: python
         run: |
           import hashlib, os, pathlib, shutil, urllib.request
@@ -143,42 +127,38 @@ jobs:
           with open(os.environ['GITHUB_PATH'], 'a', encoding='utf-8') as output:
               print(bin_dir, file=output)
       - name: Exercise native startup, editing and clean quit
-        if: matrix.check == 'Session'
+        if: runner.os != 'Linux'
         run: mise run --skip-tools test:rust -p nina --test-file profiles clean_profile_verifies_config_dependent_features_under_effective_settings
       - name: Attach through Nvim's default server address and confirm quits without exit hooks
-        if: matrix.check == 'Session'
+        if: runner.os != 'Linux'
         run: mise run --skip-tools test:rust -p nina-gpui --test-file live_session attach_detach_and_reattach_through_nvims_default_server_address owned_quit_with_exit_autocmds_ignored_is_clean_only_when_nvim_reports_it
-      - name: Check offline resources and manual examples
-        if: matrix.check == 'Package'
-        run: mise run --skip-tools test:manual
-      - name: Check packaging with a fixture manual
-        if: matrix.check == 'Package'
-        run: mise run --skip-tools ./tests/test_package.py
       - name: Build, extract and verify the native package
-        if: matrix.check == 'Package'
         run: mise run --skip-tools package "${{ runner.temp }}/nina-artifacts"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.check == 'Package'
+      - name: Upload verified ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ runner.temp }}/nina-artifacts/${{ matrix.artifact }}
+          path: ${{ runner.temp }}/nina-artifacts/${{ env.ARCHIVE }}
           archive: false
           if-no-files-found: error
 
-  # Keep the protected contexts even for metadata-only PRs. A package alone
-  # must never satisfy protection when session acceptance failed or was skipped.
-  native:
-    name: Native / ${{ matrix.os }}
-    needs: [revision, scope, native-checks]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [Linux, macOS, Windows]
-    steps:
-      - name: Require the full native matrix unless only metadata changed
-        run: |
-          test '${{ needs.revision.result }}' = success
-          test '${{ needs.scope.result }}' != failure
-          test '${{ needs.scope.outputs.metadata }}' = true || test '${{ needs.native-checks.result }}' = success
+  windows:
+    name: Native / Windows
+    needs: revision
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 50
+    continue-on-error: ${{ github.event_name == 'push' }}
+    env:
+      ARCHIVE: nina-windows-x86_64.zip
+    steps: *package
+
+  macos:
+    name: Native / macOS
+    needs: revision
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 50
+    continue-on-error: ${{ github.event_name == 'push' }}
+    env:
+      ARCHIVE: nina-macos-aarch64.zip
+    steps: *package

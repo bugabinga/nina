@@ -17,12 +17,15 @@ const replay_cases = [
 const packages = [test_extractable_layout test_incomplete_manual_cannot_be_packaged]
 const publication = [
     test_disabled_or_untrusted_event_cannot_reach_github
-    test_partial_rerun_uses_latest_result_per_platform
+    test_candidate_requires_latest_replay_result
+    test_linux_only_release_names_missing_platforms_and_binds_checksums
+    test_no_package_without_native_evidence
     test_ordinary_pr_cannot_publish_with_label
     test_rejects_bad_live_pr_or_target_evidence
     test_real_candidate_verifier_binds_reviewed_pr_to_squash
     test_local_command_requires_owner_and_successful_protected_build_before_writing
     test_manual_refresh_updates_only_help_and_never_rolls_back_a_newer_release
+    test_only_numbered_prereleases_can_create_tags
     test_refuses_another_publishers_draft
     test_artifacts_cannot_come_from_another_run_commit_or_repository
     test_rejects_missing_duplicate_or_tampered_packages_before_any_mutation

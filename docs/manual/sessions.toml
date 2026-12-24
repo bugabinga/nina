@@ -3,8 +3,7 @@ title = "Start or attach"
 [[section]]
 title = "Choose where Neovim runs"
 text = [
-  "By default Nina starts and owns a local Neovim process.",
-  "A configured server address tells Nina to attach to an existing editor instead.",
+  "By default Nina starts and owns a local Neovim process. A configured server address tells Nina to attach to an existing editor instead.",
   "Both modes require Neovim 0.13 or later with ui2 active; Nina checks this but does not enable it for you.",
 ]
 figure = { file = "sessions.svg", width = 576, height = 190, alt = "Nina branches to either a local Neovim process or an existing Neovim server. Both require Neovim 0.13 or later with ui2 active.", caption = "The editor can run elsewhere. The manual opens on the machine running Nina either way." }
@@ -12,8 +11,7 @@ figure = { file = "sessions.svg", width = 576, height = 190, alt = "Nina branche
 [[section]]
 title = "Enable ui2 in Neovim"
 text = [
-  "Add this to the init.lua for the Neovim profile you intend to use, unless that profile already enables ui2.",
-  "On a separate server, make this change on the server and start a fresh Neovim process there.",
+  "Add this to the init.lua for the Neovim profile you intend to use, unless that profile already enables ui2. On a separate server, make this change on the server and start a fresh Neovim process there.",
   "ui2 is experimental; this setup uses the module from Neovim 0.13 and may need to change with newer versions.",
 ]
 example = '''
@@ -29,9 +27,7 @@ vim.api.nvim_create_autocmd('UIEnter', {
 title = "Keep save messages off a comparison"
 text = [
   "With the default ui2 targets, use :set cmdheight=1 to reserve a row below both splits for short messages.",
-  "If you prefer cmdheight=0, replace the enable call above with this one to send write confirmations to the smaller message window.",
-  "That window can still cover the right split, and long names may span both sides.",
-  "The example leaves error messages on their usual target.",
+  "If you prefer cmdheight=0, replace the enable call above with this one to send write confirmations to the smaller message window. That window can still cover the right split, and long names may span both sides. The example leaves error messages on their usual target.",
 ]
 example = '''
 require('vim._core.ui2').enable({
@@ -45,6 +41,9 @@ text = [
   "Run nina from the directory you want Neovim to start in.",
   "If it cannot find nvim, check that Neovim is on your PATH or pass its full executable path with --nvim.",
   "Use :w in Neovim to save your edit.",
+  "When a program such as Git starts Nina with its own Neovim, :cq cancels the operation even after you save.",
+  "This quits that Neovim and discards unsaved changes in all its buffers. It does not undo writes to disk.",
+  "Nina returns 1 for :cq, 7 for :cq 7 and 0 for :cq 0. Use a status from 1 to 255 to signal failure.",
 ]
 example = '''
 nina notes.md
@@ -71,24 +70,17 @@ text = [
 [[section]]
 title = "Follow desktop appearance"
 text = [
-  "Nina suggests a light or dark background to its own Neovim after startup, then follows desktop changes without restarting the editor.",
-  "Neovim supplies the colors, so the active colorscheme must support both variants for a switch to work.",
-  "To pin a variant, set Neovim's background option in your config or during the session.",
-  "Nina leaves the current background alone for attached sessions, when another UI is attached, or when Nina's high-contrast palette is enabled.",
-  "On Linux, Nina uses the desktop portal: no preference, no portal signal, or a request for higher contrast leaves the current background alone.",
-  "Other platforms use GPUI's window appearance, which does not report a separate no-preference or high-contrast signal.",
-  "Settings that select a different colorscheme only during Neovim startup still run before Nina sends its first suggestion.",
-  "Inactive tab previews retain the colors of their last rendered frame until you visit them again.",
+  "Nina suggests a light or dark background to its own Neovim after startup, then follows desktop changes without restarting the editor. Neovim supplies the colors, so the active colorscheme must support both variants for a switch to work. To pin a variant, set Neovim's background option in your config or during the session.",
+  "Nina leaves the current background alone for attached sessions, when another UI is attached, or when Nina's high-contrast palette is enabled. On Linux, Nina uses the desktop portal: no preference, no portal signal, or a request for higher contrast leaves the current background alone. Other platforms use GPUI's window appearance, which does not report a separate no-preference or high-contrast signal.",
+  "Settings that select a different colorscheme only during Neovim startup still run before Nina sends its first suggestion. Inactive tab previews retain the colors of their last rendered frame until you visit them again.",
 ]
 
 [[section]]
 title = "Attach to an existing editor"
 text = [
   "Start Neovim in one terminal and Nina in another.",
-  "Keep Neovim RPC on a trusted endpoint; it gives clients control of the editor and does not authenticate them.",
-  "Do not expose the RPC port to a network.",
-  "For a server on another machine, forward a port through an authenticated tunnel bound to loopback, and give Nina the local forwarded address.",
-  "Closing Nina detaches the view; it does not stop the attached server or save its buffers.",
+  "Keep Neovim RPC on a trusted endpoint; it gives clients control of the editor and does not authenticate them. Do not expose the RPC port to a network. For a server on another machine, forward a port through an authenticated tunnel bound to loopback, and give Nina the local forwarded address.",
+  "Closing Nina detaches the view; it does not stop the attached server or save its buffers. Running :cq inside a shared Neovim quits the server for every client. Close the view instead to detach.",
 ]
 example = '''
 nvim --listen 127.0.0.1:6666
@@ -98,22 +90,15 @@ nina --server 127.0.0.1:6666
 [[section]]
 title = "Switch servers or reconnect"
 text = [
-  "Use :connect {address} to switch Nina to another trusted Neovim server.",
-  "Nina attaches to the new server even if it started the original editor.",
-  "On Linux, Nina can follow :restart on a detachable server over an absolute local socket, not a network address.",
-  "If the connection drops, the last frame is read-only, not a backup.",
-  "Choose Reconnect, then check the active buffer and your last change.",
-  "The same address can lead to a different editor.",
-  "Nina never resends interrupted input, but Neovim may have applied it before the screen updated.",
+  "Use :connect {address} to switch Nina to another trusted Neovim server. Nina attaches to the new server even if it started the original editor. On Linux, Nina can follow :restart on a detachable server over an absolute local socket, not a network address.",
+  "If the connection drops, the last frame is read-only, not a backup. Choose Reconnect, then check the active buffer and your last change.",
+  "The same address can lead to a different editor. Nina never resends interrupted input, but Neovim may have applied it before the screen updated.",
 ]
 
 [[section]]
 title = "If Nina refuses the session"
 text = [
-  "Check the executable or endpoint in the error first.",
-  "If the reported version is too old or ui2 is inactive, fix the Neovim installation or profile for that session and try again.",
-  "If you did not expect to attach to a server, inspect the winning server setting with nina --print-config.",
-  "Nina can check ui2 only with its view attached, because Neovim activates ui2 only while a UI is attached.",
-  "If Nina attaches to check ui2 and then detaches, the server runs UIEnter and UILeave autocommands.",
+  "Check the executable or endpoint in the error first. If the reported version is too old or ui2 is inactive, fix the Neovim installation or profile for that session and try again. If you did not expect to attach to a server, inspect the winning server setting with nina --print-config.",
+  "Nina can check ui2 only with its view attached, because Neovim activates ui2 only while a UI is attached. If Nina attaches to check ui2 and then detaches, the server runs UIEnter and UILeave autocommands.",
 ]
 link = [{ label = "Look up launch flags", href = "reference.html" }]
