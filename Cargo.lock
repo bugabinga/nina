@@ -3413,7 +3413,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nina"
-version = "0.0.0-rc1"
+version = "0.0.0-rc2"
 dependencies = [
  "io-uring",
  "miette",
@@ -3429,7 +3429,7 @@ dependencies = [
 
 [[package]]
 name = "nina-core"
-version = "0.0.0-rc1"
+version = "0.0.0-rc2"
 dependencies = [
  "bumpalo",
  "divan",
@@ -3446,7 +3446,7 @@ dependencies = [
 
 [[package]]
 name = "nina-gpui"
-version = "0.0.0-rc1"
+version = "0.0.0-rc2"
 dependencies = [
  "ashpd 0.14.3",
  "async-channel",

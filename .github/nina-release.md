@@ -1,12 +1,12 @@
-<!-- nina-release-candidate:v1 0.0.0-rc1 -->
-# Release v0.0.0-rc1
+<!-- nina-release-candidate:v1 0.0.0-rc2 -->
+# Release v0.0.0-rc2
 
 **Merge only after the current candidate checks pass.**
 
-Proposed version: **0.0.0-rc1**
-Baseline: `8655421b7979abf286f641caa7d1541ba4654de8` (v1.0.1)
+Proposed version: **0.0.0-rc2**
+Baseline: `548d46e2fd4097373c3f08b42b2abb8ab7ed7c73` (v0.0.0-rc1)
 History through the baseline is excluded prehistory.
-Main: `4565cf8a92e9a5394aaf59b3fcd97501e7177fe0`
+Main: `d835957ddd8590a703710b6487d2a481bc80e0bc`
 
 ## Breaking
 
@@ -14,15 +14,15 @@ None.
 
 ## Feature
 
-- Follow Nina’s experimental builds as numbered prereleases ([#160](https://github.com/bugabinga/nina/pull/160))
+- Keep Linux prereleases available when Windows or macOS runners are unavailable ([#161](https://github.com/bugabinga/nina/pull/161))
 
 ## Fix
 
-- Let :cquit abort a Git commit even after saving the message ([#151](https://github.com/bugabinga/nina/pull/151))
+None.
 
 ## Audit (not release notes)
 
-- [#149](https://github.com/bugabinga/nina/pull/149)
+None.
 
 ## Unclassified first-parent commits
 
