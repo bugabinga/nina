@@ -25,6 +25,7 @@ class Page(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if "id" in attrs:
+            assert attrs["id"] and attrs["id"] not in self.ids, attrs["id"]
             self.ids.add(attrs["id"])
         if tag == "a":
             self.links.append(attrs["href"])
@@ -75,6 +76,8 @@ def main():
         run(edit / "mise-tasks/manual.py", prefix, check=True)
         html = (help_dir / "reference.html").read_text(encoding="utf-8")
         man = (prefix / MAN).read_text(encoding="utf-8")
+        assert '<code>--nvim &lt;PATH&gt;</code>' in html
+        assert r"\-\-nvim <PATH>" in man and "`" not in man
         assert ".example nina --server localhost:1234 &lt;&amp;&gt;" in html
         assert r"\&.example nina \-\-server localhost:1234 <&>" in man
         check_pages(scratch, edit, version)

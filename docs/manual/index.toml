@@ -1,24 +1,28 @@
 title = "Overview"
 
 [[section]]
-title = "Nina and Neovim"
+title = "Find your way around"
 text = [
   "Nina is an experimental desktop frontend for Neovim.",
-  "Neovim still owns your buffers, mappings and edits.",
-  "Nina gives you a different way to find the buffers and splits you already have open.",
+  "Recognize a tab by its splits or tell three files called `init.lua` apart by their paths. Neovim still owns your buffers, mappings and edits.",
+]
+link = [
+  { label = "Install Nina", href = "install.html" },
+  { label = "Enable ui2 in Neovim", href = "sessions.html#enable-ui2-in-neovim" },
 ]
 
 [[section]]
-title = "Read the manual offline"
+title = "Pick a tab or buffer"
 text = [
-  "Run the command below from an installed copy, or open share/nina/help/index.html in your browser.",
-  "This manual belongs to that copy of Nina and does not need Neovim or an internet connection.",
-  "On Unix, the command reference is also available as share/man/man1/nina.1.",
+  "Run `:NinaSidebar` in Normal mode. Move with `j` and `k`, press `Enter` to open the focused item or `Esc` to go back without switching.",
 ]
-example = '''
-nina --manual
-'''
+link = [
+  { label = "Set a keyboard shortcut", href = "reference.html#sidebar-shortcuts" },
+]
 
 [[section]]
-title = "Get started"
-link = [{ label = "Install or update Nina", href = "install.html" }]
+title = "Read offline"
+text = [
+  "Run `nina --manual` or open `share/nina/help/index.html` in your browser. The manual matches your installed version and needs neither Neovim nor a network connection.",
+  "On Unix, the command reference also ships as `share/man/man1/nina.1`.",
+]
