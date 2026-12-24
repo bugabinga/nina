@@ -2,6 +2,7 @@
 #MISE description="Generate the offline Nina manual and Unix man page under an absolute prefix"
 
 import argparse
+import re
 import shutil
 import tomllib
 from html import escape
@@ -25,9 +26,15 @@ def render_html(topics, current, version):
         active = ' aria-current="page"' if slug == current else ""
         links.append(f'<li><a href="{slug}.html"{active}>{escape(entry["title"])}</a></li>')
     sections = []
+    contents = []
     for section in topic["section"]:
-        sections.append(f'<section><h2>{escape(section["title"])}</h2>')
-        sections.extend(f"<p>{escape(paragraph)}</p>" for paragraph in section.get("text", []))
+        heading = escape(section["title"])
+        anchor = re.sub("[^a-z0-9]+", "-", section["title"].lower()).strip("-")
+        contents.append(f'<li><a href="#{anchor}">{heading}</a></li>')
+        sections.append(f'<section><h2 id="{anchor}">{heading}</h2>')
+        for paragraph in section.get("text", []):
+            text = re.sub(r"`([^`]+)`", r"<code>\1</code>", escape(paragraph))
+            sections.append(f"<p>{text}</p>")
         if example := section.get("example"):
             sections.append(f"<pre><code>{escape(example.rstrip())}</code></pre>")
         for link in section.get("link", []):
@@ -44,6 +51,9 @@ def render_html(topics, current, version):
     title = escape(topic["title"])
     nav = "\n".join(links)
     content = "\n".join(sections)
+    outline = ""
+    if len(contents) > 3:
+        outline = f'<details open><summary>On this page</summary><ul>{"".join(contents)}</ul></details>'
     return f'''<!doctype html>
 <html lang="en">
 <head>
@@ -61,7 +71,9 @@ def render_html(topics, current, version):
 <div class="layout">
 <nav aria-label="Manual topics"><ul>
 {nav}
-</ul></nav>
+</ul>
+{outline}
+</nav>
 <main id="topic" tabindex="-1">
 <h1>{title}</h1>
 {content}
@@ -85,7 +97,7 @@ def render_man(topic, version):
         for index, paragraph in enumerate(section.get("text", [])):
             if index:
                 lines.append(".PP")
-            lines.append(roff(paragraph))
+            lines.append(roff(paragraph.replace("`", "")))
         if example := section.get("example"):
             lines.extend([".PP", ".nf", roff(example.rstrip()), ".fi"])
     return "\n".join(lines) + "\n"

@@ -6,7 +6,7 @@
 Proposed version: **0.0.0-rc2**
 Baseline: `548d46e2fd4097373c3f08b42b2abb8ab7ed7c73` (v0.0.0-rc1)
 History through the baseline is excluded prehistory.
-Main: `1903f0b4005db954141ac2f4b7d8b1bc960a3212`
+Main: `aad1891ca2570fd76b40474ac328a16eacd6bf86`
 
 ## Breaking
 
@@ -17,6 +17,7 @@ Main: `1903f0b4005db954141ac2f4b7d8b1bc960a3212`
 
 - Keep Linux prereleases available when Windows or macOS runners are unavailable ([#161](https://github.com/bugabinga/nina/pull/161))
 - Add Nina to the Linux app launcher and Open With menu ([#153](https://github.com/bugabinga/nina/pull/153))
+- Jump directly to a setting or shortcut in the Nina manual ([#157](https://github.com/bugabinga/nina/pull/157))
 
 ## Fix
 
