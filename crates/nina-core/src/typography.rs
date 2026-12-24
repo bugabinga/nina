@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::font::{EffectiveFont, GridFace};
+use crate::font::{EffectiveFont, GridFace, UI_FONT_FAMILY};
 use crate::presentation::scene::{CellMetrics, FloatRole};
 use crate::state::WindowKind;
 
@@ -471,7 +471,14 @@ impl Typography {
         }
         let mut fonts = BTreeMap::new();
         for (&role, rule) in &self.0 {
-            if role != Role::Editor {
+            if matches!(role, Role::Sidebar | Role::Completion) {
+                // A size-only rule must not switch native labels to the editor face.
+                let mut ui = editor.clone();
+                ui.families[0] = UI_FONT_FAMILY.into();
+                ui.face = GridFace::default();
+                ui.ink = Arc::default();
+                fonts.insert(role, rule.apply(&ui, installed));
+            } else if role != Role::Editor {
                 fonts.insert(role, rule.apply(&editor, installed));
             }
         }
@@ -480,7 +487,7 @@ impl Typography {
     }
 }
 
-/// Host-selected choices captured together; missing roles use the editor.
+/// Host-selected choices captured together; absent roles use their native defaults.
 pub type RoleFonts = BTreeMap<Role, RoleFont>;
 
 /// Effective ink choices, independent of host enumeration during replay.
@@ -553,6 +560,18 @@ mod tests {
             assert_eq!(terminal.size_px, editor_px * 0.9);
             assert_eq!(terminal.linespace_px, native.linespace_px);
         }
+    }
+
+    #[test]
+    fn sizing_native_labels_keeps_their_family_unless_overridden() {
+        let config = Typography::parse(
+            r#"[{"role":"sidebar","size":20},{"role":"completion","families":["Custom"]}]"#,
+        )
+        .unwrap();
+        let fonts = config.resolve(&EffectiveFont::default_with_scale(1.0), &["Custom".into()]);
+        assert_eq!(fonts[&Role::Sidebar].families, ["Nugu Sans Condensed"]);
+        assert_eq!(fonts[&Role::Completion].families, ["Custom"]);
+        assert_eq!(fonts[&Role::Editor].families, ["Nugu Code"]);
     }
 
     #[test]

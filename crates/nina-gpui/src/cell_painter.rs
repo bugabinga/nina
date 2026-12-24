@@ -471,24 +471,19 @@ pub fn rect_to_bounds(rect: Rect) -> Bounds<Pixels> {
     }
 }
 
+pub(crate) use nina_core::font::UI_FONT_FAMILY;
 const ICON_FAMILY: &str = "Symbols Nerd Font Mono";
 
-/// Register all bundled static Nugu families and `Symbols Nerd Font Mono` faces before opening a window.
-/// Installed families take precedence. A platform rejection leaves system fallback available.
+/// Register the default faces for families absent from the host.
 pub fn install_fonts(system: &gpui::TextSystem) {
-    use std::borrow::Cow;
     let installed = system.all_font_names();
-    let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
-    for face in crate::nugu::FACES {
-        if !face.variable && !installed.iter().any(|name| name == face.family) {
-            fonts.push(Cow::Borrowed(face.bytes()));
-        }
-    }
-    if !installed.iter().any(|name| name == ICON_FAMILY) {
-        fonts.push(Cow::Borrowed(include_bytes!(
-            "../fonts/SymbolsNerdFontMono-Regular.ttf"
-        )));
-    }
+    let fonts: Vec<_> = crate::nugu::FACES
+        .iter()
+        .filter(|face| !installed.iter().any(|name| name == face.family))
+        .map(crate::nugu::NuguFace::bytes)
+        .filter(|bytes| !bytes.is_empty())
+        .map(Into::into)
+        .collect();
     if !fonts.is_empty()
         && let Err(error) = system.add_fonts(fonts)
     {
@@ -574,11 +569,11 @@ impl<'a> GridFont<'a> {
                 fallbacks,
                 ..self
             }
-        } else if frame.role_fonts.is_empty() && matches!(role, Role::Sidebar | Role::Completion) {
-            // With no declarations, keep the original regular chrome face.
+        } else if matches!(role, Role::Sidebar | Role::Completion) {
             Self {
+                family: UI_FONT_FAMILY,
+                ink: None,
                 face: GridFace::default(),
-                fallbacks: None,
                 ..self
             }
         } else {
@@ -1981,7 +1976,7 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, (font.weight, font.style));
         }
-        let sample = "A\u{f09d1}Z";
+        let sample = "A\u{f09d1}\u{f002}Z";
         let run = TextRun {
             len: sample.len(),
             font: make_font(DEFAULT_FONT_FAMILY, false, false),
@@ -1996,10 +1991,12 @@ mod tests {
             .iter()
             .flat_map(|run| run.glyphs.iter().map(|g| (run.font_id, g.id.0)))
             .collect();
-        assert_eq!(glyphs.len(), 3);
-        assert!(glyphs.iter().all(|(_, id)| *id != 0));
-        assert_eq!(glyphs[0].0, glyphs[2].0);
-        assert_ne!(glyphs[0].0, glyphs[1].0);
+        assert_eq!(glyphs.len(), 4);
+        assert!(
+            glyphs
+                .iter()
+                .all(|(font, id)| *font == glyphs[0].0 && *id != 0)
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2016,7 +2013,7 @@ mod tests {
         let line = &cache
             .shape(
                 &text,
-                DEFAULT_FONT_FAMILY,
+                UI_FONT_FAMILY,
                 [None, None],
                 None,
                 None,
@@ -2029,9 +2026,11 @@ mod tests {
         let glyph_id = run.glyphs[0].id;
         assert_ne!(glyph_id.0, 0);
         for (dpi, width, height) in [
-            (1.0, 9.0, 22.0),
-            (1.25, 11.0, 27.0),
-            (2.0, 18.0, 44.0),
+            // The one-cell Nugu icon has a 9px advance at 15px. Constrain it
+            // below that advance so the test still distinguishes ink from width.
+            (1.0, 8.0, 22.0),
+            (1.25, 10.0, 27.0),
+            (2.0, 16.0, 44.0),
             (1.0, 9.0, 6.0),
         ] {
             let cell = InkCell {
@@ -2198,7 +2197,7 @@ mod tests {
             gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
         );
         let system = Arc::new(gpui::TextSystem::new(platform.clone()));
-        install_fonts(&system);
+        crate::nugu::install_test_fonts(&system);
         let installed = system.all_font_names();
         let text = gpui::WindowTextSystem::new(system);
         let mut cache = GlyphCache::new();
@@ -2353,7 +2352,7 @@ mod tests {
         let system = Arc::new(gpui::TextSystem::new(Arc::new(
             gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
         )));
-        install_fonts(&system);
+        crate::nugu::install_test_fonts(&system);
         let fonts = config.typography.value.resolve(
             &nina_core::font::EffectiveFont::default_with_scale(1.0),
             &system.all_font_names(),
@@ -2410,7 +2409,7 @@ mod tests {
         let system = Arc::new(gpui::TextSystem::new(Arc::new(
             gpui_renderer_wgpu::CosmicTextSystem::new_without_system_fonts(DEFAULT_FONT_FAMILY),
         )));
-        install_fonts(&system);
+        crate::nugu::install_test_fonts(&system);
         let fonts = config.typography.value.resolve(
             &nina_core::font::EffectiveFont::default_with_scale(1.0),
             &system.all_font_names(),

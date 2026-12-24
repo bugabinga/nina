@@ -1,7 +1,8 @@
 = Bundled Nugu fonts
 
 link:pin.json[The pin] identifies the release, source commit and SHA-256 of the full desktop archive.
-Nina embeds its TTFs and includes the notices here in both the release ZIP and `nina --font-licenses`.
+The archive inventory is not the application inventory.
+Nina includes the notices here in both the release ZIP and `nina --font-licenses`.
 
 == Update
 
@@ -14,23 +15,21 @@ The weekly Update Nugu workflow opens a PR using the repository's existing GitHu
 Review the notices and rendering before merging.
 Installed copies never check for updates.
 
-== Desktop inventory
+== What ships
 
-[cols="3,2,1",options="header"]
-|===
-|Families |Static faces per family |Variable alternatives per family
-|Nugu Code, Nugu Mono, Nugu Sans, Nugu Serif |8 upright, 8 italic |Roman, italic
-|Nugu Sans Condensed |8 upright, 8 italic |None
-|Nugu Sans Arabic, Nugu Sans Devanagari, Nugu Sans Hebrew, Nugu Sans JP, Nugu Sans KR, Nugu Sans SC, Nugu Sans TC, Nugu Sans Thai, Nugu Sans Thai Looped |8 upright |None
-|Nugu Math |Regular |None
-|===
+* Nugu Code: Regular, Bold, Italic and Bold Italic for editing.
+* Nugu Sans Condensed: Regular and Bold for native labels.
 
-Static weights are 100, 200, 300, 400, 450 (Text), 500, 600 and 700.
-Nina registers the 153 static faces for families absent from the host, with Regular first for fallback.
-The eight variable alternatives are available separately through `nina_gpui::nugu::FACES`.
-Upstream advises against registering both representations under the same family name.
-OTF and WOFF2 are alternative formats, not additional styles.
-Symbols Nerd Font Mono remains a separate fallback for icons outside Nugu Code's small built-in set.
+The build packs these six unmodified TTFs into one Zstandard frame.
+A 16 MiB history window lets the compressor reuse icon outlines across the four Code faces.
+Nina decompresses once, on first use, and never installs a font on the host.
+An installed family takes precedence, including an older copy with fewer icons.
+
+Nugu Code supplies the icons.
+Nina no longer redistributes Symbols Nerd Font Mono.
+Install additional fonts on the machine running Nina, not the remote Neovim server.
+The Linux renderer tests load extra faces from the verified archive to simulate installed fonts.
+Those fixtures do not ship.
 
 == Offline builds
 

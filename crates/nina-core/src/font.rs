@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 /// Built-in fallback family when `'guifont'` is empty or names no usable font.
 pub const DEFAULT_FONT_FAMILY: &str = "Nugu Code";
 
+/// Default family for native labels, not Neovim grid cells.
+pub const UI_FONT_FAMILY: &str = "Nugu Sans Condensed";
+
 /// Built-in font size in logical pixels when `'guifont'` carries no `:h` height.
 pub const DEFAULT_FONT_SIZE_PX: f32 = 15.0;
 
