@@ -70,15 +70,16 @@ os.execv("/opt/nina/bin/nina-real", ["nina-real", "--manual"])
             env.update(HOME=str(profile), XDG_CONFIG_HOME=str(profile), XDG_DATA_HOME=str(profile),
                        XDG_CACHE_HOME=str(profile), XDG_STATE_HOME=str(profile), XDG_RUNTIME_DIR=str(profile),
                        BROWSER=str(browser), DISPLAY=":148", DBUS_SESSION_BUS_ADDRESS="unix:abstract=" + name,
-                       TERM="xterm", MISE_OFFLINE="1")
+                       TERM="xterm")
             master, slave = pty.openpty()
 
             def attach_terminal():
                 os.setsid()
                 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
-            # A disposable HOME has no mise installs. The probe needs only system tools.
-            process = subprocess.Popen(["mise", "run", "--skip-tools", "--raw", "qa:manual", str(installation)],
+            # The sentinel HOME deliberately has no mise trust state or installed tools.
+            launcher = Path(__file__).resolve().parents[1] / "qa/manual.py"
+            process = subprocess.Popen([launcher, installation],
                                        stdin=slave, stdout=slave, stderr=slave, env=env,
                                        preexec_fn=attach_terminal)
             os.close(slave)
