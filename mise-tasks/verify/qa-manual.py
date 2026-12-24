@@ -70,7 +70,7 @@ os.execv("/opt/nina/bin/nina-real", ["nina-real", "--manual"])
             env.update(HOME=str(profile), XDG_CONFIG_HOME=str(profile), XDG_DATA_HOME=str(profile),
                        XDG_CACHE_HOME=str(profile), XDG_STATE_HOME=str(profile), XDG_RUNTIME_DIR=str(profile),
                        BROWSER=str(browser), DISPLAY=":148", DBUS_SESSION_BUS_ADDRESS="unix:abstract=" + name,
-                       TERM="xterm")
+                       TERM="xterm", MISE_OFFLINE="1")
             master, slave = pty.openpty()
 
             def attach_terminal():
