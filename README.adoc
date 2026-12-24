@@ -29,9 +29,9 @@ To launch Nina from a trusted checkout, use https://mise.jdx.dev/[mise]:
 mise run run -- README.adoc
 ----
 
-The first desktop build needs Python 3.11 or later as `python` and downloads the link:crates/nina-gpui/fonts/nugu/README.adoc[pinned Nugu archive] (305 MiB).
+The first desktop build needs Python 3.11 or later as `python` and downloads the link:crates/nina-gpui/fonts/nugu/README.adoc[pinned Nugu archive] (382 MiB).
 Use `mise run fonts` to cache it before going offline.
-Nina embeds the fonts in the executable without installing them on your system.
+Nina embeds only its six default faces and installs nothing on your system.
 
 Check formatting, run lints and run the test suites before submitting a change:
 

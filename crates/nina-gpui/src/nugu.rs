@@ -1,7 +1,6 @@
-//! Unmodified desktop faces from the pinned Nugu release.
+//! Unmodified default faces from the pinned Nugu release.
 
-/// One released TTF. Variable alternatives share names with static faces;
-/// select one representation per family before registration.
+/// One bundled TTF.
 pub struct NuguFace {
     /// Typographic family name used for GPUI selection.
     pub family: &'static str,
@@ -15,14 +14,34 @@ pub struct NuguFace {
 }
 
 impl NuguFace {
-    /// Original TTF bytes, independent of the build cache and host font database.
+    /// Original TTF bytes, or an empty slice if the embedded data is corrupt.
     pub fn bytes(&self) -> &'static [u8] {
-        &include_bytes!(concat!(env!("OUT_DIR"), "/nugu.bin"))[self.range.clone()]
+        static DATA: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/nugu.zst"));
+            let size = FACES.last().map_or(0, |face| face.range.end);
+            zstd::bulk::decompress(compressed, size).unwrap_or_else(|error| {
+                tracing::error!(%error, "cannot decompress bundled fonts");
+                Vec::new()
+            })
+        });
+        DATA.get(self.range.clone()).unwrap_or_default()
     }
 }
 
-/// Complete desktop inventory, regular faces first for GPUI fallback selection.
+/// Default desktop faces, regular first for GPUI fallback selection.
 pub static FACES: &[NuguFace] = include!(concat!(env!("OUT_DIR"), "/nugu.rs"));
+
+/// Simulate the user's separately installed fonts in typography tests only.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn install_test_fonts(system: &gpui::TextSystem) {
+    crate::cell_painter::install_fonts(system);
+    let fixtures: &[&[u8]] = include!(concat!(env!("OUT_DIR"), "/test-fonts.rs"));
+    assert!(
+        system
+            .add_fonts(fixtures.iter().copied().map(Into::into).collect())
+            .is_ok()
+    );
+}
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -33,30 +52,6 @@ mod tests {
     use std::{collections::HashSet, sync::Arc};
 
     #[test]
-    fn variable_alternatives_resolve_in_isolation() {
-        let platform = CosmicTextSystem::new_without_system_fonts("Nugu Code");
-        let variable = FACES.iter().filter(|face| face.variable);
-        platform
-            .add_fonts(variable.map(|face| face.bytes().into()).collect())
-            .unwrap();
-        let mut ids = HashSet::new();
-        for family in ["Nugu Code", "Nugu Mono", "Nugu Sans", "Nugu Serif"] {
-            for italic in [false, true] {
-                let font = gpui::Font {
-                    fallbacks: None,
-                    ..make_font(family, false, italic)
-                };
-                let id = platform.font_id(&font).unwrap();
-                assert!(ids.insert(id));
-                assert_eq!(
-                    platform.font_weight_and_style(id).unwrap(),
-                    (font.weight, font.style)
-                );
-            }
-        }
-    }
-
-    #[test]
     fn pinned_backend_instances_variable_faces_only_at_their_default_weight() {
         // Why Nina registers the static faces (NINA-SPEC-QBPHA3YR L52-L53): GPUI 0.3 with
         // cosmic-text 0.19 shapes a registered variable face at the weight fontdb reports
@@ -65,13 +60,10 @@ mod tests {
         // grew variation support and the manual's axis notes must change with it.
         let platform = Arc::new(CosmicTextSystem::new_without_system_fonts("Nugu Code"));
         platform
-            .add_fonts(
-                FACES
-                    .iter()
-                    .filter(|face| face.variable)
-                    .map(|face| face.bytes().into())
-                    .collect(),
-            )
+            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/NuguCodeVar-Roman.ttf"
+            )))])
             .unwrap();
         let text = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
         let shape = |weight: FontWeight| {
@@ -105,29 +97,16 @@ mod tests {
         let available = system.all_font_names();
         let text = WindowTextSystem::new(system);
         let mut ids = HashSet::new();
-        for (family, sample, italics) in [
-            ("Nugu Code", "m", true),
-            ("Nugu Mono", "m", true),
-            ("Nugu Sans", "m", true),
-            ("Nugu Sans Condensed", "m", true),
-            ("Nugu Serif", "m", true),
-            ("Nugu Math", "∑", false),
-            ("Nugu Sans Arabic", "م", false),
-            ("Nugu Sans Devanagari", "क", false),
-            ("Nugu Sans Hebrew", "א", false),
-            ("Nugu Sans JP", "あ", false),
-            ("Nugu Sans KR", "한", false),
-            ("Nugu Sans SC", "汉", false),
-            ("Nugu Sans TC", "漢", false),
-            ("Nugu Sans Thai", "ก", false),
-            ("Nugu Sans Thai Looped", "ก", false),
+        assert_eq!(FACES.len(), 6);
+        assert!(FACES.iter().all(|face| !face.variable));
+        assert_eq!(available.len(), 2);
+        let sample = "m";
+        for (family, styles) in [
+            ("Nugu Code", &[false, true][..]),
+            ("Nugu Sans Condensed", &[false][..]),
         ] {
             assert!(available.iter().any(|name| name == family), "{family}");
-            let styles: &[bool] = if italics { &[false, true] } else { &[false] };
-            for weight in [100_u16, 200, 300, 400, 450, 500, 600, 700] {
-                if family == "Nugu Math" && weight != 400 {
-                    continue;
-                }
+            for weight in [400_u16, 700] {
                 for &italic in styles {
                     let mut font = make_font(family, false, italic);
                     font.weight = FontWeight(f32::from(weight));
@@ -154,6 +133,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ids.len(), 153);
+        assert_eq!(ids.len(), 6);
     }
 }
