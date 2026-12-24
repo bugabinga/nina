@@ -111,7 +111,6 @@ jobs:
           install_args: nushell taplo
           cache_key_prefix: mise-nushell-v2
       - name: Check manual sources, generated help, man page and package layout
-        if: needs.scope.outputs.skip_build == 'true'
         run: |
           mise run --skip-tools lint:toml docs/manual/*.toml assets/brand/palette.toml
           mise run --skip-tools test:manual
