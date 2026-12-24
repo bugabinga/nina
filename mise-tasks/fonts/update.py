@@ -16,9 +16,9 @@ import fonts
 def report(current, pin, changes):
     before, after = current["inventory"], pin["inventory"]
     print(f"### Nugu {current['version']} → {pin['version']}\n")
-    print("| Bundled fonts | Previous | Proposed | Change |")
+    print("| Upstream inventory | Previous | Proposed | Change |")
     print("|---|---:|---:|---:|")
-    for key, title in [("archive_bytes", "Archive"), ("ttf_bytes", "Embedded TTFs")]:
+    for key, title in [("archive_bytes", "Archive"), ("ttf_bytes", "Archive TTFs")]:
         old, new = before[key], after[key]
         print(f"| {title} | {old / 2**20:.1f} MiB | {new / 2**20:.1f} MiB | {new / old - 1:+.1%} |")
     for title, old, new in [("Desktop faces", before["desktop_faces"], after["desktop_faces"]),

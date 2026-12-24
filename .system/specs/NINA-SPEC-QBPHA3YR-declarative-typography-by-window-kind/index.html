@@ -2,8 +2,8 @@
 <h1>Declarative typography by window kind</h1>
 <p>Choose type for the work in each window.
 Enlarge source code for a workshop, keep the terminal dense and leave the sidebar legible without spending half the screen on it.
-Make the full Nugu family available offline, not just Nugu Code.
-Keep existing configurations working without new declarations.</p>
+Make the default editor and native UI faces available offline.
+Use installed fonts for custom typography and additional script coverage.</p>
 <figure><img src="assets/workshop.png" alt="Workshop example with large Nugu Code in the source split, smaller Nugu Mono in the terminal and compact Nugu Sans in the sidebar. A separate specimen compares Arabic fallback against Latin and digits."><figcaption>One possible user configuration, not new defaults.
 The specimen below the workspace is a visual reference, not a settings panel.</figcaption></figure>
 <h2>Declare differences, inherit the rest</h2>
@@ -18,8 +18,9 @@ An omitted property inherits; removing a rule restores inheritance.</p>
 <tr><td>Command, message, dialog, pager</td><td>Keep commands compact and use a larger reading face for dialogs.</td></tr>
 <tr><td>Completion, sidebar</td><td>Size each independently of the editor and each other.</td></tr>
 </tbody></table>
-<p>Make every face in the chosen Nugu release addressable, including Code, Mono, Sans, Sans Condensed, Serif, Math and script-specific families.
-Also accept installed fonts.
+<p>Bundle Nugu Code in regular, bold, italic and bold italic for the grid.
+Use Nugu Sans Condensed in regular and bold for native UI by default.
+An available installed family takes precedence over its bundled copy.
 Allow proportional faces without turning a Nvim grid into flowing text.</p>
 <h2>Resolve predictable conflicts</h2>
 <p>Follow <a href="../NINA-SPEC-GXVKOCHL-neovim-gui-compatibility/index.html">native GUI settings</a> for the shared editor baseline.
@@ -43,7 +44,8 @@ Expose requested and effective faces, scale, fitting and fallback reasons outsid
 Show a missing-glyph marker only after exhausting configured, bundled and platform fallback.</p>
 <h2>Acceptance</h2>
 <ul>
-<li>On a host without installed Nugu fonts, select every family from the release inventory.
+<li>On a host without installed Nugu fonts, exercise all six default faces.
+Verify separately installed families with explicit rules.
 Verify actual resolved faces, not just requested names.
 Compare a clean launch and an existing Nvim configuration without rules.</li>
 <li>Reproduce the workshop example.
