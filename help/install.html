@@ -10,7 +10,7 @@
 <a class="skip" href="#topic">Skip to topic</a>
 <header>
 <img src="assets/seal.svg" width="48" height="48" alt="">
-<div><strong>Nina User Manual</strong><small>Version 1.0.1</small></div>
+<div><strong>Nina User Manual</strong><small>Version 0.0.0-rc1</small></div>
 </header>
 <div class="layout">
 <nav aria-label="Manual topics"><ul>
@@ -22,10 +22,21 @@
 <main id="topic" tabindex="-1">
 <h1>Install and update</h1>
 <section><h2>Get the ZIP</h2>
+<p>Nina is experimental.</p>
+<p>Choose the prerelease with the highest 0.0.0-rc number.</p>
+<p>GitHub marks an older stable version as Latest.</p>
 <p>Download the ZIP for your system and extract it to a new directory you own.</p>
 <p>Keep bin/ beside share/ so nina --manual can find share/nina/help/.</p>
 <p>Linux and macOS also include share/man/man1/nina.1.</p>
-<p><a href="https://github.com/bugabinga/nina/releases/latest">Latest release (online)</a></p>
+<p><a href="https://github.com/bugabinga/nina/releases">Prereleases (online)</a></p>
+</section>
+<section><h2>Follow prereleases with mise</h2>
+<p>Replace Nina’s entry in your mise config with this table.</p>
+<p>Choose by publication date because the old 1.x versions sort above 0.0.0-rc1.</p>
+<pre><code>[tools.&quot;github:bugabinga/nina&quot;]
+version = &quot;latest&quot;
+prerelease = true
+version_order = &quot;published_at&quot;</code></pre>
 </section>
 <section><h2>Linux · x86-64</h2>
 <p>Use nina-linux-x86_64.zip on 64-bit x86 Linux with glibc (the build target uses Ubuntu 24.04).</p>
