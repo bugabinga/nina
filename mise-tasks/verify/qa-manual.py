@@ -77,7 +77,8 @@ os.execv("/opt/nina/bin/nina-real", ["nina-real", "--manual"])
                 os.setsid()
                 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
-            process = subprocess.Popen(["mise", "run", "--raw", "qa:manual", str(installation)],
+            # A disposable HOME has no mise installs. The probe needs only system tools.
+            process = subprocess.Popen(["mise", "run", "--skip-tools", "--raw", "qa:manual", str(installation)],
                                        stdin=slave, stdout=slave, stderr=slave, env=env,
                                        preexec_fn=attach_terminal)
             os.close(slave)
